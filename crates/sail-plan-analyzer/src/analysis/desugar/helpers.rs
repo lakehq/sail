@@ -6,12 +6,14 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CallArgument, ColumnReference, Deferred, Expression, ExpressionId, ExpressionKind, Field,
-    FunctionCall, FunctionId, FunctionSyntax, Metadata, Origin, PlanGraph, RelationId, SelectItem,
-    SymbolId, SymbolTable, TypedValue, UnresolvedColumn, Value, expressions_equal_syntax,
+    CallArgument, CastNaming, ColumnReference, DataTypeId, Deferred, Expression, ExpressionId,
+    ExpressionKind, Field, FunctionCall, FunctionId, FunctionSyntax, Metadata, Origin, PlanGraph,
+    RelationId, SelectItem, SymbolId, SymbolTable, TypedValue, UnresolvedColumn, Value,
+    expressions_equal_syntax,
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, require_mapped_relation, rewrite_expression};
 
+use crate::analysis::desugar::aggregate::is_aggregate_call;
 use crate::analysis::desugar::scope::ScopedColumn;
 use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 
@@ -24,11 +26,14 @@ impl ExpressionRewriter for RenameUnresolvedColumnRewriter {
     fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
-        _id: ExpressionId,
+        id: ExpressionId,
         expression: Expression,
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
+        if is_aggregate_call(graph, id) {
+            return Ok(id);
+        }
         if let Some(column) = expression.kind.as_unresolved_column() {
             let mut renamed = column.clone();
             if renamed.qualifier.is_empty() && renamed.name == self.from {
@@ -144,12 +149,46 @@ pub(crate) fn remap_inputs(
     Ok(out)
 }
 
-pub(crate) fn extract_top_alias_name(graph: &PlanGraph, expr_id: ExpressionId) -> Option<SymbolId> {
-    let expr = graph.expression(expr_id)?;
-    match &expr.kind {
-        ExpressionKind::Alias(alias) => Some(alias.name),
-        _ => None,
+pub(crate) fn extract_function_syntax_output_fields(
+    graph: &PlanGraph,
+    id: ExpressionId,
+) -> Option<Vec<SymbolId>> {
+    let expr = graph.expression(id)?;
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return None;
+    };
+    let Deferred::Pending(syntax) = &call.function else {
+        return None;
+    };
+    if syntax.output_field_names.is_empty() {
+        None
+    } else {
+        Some(syntax.output_field_names.clone())
     }
+}
+
+pub(crate) fn extract_top_alias_name_and_metadata(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> (Option<SymbolId>, Option<Metadata>) {
+    let Some(expr) = graph.expression(expr_id) else {
+        return (None, None);
+    };
+    match &expr.kind {
+        ExpressionKind::Alias(alias) => (Some(alias.name), alias.metadata.clone()),
+        _ => (None, None),
+    }
+}
+
+pub(crate) fn has_any_metadata(items: &[Option<Metadata>]) -> bool {
+    let mut i = 0usize;
+    while i < items.len() {
+        if items[i].is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub(crate) fn unwrap_top_alias(
@@ -335,6 +374,49 @@ pub(crate) fn collect_derived_names(
     Ok(names)
 }
 
+fn unwrap_df_cast_chain_column_name(graph: &PlanGraph, mut cur: ExpressionId) -> Option<SymbolId> {
+    let mut steps = 0usize;
+    while steps < 32 {
+        steps += 1;
+        let node = graph.expression(cur)?;
+        match &node.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+                return Some(u.name);
+            }
+            ExpressionKind::Cast(inner_cast) => {
+                cur = inner_cast.expression;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub(crate) fn unwrap_desugar_cast_column_name(
+    graph: &PlanGraph,
+    id: ExpressionId,
+) -> Option<SymbolId> {
+    let expr = graph.expression(id)?;
+    let ExpressionKind::Cast(cast) = &expr.kind else {
+        return None;
+    };
+    match cast.naming {
+        CastNaming::Cast | CastNaming::ByName => None,
+        CastNaming::SqlProjectionItem => {
+            if let Some(inner) = graph.expression(cast.expression)
+                && let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &inner.kind
+            {
+                Some(u.name)
+            } else {
+                None
+            }
+        }
+        CastNaming::DataFrameProjectionItem => {
+            unwrap_df_cast_chain_column_name(graph, cast.expression)
+        }
+    }
+}
+
 pub(crate) fn derive_expression_name(
     graph: &mut PlanGraph,
     id: ExpressionId,
@@ -355,8 +437,16 @@ pub(crate) fn derive_expression_name(
                     return graph.intern_symbol_owned(literal_text);
                 }
             }
-            ExpressionKind::FunctionCall(call) => {
-                if let Some(call_text) = format_desugar_call_name(graph, call) {
+            ExpressionKind::Cast(_) => {
+                if let Some(col_name) = unwrap_desugar_cast_column_name(graph, id) {
+                    return Ok(col_name);
+                }
+                if let Some(cast_str) = format_desugar_expr_name(graph, id) {
+                    return graph.intern_symbol_owned(cast_str);
+                }
+            }
+            ExpressionKind::FunctionCall(_) => {
+                if let Some(call_text) = format_desugar_expr_name(graph, id) {
                     return graph.intern_symbol_owned(call_text);
                 }
             }
@@ -523,76 +613,213 @@ fn build_desugar_call_prefix(function_name: &str, is_distinct: bool) -> String {
         out.push_str("(DISTINCT ");
         return out;
     }
+    if function_name.eq_ignore_ascii_case("count") {
+        return String::from("count(");
+    }
+    if function_name.eq_ignore_ascii_case("grouping") {
+        return String::from("grouping(");
+    }
     let mut out = String::from(function_name);
     out.push_str("(");
     out
 }
 
-#[expect(clippy::single_char_add_str)]
-fn format_desugar_call_name(graph: &PlanGraph, call: &FunctionCall) -> Option<String> {
+fn build_first_last_call_prefix(fn_name: &str, is_distinct: bool) -> String {
+    if fn_name.eq_ignore_ascii_case("first") {
+        return String::from("first(");
+    }
+    if fn_name.eq_ignore_ascii_case("last") {
+        return String::from("last(");
+    }
+    build_desugar_call_prefix(fn_name, is_distinct)
+}
+
+#[expect(clippy::collapsible_if)]
+fn extract_mode_arg_kind(graph: &PlanGraph, call: &FunctionCall) -> u8 {
+    if call.arguments.len() < 2 {
+        return 0;
+    }
+    let arg_id = call.arguments[1].expression;
+    if let Some(s) = extract_utf8_literal_symbol(graph, arg_id) {
+        if let Some(raw) = graph.symbols().get(s) {
+            if raw.as_bytes() == b"true" || raw.as_bytes() == b"lowest" {
+                return 1;
+            }
+            if raw.as_bytes() == b"highest" {
+                return 2;
+            }
+        }
+    }
+    let Some(e) = graph.expression(arg_id) else {
+        return 0;
+    };
+    let ExpressionKind::Literal(tv) = &e.kind else {
+        return 0;
+    };
+    let Some(v) = tv.value else {
+        return 0;
+    };
+    let Some(val) = graph.value(v) else {
+        return 0;
+    };
+    match val {
+        Value::Boolean(true) => 1,
+        _ => 0,
+    }
+}
+
+enum DesugarFmtWork {
+    Static(&'static str),
+    DataType(DataTypeId),
+    Expr(ExpressionId, usize),
+}
+
+fn push_desugar_call_args_work(
+    arguments: &[CallArgument],
+    next_depth: usize,
+    work: &mut Vec<DesugarFmtWork>,
+) {
+    let mut i = arguments.len();
+    while i > 0 {
+        i -= 1;
+        work.push(DesugarFmtWork::Expr(arguments[i].expression, next_depth));
+        if i > 0 {
+            work.push(DesugarFmtWork::Static(", "));
+        }
+    }
+}
+
+fn push_desugar_mode_call_work(
+    graph: &PlanGraph,
+    call: &FunctionCall,
+    depth: usize,
+    out: &mut String,
+    work: &mut Vec<DesugarFmtWork>,
+) {
+    let mode_kind = extract_mode_arg_kind(graph, call);
+    if mode_kind == 1 {
+        out.push_str("mode() WITHIN GROUP (ORDER BY ");
+        work.push(DesugarFmtWork::Static(" DESC)"));
+    } else if mode_kind == 2 {
+        out.push_str("mode() WITHIN GROUP (ORDER BY ");
+        work.push(DesugarFmtWork::Static(")"));
+    } else {
+        out.push_str("mode(");
+        work.push(DesugarFmtWork::Static(")"));
+    }
+    work.push(DesugarFmtWork::Expr(
+        call.arguments[0].expression,
+        depth + 1,
+    ));
+}
+
+fn push_desugar_call_work(
+    graph: &PlanGraph,
+    call: &FunctionCall,
+    depth: usize,
+    out: &mut String,
+    work: &mut Vec<DesugarFmtWork>,
+) -> bool {
     let is_distinct = is_desugar_call_distinct(call);
     let Deferred::Pending(syntax) = &call.function else {
-        return None;
+        return false;
     };
-    let function_name = if syntax.name.len() == 1 {
-        graph.symbols().get(syntax.name[0])?
-    } else {
-        return None;
-    };
-    let mut out = build_desugar_call_prefix(function_name, is_distinct);
-    let ok = append_desugar_call_arguments(graph, call.arguments.as_slice(), &mut out);
-    if !ok {
-        return None;
+    if syntax.name.len() != 1 {
+        return false;
     }
-    out.push_str(")");
-    Some(out)
+    let Some(fn_name) = graph.symbols().get(syntax.name[0]) else {
+        return false;
+    };
+    if fn_name.eq_ignore_ascii_case("spark_partition_id") && call.arguments.is_empty() {
+        out.push_str("SPARK_PARTITION_ID()");
+        return true;
+    }
+    if fn_name.eq_ignore_ascii_case("mode") && !call.arguments.is_empty() {
+        push_desugar_mode_call_work(graph, call, depth, out, work);
+        return true;
+    }
+    if (fn_name.eq_ignore_ascii_case("any_value")
+        || fn_name.eq_ignore_ascii_case("first_value")
+        || fn_name.eq_ignore_ascii_case("last_value")
+        || fn_name.eq_ignore_ascii_case("first")
+        || fn_name.eq_ignore_ascii_case("last"))
+        && !call.arguments.is_empty()
+    {
+        let prefix = build_first_last_call_prefix(fn_name, is_distinct);
+        out.push_str(prefix.as_str());
+        work.push(DesugarFmtWork::Static(")"));
+        work.push(DesugarFmtWork::Expr(
+            call.arguments[0].expression,
+            depth + 1,
+        ));
+        return true;
+    }
+    let prefix = build_desugar_call_prefix(fn_name, is_distinct);
+    out.push_str(prefix.as_str());
+    work.push(DesugarFmtWork::Static(")"));
+    push_desugar_call_args_work(call.arguments.as_slice(), depth + 1, work);
+    true
 }
 
-fn append_desugar_call_arguments(
-    graph: &PlanGraph,
-    arguments: &[CallArgument],
-    out: &mut String,
-) -> bool {
-    let mut ok = true;
-    let mut i = 0usize;
-    while i < arguments.len() && ok {
-        let separator = if i > 0 { ", " } else { "" };
-        out.push_str(separator);
-        ok = append_desugar_argument_name(graph, arguments[i].expression, out);
-        i += 1;
-    }
-    ok
-}
-
-fn append_desugar_argument_name(
+fn step_desugar_expr_fmt_work(
     graph: &PlanGraph,
     expr_id: ExpressionId,
+    depth: usize,
     out: &mut String,
+    work: &mut Vec<DesugarFmtWork>,
 ) -> bool {
+    if depth >= 16 {
+        return false;
+    }
     let Some(expr) = graph.expression(expr_id) else {
         return false;
     };
     match &expr.kind {
-        ExpressionKind::Column(ColumnReference::Unresolved(unresolved)) => {
-            match graph.symbols().get(unresolved.name) {
-                Some(column_name) => {
-                    out.push_str(column_name);
-                    true
-                }
-                None => false,
+        ExpressionKind::Column(ColumnReference::Unresolved(u)) => match graph.symbols().get(u.name)
+        {
+            Some(col_name) => {
+                out.push_str(col_name);
+                true
             }
-        }
-        ExpressionKind::Literal(typed_value) => {
-            match format_desugar_literal_name(graph, *typed_value) {
-                Some(literal_text) => {
-                    out.push_str(literal_text.as_str());
-                    true
-                }
-                None => false,
+            None => false,
+        },
+        ExpressionKind::Literal(tv) => match format_desugar_literal_name(graph, *tv) {
+            Some(lit_str) => {
+                out.push_str(lit_str.as_str());
+                true
             }
+            None => false,
+        },
+        ExpressionKind::Cast(cast) => {
+            out.push_str(if cast.is_try { "TRY_CAST(" } else { "CAST(" });
+            work.push(DesugarFmtWork::Static(")"));
+            work.push(DesugarFmtWork::DataType(cast.target_type));
+            work.push(DesugarFmtWork::Static(" AS "));
+            work.push(DesugarFmtWork::Expr(cast.expression, depth + 1));
+            true
         }
+        ExpressionKind::FunctionCall(call) => push_desugar_call_work(graph, call, depth, out, work),
         _ => false,
     }
+}
+
+fn format_desugar_expr_name(graph: &PlanGraph, root_id: ExpressionId) -> Option<String> {
+    let mut out = String::new();
+    let mut work = vec![DesugarFmtWork::Expr(root_id, 0)];
+    while let Some(item) = work.pop() {
+        match item {
+            DesugarFmtWork::Static(s) => out.push_str(s),
+            DesugarFmtWork::DataType(dt_id) => {
+                crate::analysis::helpers::format_spark_sql_type(graph, dt_id, &mut out);
+            }
+            DesugarFmtWork::Expr(expr_id, depth) => {
+                if !step_desugar_expr_fmt_work(graph, expr_id, depth, &mut out, &mut work) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 pub(crate) fn contains_symbol(

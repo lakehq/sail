@@ -92,6 +92,20 @@ fn slice(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     slice_expr(array, start, length)
 }
 
+fn literal_i64(expr: &BoundExpr) -> Option<i64> {
+    match expr.as_literal()? {
+        ScalarValue::Int8(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int16(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int32(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int64(Some(v)) => Some(*v),
+        ScalarValue::UInt8(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::UInt16(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::UInt32(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::UInt64(Some(v)) => i64::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
 fn slice_expr(
     array: BoundExpr,
     start: BoundExpr,
@@ -99,9 +113,24 @@ fn slice_expr(
 ) -> PlanFunctionResult<BoundExpr> {
     let output_type = array.data_type()?;
     let array = cast_list_value_nullability(array, true)?;
-    let start = cast(start, DataType::Int64);
-    let length = cast(length, DataType::Int64);
-    let end = start.clone() + length - lit(1_i64);
+    let start_lit = literal_i64(&start);
+    let length_lit = literal_i64(&length);
+    let start = match start_lit {
+        Some(s) => lit(s),
+        None => cast(start, DataType::Int64),
+    };
+    let length = match length_lit {
+        Some(l) => lit(l),
+        None => cast(length, DataType::Int64),
+    };
+    let end = if let (Some(s), Some(l)) = (start_lit, length_lit)
+        && let Some(sum) = s.checked_add(l)
+        && let Some(end_val) = sum.checked_sub(1)
+    {
+        lit(end_val)
+    } else {
+        start.clone() + length - lit(1_i64)
+    };
     Ok(cast(
         builtin::array_slice(array, start, end, None),
         output_type,

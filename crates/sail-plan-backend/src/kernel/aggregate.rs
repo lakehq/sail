@@ -1,22 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Schema};
 use datafusion::functions_aggregate::count::count_udaf;
-use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::aggregates::{
+    AggregateExec, AggregateMode, LimitOptions, PhysicalGroupBy,
+};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_expr::Operator;
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+use datafusion_physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use sail_plan_core::graph::{
-    Aggregate, AggregateOutputSlot, Deferred, ExpressionId, ExpressionKind, FunctionKind,
-    FunctionPrimitiveKey, PlanGraph,
+    Aggregate, AggregateMode as PlanAggregateMode, AggregateOutputSlot, Deferred, ExpressionId,
+    ExpressionKind, FunctionKind, FunctionPrimitiveKey, PlanGraph, RelationId, RelationKind,
 };
 
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
@@ -24,26 +29,166 @@ use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::random::stage_seeded_random_calls;
-use crate::kernel::sort::{build_physical_sort_exprs, pin_input_sort};
+use crate::kernel::sort::build_physical_sort_exprs;
 use crate::registry::{
     AggregateFunctionKernelContext, BoundFunctionImplementation, BoundFunctionLookup,
     FunctionKernels, FunctionPolicyOptions, parse_leased_udaf_id,
 };
 
+#[derive(Clone)]
+enum AggOutputSlot {
+    Aggregate {
+        agg_idx: usize,
+        post_expression: Option<Arc<dyn PhysicalExpr>>,
+    },
+    Constant(Arc<dyn PhysicalExpr>),
+    Grouping {
+        arg_positions: Vec<usize>,
+        is_grouping_id: bool,
+        num_groups: usize,
+        duplicate_sets: bool,
+    },
+}
+
+/// Metadata recorded when lowering a `Partial` aggregate so the matching `Final` /
+/// `FinalPartitioned` aggregate can construct `AggregateExec(Final)` with exact state schema and
+/// post-projection.
+pub(crate) struct PartialAggregateBuildMeta {
+    group_by: PhysicalGroupBy,
+    aggr_exprs: Vec<Arc<AggregateFunctionExpr>>,
+    orig_input_schema: Arc<Schema>,
+    output_slots: Vec<AggOutputSlot>,
+    agg_col_base: usize,
+}
+
+pub(crate) fn find_descendant_partial_aggregate(
+    graph: &PlanGraph,
+    start: RelationId,
+) -> Option<RelationId> {
+    let mut current = start;
+    let mut steps = 0usize;
+    let limit = graph.relations().len();
+    while steps < limit {
+        steps += 1;
+        let rel = graph.relation(current)?;
+        match &rel.kind {
+            RelationKind::Aggregate(agg) if agg.mode == PlanAggregateMode::Partial => {
+                return Some(current);
+            }
+            _ => {
+                current = rel.kind.single_input()?;
+            }
+        }
+    }
+    None
+}
 /// Builds an `AggregateExec` (with optional post-projection for naming/post-expr/grouping visibility).
 pub fn build_aggregate_execution_plan(
     graph: &PlanGraph,
+    relation_id: RelationId,
     agg: &Aggregate,
     expected_schema: &Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
     bound_functions: &dyn BoundFunctionLookup,
+    partial_meta: &mut HashMap<RelationId, PartialAggregateBuildMeta>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let input = if aggregate_requires_input_order(graph, agg) {
-        pin_input_sort(input)?
-    } else {
-        input
-    };
+    // Handle `Final` / `FinalPartitioned` by referencing the metadata recorded at the matching
+    // `Partial` aggregate node.
+    if matches!(
+        agg.mode,
+        PlanAggregateMode::Final | PlanAggregateMode::FinalPartitioned
+    ) {
+        let partial_id = find_descendant_partial_aggregate(graph, agg.input).ok_or_else(|| {
+            PlanBackendError::Admission(
+                "missing descendant Partial aggregate for Final aggregate".to_string(),
+            )
+        })?;
+        let meta = partial_meta.get(&partial_id).ok_or_else(|| {
+            PlanBackendError::Admission(format!(
+                "missing Partial aggregate metadata for relation {}",
+                partial_id.0
+            ))
+        })?;
+        let df_mode = match agg.mode {
+            PlanAggregateMode::FinalPartitioned => AggregateMode::FinalPartitioned,
+            _ => AggregateMode::Final,
+        };
+        let input: Arc<dyn ExecutionPlan> = if df_mode == AggregateMode::Final
+            && input.output_partitioning().partition_count() > 1
+        {
+            Arc::new(CoalescePartitionsExec::new(input))
+        } else {
+            input
+        };
+        let mut agg_exec = AggregateExec::try_new(
+            df_mode,
+            meta.group_by.as_final(),
+            meta.aggr_exprs.clone(),
+            vec![None; meta.aggr_exprs.len()],
+            input,
+            Arc::clone(&meta.orig_input_schema),
+        )?;
+        if let Some(lim) = agg.limit {
+            #[expect(deprecated)]
+            {
+                agg_exec = agg_exec.with_limit_options(Some(LimitOptions::new(lim as usize)));
+            }
+        }
+        let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(agg_exec);
+        let agg_schema = agg_exec.schema();
+        let slot_mapping = agg.slot_mapping.as_ref().ok_or_else(|| {
+            PlanBackendError::Admission(
+                "missing portable aggregate slot mapping at Final aggregate".to_string(),
+            )
+        })?;
+        let mut proj_exprs = Vec::with_capacity(slot_mapping.output_slots.len());
+        for (out_i, out_slot) in slot_mapping.output_slots.iter().enumerate() {
+            let expected_field = expected_schema.field(out_i);
+            let phys: Arc<dyn PhysicalExpr> = match *out_slot {
+                AggregateOutputSlot::GroupingExpression(g) => {
+                    let g = g as usize;
+                    let src_field = agg_schema.field(g);
+                    Arc::new(Column::new(src_field.name(), g))
+                }
+                AggregateOutputSlot::AggregateExpression(a) => match &meta.output_slots[a as usize]
+                {
+                    AggOutputSlot::Aggregate {
+                        agg_idx,
+                        post_expression,
+                    } => {
+                        let agg_col_idx = meta.agg_col_base + *agg_idx;
+                        let src_field = agg_schema.field(agg_col_idx);
+                        let col: Arc<dyn PhysicalExpr> =
+                            Arc::new(Column::new(src_field.name(), agg_col_idx));
+                        match post_expression {
+                            Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
+                            None => col,
+                        }
+                    }
+                    AggOutputSlot::Constant(expr) => Arc::clone(expr),
+                    AggOutputSlot::Grouping {
+                        arg_positions,
+                        is_grouping_id,
+                        num_groups,
+                        duplicate_sets,
+                    } => build_grouping_bitmask_expr(
+                        &agg_schema,
+                        *num_groups,
+                        arg_positions,
+                        *is_grouping_id,
+                        *duplicate_sets,
+                        expected_field.data_type(),
+                    )?,
+                },
+            };
+            proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
+        }
+        let proj =
+            ProjectionExec::try_new_with_schema_metadata(proj_exprs, agg_exec, expected_schema)?;
+        return Ok(Arc::new(proj));
+    }
+
     let input_schema = input.schema();
     let slot_mapping = agg.slot_mapping.as_ref().ok_or_else(|| {
         PlanBackendError::Admission(
@@ -226,10 +371,30 @@ pub fn build_aggregate_execution_plan(
                 )
             })
             .collect::<PlanBackendResult<Vec<_>>>()?;
+        for arg_expr in &argument_expressions {
+            let mut found_partition_fn: Option<String> = None;
+            let _ = arg_expr.apply(|e| {
+                if let Some(sf) = e.downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()
+                    && matches!(
+                        sf.name(),
+                        "spark_partition_id" | "monotonically_increasing_id"
+                    )
+                {
+                    found_partition_fn = Some(sf.name().to_string());
+                    return Ok(datafusion_common::tree_node::TreeNodeRecursion::Stop);
+                }
+                Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+            });
+            if let Some(fn_name) = found_partition_fn {
+                return Err(PlanBackendError::Analysis(format!(
+                    "[AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION] Aggregate function cannot contain non-deterministic expression `{fn_name}`"
+                )));
+            }
+        }
         let (new_input, argument_expressions) = extract_async_exprs(input, argument_expressions)?;
         let (new_input, argument_expressions) =
             stage_input_file_metadata(new_input, argument_expressions)?;
-        let (new_input, argument_expressions) =
+        let (new_input, mut argument_expressions) =
             stage_seeded_random_calls(new_input, argument_expressions)?;
         input = new_input;
         input_schema = input.schema();
@@ -246,6 +411,25 @@ pub fn build_aggregate_execution_plan(
                 ));
             };
             let arrow_field = field_to_arrow(graph.symbols(), graph.data_types(), f)?;
+            if call.is_distinct
+                && sail_function::scalar::normalize_float_keys::NormalizeFloatKeys::has_float(
+                    arrow_field.data_type(),
+                )
+            {
+                let norm_udf = Arc::new(datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::normalize_float_keys::NormalizeFloatKeys::nan_and_zero(),
+                ));
+                let norm_name = norm_udf.name().to_string();
+                let orig_expr = Arc::clone(&argument_expressions[arg_idx]);
+                argument_expressions[arg_idx] =
+                    Arc::new(datafusion_physical_expr::ScalarFunctionExpr::new(
+                        &norm_name,
+                        norm_udf,
+                        vec![orig_expr],
+                        Arc::new(arrow_field.clone()),
+                        Arc::new(datafusion::config::ConfigOptions::default()),
+                    ));
+            }
             argument_names.push(arrow_field.name().clone());
             argument_fields.push(Arc::new(arrow_field));
             let constant = match &arg_node.kind {
@@ -350,7 +534,13 @@ pub fn build_aggregate_execution_plan(
     }
 
     let mut layer_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(group_layers.len());
-    for layer_groups in group_layers {
+    let multi_layer = group_layers.len() > 1;
+    for (layer_idx, layer_groups) in group_layers.into_iter().enumerate() {
+        let layer_base_input = if multi_layer && layer_idx > 0 {
+            datafusion::physical_plan::execution_plan::reset_plan_states(Arc::clone(&input))?
+        } else {
+            Arc::clone(&input)
+        };
         if split_single_sets {
             let mask = &layer_groups[0];
             let mut active_group_exprs = Vec::new();
@@ -378,12 +568,18 @@ pub fn build_aggregate_execution_plan(
                 layer_filter_exprs.push(None);
             }
             let group_by = PhysicalGroupBy::new_single(active_group_exprs);
+            let layer_input: Arc<dyn ExecutionPlan> =
+                if layer_base_input.output_partitioning().partition_count() > 1 {
+                    Arc::new(CoalescePartitionsExec::new(layer_base_input))
+                } else {
+                    layer_base_input
+                };
             let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
                 AggregateMode::Single,
                 group_by,
                 layer_aggr_exprs,
                 layer_filter_exprs,
-                Arc::clone(&input),
+                layer_input,
                 Arc::clone(&input_schema),
             )?);
 
@@ -458,14 +654,64 @@ pub fn build_aggregate_execution_plan(
             layer_groups,
             has_grouping_sets,
         );
-        let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
-            AggregateMode::Single,
+        if agg.mode == PlanAggregateMode::Partial {
+            let (partial_input, partial_aggr_exprs) =
+                maybe_presort_for_ordered_aggregates(Arc::clone(&input), &aggr_exprs)?;
+            let mut partial_exec = AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by.clone(),
+                partial_aggr_exprs,
+                filter_exprs.clone(),
+                partial_input,
+                Arc::clone(&input_schema),
+            )?;
+            if let Some(lim) = agg.limit {
+                #[expect(deprecated)]
+                {
+                    partial_exec =
+                        partial_exec.with_limit_options(Some(LimitOptions::new(lim as usize)));
+                }
+            }
+            partial_meta.insert(
+                relation_id,
+                PartialAggregateBuildMeta {
+                    group_by,
+                    aggr_exprs,
+                    orig_input_schema: Arc::clone(&input_schema),
+                    output_slots,
+                    agg_col_base,
+                },
+            );
+            return Ok(Arc::new(partial_exec));
+        }
+
+        let df_mode = match agg.mode {
+            PlanAggregateMode::SinglePartitioned => AggregateMode::SinglePartitioned,
+            _ => AggregateMode::Single,
+        };
+        let agg_input: Arc<dyn ExecutionPlan> = if df_mode == AggregateMode::Single
+            && layer_base_input.output_partitioning().partition_count() > 1
+        {
+            Arc::new(CoalescePartitionsExec::new(layer_base_input))
+        } else {
+            layer_base_input
+        };
+        let mut agg_exec_inner = AggregateExec::try_new(
+            df_mode,
             group_by,
             aggr_exprs.clone(),
             filter_exprs.clone(),
-            Arc::clone(&input),
+            agg_input,
             Arc::clone(&input_schema),
-        )?);
+        )?;
+        if let Some(lim) = agg.limit {
+            #[expect(deprecated)]
+            {
+                agg_exec_inner =
+                    agg_exec_inner.with_limit_options(Some(LimitOptions::new(lim as usize)));
+            }
+        }
+        let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(agg_exec_inner);
 
         // Project to exact expected schema directly from portable `slot_mapping.output_slots`.
         let agg_schema = agg_exec.schema();
@@ -521,21 +767,63 @@ pub fn build_aggregate_execution_plan(
     }
 }
 
-enum AggOutputSlot {
-    Aggregate {
-        agg_idx: usize,
-        post_expression: Option<Arc<dyn PhysicalExpr>>,
-    },
-    Constant(Arc<dyn PhysicalExpr>),
-    Grouping {
-        arg_positions: Vec<usize>,
-        is_grouping_id: bool,
-        num_groups: usize,
-        duplicate_sets: bool,
-    },
+type PresortedAggregateInput = (Arc<dyn ExecutionPlan>, Vec<Arc<AggregateFunctionExpr>>);
+
+fn maybe_presort_for_ordered_aggregates(
+    input: Arc<dyn ExecutionPlan>,
+    aggr_exprs: &[Arc<AggregateFunctionExpr>],
+) -> PlanBackendResult<PresortedAggregateInput> {
+    let mut common_order: Option<Vec<PhysicalSortExpr>> = None;
+    let mut any_ordered = false;
+    for expr in aggr_exprs {
+        let order_bys = expr.order_bys();
+        if order_bys.is_empty() {
+            continue;
+        }
+        any_ordered = true;
+        if !expr.order_sensitivity().is_beneficial() {
+            return Ok((input, aggr_exprs.to_vec()));
+        }
+        match &common_order {
+            None => common_order = Some(order_bys.to_vec()),
+            Some(existing) if existing.as_slice() == order_bys => {}
+            Some(_) => return Ok((input, aggr_exprs.to_vec())),
+        }
+    }
+    if !any_ordered {
+        return Ok((input, aggr_exprs.to_vec()));
+    }
+    let Some(order_vec) = common_order else {
+        return Ok((input, aggr_exprs.to_vec()));
+    };
+    let Some(lex) = LexOrdering::new(order_vec) else {
+        return Ok((input, aggr_exprs.to_vec()));
+    };
+    let sorted_input: Arc<dyn ExecutionPlan> = if input
+        .equivalence_properties()
+        .ordering_satisfy(lex.clone())?
+    {
+        input
+    } else {
+        let preserve = input.output_partitioning().partition_count() > 1;
+        Arc::new(SortExec::new(lex, input).with_preserve_partitioning(preserve))
+    };
+    let mut updated = Vec::with_capacity(aggr_exprs.len());
+    for expr in aggr_exprs {
+        if !expr.order_bys().is_empty() && expr.order_sensitivity().is_beneficial() {
+            if let Some(beneficial) = Arc::clone(expr).with_beneficial_ordering(true)? {
+                updated.push(Arc::new(beneficial));
+            } else {
+                updated.push(Arc::clone(expr));
+            }
+        } else {
+            updated.push(Arc::clone(expr));
+        }
+    }
+    Ok((sorted_input, updated))
 }
 
-fn substitute_slot_column(
+pub(crate) fn substitute_slot_column(
     expr: Arc<dyn PhysicalExpr>,
     replacement: &Arc<dyn PhysicalExpr>,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
@@ -703,77 +991,4 @@ fn build_named_group_list(
             Ok((phys, name))
         })
         .collect()
-}
-
-/// Returns whether any aggregate function in `agg` depends on the input row order
-/// (such as `first`, `last`, `collect_list`, `array_agg`, `string_agg`, or `jev_*`).
-fn aggregate_requires_input_order(graph: &PlanGraph, agg: &Aggregate) -> bool {
-    for &expr_id in &agg.aggregates {
-        let Some(expr_node) = graph.expression(expr_id) else {
-            return true;
-        };
-        let ExpressionKind::FunctionCall(call) = &expr_node.kind else {
-            return true;
-        };
-        let Deferred::Ready(function_id) = call.function else {
-            return true;
-        };
-        let Some(def) = graph.resources().function(function_id) else {
-            return true;
-        };
-        let Some(name) = graph.symbols().get(def.primitive.name) else {
-            return true;
-        };
-        let short = name.strip_prefix("spark.agg.").unwrap_or(name);
-        let order_irrelevant = matches!(
-            short,
-            "count"
-                | "count_if"
-                | "sum"
-                | "try_sum"
-                | "avg"
-                | "mean"
-                | "try_avg"
-                | "min"
-                | "max"
-                | "bit_and"
-                | "bit_or"
-                | "bit_xor"
-                | "bool_and"
-                | "bool_or"
-                | "every"
-                | "some"
-                | "any"
-                | "approx_count_distinct"
-                | "approx_percentile"
-                | "percentile_approx"
-                | "percentile"
-                | "median"
-                | "var_pop"
-                | "var_samp"
-                | "variance"
-                | "stddev"
-                | "stddev_pop"
-                | "stddev_samp"
-                | "std"
-                | "covar_pop"
-                | "covar_samp"
-                | "corr"
-                | "kurtosis"
-                | "skewness"
-                | "product"
-                | "histogram_numeric"
-                | "hll_sketch_agg"
-                | "theta_sketch_agg"
-                | "bitmap_construct_agg"
-                | "bitmap_or_agg"
-                | "grouping"
-                | "grouping_id"
-                | "collect_set"
-        );
-        if !order_irrelevant {
-            return true;
-        }
-    }
-    false
 }

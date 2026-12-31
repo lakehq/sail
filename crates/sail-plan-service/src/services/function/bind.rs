@@ -22,8 +22,8 @@ use sail_plan_backend::registry::{
     FunctionLookupStep, ResourceRegistry, leased_udaf_primitive_name, leased_udf_primitive_name,
 };
 use sail_plan_core::graph::{
-    ExpressionProperties, FunctionKind, FunctionOptions, FunctionPrimitiveKey, SymbolTable,
-    TypedValue, ValueStore,
+    ExpressionProperties, FunctionKind, FunctionOptions, FunctionPrimitiveKey,
+    GeneratorOutputShape, SymbolTable, TypedValue, ValueStore,
 };
 use sail_plan_engine::runtime::FunctionBindLookupRequest;
 use sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload;
@@ -68,11 +68,13 @@ pub fn bind_function_request(
 
     for arg in &request.arguments {
         let arrow_field = field_to_arrow(&request.symbols, &request.data_types, &arg.field)?;
-        argument_names.push(
-            arg.alias
-                .clone()
-                .unwrap_or_else(|| arrow_field.name().clone()),
-        );
+        argument_names.push(if let Some(alias) = &arg.alias {
+            alias.clone()
+        } else if arg.is_column {
+            arrow_field.name().clone()
+        } else {
+            String::new()
+        });
         argument_aliases.push(arg.alias.clone());
         argument_fields.push(Arc::new(arrow_field));
         argument_lambdas.push(arg.lambda_parameters.clone());
@@ -216,6 +218,18 @@ pub fn bind_function_request(
                     registry,
                 )
             }
+            DiscoveredFunctionTarget::CatalogUdf { raw_name, udf } if is_generator => {
+                bind_catalog_generator_udtf(
+                    raw_name,
+                    udf,
+                    &input_types,
+                    &evaluated_argument_constants,
+                    &bind_input.argument_aliases,
+                    Arc::clone(&config.pyspark_udf_config),
+                    registry,
+                    scope_id,
+                )
+            }
             DiscoveredFunctionTarget::CatalogUdf { raw_name, udf } if !is_generator => {
                 if let Some(unresolved) = udf.inner().downcast_ref::<PySparkUnresolvedUDF>() {
                     let built = build_catalog_python_udf(raw_name, unresolved, &python_ctx)?;
@@ -323,13 +337,24 @@ pub fn bind_function_request(
                 raw_name,
                 canonical_name,
             } => {
-                if !is_generator && let Ok(catalog_manager) = context.extension::<CatalogManager>()
-                {
+                if let Ok(catalog_manager) = context.extension::<CatalogManager>() {
                     let catalog_udf = match catalog_manager.get_function(&raw_name) {
                         Ok(Some(f)) => Some(f),
                         _ => catalog_manager.get_function(&canonical_name).ok().flatten(),
                     };
                     if let Some(catalog_udf) = catalog_udf {
+                        if is_generator {
+                            return bind_catalog_generator_udtf(
+                                &raw_name,
+                                &catalog_udf,
+                                &input_types,
+                                &evaluated_argument_constants,
+                                &bind_input.argument_aliases,
+                                Arc::clone(&config.pyspark_udf_config),
+                                registry,
+                                scope_id,
+                            );
+                        }
                         if let Some(unresolved) =
                             catalog_udf.inner().downcast_ref::<PySparkUnresolvedUDF>()
                         {
@@ -535,6 +560,92 @@ fn try_bind_session_dynamic_udf(
     Ok(None)
 }
 
+fn bind_catalog_generator_udtf(
+    raw_name: &str,
+    udf: &ScalarUDF,
+    input_types: &[DataType],
+    argument_constants: &[Option<ScalarValue>],
+    argument_aliases: &[Option<String>],
+    udf_config: Arc<PySparkUdfConfig>,
+    registry: &mut ResourceRegistry,
+    scope_id: u32,
+) -> PlanServiceResult<ExternalFunctionBinding> {
+    let Some(unresolved) = udf.inner().downcast_ref::<PySparkUnresolvedUDF>() else {
+        return Err(PlanServiceError::Backend(PlanBackendError::Unsupported(
+            format!("catalog function '{raw_name}' is not a Python UDTF generator"),
+        )));
+    };
+    if !matches!(
+        unresolved.eval_type(),
+        PySparkUdfType::Table | PySparkUdfType::ArrowTable | PySparkUdfType::ArrowUdtf
+    ) {
+        return Err(PlanServiceError::Backend(PlanBackendError::Unsupported(
+            format!("catalog function '{raw_name}' cannot bind as generator"),
+        )));
+    }
+    let kwargs: Vec<Option<String>> = argument_aliases.to_vec();
+    let argument_is_tables = vec![false; input_types.len()];
+    let return_type = match unresolved.output_type() {
+        Some(rt) => rt.clone(),
+        None => sail_python_udf::cereal::pyspark_udtf::PySparkUdtfPayload::analyze(
+            unresolved.python_version(),
+            unresolved.command(),
+            unresolved.eval_type(),
+            input_types,
+            argument_constants,
+            &kwargs,
+            &argument_is_tables,
+            udf_config.arrow_use_large_var_types,
+        )
+        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
+    };
+    let bound_id = registry.register_bound_function(
+        scope_id,
+        BoundFunctionImplementation::GeneratorUdtf(Arc::new(
+            sail_plan_backend::registry::BoundPythonUdtfGenerator {
+                name: raw_name.to_string(),
+                python_version: unresolved.python_version().to_string(),
+                eval_type: unresolved.eval_type(),
+                command: unresolved.command().to_vec(),
+                return_type: return_type.clone(),
+                deterministic: unresolved.deterministic(),
+                kwargs,
+                config: udf_config,
+            },
+        )),
+    )?;
+    let mut symbols = SymbolTable::new();
+    let mut data_types = Vec::new();
+    let values = ValueStore::new();
+    let key_name = symbols.intern(raw_name).map_err(PlanBackendError::from)?;
+    let primitive_name = symbols
+        .intern(&leased_udf_primitive_name(bound_id))
+        .map_err(PlanBackendError::from)?;
+    let return_arrow_field = Field::new(raw_name, return_type, false);
+    let return_field = field_from_arrow(&mut symbols, &mut data_types, &return_arrow_field)?;
+    let mut options = FunctionOptions::opaque(unresolved.deterministic());
+    options.generator_shape = GeneratorOutputShape::Stack;
+    let mut properties = ExpressionProperties::pure_total();
+    properties.volatile = !unresolved.deterministic();
+    Ok(ExternalFunctionBinding {
+        symbols,
+        data_types,
+        values,
+        key_name,
+        key_version: FunctionPrimitiveKey::DEFAULT_VERSION,
+        primitive_name,
+        primitive_version: FunctionPrimitiveKey::DEFAULT_VERSION,
+        kind: FunctionKind::Generator,
+        options,
+        coercions: vec![None; input_types.len()],
+        argument_constants: Vec::new(),
+        return_field,
+        properties,
+        folded_literal: None,
+        expansion: None,
+    })
+}
+
 fn pin_and_encode_dynamic_udf(
     raw_name: &str,
     built: BuiltPythonUdf,
@@ -622,6 +733,8 @@ fn pin_and_encode_dynamic_udf(
             }
         }
     };
+    let fingerprint =
+        dynamic_udf_share_fingerprint(raw_name, &built, deterministic, pin_ctx.is_window);
     let (bound_id, primitive_name, kind, key_version, arrow_return_field) = match built {
         BuiltPythonUdf::Scalar(udf) => {
             if pin_ctx.is_window {
@@ -699,7 +812,10 @@ fn pin_and_encode_dynamic_udf(
     };
 
     let key_name = symbols
-        .intern(&format!("{raw_name}#leased_{}", bound_id.0))
+        .intern(&format!(
+            "{raw_name}#udf_{fingerprint:016x}#leased_{}",
+            bound_id.0
+        ))
         .map_err(PlanBackendError::from)?;
     let primitive_symbol = symbols
         .intern(&primitive_name)
@@ -729,6 +845,51 @@ fn pin_and_encode_dynamic_udf(
         folded_literal: None,
         expansion: None,
     })
+}
+
+fn dynamic_udf_share_fingerprint(
+    raw_name: &str,
+    built: &BuiltPythonUdf,
+    deterministic: bool,
+    is_window: bool,
+) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    raw_name.hash(&mut hasher);
+    deterministic.hash(&mut hasher);
+    is_window.hash(&mut hasher);
+    match built {
+        BuiltPythonUdf::Scalar(udf) => {
+            0u8.hash(&mut hasher);
+            let inner = udf.inner();
+            if let Some(py) = inner.downcast_ref::<PySparkUDF>() {
+                py.to_shared().hash(&mut hasher);
+            } else if let Some(py) = inner
+                .downcast_ref::<sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF>(
+                )
+            {
+                py.to_shared().hash(&mut hasher);
+            } else {
+                udf.hash(&mut hasher);
+            }
+        }
+        BuiltPythonUdf::Aggregate(udaf) => {
+            1u8.hash(&mut hasher);
+            let inner = udaf.inner();
+            if let Some(py) = inner.downcast_ref::<PySparkGroupAggregateUDF>() {
+                py.to_shared().hash(&mut hasher);
+            } else if let Some(py) = inner
+                .downcast_ref::<sail_python_udf::udf::pyspark_group_map_udf::PySparkGroupMapUDF>(
+            ) {
+                py.to_shared().hash(&mut hasher);
+            } else {
+                udaf.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 fn build_inline_python_udf(

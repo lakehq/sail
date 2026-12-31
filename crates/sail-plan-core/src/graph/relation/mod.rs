@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use crate::graph::data_type::RelationSchema;
 use crate::graph::deferred::Deferred;
-use crate::graph::id::{FragmentInputId, RelationId, SymbolId};
+use crate::graph::id::{CteId, FragmentInputId, RelationId, SymbolId};
 use crate::graph::origin::Origin;
 pub use crate::graph::relation::aggregate::{
     Aggregate, AggregateMode, AggregateOutputSlot, AggregateSlotMapping, Distinct,
@@ -28,25 +28,29 @@ pub use crate::graph::relation::exchange::{
 };
 pub use crate::graph::relation::filter::Filter;
 pub use crate::graph::relation::join::{
-    Join, JoinCondition, JoinCriteriaSyntax, JoinDataType, JoinKeyPair, JoinKind, JoinStrategy,
-    LateralJoin,
+    Join, JoinCondition, JoinCriteriaSyntax, JoinDataType, JoinKeyPair, JoinKind,
+    JoinPartitionMode, JoinStrategy, LateralJoin,
 };
 pub use crate::graph::relation::misc::{
-    Generate, LocalRelation, MonotonicId, Range, RelationExtension, Repartition, RepartitionKind,
-    Sample, SchemaPivot, SeededRandom, SparkPartitionId, Values,
+    Buffer, Cooperative, Generate, LocalRelation, MonotonicId, OutputRequirement,
+    OutputRequirementDistribution, Range, RelationExtension, Repartition, RepartitionKind, Sample,
+    SchemaPivot, SeededRandom, SeededRandomColumn, SparkPartitionId, Values,
 };
 pub use crate::graph::relation::project::Project;
 pub use crate::graph::relation::scan::{
-    PushedFilter, Scan, ScanRead, SnapshotSelector, SourceOption, SourceSyntax,
+    ColumnStatistics, PushedFilter, RelationStatistics, Scan, ScanRead, ScanStatistics,
+    SnapshotSelector, SourceOption, SourceSyntax, StatisticPrecision,
 };
 pub use crate::graph::relation::set::{SetOpKind, SetOperation};
-pub use crate::graph::relation::sort::{Limit, Sort, Tail};
+pub use crate::graph::relation::sort::{Limit, LocalLimit, Sort, Tail};
 pub use crate::graph::relation::surface::{
     Hint, NamedWindows, PivotSyntax, PivotValueSyntax, PlanIdScope, ResolvedPivotData,
     ResolvedPivotValue, SampleFraction, SurfaceRelationOp, TableSampleMethod, UnpivotSyntax,
     UnpivotValueSyntax, ValueReplacement, WithCtes, WithParameters, WithRelations,
 };
-pub use crate::graph::relation::window::{WindowItem, WindowRelation};
+pub use crate::graph::relation::window::{
+    PartitionedTopK, WindowItem, WindowRelation, WindowTopNKind,
+};
 
 /// Empty leaf relation producing either zero rows or one zero-column row.
 #[derive(Clone, Copy)]
@@ -65,6 +69,18 @@ pub struct SubqueryAlias {
     pub columns: Vec<SymbolId>,
 }
 
+/// Reference to a shared CTE body evaluated once and read by one or more consumers.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct SharedCteRef {
+    pub id: CteId,
+    pub name: SymbolId,
+    pub body: RelationId,
+    pub renewed: bool,
+    pub nested: bool,
+    pub from_view: bool,
+}
+
 /// Closed set of relational operators in a `PlanGraph`.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
@@ -76,8 +92,10 @@ pub enum RelationKind {
     Join(Join),
     Aggregate(Aggregate),
     Window(WindowRelation),
+    PartitionedTopK(PartitionedTopK),
     Sort(Sort),
     Limit(Limit),
+    LocalLimit(LocalLimit),
     Distinct(Distinct),
     SetOperation(SetOperation),
     Values(Values),
@@ -87,6 +105,9 @@ pub enum RelationKind {
     Generate(Generate),
     LateralJoin(LateralJoin),
     Repartition(Repartition),
+    Buffer(Buffer),
+    Cooperative(Cooperative),
+    OutputRequirement(OutputRequirement),
     Sample(Sample),
     Tail(Tail),
     MonotonicId(MonotonicId),
@@ -94,6 +115,7 @@ pub enum RelationKind {
     SeededRandom(SeededRandom),
     SchemaPivot(SchemaPivot),
     Extension(RelationExtension),
+    SharedCteRef(SharedCteRef),
     // Exchange and fragment operators.
     ExchangeWrite(ExchangeWrite),
     ExchangeRead(ExchangeRead),

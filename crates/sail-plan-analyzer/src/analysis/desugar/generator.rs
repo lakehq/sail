@@ -6,9 +6,9 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    CallArgument, ColumnReference, DataType, DataTypeId, Deferred, Empty, Expression, ExpressionId,
-    ExpressionKind, FunctionCall, FunctionSyntax, Generate, GeneratorOutputShape, Origin,
-    PlanGraph, Relation, RelationId, RelationKind, SelectItem, SymbolId, UnresolvedColumn,
+    ColumnReference, DataType, DataTypeId, Deferred, Empty, Expression, ExpressionId,
+    ExpressionKind, Generate, GeneratorOutputShape, Origin, PlanGraph, Relation, RelationId,
+    RelationKind, SelectItem, SymbolId, UnresolvedColumn,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, ExpressionVisitor, WalkControl, require_mapped_relation,
@@ -23,13 +23,14 @@ use crate::analysis::desugar::partition::{
     extract_partition_ops_from_expr, extract_partition_ops_from_single_expr,
     trim_generate_partition_op_cols,
 };
-use crate::analysis::desugar::scope::{ScopeInfo, ScopedColumn, require_scope};
+use crate::analysis::desugar::scope::{
+    ScopeInfo, ScopedColumn, infer_struct_shape_data_type, require_scope,
+};
 use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 
 pub(crate) struct LateralViewSpec {
     pub(crate) input: Option<RelationId>,
-    pub(crate) function: Vec<SymbolId>,
-    pub(crate) arguments: Vec<CallArgument>,
+    pub(crate) generator: ExpressionId,
     pub(crate) table_alias: Vec<SymbolId>,
     pub(crate) column_aliases: Option<Vec<SymbolId>>,
     pub(crate) outer: bool,
@@ -50,6 +51,7 @@ struct LateralViewGenerateSpec<'a> {
     table_alias: &'a [SymbolId],
     column_aliases: Option<Vec<SymbolId>>,
     outer: bool,
+    case_sensitive: bool,
     origin: Origin,
 }
 
@@ -153,8 +155,12 @@ impl DesugarPlanRelationRewriter {
                 plan_ids: Vec::new(),
                 data_type: None,
                 hidden_metadata: false,
+                through_projection: false,
+                bound_for_outer: false,
                 hidden_using_key: false,
                 origin: None,
+                from_unrenewed_cte: false,
+                recovery_depth: 0,
             });
         }
         let generated = graph.add_relation_detached(Relation::new(
@@ -190,26 +196,12 @@ impl DesugarPlanRelationRewriter {
     ) -> PlanResult<(RelationId, ScopeInfo)> {
         let (mapped_input, input_scope) =
             self.resolve_lateral_view_input(graph, spec.input, mapped, spec.origin)?;
-        let desugared_arguments =
-            self.desugar_call_args(graph, spec.arguments.as_slice(), &input_scope)?;
-        let site = graph.allocate_site_id()?;
-        let generator_expr = graph.add_expression(Expression::new(
-            ExpressionKind::FunctionCall(FunctionCall {
-                site,
-                function: Deferred::Pending(FunctionSyntax::simple(spec.function, false)),
-                arguments: desugared_arguments,
-                argument_constants: Vec::new(),
-                is_distinct: false,
-                ignore_nulls: None,
-                filter: None,
-                order_by: Vec::new(),
-            }),
-            spec.origin,
-        ))?;
+        let generator_expr = self.desugar_expression(graph, spec.generator, &input_scope)?;
         let generate_spec = LateralViewGenerateSpec {
             table_alias: spec.table_alias.as_slice(),
             column_aliases: spec.column_aliases,
             outer: spec.outer,
+            case_sensitive: self.case_sensitive,
             origin: spec.origin,
         };
         finish_lateral_view_generate(
@@ -514,8 +506,13 @@ fn finish_lateral_view_generate(
     } else {
         Some(spec.table_alias[spec.table_alias.len() - 1])
     };
-    let column_names =
-        resolve_lateral_view_column_names(graph, generator_expr, spec.column_aliases)?;
+    let column_names = resolve_lateral_view_column_names(
+        graph,
+        generator_expr,
+        &input_scope,
+        spec.case_sensitive,
+        spec.column_aliases,
+    )?;
     let (gen_input, generator_expr, extra_partition_cols) =
         extract_partition_ops_from_expr(graph, mapped_input, generator_expr, spec.origin)?;
     let output_scope =
@@ -549,11 +546,13 @@ fn finish_lateral_view_generate(
 fn resolve_lateral_view_column_names(
     graph: &mut PlanGraph,
     generator_expr: ExpressionId,
+    input_scope: &ScopeInfo,
+    case_sensitive: bool,
     column_aliases: Option<Vec<SymbolId>>,
 ) -> PlanResult<Vec<SymbolId>> {
     match column_aliases {
         Some(columns) if !columns.is_empty() => Ok(columns),
-        _ => default_generator_column_names(graph, generator_expr),
+        _ => infer_generator_output_names(graph, generator_expr, input_scope, case_sensitive),
     }
 }
 
@@ -574,8 +573,12 @@ fn append_lateral_view_scope_columns(
             plan_ids: Vec::new(),
             data_type: None,
             hidden_metadata: false,
+            through_projection: false,
+            bound_for_outer: false,
             hidden_using_key: false,
             origin: None,
+            from_unrenewed_cte: false,
+            recovery_depth: 0,
         });
     }
     output_scope
@@ -604,7 +607,7 @@ fn expression_contains_generator(graph: &PlanGraph, root: ExpressionId) -> bool 
     visitor.found
 }
 
-fn is_generator_call(graph: &PlanGraph, id: ExpressionId) -> bool {
+pub(crate) fn is_generator_call(graph: &PlanGraph, id: ExpressionId) -> bool {
     let Some(expr) = graph.expression(id) else {
         return false;
     };
@@ -649,16 +652,21 @@ fn generator_output_shape(graph: &PlanGraph, id: ExpressionId) -> GeneratorOutpu
     }
 }
 
-fn generator_column_kind(graph: &PlanGraph, id: ExpressionId) -> u8 {
-    match generator_output_shape(graph, id) {
-        GeneratorOutputShape::PosExplode => 1,
-        GeneratorOutputShape::VariantExplode => 2,
-        GeneratorOutputShape::TimeWindow => 3,
-        GeneratorOutputShape::JsonTuple => 4,
-        GeneratorOutputShape::None
-        | GeneratorOutputShape::SingleColumn
-        | GeneratorOutputShape::Inline
-        | GeneratorOutputShape::Stack => 0,
+fn extract_function_syntax_output_fields(
+    graph: &PlanGraph,
+    id: ExpressionId,
+) -> Option<Vec<SymbolId>> {
+    let expr = graph.expression(id)?;
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return None;
+    };
+    let Deferred::Pending(syntax) = &call.function else {
+        return None;
+    };
+    if syntax.output_field_names.is_empty() {
+        None
+    } else {
+        Some(syntax.output_field_names.clone())
     }
 }
 
@@ -704,37 +712,6 @@ fn intern_json_tuple_column_names(
     Ok(names)
 }
 
-fn default_generator_column_names(
-    graph: &mut PlanGraph,
-    id: ExpressionId,
-) -> PlanResult<Vec<SymbolId>> {
-    match generator_column_kind(graph, id) {
-        1 => {
-            let pos = graph.intern_symbol("pos")?;
-            let col = graph.intern_symbol("col")?;
-            Ok(vec![pos, col])
-        }
-        2 => {
-            let pos = graph.intern_symbol("pos")?;
-            let key = graph.intern_symbol("key")?;
-            let value = graph.intern_symbol("value")?;
-            Ok(vec![pos, key, value])
-        }
-        3 => {
-            let window = graph.intern_symbol("window")?;
-            Ok(vec![window])
-        }
-        4 => {
-            let count = json_tuple_field_count(graph, id);
-            intern_json_tuple_column_names(graph, count)
-        }
-        _ => {
-            let col = graph.intern_symbol("col")?;
-            Ok(vec![col])
-        }
-    }
-}
-
 fn intern_generator_output_names(
     graph: &mut PlanGraph,
     kind: u8,
@@ -771,6 +748,13 @@ fn infer_generator_output_names(
     input_scope: &ScopeInfo,
     case_sensitive: bool,
 ) -> PlanResult<Vec<SymbolId>> {
+    if let Some(names) = extract_function_syntax_output_fields(graph, generator_expr) {
+        return Ok(names);
+    }
+    if generator_output_shape(graph, generator_expr) == GeneratorOutputShape::JsonTuple {
+        let count = json_tuple_field_count(graph, generator_expr);
+        return intern_json_tuple_column_names(graph, count);
+    }
     let arg_data_type = generator_arg_data_type(graph, generator_expr, input_scope, case_sensitive);
     let kind = generator_function_kind(graph, generator_expr);
     if kind == 3
@@ -784,36 +768,29 @@ fn infer_generator_output_names(
 }
 
 fn generator_arg_data_type(
-    graph: &PlanGraph,
+    graph: &mut PlanGraph,
     generator_expr: ExpressionId,
     input_scope: &ScopeInfo,
     case_sensitive: bool,
 ) -> Option<DataTypeId> {
-    let expr = graph.expression(generator_expr)?;
-    let ExpressionKind::FunctionCall(call) = &expr.kind else {
-        return None;
-    };
-    if call.arguments.is_empty() {
-        return None;
-    }
-    let arg_expr = graph.expression(call.arguments[0].expression)?;
-    let ExpressionKind::Column(ColumnReference::Unresolved(unresolved)) = &arg_expr.kind else {
-        return None;
-    };
-    let mut found = None;
-    let mut matched = false;
-    let mut i = 0usize;
-    while i < input_scope.columns.len() && !matched {
-        if graph
-            .symbols()
-            .matches(input_scope.columns[i].name, unresolved.name, case_sensitive)
-        {
-            found = input_scope.columns[i].data_type;
-            matched = true;
+    let arg_id = {
+        let expr = graph.expression(generator_expr)?;
+        let ExpressionKind::FunctionCall(call) = &expr.kind else {
+            return None;
+        };
+        if call.arguments.is_empty() {
+            return None;
         }
-        i += 1;
+        call.arguments[0].expression
+    };
+    let arg_kind = graph.expression(arg_id)?.kind.clone();
+    match arg_kind {
+        ExpressionKind::Column(ColumnReference::Unresolved(unresolved)) => {
+            find_scope_column_data_type(graph, &unresolved, input_scope, case_sensitive)
+        }
+        ExpressionKind::Cast(cast) => Some(cast.target_type),
+        _ => infer_struct_shape_data_type(graph, arg_id).ok().flatten(),
     }
-    found
 }
 
 fn find_scope_column_data_type(

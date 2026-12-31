@@ -267,6 +267,7 @@ pub(crate) fn build_schema_description_with_contract(
         insert_defaults: None,
         action: CommandResolutionAction::Keep,
         effects,
+        volatile: false,
         skipped: false,
         executable_inputs: None,
         requires_driver_handle,

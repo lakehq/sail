@@ -241,13 +241,23 @@ impl Expression {
             | ExpressionKind::LambdaVariable { .. }
             | ExpressionKind::ScalarSubquery { .. }
             | ExpressionKind::Exists { .. }
-            | ExpressionKind::Wildcard { .. }
             | ExpressionKind::TableArgument { .. }
             | ExpressionKind::ArgumentSlot(_)
             | ExpressionKind::UnresolvedRegex { .. }
             | ExpressionKind::Placeholder { .. }
             | ExpressionKind::DefaultColumnValue
             | ExpressionKind::UnresolvedTemporal { .. } => {}
+            ExpressionKind::Wildcard { options, .. } => {
+                if let Some(opts) = options
+                    && let Some(replaces) = &opts.replace_columns
+                {
+                    let mut i = 0usize;
+                    while i < replaces.len() {
+                        stack.push(replaces[i].expression);
+                        i += 1;
+                    }
+                }
+            }
             ExpressionKind::Unary { expression, .. } => stack.push(*expression),
             ExpressionKind::Binary { left, right, .. } => {
                 stack.push(*left);

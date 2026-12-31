@@ -247,6 +247,7 @@ impl DesugarPlanRelationRewriter {
             having: None,
             with_grouping_expressions: false,
             mode: AggregateMode::Single,
+            limit: None,
             slot_mapping: None,
         };
         self.desugar_aggregate(graph, synthetic_aggregate, mapped, origin)

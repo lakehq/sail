@@ -15,6 +15,7 @@ public import PlanAnalyzerDesugar.Extraction
 public import PlanAnalyzerColumns.Extraction
 public import PlanAnalyzerTypes.Extraction
 public import PlanOptimizerLogical.Extraction
+public import PlanOptimizerLogicalRules.Extraction
 public import PlanOptimizerSubqueries.Extraction
 public import PlanOptimizerPhysical.Extraction
 @[expose] public section

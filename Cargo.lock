@@ -7838,6 +7838,7 @@ dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
+ "chrono",
  "datafusion",
  "datafusion-common",
  "datafusion-expr",
@@ -7908,6 +7909,7 @@ dependencies = [
  "sail-sql-analyzer",
  "serde",
  "serde_json",
+ "serde_yaml",
  "thiserror",
  "url",
 ]
@@ -7943,6 +7945,7 @@ dependencies = [
  "datafusion-expr",
  "educe",
  "futures",
+ "log",
  "parquet",
  "sail-cache",
  "sail-catalog",
@@ -7952,7 +7955,6 @@ dependencies = [
  "sail-data-source",
  "sail-function",
  "sail-logical-plan",
- "sail-physical-optimizer",
  "sail-physical-plan",
  "sail-plan-analyzer",
  "sail-plan-backend",
@@ -7966,6 +7968,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
  "uuid",
 ]
 

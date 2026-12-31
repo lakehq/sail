@@ -279,6 +279,18 @@ pub(crate) fn plan_merge_evolution_steps(
             if target_exists && !is_merge_schema_proposal_expr(graph, reference) {
                 continue;
             }
+            if !target_exists
+                && !path.is_empty()
+                && !is_merge_schema_proposal_expr(graph, reference)
+            {
+                let full_name = std::iter::once(column.as_str())
+                    .chain(path.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "Cannot resolve MERGE target column `{full_name}`"
+                )));
+            }
             let scope_schemas: Vec<&Schema> = if is_insert {
                 vec![ctx.source_schema.as_ref()]
             } else {

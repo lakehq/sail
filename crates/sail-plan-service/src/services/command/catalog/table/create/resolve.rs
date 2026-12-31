@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
 use sail_catalog::command;
-use sail_catalog::error::CatalogError;
+use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CreateTableOptions;
 use sail_common::table::CreateTableMode;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::catalog::TableKind;
 use sail_common_datafusion::datasource::{DataSourceRegistry, DeltaConstraintViolation};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{LakeWriteRequirementsRequest, WriteOutputKind};
@@ -19,22 +20,29 @@ use sail_plan_analyzer::analysis::{
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::graph::{
     CommandEffects, CommandResultContract, CreateTable, DynamicExpressionRole, ExpressionFragment,
-    ExpressionScope, ExpressionUseContext, PlanGraph, TableContents,
+    ExpressionScope, ExpressionUseContext, PlanGraph, SiteId, TableContents,
 };
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::table::create::like::resolve_like;
 use crate::services::command::catalog::table::create::{
-    PlannedTableDefinition, convert_table_definition,
+    PlannedTableDefinition, convert_table_definition, plan_service_err_to_retry_validation_error,
+    resolve_create_or_replace_location,
 };
-use crate::services::command::write::constraint::validate_check_expression;
+use crate::services::command::write::constraint::{
+    collect_table_dynamic_expressions_with_options, validate_check_expression,
+};
+use crate::services::command::write::delta_overwrite::has_delta_txn_retry_options;
 use crate::services::command::write::insert::normalize::has_replace_matching_options;
 use crate::services::command::write::insert::sink::normalize_cluster_by_paths;
 use crate::services::command::write::insert::{
     filter_create_table_properties, validate_write_options_before_create,
 };
-use crate::services::command::write::{lake_source_for_format, lake_write_capabilities};
+use crate::services::command::write::target::infer_lake_path_metadata;
+use crate::services::command::write::{
+    PreAnalyzedWriteMetadata, lake_source_for_format, lake_write_capabilities,
+};
 use crate::services::command::{build_schema_description_with_contract, name_parts};
 
 pub(crate) async fn resolve(
@@ -128,10 +136,37 @@ pub(crate) async fn resolve(
                 .file_format
                 .clone()
                 .unwrap_or_else(|| op.config.default_table_file_format.to_ascii_lowercase());
-            let format_caps = lake_write_capabilities(&op.context, &format);
+            let mut format_caps = lake_write_capabilities(&op.context, &format);
+            if planned_def.file_format.is_none()
+                && !format_caps.replace_on
+                && !format_caps.replace_using
+                && has_replace_matching_options(&planned_def.options)
+                && let Ok(manager) = op.context.extension::<CatalogManager>()
+                && let Ok(status) = manager.get_table(&table_parts).await
+                && let TableKind::Table {
+                    format: existing_fmt,
+                    ..
+                } = status.kind
+            {
+                format_caps =
+                    lake_write_capabilities(&op.context, &existing_fmt.to_ascii_lowercase());
+            }
+            let from_v1_save = op.catalog_state.is_save_as_table_v1(SiteId(site));
             if (format_caps.replace_on || format_caps.replace_using)
                 && has_replace_matching_options(&planned_def.options)
             {
+                if from_v1_save {
+                    if matches!(planned_def.mode, CreateTableMode::Create)
+                        && let Ok(manager) = op.context.extension::<CatalogManager>()
+                        && manager.get_table(&table_parts).await.is_ok()
+                    {
+                        return Err(PlanServiceError::Catalog(CatalogError::AlreadyExists(
+                            CatalogObject::Table,
+                            table_parts.join("."),
+                        )));
+                    }
+                    validate_v1_create_replace_matching_options(&planned_def.options)?;
+                }
                 return Err(PlanServiceError::InvalidInput(
                     "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
                         .to_string(),
@@ -163,7 +198,7 @@ pub(crate) async fn resolve(
                 &format,
                 &check_properties,
                 &check_options,
-                planned_def.mode.is_replace(),
+                planned_def.mode.is_replace() && !from_v1_save,
             )?;
             let schema = if cmd.empty_result {
                 Arc::new(Schema::empty())
@@ -180,6 +215,134 @@ pub(crate) async fn resolve(
             } else {
                 CommandResultContract::affected_rows()
             };
+            if from_v1_save
+                && format == "delta"
+                && planned_def.mode.is_replace()
+                && let Ok(manager) = op.context.extension::<CatalogManager>()
+            {
+                let explicit_loc = planned_def.location.clone().or_else(|| {
+                    planned_def
+                        .options
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                        .map(|(_, v)| v.clone())
+                });
+                let probe_loc = if let Some(loc) = explicit_loc {
+                    Some(loc)
+                } else {
+                    resolve_create_or_replace_location(
+                        &op.context,
+                        manager.as_ref(),
+                        &op.config,
+                        &table_parts,
+                        None,
+                        true,
+                    )
+                    .await
+                    .ok()
+                };
+                if let Some(loc) = probe_loc {
+                    let state = op.context.state();
+                    if let Some((inferred_cols, inferred_parts, inferred_props)) =
+                        infer_lake_path_metadata(&op.context, &state, &op.config, &format, &loc)
+                            .await
+                        && !inferred_cols.is_empty()
+                    {
+                        let target_schema = Arc::new(Schema::new(
+                            inferred_cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                        ));
+                        let mut desc = build_schema_description_with_contract(
+                            &schema,
+                            Some(result),
+                            Some(target_schema.as_ref()),
+                            CommandEffects::catalog_and_data(),
+                            true,
+                        )?;
+                        let overwrite_schema = check_options
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| {
+                                k.eq_ignore_ascii_case("overwriteSchema")
+                                    || k.eq_ignore_ascii_case("overwrite_schema")
+                            })
+                            .is_some_and(|(_, v)| v.eq_ignore_ascii_case("true"));
+                        let merge_schema = check_options
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| {
+                                k.eq_ignore_ascii_case("mergeSchema")
+                                    || k.eq_ignore_ascii_case("merge_schema")
+                            })
+                            .is_some_and(|(_, v)| v.eq_ignore_ascii_case("true"));
+                        let is_txn_retry = has_delta_txn_retry_options(&check_options);
+                        let mut deferred_check_constraints = Vec::new();
+                        let mut retry_validation_error = None;
+                        if let Some(lake_source) = lake_source_for_format(&op.context, &format) {
+                            if overwrite_schema {
+                                let req = lake_source
+                                    .write_requirements(
+                                        &op.context.state(),
+                                        LakeWriteRequirementsRequest {
+                                            table_properties: inferred_props.clone(),
+                                            write_options: check_options.clone(),
+                                            schema: Arc::new(Schema::empty()),
+                                            kind: WriteOutputKind::Insert,
+                                            is_replace: false,
+                                        },
+                                    )
+                                    .await?;
+                                deferred_check_constraints = req
+                                    .check_constraints
+                                    .into_iter()
+                                    .filter(|c| {
+                                        matches!(c.violation, DeltaConstraintViolation::Check)
+                                    })
+                                    .collect();
+                            } else {
+                                match collect_table_dynamic_expressions_with_options(
+                                    op,
+                                    lake_source.as_ref(),
+                                    &target_schema,
+                                    &inferred_props,
+                                    &check_options,
+                                    0,
+                                    &mut desc.symbols,
+                                )
+                                .await
+                                {
+                                    Ok((dyn_exprs, _)) => {
+                                        desc.dynamic_expressions.extend(dyn_exprs)
+                                    }
+                                    Err(err) if is_txn_retry => {
+                                        retry_validation_error =
+                                            Some(plan_service_err_to_retry_validation_error(err));
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                        }
+                        op.catalog_state.pin_pre_analyzed_write(
+                            SiteId(site),
+                            Arc::new(PreAnalyzedWriteMetadata {
+                                partition_columns: inferred_parts
+                                    .into_iter()
+                                    .map(|p| p.column)
+                                    .collect(),
+                                deferred_check_constraints,
+                                overwrite_schema,
+                                merge_schema,
+                                target_format: format.clone(),
+                                target_columns: inferred_cols,
+                                target_properties: inferred_props,
+                                delta_retry_validation_error: retry_validation_error,
+                                ..PreAnalyzedWriteMetadata::default()
+                            }),
+                        );
+                        return Ok(desc);
+                    }
+                }
+            }
             build_schema_description_with_contract(
                 &schema,
                 Some(result),
@@ -373,14 +536,48 @@ async fn resolve_empty_create_table(
                 "Path-based Delta table requires USING DELTA, got `{format}`"
             )));
         }
-        let schema = Arc::new(Schema::empty());
-        build_schema_description_with_contract(
-            &schema,
-            Some(CommandResultContract::empty()),
-            pending_check_schema.as_deref(),
-            CommandEffects::catalog_and_data(),
-            false,
-        )?
+        if planned_def.mode == CreateTableMode::CreateOrReplace {
+            if columns.is_empty() {
+                return Err(PlanServiceError::InvalidInput(
+                    "schema is not provided".to_string(),
+                ));
+            }
+            let schema = command::CatalogCommand::CreateTable {
+                table: table_parts.to_vec(),
+                options: CreateTableOptions {
+                    columns: Vec::new(),
+                    comment: None,
+                    constraints: Vec::new(),
+                    location: None,
+                    format,
+                    partition_by: Vec::new(),
+                    sort_by: Vec::new(),
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: planned_def.mode,
+                    properties: Vec::new(),
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            }
+            .schema(&context)?;
+            build_schema_description_with_contract(
+                &schema,
+                Some(CommandResultContract::status_bool(true)),
+                pending_check_schema.as_deref(),
+                CommandEffects::catalog_only(),
+                true,
+            )?
+        } else {
+            let schema = Arc::new(Schema::empty());
+            build_schema_description_with_contract(
+                &schema,
+                Some(CommandResultContract::empty()),
+                pending_check_schema.as_deref(),
+                CommandEffects::catalog_and_data(),
+                false,
+            )?
+        }
     } else {
         let schema = command::CatalogCommand::CreateTable {
             table: table_parts.to_vec(),
@@ -425,4 +622,57 @@ async fn resolve_empty_create_table(
         });
     }
     Ok(desc)
+}
+
+fn validate_v1_create_replace_matching_options(
+    options: &[(String, String)],
+) -> PlanServiceResult<()> {
+    let find = |a: &str, b: &str| {
+        options
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(a) || k.eq_ignore_ascii_case(b))
+            .map(|(_, v)| v.as_str())
+    };
+    let replace_using = find("replaceUsing", "replace_using");
+    let replace_on = find("replaceOn", "replace_on");
+    if replace_using.is_none() && replace_on.is_none() {
+        return Ok(());
+    }
+    if find("replaceWhere", "replace_where").is_some() {
+        return Err(PlanServiceError::InvalidInput(
+            "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceWhere and replaceUsing or replaceOn"
+                .to_string(),
+        ));
+    }
+    if find("partitionOverwriteMode", "partition_overwrite_mode").is_some() {
+        return Err(PlanServiceError::InvalidInput(
+            "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine replaceUsing or replaceOn with partitionOverwriteMode"
+                .to_string(),
+        ));
+    }
+    if (replace_using.is_some() && replace_on.is_some())
+        || find("overwriteSchema", "overwrite_schema")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        return Err(PlanServiceError::InvalidInput(
+            "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing, replaceOn or overwriteSchema"
+                .to_string(),
+        ));
+    }
+    if find("dataChange", "data_change").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
+        return Err(PlanServiceError::InvalidInput(
+            "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing or replaceOn with dataChange=false"
+                .to_string(),
+        ));
+    }
+    if let Some(raw) = replace_using
+        && raw.trim().is_empty()
+    {
+        return Err(PlanServiceError::InvalidInput(
+            "[DELTA_ILLEGAL_OPTION.NO_EMPTY_COLUMN_NAMES] replaceUsing requires non-empty column names"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }

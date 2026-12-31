@@ -428,6 +428,7 @@ impl ExecutionPlan for CreateTableLikeExec {
                     comment: None,
                     mode: definition.mode,
                     partition_by: source_partition_by,
+                    cluster_by: None,
                     properties,
                     options: definition.options,
                 };
@@ -449,6 +450,7 @@ impl ExecutionPlan for CreateTableLikeExec {
             let (resolved_loc, _reservation) = match definition.location.clone() {
                 Some(loc) => (loc, None),
                 None => resolve_default_table_location_with_reservation(
+                    &session_ctx,
                     manager.as_ref(),
                     &config,
                     &table,

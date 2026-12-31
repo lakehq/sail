@@ -64,7 +64,10 @@ pub fn scalar_to_typed_value(
         ScalarValue::TimestampSecond(Some(v), _)
         | ScalarValue::TimestampMillisecond(Some(v), _)
         | ScalarValue::TimestampMicrosecond(Some(v), _)
-        | ScalarValue::TimestampNanosecond(Some(v), _) => Value::Timestamp(*v),
+        | ScalarValue::TimestampNanosecond(Some(v), _) => Value::Timestamp {
+            value: *v,
+            display: None,
+        },
         ScalarValue::DurationSecond(Some(v))
         | ScalarValue::DurationMillisecond(Some(v))
         | ScalarValue::DurationMicrosecond(Some(v))
@@ -286,26 +289,29 @@ pub fn typed_value_to_scalar_from_tables(
             TimeUnit::Microsecond => Ok(ScalarValue::DurationMicrosecond(Some(*val))),
             TimeUnit::Nanosecond => Ok(ScalarValue::DurationNanosecond(Some(*val))),
         },
-        (Value::Timestamp(timestamp), arrow_schema::DataType::Timestamp(unit, timezone)) => {
-            match unit {
-                TimeUnit::Second => Ok(ScalarValue::TimestampSecond(
-                    Some(*timestamp),
-                    timezone.clone(),
-                )),
-                TimeUnit::Millisecond => Ok(ScalarValue::TimestampMillisecond(
-                    Some(*timestamp),
-                    timezone.clone(),
-                )),
-                TimeUnit::Microsecond => Ok(ScalarValue::TimestampMicrosecond(
-                    Some(*timestamp),
-                    timezone.clone(),
-                )),
-                TimeUnit::Nanosecond => Ok(ScalarValue::TimestampNanosecond(
-                    Some(*timestamp),
-                    timezone.clone(),
-                )),
-            }
-        }
+        (
+            Value::Timestamp {
+                value: timestamp, ..
+            },
+            arrow_schema::DataType::Timestamp(unit, timezone),
+        ) => match unit {
+            TimeUnit::Second => Ok(ScalarValue::TimestampSecond(
+                Some(*timestamp),
+                timezone.clone(),
+            )),
+            TimeUnit::Millisecond => Ok(ScalarValue::TimestampMillisecond(
+                Some(*timestamp),
+                timezone.clone(),
+            )),
+            TimeUnit::Microsecond => Ok(ScalarValue::TimestampMicrosecond(
+                Some(*timestamp),
+                timezone.clone(),
+            )),
+            TimeUnit::Nanosecond => Ok(ScalarValue::TimestampNanosecond(
+                Some(*timestamp),
+                timezone.clone(),
+            )),
+        },
         (Value::List(items), arrow_schema::DataType::List(item_field)) => {
             let Some(DataType::List { item }) = data_types.get(typed_value.data_type.0 as usize)
             else {

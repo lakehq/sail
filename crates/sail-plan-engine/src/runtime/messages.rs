@@ -73,12 +73,29 @@ pub struct Response {
 #[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum ResponsePayload {
     SourceResolved(ResolvedSourcePayload),
-    FunctionDiscovered(FunctionInvocationCapabilities),
+    FunctionDiscovered(FunctionDiscoveryResponse),
     PivotResolved(ExternalPivotResolution),
     FunctionBound(ExternalFunctionBinding),
     CommandAnalyzed(ExternalCommandAnalysis),
     ScanReadPlanned(ScanReadLookupResponse),
     CommandPrepared(CommandPrepareResponse),
+}
+
+/// Host discovery response for one pending function call.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct FunctionDiscoveryResponse {
+    pub capabilities: FunctionInvocationCapabilities,
+    pub output_field_names: Vec<String>,
+}
+
+impl FunctionDiscoveryResponse {
+    pub fn from_capabilities(capabilities: FunctionInvocationCapabilities) -> Self {
+        Self {
+            capabilities,
+            output_field_names: Vec::new(),
+        }
+    }
 }
 
 /// Request payload asking the service to resolve a table, view, data source, local relation,
@@ -111,10 +128,12 @@ pub enum SourceLookupSyntax {
         name: Vec<String>,
         arguments: Option<Box<ExpressionFragment>>,
         argument_names: Vec<Option<String>>,
+        table_arguments: Vec<Option<Box<PlanGraph>>>,
         options: Vec<DecodedSourceOption>,
         relation: RelationId,
     },
     DynamicTable {
+        name_expression: Option<Box<ExpressionFragment>>,
         options: Vec<DecodedSourceOption>,
         relation: RelationId,
     },
@@ -157,9 +176,17 @@ pub enum SnapshotLookupSelector {
         expression: ExpressionId,
         fragment: ExpressionFragment,
     },
+    VersionGraph {
+        expression: ExpressionId,
+        graph: Box<PlanGraph>,
+    },
     TimestampExpression {
         expression: ExpressionId,
         fragment: ExpressionFragment,
+    },
+    TimestampGraph {
+        expression: ExpressionId,
+        graph: Box<PlanGraph>,
     },
 }
 
@@ -217,6 +244,7 @@ pub struct FunctionBindLookupRequest {
 pub struct FunctionBindArgumentDescriptor {
     pub field: Field,
     pub alias: Option<String>,
+    pub is_column: bool,
     pub lambda_parameters: Option<Vec<String>>,
     pub literal_value: Option<TypedValue>,
     pub constant_fragment: Option<ExpressionFragment>,
@@ -264,6 +292,21 @@ pub struct CommandPrepareRequest {
 pub struct ScanReadLookupResponse {
     pub filter_statuses: Vec<FilterPushdownStatus>,
     pub partition_count: u32,
+    pub statistics: sail_plan_core::graph::ScanStatistics,
+    pub is_file_scan: bool,
+    pub supports_limit_pushdown: bool,
+}
+
+impl ScanReadLookupResponse {
+    pub fn simple(filter_statuses: Vec<FilterPushdownStatus>, partition_count: u32) -> Self {
+        Self {
+            filter_statuses,
+            partition_count,
+            statistics: sail_plan_core::graph::ScanStatistics::unknown(),
+            is_file_scan: false,
+            supports_limit_pushdown: false,
+        }
+    }
 }
 
 /// Host preparation response for a `PrepareCommand` request.

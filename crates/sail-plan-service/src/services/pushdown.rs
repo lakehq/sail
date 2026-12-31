@@ -1,15 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use datafusion_common::stats::Precision;
 use datafusion_expr::{Expr, TableProviderFilterPushDown};
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::kernel::{
     build_datafusion_expression_for_schema, build_datafusion_filter_expression,
 };
 use sail_plan_backend::registry::{FunctionKernels, ResourceBindingKey, ResourceRegistry};
+use sail_plan_core::graph::{
+    ColumnStatistics, RelationStatistics, ScanStatistics, StatisticPrecision,
+};
 use sail_plan_engine::runtime::{ScanReadLookupRequest, ScanReadLookupResponse};
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
 use crate::error::{PlanServiceError, PlanServiceResult};
+
+fn convert_precision(p: Precision<usize>) -> StatisticPrecision {
+    match p {
+        Precision::Exact(v) => StatisticPrecision::Exact(v as u64),
+        Precision::Inexact(v) => StatisticPrecision::Estimate(v as u64),
+        Precision::Absent => StatisticPrecision::Unknown,
+    }
+}
+
+fn convert_statistics(stats: Option<datafusion_common::Statistics>) -> ScanStatistics {
+    let Some(stats) = stats else {
+        return ScanStatistics::unknown();
+    };
+    let columns = stats
+        .column_statistics
+        .into_iter()
+        .map(|col| ColumnStatistics {
+            null_count: convert_precision(col.null_count),
+            distinct_count: convert_precision(col.distinct_count),
+            min_value: None,
+            max_value: None,
+            exact_min_max: false,
+        })
+        .collect();
+    ScanStatistics {
+        relation: RelationStatistics {
+            row_count: convert_precision(stats.num_rows),
+            total_byte_size: convert_precision(stats.total_byte_size),
+        },
+        columns,
+    }
+}
 
 /// Negotiates filter pushdown (`Exact`, `Inexact`, `Unsupported`) against the pinned `TableProvider`
 /// using the self-contained portable `ExpressionFragment` carried by `ScanReadLookupRequest`.
@@ -30,10 +66,26 @@ pub(crate) fn plan_scan_read_request(
         )))
     })?;
 
+    let statistics = convert_statistics(pinned.provider.statistics());
+    let supports_limit_pushdown = pinned.provider.is_file_scan();
+    let is_file_scan = supports_limit_pushdown
+        || matches!(
+            binding_key.format.as_str(),
+            "delta" | "iceberg" | "parquet" | "csv" | "json" | "avro" | "arrow" | "text" | "binary"
+        );
+    let partition_count = pinned
+        .provider
+        .known_partition_count()
+        .map(|n| n.max(1) as u32)
+        .unwrap_or(2);
+
     if request.candidate_indices.is_empty() {
         return Ok(ScanReadLookupResponse {
             filter_statuses: Vec::new(),
-            partition_count: 1,
+            partition_count,
+            statistics,
+            is_file_scan,
+            supports_limit_pushdown,
         });
     }
 
@@ -118,6 +170,9 @@ pub(crate) fn plan_scan_read_request(
 
     Ok(ScanReadLookupResponse {
         filter_statuses: statuses,
-        partition_count: 1,
+        partition_count,
+        statistics,
+        is_file_scan,
+        supports_limit_pushdown,
     })
 }

@@ -104,7 +104,7 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
                 for (orig_f, out_f) in orig_schema.fields().iter().zip(schema.fields().iter()) {
                     let orig_sym = graph.intern_symbol(orig_f.name())?;
                     let out_sym = graph.intern_symbol(out_f.name())?;
-                    let col_expr = graph.add_expression(Expression::new(
+                    let mut col_expr = graph.add_expression(Expression::new(
                         ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
                             qualifier: Vec::new(),
                             name: orig_sym,
@@ -114,8 +114,22 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
                         })),
                         Origin::none(),
                     ))?;
+                    if arrow_type_contains_struct(out_f.data_type())
+                        && let Ok(target_dt) =
+                            add_arrow_data_type_to_graph(&mut graph, out_f.data_type())
+                    {
+                        col_expr = graph.add_expression(Expression::new(
+                            ExpressionKind::Cast(sail_plan_core::graph::CastExpression {
+                                expression: col_expr,
+                                target_type: target_dt,
+                                naming: sail_plan_core::graph::CastNaming::Cast,
+                                is_try: false,
+                            }),
+                            Origin::none(),
+                        ))?;
+                    }
                     let metadata = if out_f.metadata().is_empty() {
-                        None
+                        Some(Metadata::empty())
                     } else {
                         let mut entries = Vec::with_capacity(out_f.metadata().len());
                         for (k, v) in out_f.metadata() {
@@ -345,4 +359,145 @@ fn has_unique_case_insensitive_fields(schema: &Schema) -> bool {
         .fields()
         .iter()
         .all(|f| seen.insert(f.name().to_ascii_lowercase()))
+}
+
+fn arrow_type_contains_struct(dt: &arrow_schema::DataType) -> bool {
+    match dt {
+        arrow_schema::DataType::Struct(_) => true,
+        arrow_schema::DataType::List(f)
+        | arrow_schema::DataType::LargeList(f)
+        | arrow_schema::DataType::FixedSizeList(f, _)
+        | arrow_schema::DataType::ListView(f)
+        | arrow_schema::DataType::LargeListView(f)
+        | arrow_schema::DataType::Map(f, _) => arrow_type_contains_struct(f.data_type()),
+        _ => false,
+    }
+}
+
+fn add_arrow_data_type_to_graph(
+    graph: &mut PlanGraph,
+    dt: &arrow_schema::DataType,
+) -> PlanBackendResult<sail_plan_core::graph::DataTypeId> {
+    use sail_plan_core::graph::{DataType, Field, TimeUnit, TimestampZone};
+
+    let convert_field =
+        |graph: &mut PlanGraph, f: &arrow_schema::Field| -> PlanBackendResult<Field> {
+            let name = graph.intern_symbol(f.name())?;
+            let data_type = add_arrow_data_type_to_graph(graph, f.data_type())?;
+            let mut entries = Vec::with_capacity(f.metadata().len());
+            for (k, v) in f.metadata() {
+                entries.push(MetadataEntry {
+                    key: graph.intern_symbol(k)?,
+                    value: graph.intern_symbol(v)?,
+                });
+            }
+            Ok(Field {
+                name,
+                data_type,
+                nullable: f.is_nullable(),
+                metadata: Metadata { entries },
+            })
+        };
+    let conv = match dt {
+        arrow_schema::DataType::Null => DataType::Null,
+        arrow_schema::DataType::Boolean => DataType::Boolean,
+        arrow_schema::DataType::Int8 => DataType::Int8,
+        arrow_schema::DataType::Int16 => DataType::Int16,
+        arrow_schema::DataType::Int32 => DataType::Int32,
+        arrow_schema::DataType::Int64 => DataType::Int64,
+        arrow_schema::DataType::UInt8 => DataType::UInt8,
+        arrow_schema::DataType::UInt16 => DataType::UInt16,
+        arrow_schema::DataType::UInt32 => DataType::UInt32,
+        arrow_schema::DataType::UInt64 => DataType::UInt64,
+        arrow_schema::DataType::Float16 => DataType::Float16,
+        arrow_schema::DataType::Float32 => DataType::Float32,
+        arrow_schema::DataType::Float64 => DataType::Float64,
+        arrow_schema::DataType::Decimal32(p, s)
+        | arrow_schema::DataType::Decimal64(p, s)
+        | arrow_schema::DataType::Decimal128(p, s) => DataType::Decimal128 {
+            precision: *p,
+            scale: *s,
+        },
+        arrow_schema::DataType::Decimal256(p, s) => DataType::Decimal256 {
+            precision: *p,
+            scale: *s,
+        },
+        arrow_schema::DataType::Utf8 => DataType::Utf8,
+        arrow_schema::DataType::LargeUtf8 => DataType::LargeUtf8,
+        arrow_schema::DataType::Utf8View => DataType::Utf8View,
+        arrow_schema::DataType::Binary => DataType::Binary,
+        arrow_schema::DataType::LargeBinary => DataType::LargeBinary,
+        arrow_schema::DataType::BinaryView => DataType::BinaryView,
+        arrow_schema::DataType::FixedSizeBinary(size) => DataType::FixedSizeBinary { size: *size },
+        arrow_schema::DataType::Date32 => DataType::Date32,
+        arrow_schema::DataType::Date64 => DataType::Date64,
+        arrow_schema::DataType::Time32(unit) => DataType::Time32 {
+            unit: match unit {
+                arrow_schema::TimeUnit::Second => TimeUnit::Second,
+                arrow_schema::TimeUnit::Millisecond => TimeUnit::Millisecond,
+                arrow_schema::TimeUnit::Microsecond => TimeUnit::Microsecond,
+                arrow_schema::TimeUnit::Nanosecond => TimeUnit::Nanosecond,
+            },
+        },
+        arrow_schema::DataType::Time64(unit) => DataType::Time64 {
+            unit: match unit {
+                arrow_schema::TimeUnit::Second => TimeUnit::Second,
+                arrow_schema::TimeUnit::Millisecond => TimeUnit::Millisecond,
+                arrow_schema::TimeUnit::Microsecond => TimeUnit::Microsecond,
+                arrow_schema::TimeUnit::Nanosecond => TimeUnit::Nanosecond,
+            },
+        },
+        arrow_schema::DataType::Timestamp(unit, tz) => DataType::Timestamp {
+            unit: match unit {
+                arrow_schema::TimeUnit::Second => TimeUnit::Second,
+                arrow_schema::TimeUnit::Millisecond => TimeUnit::Millisecond,
+                arrow_schema::TimeUnit::Microsecond => TimeUnit::Microsecond,
+                arrow_schema::TimeUnit::Nanosecond => TimeUnit::Nanosecond,
+            },
+            zone: match tz {
+                Some(z) => TimestampZone::Named(graph.intern_symbol(z.as_ref())?),
+                None => TimestampZone::None,
+            },
+        },
+        arrow_schema::DataType::List(f) => DataType::List {
+            item: convert_field(graph, f.as_ref())?,
+        },
+        arrow_schema::DataType::LargeList(f) => DataType::LargeList {
+            item: convert_field(graph, f.as_ref())?,
+        },
+        arrow_schema::DataType::FixedSizeList(f, len) => DataType::FixedSizeList {
+            item: convert_field(graph, f.as_ref())?,
+            length: *len,
+        },
+        arrow_schema::DataType::Struct(fields) => {
+            let mut out = Vec::with_capacity(fields.len());
+            for f in fields {
+                out.push(convert_field(graph, f.as_ref())?);
+            }
+            DataType::Struct { fields: out }
+        }
+        arrow_schema::DataType::Map(entry, keys_sorted) => {
+            let arrow_schema::DataType::Struct(kv) = entry.data_type() else {
+                return Err(PlanBackendError::Admission("invalid map entry".to_string()));
+            };
+            if kv.len() != 2 {
+                return Err(PlanBackendError::Admission("invalid map arity".to_string()));
+            }
+            let entry_name = graph.intern_symbol(entry.name())?;
+            let key = convert_field(graph, kv[0].as_ref())?;
+            let value = convert_field(graph, kv[1].as_ref())?;
+            DataType::Map {
+                entry_name,
+                key,
+                value,
+                keys_sorted: *keys_sorted,
+            }
+        }
+        _ => {
+            return Err(PlanBackendError::Admission(format!(
+                "unsupported view cast data type: {dt:?}"
+            )));
+        }
+    };
+    Ok(graph.add_data_type(conv)?)
 }

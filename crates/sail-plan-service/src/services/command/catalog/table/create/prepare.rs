@@ -13,6 +13,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_common::plan_datafusion_err;
 use sail_catalog::command;
 use sail_catalog::error::{CatalogError, CatalogObject};
+use sail_catalog::lakehouse::LakehouseCapability;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{CreateTableColumnOptions, CreateTableOptions, Namespace};
 use sail_catalog::utils::{normalize_local_table_dir, resolve_local_table_dir};
@@ -26,10 +27,11 @@ use sail_common_datafusion::datasource::{DataSourceRegistry, SinkMode, TableDefi
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceCreateTableColumn;
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
-use sail_data_source::parse_absolute_directory_url;
+use sail_data_source::{parse_absolute_directory_url, table_location_has_objects};
 use sail_plan_backend::error::PlanBackendResult;
+use sail_plan_backend::finalize::finalize_provider_execution_plan;
 use sail_plan_backend::registry::PinnedPlanBuilder;
-use sail_plan_core::graph::{CommandEffects, CreateTable, PlanGraph, TableContents};
+use sail_plan_core::graph::{CommandEffects, CreateTable, PlanGraph, SiteId, TableContents};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 use uuid::Uuid;
 
@@ -100,21 +102,51 @@ pub(crate) async fn prepare(
                 )
                 .collect();
             let manager = context.extension::<CatalogManager>()?;
-            let builder: Arc<dyn PinnedPlanBuilder> = if let Some(delta_path) =
-                manager.delta_table_path(&table_parts).await?
-            {
-                Arc::new(CreatePathTableBuilder {
-                    context: context.clone(),
-                    config: config.clone(),
-                    format,
-                    path: delta_path.to_string(),
-                    columns,
-                    comment: planned_def.comment,
-                    mode: planned_def.mode,
-                    partition_by,
-                    properties,
-                    options: planned_def.options,
-                })
+            let delta_path = manager
+                .delta_table_path(&table_parts)
+                .await?
+                .map(str::to_string);
+            let builder: Arc<dyn PinnedPlanBuilder> = if let Some(delta_path) = delta_path {
+                if planned_def.mode == CreateTableMode::CreateOrReplace {
+                    let (_, _, builder) = catalog_builder_with_reservation(
+                        context,
+                        command::CatalogCommand::CreateTable {
+                            table: table_parts,
+                            options: CreateTableOptions {
+                                columns,
+                                comment: planned_def.comment,
+                                constraints: Vec::new(),
+                                location: Some(delta_path),
+                                format: "delta".to_string(),
+                                partition_by,
+                                sort_by: planned_def.sort_by,
+                                bucket_by: planned_def.bucket_by,
+                                cluster_by: planned_def.cluster_by,
+                                mode: planned_def.mode,
+                                properties,
+                                is_external: true,
+                                is_write_precondition: false,
+                            },
+                        },
+                        CommandEffects::catalog_only(),
+                        None,
+                    )?;
+                    builder
+                } else {
+                    Arc::new(CreatePathTableBuilder {
+                        context: context.clone(),
+                        config: config.clone(),
+                        format,
+                        path: delta_path,
+                        columns,
+                        comment: planned_def.comment,
+                        mode: planned_def.mode,
+                        partition_by,
+                        cluster_by: planned_def.cluster_by,
+                        properties,
+                        options: planned_def.options,
+                    })
+                }
             } else {
                 let (resolved_loc, reservation) =
                     resolve_create_or_replace_location_with_reservation(
@@ -140,8 +172,8 @@ pub(crate) async fn prepare(
                             location: Some(resolved_loc),
                             format,
                             partition_by,
-                            sort_by: Vec::new(),
-                            bucket_by: None,
+                            sort_by: planned_def.sort_by,
+                            bucket_by: planned_def.bucket_by,
                             cluster_by: planned_def.cluster_by,
                             mode: planned_def.mode,
                             properties,
@@ -159,13 +191,24 @@ pub(crate) async fn prepare(
         }
         TableContents::Like(_) => Ok(noop_prepare_response()),
         TableContents::Query(_) => {
+            let from_append = op.catalog_state.is_save_as_table_append(SiteId(site));
+            let from_v1_save = op.catalog_state.is_save_as_table_v1(SiteId(site));
+            let mut pre_analyzed = op
+                .catalog_state
+                .pre_analyzed_write(SiteId(site))
+                .unwrap_or_else(|| Arc::new(PreAnalyzedWriteMetadata::default()));
+            if let Some(pins) = op.catalog_state.existing_lake_snapshot_pins() {
+                Arc::make_mut(&mut pre_analyzed).snapshot_pins = Some(pins);
+            }
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {
                 plan: PreparedWritePlan::TablePublication(PreparedTablePublication {
                     table: table_parts,
                     definition: planned_def,
                     empty_result: cmd.empty_result,
+                    from_append,
+                    from_v1_save,
                 }),
-                pre_analyzed: Arc::new(PreAnalyzedWriteMetadata::default()),
+                pre_analyzed,
                 config: op.config.clone(),
                 context: op.context.clone(),
             });
@@ -203,9 +246,14 @@ pub(crate) async fn resolve_default_table_location(
     table: &[String],
 ) -> PlanServiceResult<String> {
     let manager = context.extension::<CatalogManager>()?;
-    let (loc, _) =
-        resolve_default_table_location_with_reservation(manager.as_ref(), config, table, false)
-            .await?;
+    let (loc, _) = resolve_default_table_location_with_reservation(
+        context,
+        manager.as_ref(),
+        config,
+        table,
+        false,
+    )
+    .await?;
     Ok(loc)
 }
 
@@ -225,6 +273,7 @@ pub(crate) fn normalize_table_location_url(location: &str) -> PlanServiceResult<
 }
 
 pub(super) async fn resolve_default_table_location_with_reservation(
+    context: &SessionContext,
     catalog_manager: &CatalogManager,
     config: &ServicePlanConfig,
     table: &[String],
@@ -256,26 +305,28 @@ pub(super) async fn resolve_default_table_location_with_reservation(
         .as_deref()
         .unwrap_or(&config.default_warehouse_directory);
     let raw_location = format!("{}/{}", base.trim_end_matches('/'), name);
-    let unique_location = || {
-        let raw = format!("{raw_location}-{}", Uuid::new_v4());
-        normalize_table_location_url(&raw)
-    };
+    let unique_location = || format!("{raw_location}-{}", Uuid::new_v4());
     if database.location.is_none() {
-        return Ok((unique_location()?, None));
+        return Ok((unique_location(), None));
     }
-    let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)? else {
+    let provider = catalog_manager.session_local_catalog_provider(&database.catalog)?;
+    if provider.is_none()
+        && !catalog_manager
+            .catalog_capabilities(&database.catalog)?
+            .contains(&LakehouseCapability::RequireEmptyManagedLocation)
+    {
         return Ok((normalize_table_location_url(&raw_location)?, None));
-    };
-    let namespace: Namespace = database.database.try_into()?;
-    match provider.get_table(&namespace, last.as_str()).await {
+    }
+    match catalog_manager.get_table(table).await {
         Ok(existing) => {
             let loc = match existing.kind {
                 TableKind::Table {
                     location: Some(current),
-                    is_external: false,
+                    is_external,
                     ..
-                } => current,
-                _ => unique_location()?,
+                } if !is_external || provider.is_none() => current,
+                _ if provider.is_none() => normalize_table_location_url(&raw_location)?,
+                _ => unique_location(),
             };
             return Ok((loc, None));
         }
@@ -288,8 +339,24 @@ pub(super) async fn resolve_default_table_location_with_reservation(
     let occupied = match dir.as_deref() {
         Some(dir) => occupied_table_directory(dir)
             .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
+        None if provider.is_none() => {
+            table_location_has_objects(&context.state(), &normalized_location).await?
+        }
         None => false,
     };
+    let occupied_error = || {
+        PlanServiceError::DataFusion(plan_datafusion_err!(
+            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{raw_location}'."
+        ))
+    };
+    let Some(provider) = provider else {
+        return if occupied {
+            Err(occupied_error())
+        } else {
+            Ok((normalized_location, None))
+        };
+    };
+    let namespace: Namespace = database.database.try_into()?;
     let empty_dir = dir.as_deref().filter(|_| !occupied);
     let Some(reservation) = provider
         .reserve_managed_table_location(
@@ -301,12 +368,10 @@ pub(super) async fn resolve_default_table_location_with_reservation(
         )
         .await?
     else {
-        return Ok((unique_location()?, None));
+        return Ok((unique_location(), None));
     };
     if occupied {
-        return Err(PlanServiceError::DataFusion(plan_datafusion_err!(
-            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{raw_location}'."
-        )));
+        return Err(occupied_error());
     }
     let reservation = if acquire_reservation {
         Some(reservation)
@@ -356,11 +421,17 @@ async fn resolve_create_or_replace_location_with_reservation(
     } else if let Some(loc) = explicit_location {
         return Ok((loc.to_string(), None));
     }
-    resolve_default_table_location_with_reservation(manager, config, table, acquire_reservation)
-        .await
+    resolve_default_table_location_with_reservation(
+        context,
+        manager,
+        config,
+        table,
+        acquire_reservation,
+    )
+    .await
 }
 
-fn same_write_location(
+pub(crate) fn same_write_location(
     context: &SessionContext,
     format: &str,
     left: &str,
@@ -404,6 +475,7 @@ pub(super) struct CreatePathTableBuilder {
     pub(super) comment: Option<String>,
     pub(super) mode: CreateTableMode,
     pub(super) partition_by: Vec<CatalogPartitionField>,
+    pub(super) cluster_by: Option<Vec<Vec<String>>>,
     pub(super) properties: Vec<(String, String)>,
     pub(super) options: Vec<(String, String)>,
 }
@@ -484,11 +556,14 @@ impl PinnedPlanBuilder for CreatePathTableBuilder {
                 sql_insert: false,
                 identity_columns_to_track: Vec::new(),
                 overwrite_static_partition: Vec::new(),
-                cluster_by: None,
+                cluster_by: self.cluster_by.clone(),
                 metadata_only: true,
+                catalog_commit: None,
+                snapshot_pins: None,
+                delta_retry_validation_error: None,
             },
         )
         .await?;
-        Ok(writer)
+        finalize_provider_execution_plan(writer, state.config_options().as_ref())
     }
 }

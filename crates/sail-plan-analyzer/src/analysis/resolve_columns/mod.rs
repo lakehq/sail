@@ -22,9 +22,10 @@ use crate::analysis::command::{
     CommandExpressionRewriter, is_unshadowed_default_keyword, reachable_commands_with_expressions,
     resolve_expression_scope_schema, rewrite_command_expressions,
 };
+use crate::analysis::resolve_columns::expression::resolve_sql_distinct_metadata_keys;
 use crate::analysis::resolve_columns::scope::{
     OuterBindContext, bind_lambda_vars_in_graph, bind_outer_refs_in_expression_subqueries,
-    graph_contains_subqueries, verify_no_unresolved_columns,
+    graph_contains_subqueries, validate_lambda_param_names, verify_no_unresolved_columns,
 };
 
 /// Resolves all column references to visible `AttributeId` bindings and establishes
@@ -40,6 +41,7 @@ pub struct ResolveColumns;
 impl ResolveColumns {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
         let case_sensitive = graph.context().semantic.case_sensitive;
+        validate_lambda_param_names(&graph)?;
         bind_lambda_vars_in_graph(&mut graph, case_sensitive);
         let has_subqueries = graph_contains_subqueries(&graph);
         let relation_count = graph.relations().len();
@@ -59,7 +61,7 @@ impl ResolveColumns {
             float64_type,
             utf8_type,
         };
-        let graph = if !command_ids.is_empty() {
+        let mut graph = if !command_ids.is_empty() {
             let mapped = rewrite_relations_without_compact(&mut graph, &mut rewriter)?;
             resolve_columns_in_commands(
                 &mut graph,
@@ -75,6 +77,7 @@ impl ResolveColumns {
         if has_subqueries {
             verify_no_unresolved_columns(&graph)?;
         }
+        resolve_sql_distinct_metadata_keys(&mut graph, int32_type)?;
         Ok(graph)
     }
 }

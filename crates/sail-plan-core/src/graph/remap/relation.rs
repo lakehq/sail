@@ -6,17 +6,19 @@ use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{SelectItem, WildcardOptions, WildcardReplaceColumn, WindowSpec};
-use crate::graph::id::{ExpressionId, RelationId, SnapshotId, SourceId, SymbolId};
+use crate::graph::id::{DataTypeId, ExpressionId, RelationId, SnapshotId, SourceId, SymbolId};
 use crate::graph::origin::Origin;
 use crate::graph::relation::{
-    Aggregate, AggregateSlotMapping, Distinct, ExchangeDistribution, ExchangeRead, ExchangeWrite,
-    Filter, Generate, Hint, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, LateralJoin,
-    Limit, LocalRelation, MonotonicId, NamedWindows, PivotSyntax, PivotValueSyntax, PlanIdScope,
+    Aggregate, AggregateSlotMapping, Buffer, ColumnStatistics, Cooperative, Distinct,
+    ExchangeDistribution, ExchangeRead, ExchangeWrite, Filter, Generate, Hint, Join, JoinCondition,
+    JoinCriteriaSyntax, JoinKeyPair, LateralJoin, Limit, LocalLimit, LocalRelation, MonotonicId,
+    NamedWindows, OutputRequirement, PartitionedTopK, PivotSyntax, PivotValueSyntax, PlanIdScope,
     Project, PushedFilter, RelationExtension, RelationKind, Repartition, RepartitionKind,
-    ResolvedPivotData, ResolvedPivotValue, Sample, SampleFraction, Scan, ScanRead, SchemaPivot,
-    SeededRandom, SetOperation, SnapshotSelector, Sort, SourceSyntax, SparkPartitionId,
-    SubqueryAlias, SurfaceRelationOp, TableSampleMethod, Tail, UnpivotSyntax, UnpivotValueSyntax,
-    ValueReplacement, Values, WindowItem, WindowRelation, WithCtes, WithParameters, WithRelations,
+    ResolvedPivotData, ResolvedPivotValue, Sample, SampleFraction, Scan, ScanRead, ScanStatistics,
+    SchemaPivot, SeededRandom, SeededRandomColumn, SetOperation, SharedCteRef, SnapshotSelector,
+    Sort, SourceSyntax, SparkPartitionId, SubqueryAlias, SurfaceRelationOp, TableSampleMethod,
+    Tail, UnpivotSyntax, UnpivotValueSyntax, ValueReplacement, Values, WindowItem, WindowRelation,
+    WithCtes, WithParameters, WithRelations,
 };
 use crate::graph::remap::GraphIdMaps;
 
@@ -66,6 +68,13 @@ pub fn allocate_fresh_relation_site(
         RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(pivot)) => {
             pivot.site = graph.allocate_site_id()?;
         }
+        RelationKind::SurfaceOp(
+            SurfaceRelationOp::StatSummary { site, .. }
+            | SurfaceRelationOp::StatDescribe { site, .. }
+            | SurfaceRelationOp::StatCrosstab { site, .. },
+        ) => {
+            *site = graph.allocate_site_id()?;
+        }
         _ => {}
     }
     Ok(())
@@ -107,7 +116,7 @@ pub fn remap_relation_kind(
             kind: join.kind,
             condition: remap_join_condition(&join.condition, maps, origin)?,
             join_data_type: join.join_data_type,
-            strategy: join.strategy,
+            strategy: join.strategy.clone(),
         })),
         RelationKind::Aggregate(agg) => Ok(RelationKind::Aggregate(Aggregate {
             input: maps.relation(agg.input, origin)?,
@@ -117,12 +126,23 @@ pub fn remap_relation_kind(
             having: maps.opt_expression(agg.having, origin)?,
             with_grouping_expressions: agg.with_grouping_expressions,
             mode: agg.mode,
+            limit: agg.limit,
             slot_mapping: remap_aggregate_slot_mapping(&agg.slot_mapping, maps, origin)?,
         })),
         RelationKind::Window(window) => Ok(RelationKind::Window(WindowRelation {
             input: maps.relation(window.input, origin)?,
             items: remap_window_items(window.items.as_slice(), maps, origin)?,
         })),
+        RelationKind::PartitionedTopK(top_k) => {
+            Ok(RelationKind::PartitionedTopK(PartitionedTopK {
+                input: maps.relation(top_k.input, origin)?,
+                function: top_k.function,
+                partition_by: maps.expression_list(top_k.partition_by.as_slice(), origin)?,
+                order_by: maps.sort_orders(top_k.order_by.as_slice(), origin)?,
+                fetch: top_k.fetch,
+                emit_rank_column: maps.opt_symbol(top_k.emit_rank_column, origin)?,
+            }))
+        }
         RelationKind::Sort(sort) => Ok(RelationKind::Sort(Sort {
             input: maps.relation(sort.input, origin)?,
             order: maps.sort_orders(sort.order.as_slice(), origin)?,
@@ -135,6 +155,10 @@ pub fn remap_relation_kind(
             fetch: maps.opt_expression(limit.fetch, origin)?,
             resolved_skip: limit.resolved_skip,
             resolved_fetch: limit.resolved_fetch,
+        })),
+        RelationKind::LocalLimit(limit) => Ok(RelationKind::LocalLimit(LocalLimit {
+            input: maps.relation(limit.input, origin)?,
+            fetch: limit.fetch,
         })),
         RelationKind::Distinct(distinct) => Ok(RelationKind::Distinct(Distinct {
             input: maps.relation(distinct.input, origin)?,
@@ -155,6 +179,7 @@ pub fn remap_relation_kind(
         RelationKind::LocalRelation(local) => Ok(RelationKind::LocalRelation(LocalRelation {
             site: local.site,
             binding_id: maps.symbol(local.binding_id, origin)?,
+            byte_size: local.byte_size,
         })),
         RelationKind::Empty(empty) => Ok(RelationKind::Empty(*empty)),
         RelationKind::Generate(generate) => Ok(RelationKind::Generate(Generate {
@@ -175,6 +200,21 @@ pub fn remap_relation_kind(
             kind: remap_repartition_kind(&rep.kind, maps, origin)?,
             num_partitions: rep.num_partitions,
         })),
+        RelationKind::Buffer(buffer) => Ok(RelationKind::Buffer(Buffer {
+            input: maps.relation(buffer.input, origin)?,
+            capacity: buffer.capacity,
+        })),
+        RelationKind::Cooperative(coop) => Ok(RelationKind::Cooperative(Cooperative {
+            input: maps.relation(coop.input, origin)?,
+        })),
+        RelationKind::OutputRequirement(req) => {
+            Ok(RelationKind::OutputRequirement(OutputRequirement {
+                input: maps.relation(req.input, origin)?,
+                ordering: maps.sort_orders(req.ordering.as_slice(), origin)?,
+                distribution: req.distribution,
+                fetch: req.fetch,
+            }))
+        }
         RelationKind::Sample(sample) => Ok(RelationKind::Sample(Sample {
             input: maps.relation(sample.input, origin)?,
             lower_bound_bits: sample.lower_bound_bits,
@@ -200,8 +240,7 @@ pub fn remap_relation_kind(
         }
         RelationKind::SeededRandom(node) => Ok(RelationKind::SeededRandom(SeededRandom {
             input: maps.relation(node.input, origin)?,
-            column_name: maps.symbol(node.column_name, origin)?,
-            seed: node.seed,
+            columns: remap_seeded_random_columns(node.columns.as_slice(), maps, origin)?,
         })),
         RelationKind::SchemaPivot(node) => Ok(RelationKind::SchemaPivot(SchemaPivot {
             input: maps.relation(node.input, origin)?,
@@ -214,6 +253,15 @@ pub fn remap_relation_kind(
             payload_id: ext.payload_id,
             inputs: maps.relation_list(ext.inputs.as_slice(), origin)?,
             effect: ext.effect,
+            volatile: ext.volatile,
+        })),
+        RelationKind::SharedCteRef(cte) => Ok(RelationKind::SharedCteRef(SharedCteRef {
+            id: cte.id,
+            name: maps.symbol(cte.name, origin)?,
+            body: maps.relation(cte.body, origin)?,
+            renewed: cte.renewed,
+            nested: cte.nested,
+            from_view: cte.from_view,
         })),
         RelationKind::ExchangeWrite(write) => Ok(RelationKind::ExchangeWrite(ExchangeWrite {
             input: maps.relation(write.input, origin)?,
@@ -236,6 +284,7 @@ pub fn remap_relation_kind(
             input: maps.relation(with_ctes.input, origin)?,
             recursive: with_ctes.recursive,
             ctes: remap_cte_entries(with_ctes.ctes.as_slice(), maps, origin)?,
+            from_view: with_ctes.from_view,
         })),
         RelationKind::WithRelations(with_relations) => {
             Ok(RelationKind::WithRelations(WithRelations {
@@ -365,24 +414,40 @@ pub fn remap_surface_op(
             method: remap_table_sample_method(method, maps, origin)?,
             seed: *seed,
         }),
-        SurfaceRelationOp::StatSummary { input, statistics } => {
-            Ok(SurfaceRelationOp::StatSummary {
-                input: maps.relation(*input, origin)?,
-                statistics: maps.symbol_list(statistics.as_slice(), origin)?,
-            })
-        }
-        SurfaceRelationOp::StatDescribe { input, columns } => Ok(SurfaceRelationOp::StatDescribe {
+        SurfaceRelationOp::StatSummary {
+            site,
+            input,
+            statistics,
+            resolved,
+        } => Ok(SurfaceRelationOp::StatSummary {
+            site: *site,
+            input: maps.relation(*input, origin)?,
+            statistics: maps.symbol_list(statistics.as_slice(), origin)?,
+            resolved: remap_resolved_stat_columns(resolved, maps, origin)?,
+        }),
+        SurfaceRelationOp::StatDescribe {
+            site,
+            input,
+            columns,
+            resolved,
+        } => Ok(SurfaceRelationOp::StatDescribe {
+            site: *site,
             input: maps.relation(*input, origin)?,
             columns: maps.symbol_list(columns.as_slice(), origin)?,
+            resolved: remap_resolved_stat_columns(resolved, maps, origin)?,
         }),
         SurfaceRelationOp::StatCrosstab {
+            site,
             input,
             left_column,
             right_column,
+            resolved,
         } => Ok(SurfaceRelationOp::StatCrosstab {
+            site: *site,
             input: maps.relation(*input, origin)?,
             left_column: maps.symbol(*left_column, origin)?,
             right_column: maps.symbol(*right_column, origin)?,
+            resolved: remap_resolved_stat_symbols(resolved, maps, origin)?,
         }),
         SurfaceRelationOp::StatCov {
             input,
@@ -417,15 +482,13 @@ pub fn remap_surface_op(
         }),
         SurfaceRelationOp::LateralView {
             input,
-            function,
-            arguments,
+            generator,
             table_alias,
             column_aliases,
             outer,
         } => Ok(SurfaceRelationOp::LateralView {
             input: maps.opt_relation(*input, origin)?,
-            function: maps.symbol_list(function.as_slice(), origin)?,
-            arguments: maps.call_arguments(arguments.as_slice(), origin)?,
+            generator: maps.expression(*generator, origin)?,
             table_alias: maps.symbol_list(table_alias.as_slice(), origin)?,
             column_aliases: maps.opt_symbol_vec(column_aliases, origin)?,
             outer: *outer,
@@ -441,6 +504,11 @@ pub fn remap_surface_op(
             all_columns_as_keys: *all_columns_as_keys,
             within_watermark: *within_watermark,
         }),
+        SurfaceRelationOp::MissingInputBoundary { input } => {
+            Ok(SurfaceRelationOp::MissingInputBoundary {
+                input: maps.relation(*input, origin)?,
+            })
+        }
     }
 }
 
@@ -509,7 +577,7 @@ fn remap_wildcard_replaces(
     Ok(out)
 }
 
-fn remap_wildcard_options(
+pub(crate) fn remap_wildcard_options(
     options: &WildcardOptions,
     maps: GraphIdMaps<'_>,
     origin: Origin,
@@ -662,7 +730,90 @@ fn remap_scan_read(
             projection: read.projection.clone(),
             pushed_filters: remap_pushed_filters(read.pushed_filters.as_slice(), maps, origin)?,
             partition_count: read.partition_count,
+            limit: read.limit,
+            statistics: remap_scan_statistics(&read.statistics, maps, origin)?,
+            is_file_scan: read.is_file_scan,
+            wrap_input_file_metadata: read.wrap_input_file_metadata,
+            optimize_row_group_partitions: read.optimize_row_group_partitions,
+            supports_limit_pushdown: read.supports_limit_pushdown,
+            output_ordering: maps.sort_orders(read.output_ordering.as_slice(), origin)?,
         })),
+    }
+}
+
+fn remap_scan_statistics(
+    statistics: &ScanStatistics,
+    maps: GraphIdMaps<'_>,
+    origin: Origin,
+) -> PlanResult<ScanStatistics> {
+    let mut columns = Vec::with_capacity(statistics.columns.len());
+    let mut i = 0usize;
+    while i < statistics.columns.len() {
+        let col = statistics.columns[i];
+        columns.push(ColumnStatistics {
+            null_count: col.null_count,
+            distinct_count: col.distinct_count,
+            min_value: maps.opt_typed_value(col.min_value, origin)?,
+            max_value: maps.opt_typed_value(col.max_value, origin)?,
+            exact_min_max: col.exact_min_max,
+        });
+        i += 1;
+    }
+    Ok(ScanStatistics {
+        relation: statistics.relation,
+        columns,
+    })
+}
+
+fn remap_seeded_random_columns(
+    columns: &[SeededRandomColumn],
+    maps: GraphIdMaps<'_>,
+    origin: Origin,
+) -> PlanResult<Vec<SeededRandomColumn>> {
+    let mut out = Vec::with_capacity(columns.len());
+    let mut i = 0usize;
+    while i < columns.len() {
+        out.push(SeededRandomColumn {
+            name: maps.symbol(columns[i].name, origin)?,
+            expression: maps.expression(columns[i].expression, origin)?,
+        });
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn remap_resolved_stat_columns(
+    resolved: &Deferred<Vec<(SymbolId, DataTypeId)>>,
+    maps: GraphIdMaps<'_>,
+    origin: Origin,
+) -> PlanResult<Deferred<Vec<(SymbolId, DataTypeId)>>> {
+    match resolved {
+        Deferred::Pending(()) => Ok(Deferred::pending()),
+        Deferred::Ready(columns) => {
+            let mut out = Vec::with_capacity(columns.len());
+            let mut i = 0usize;
+            while i < columns.len() {
+                out.push((
+                    maps.symbol(columns[i].0, origin)?,
+                    maps.data_type(columns[i].1, origin)?,
+                ));
+                i += 1;
+            }
+            Ok(Deferred::Ready(out))
+        }
+    }
+}
+
+fn remap_resolved_stat_symbols(
+    resolved: &Deferred<Vec<SymbolId>>,
+    maps: GraphIdMaps<'_>,
+    origin: Origin,
+) -> PlanResult<Deferred<Vec<SymbolId>>> {
+    match resolved {
+        Deferred::Pending(()) => Ok(Deferred::pending()),
+        Deferred::Ready(symbols) => Ok(Deferred::Ready(
+            maps.symbol_list(symbols.as_slice(), origin)?,
+        )),
     }
 }
 
@@ -790,6 +941,28 @@ fn remap_repartition_kind(
         RepartitionKind::RoundRobin => Ok(RepartitionKind::RoundRobin),
         RepartitionKind::Coalesce => Ok(RepartitionKind::Coalesce),
         RepartitionKind::Hash(exprs) => Ok(RepartitionKind::Hash(
+            maps.expression_list(exprs.as_slice(), origin)?,
+        )),
+        RepartitionKind::Range { order } => Ok(RepartitionKind::Range {
+            order: maps.sort_orders(order.as_slice(), origin)?,
+        }),
+        RepartitionKind::OptimizerRoundRobin => Ok(RepartitionKind::OptimizerRoundRobin),
+        RepartitionKind::OptimizerHash {
+            keys,
+            preserve_order,
+        } => Ok(RepartitionKind::OptimizerHash {
+            keys: maps.expression_list(keys.as_slice(), origin)?,
+            preserve_order: *preserve_order,
+        }),
+        RepartitionKind::LoweredCoalesce => Ok(RepartitionKind::LoweredCoalesce),
+        RepartitionKind::Single { fetch } => Ok(RepartitionKind::Single { fetch: *fetch }),
+        RepartitionKind::SortPreservingMerge { order, fetch } => {
+            Ok(RepartitionKind::SortPreservingMerge {
+                order: maps.sort_orders(order.as_slice(), origin)?,
+                fetch: *fetch,
+            })
+        }
+        RepartitionKind::KeyDistribution(exprs) => Ok(RepartitionKind::KeyDistribution(
             maps.expression_list(exprs.as_slice(), origin)?,
         )),
     }

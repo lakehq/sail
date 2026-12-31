@@ -72,13 +72,90 @@ pub(crate) fn binary_result_type(
             },
         );
     }
-    let mut coercer = BinaryTypeCoercer::new(left, &op, right);
+    let norm_left;
+    let norm_right;
+    let (eff_left, eff_right) = if type_contains_list_view(left) || type_contains_list_view(right) {
+        norm_left = normalize_list_view_type(left);
+        norm_right = normalize_list_view_type(right);
+        (&norm_left, &norm_right)
+    } else {
+        (left, right)
+    };
+    let mut coercer = BinaryTypeCoercer::new(eff_left, &op, eff_right);
     if !session_timezone.is_empty() {
         coercer = coercer.with_session_time_zone(Some(session_timezone));
     }
     coercer
         .get_result_type()
         .map_err(PlanFunctionError::DataFusionError)
+}
+
+fn normalize_list_view_type(dt: &DataType) -> DataType {
+    match dt {
+        DataType::ListView(f) => DataType::List(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(normalize_list_view_type(f.data_type())),
+        )),
+        DataType::LargeListView(f) => DataType::LargeList(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(normalize_list_view_type(f.data_type())),
+        )),
+        DataType::List(f) => DataType::List(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(normalize_list_view_type(f.data_type())),
+        )),
+        DataType::LargeList(f) => DataType::LargeList(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(normalize_list_view_type(f.data_type())),
+        )),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(
+            Arc::new(
+                f.as_ref()
+                    .clone()
+                    .with_data_type(normalize_list_view_type(f.data_type())),
+            ),
+            *n,
+        ),
+        DataType::Map(f, sorted) => DataType::Map(
+            Arc::new(
+                f.as_ref()
+                    .clone()
+                    .with_data_type(normalize_list_view_type(f.data_type())),
+            ),
+            *sorted,
+        ),
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| {
+                    Arc::new(
+                        f.as_ref()
+                            .clone()
+                            .with_data_type(normalize_list_view_type(f.data_type())),
+                    )
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn type_contains_list_view(dt: &DataType) -> bool {
+    match dt {
+        DataType::ListView(_) | DataType::LargeListView(_) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => type_contains_list_view(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| type_contains_list_view(f.data_type())),
+        _ => false,
+    }
 }
 
 pub(crate) fn binary_coercion_targets(
@@ -90,7 +167,17 @@ pub(crate) fn binary_coercion_targets(
     if matches!(op, Operator::And | Operator::Or) {
         return Ok((DataType::Boolean, DataType::Boolean));
     }
-    let mut coercer = BinaryTypeCoercer::new(left_dt, &op, right_dt);
+    let norm_left;
+    let norm_right;
+    let (eff_left, eff_right) =
+        if type_contains_list_view(left_dt) || type_contains_list_view(right_dt) {
+            norm_left = normalize_list_view_type(left_dt);
+            norm_right = normalize_list_view_type(right_dt);
+            (&norm_left, &norm_right)
+        } else {
+            (left_dt, right_dt)
+        };
+    let mut coercer = BinaryTypeCoercer::new(eff_left, &op, eff_right);
     if !session_timezone.is_empty() {
         coercer = coercer.with_session_time_zone(Some(session_timezone));
     }

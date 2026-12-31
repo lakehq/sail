@@ -133,6 +133,78 @@ pub(super) struct PendingWait<T> {
     pub(super) slot: RequestSlot,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum LogicalLoopPass {
+    OptimizeUnions,
+    SimplifyPredicates,
+    ReplaceDistinctWithAggregate,
+    EliminateJoin,
+    ExtractEquijoinPredicate,
+    EliminateDuplicatedExpr,
+    EliminateFilter,
+    EliminateCrossJoin,
+    EliminateLimit,
+    PropagateEmptyRelation,
+    FilterNullJoinKeys,
+    EliminateOuterJoin,
+    EliminateSorts,
+    PushDownLimit,
+    PushDownFilter,
+    OptimizeAggregates,
+    CommonSubexprEliminate,
+    OptimizeProjections,
+    OptimizeSharedCtes,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LogicalPostPass {
+    RewriteBinaryGrouping,
+    RefreshLambdaVariables,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PhysicalPreStrategyPass {
+    AddOutputRequirements,
+    AggregateStatistics,
+    EliminateConstantJoin,
+    JoinReorder,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PhysicalStrategyPass {
+    SelectSemiJoinBuildSide,
+    LimitedDistinctAggregation,
+    OptimizeCorrelationCasts,
+    PhysicalFilterPushdown,
+    WindowTopN,
+    WrapInputFileMetadataSource,
+    PushDownInputFileMetadata,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PhysicalPostReqPass {
+    OptimizeScanPartitions,
+    CombinePartialFinalAggregate,
+    OptimizeAggregateOrder,
+    PushDownStructFieldAccess,
+    ContextSafeProjectionPushdownFirst,
+    RemoveOutputRequirements,
+    TopKAggregation,
+    LimitPushPastWindows,
+    HashJoinBuffering,
+    LimitPushdown,
+    TopKRepartition,
+    ContextSafeProjectionPushdownSecond,
+    PushdownSort,
+    EnsureCooperative,
+    PostFilterPushdown,
+    RewriteInputFileMetadataFallback,
+    KeepPartitionSensitiveInputs,
+    RemoveSatisfiedKeyDistribution,
+    RewriteExplicitRepartition,
+    RewriteCollectLeftHashJoin,
+}
+
 pub(super) enum EngineStage {
     BindScopes(Plan<InputValidatedMarker>),
     CollectSources(Plan<InputValidatedMarker>),
@@ -182,24 +254,22 @@ pub(super) enum EngineStage {
         waits: Vec<PendingWait<PendingCommandAnalysisItem>>,
     },
     FinishOrOptimize(Plan<AnalyzedMarker>),
+    PreSubqueryPullUp(Plan<AnalyzedMarker>),
+    PreSubqueryEliminateSorts(Plan<AnalyzedMarker>),
+    PrepareSubqueryRewrite(Plan<AnalyzedMarker>),
     WaitPreparedSubqueryFunctions {
         plan: Plan<AnalyzedMarker>,
         waits: Vec<PendingWait<PreparedSystemCallSpec>>,
     },
-    LogicalSimplify {
+    LogicalLoop {
         plan: Plan<LogicalInvariant>,
+        pass: LogicalLoopPass,
         round_changed: bool,
         rounds_remaining: u32,
     },
-    LogicalPushDown {
+    LogicalPost {
         plan: Plan<LogicalInvariant>,
-        round_changed: bool,
-        rounds_remaining: u32,
-    },
-    LogicalOptimizeProjections {
-        plan: Plan<LogicalInvariant>,
-        round_changed: bool,
-        rounds_remaining: u32,
+        pass: LogicalPostPass,
     },
     CollectScanReads(Plan<LogicalInvariant>),
     WaitScanReads {
@@ -213,8 +283,20 @@ pub(super) enum EngineStage {
     },
     PlanEffects(Plan<SourcesPreparedMarker>),
     CheckDomains(Plan<EffectsPlannedMarker>),
+    PhysicalPreStrategy {
+        plan: Plan<DomainsConsistentMarker>,
+        pass: PhysicalPreStrategyPass,
+    },
     SelectPhysicalStrategies(Plan<DomainsConsistentMarker>),
+    PhysicalPostStrategy {
+        plan: Plan<StrategiesSelectedMarker>,
+        pass: PhysicalStrategyPass,
+    },
     EnforcePhysicalRequirements(Plan<StrategiesSelectedMarker>),
+    PhysicalPostReq {
+        plan: Plan<RequirementsMetMarker>,
+        pass: PhysicalPostReqPass,
+    },
     ValidateExchanges(Plan<RequirementsMetMarker>),
     BindColumns(Plan<ExchangesValidMarker>),
     FinalizePhysical(PhysicalPlan),
@@ -243,19 +325,25 @@ impl EngineStage {
             Self::CollectCommandAnalysis(p)
             | Self::WaitCommandAnalysis { plan: p, .. }
             | Self::FinishOrOptimize(p)
+            | Self::PreSubqueryPullUp(p)
+            | Self::PreSubqueryEliminateSorts(p)
+            | Self::PrepareSubqueryRewrite(p)
             | Self::WaitPreparedSubqueryFunctions { plan: p, .. } => p.graph(),
-            Self::LogicalSimplify { plan: p, .. }
-            | Self::LogicalPushDown { plan: p, .. }
-            | Self::LogicalOptimizeProjections { plan: p, .. }
+            Self::LogicalLoop { plan: p, .. }
+            | Self::LogicalPost { plan: p, .. }
             | Self::CollectScanReads(p)
             | Self::WaitScanReads { plan: p, .. } => p.graph(),
             Self::CollectCommandPreparations(p)
             | Self::WaitCommandPreparations { plan: p, .. }
             | Self::PlanEffects(p) => p.graph(),
             Self::CheckDomains(p) => p.graph(),
-            Self::SelectPhysicalStrategies(p) => p.graph(),
-            Self::EnforcePhysicalRequirements(p) => p.graph(),
-            Self::ValidateExchanges(p) => p.graph(),
+            Self::PhysicalPreStrategy { plan: p, .. } | Self::SelectPhysicalStrategies(p) => {
+                p.graph()
+            }
+            Self::PhysicalPostStrategy { plan: p, .. } | Self::EnforcePhysicalRequirements(p) => {
+                p.graph()
+            }
+            Self::PhysicalPostReq { plan: p, .. } | Self::ValidateExchanges(p) => p.graph(),
             Self::BindColumns(p) => p.graph(),
             Self::FinalizePhysical(p) => p.graph(),
         }

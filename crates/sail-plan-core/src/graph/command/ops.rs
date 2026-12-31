@@ -68,7 +68,7 @@ impl Command {
                     matches!(
                         command.operation,
                         AlterTableOperation::AddCheckConstraint { .. }
-                    )
+                    ) || !self.dynamic_expressions.is_empty()
                 }
                 CatalogCommand::CloneTable(command) => command.temporal.is_some(),
                 CatalogCommand::CreateView(command) => command.columns.is_some(),

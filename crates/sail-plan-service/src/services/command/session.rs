@@ -143,8 +143,17 @@ impl PinnedPlanBuilder for RemoteCheckpointBuilder {
             )
             .map_err(|e| PlanBackendError::Unsupported(e.to_string()))?,
         );
+        let commit_input: Arc<dyn ExecutionPlan> = if writer.output_partitioning().partition_count()
+            > 1
+        {
+            Arc::new(
+                datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(writer),
+            )
+        } else {
+            writer
+        };
         Ok(Arc::new(RemoteCheckpointCommitExec::new(
-            writer,
+            commit_input,
             self.relation_id.clone(),
             object_store_url,
             prefix,

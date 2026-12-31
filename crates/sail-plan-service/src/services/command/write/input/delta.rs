@@ -10,14 +10,18 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::prelude::SessionContext;
-use datafusion_common::{Result as DataFusionResult, plan_err};
+use datafusion_common::{Result as DataFusionResult, plan_datafusion_err, plan_err};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus};
 use sail_common_datafusion::datasource::SinkMode;
 use sail_physical_plan::identity_generate::{IdentityGenerateColumn, IdentityGenerateExec};
+use sail_plan_backend::kernel::build_physical_cast;
 
 use crate::config::ServicePlanConfig;
 use crate::services::command::write::PreAnalyzedWriteMetadata;
+use crate::services::command::write::input::align::{
+    cast_if_needed_for_format, normalize_delta_nested_type,
+};
 use crate::services::command::write::input::default::is_column_omittable;
 use crate::services::command::write::input::generated::{
     apply_generated_columns_if_needed, eval_omitted_column_physical_expr,
@@ -101,6 +105,34 @@ pub(crate) fn align_delta_save_as_table_input(
     extra_tail_columns: &[(usize, String)],
     pre_analyzed: &PreAnalyzedWriteMetadata,
 ) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Vec<String>)> {
+    align_delta_save_as_table_input_with_cast(
+        context,
+        config,
+        input,
+        target_columns,
+        merge_schema,
+        has_replace_where,
+        false,
+        extra_tail_columns,
+        pre_analyzed,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Delta path alignment requires write policy flags and pre-analyzed expressions"
+)]
+pub(crate) fn align_delta_save_as_table_input_with_cast(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    input: Arc<dyn ExecutionPlan>,
+    target_columns: &[TableColumnStatus],
+    merge_schema: bool,
+    has_replace_where: bool,
+    cast_to_target: bool,
+    extra_tail_columns: &[(usize, String)],
+    pre_analyzed: &PreAnalyzedWriteMetadata,
+) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Vec<String>)> {
     if target_columns.is_empty() {
         return Ok((input, Vec::new()));
     }
@@ -180,17 +212,52 @@ pub(crate) fn align_delta_save_as_table_input(
             }
             let src_field = &input_fields[in_idx];
             let target_field = target.field();
-            let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), in_idx));
+            let mut col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), in_idx));
             if target.generated_always_as.is_some() {
                 user_provided_gen_indices.insert(target_idx);
             }
-            if src_field.data_type() == target_field.data_type() {
+            let normalized_dt = normalize_delta_nested_type(src_field, &target_field, true)?;
+            if normalized_dt != *src_field.data_type() {
+                let renamed_field = src_field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(normalized_dt.clone());
+                col = build_physical_cast(
+                    col,
+                    &renamed_field,
+                    false,
+                    config.ansi_mode,
+                    &config.session_timezone,
+                    input_schema.as_ref(),
+                )
+                .map_err(|e| plan_datafusion_err!("{e}"))?;
+            }
+            if normalized_dt == *target_field.data_type() {
+                out_fields.push(Arc::new(target_field));
+            } else if cast_to_target {
+                col = cast_if_needed_for_format(
+                    col,
+                    &src_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(normalized_dt.clone()),
+                    &target_field,
+                    "delta",
+                    true,
+                    config.ansi_mode,
+                    &config.session_timezone,
+                    input_schema.as_ref(),
+                )?;
                 out_fields.push(Arc::new(target_field));
             } else {
                 // Do not silently cast type mismatches on saveAsTable. Let Delta validate
                 // schema compatibility / reject unsupported type changes.
                 out_fields.push(Arc::new(
-                    src_field.as_ref().clone().with_name(target.name.clone()),
+                    src_field
+                        .as_ref()
+                        .clone()
+                        .with_name(target.name.clone())
+                        .with_data_type(normalized_dt),
                 ));
             }
             col

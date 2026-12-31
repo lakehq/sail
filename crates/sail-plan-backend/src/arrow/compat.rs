@@ -125,6 +125,8 @@ fn arrow_types_admission_compatible(actual: &DataType, expected: &DataType) -> b
         return true;
     }
     match (actual, expected) {
+        (DataType::Decimal32(p1, s1), DataType::Decimal128(p2, s2))
+        | (DataType::Decimal64(p1, s1), DataType::Decimal128(p2, s2)) => p1 == p2 && s1 == s2,
         (DataType::ListView(a), DataType::List(e))
         | (DataType::LargeListView(a), DataType::LargeList(e))
         | (DataType::List(a), DataType::List(e))

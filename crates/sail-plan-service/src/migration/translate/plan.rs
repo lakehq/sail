@@ -8,14 +8,17 @@ use sail_plan_core::graph::{
     LocalRelation, NamedWindows, Origin, PivotSyntax, PivotValueSyntax, PlanIdScope, Project,
     Range, Relation, RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind,
     Sample, SampleFraction, Scan, SelectItem, SetOpKind, SetOperation, SnapshotSelector, Sort,
-    SourceSyntax, SubqueryAlias, SurfaceRelationOp, TableSampleMethod, Tail, UnpivotSyntax,
-    UnpivotValueSyntax, ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn, WithCtes,
-    WithParameters, WithRelations,
+    SortOrderExpression, SourceSyntax, SubqueryAlias, SurfaceRelationOp, TableSampleMethod, Tail,
+    UnpivotSyntax, UnpivotValueSyntax, ValueReplacement, Values, WildcardOptions,
+    WildcardReplaceColumn, WithCtes, WithParameters, WithRelations,
 };
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::translate::SpecTranslator;
-use crate::migration::translate::helpers::{convert_host_extension, convert_host_local_relation};
+use crate::migration::translate::helpers::{
+    convert_host_extension, convert_host_local_relation, convert_inline_python_udf,
+};
+use crate::operation::HostExtension;
 
 impl SpecTranslator<'_> {
     pub(crate) fn translate_query(
@@ -277,6 +280,11 @@ impl SpecTranslator<'_> {
                             .map(|p| self.intern(p))
                             .collect::<PlanServiceResult<Vec<_>>>()?;
                         let options = self.translate_source_options(&source.options)?;
+                        if !source.predicates.is_empty() {
+                            return Err(PlanServiceError::Unsupported(
+                                "data source predicates".to_string(),
+                            ));
+                        }
                         let predicates = source
                             .predicates
                             .iter()
@@ -513,6 +521,7 @@ impl SpecTranslator<'_> {
                         having,
                         with_grouping_expressions: agg.with_grouping_expressions,
                         mode: AggregateMode::Single,
+                        limit: None,
                         slot_mapping: None,
                     }),
                     origin,
@@ -522,13 +531,18 @@ impl SpecTranslator<'_> {
                 let origin = self.origins.record("LocalRelation", plan_id);
                 let op_id = self.graph.context().operation_id;
                 let host_local = convert_host_local_relation(data, schema, self.graph.context())?;
+                let byte_size = Some(host_local.data.as_ref().map_or(0u64, |d| d.len() as u64));
                 let binding_handle = self
                     .catalog_state
                     .register_local_relation(op_id, host_local)?;
                 let site = self.alloc_site()?;
                 let binding_id = self.intern(&binding_handle.0)?;
                 self.add_relation(Relation::new(
-                    RelationKind::LocalRelation(LocalRelation { site, binding_id }),
+                    RelationKind::LocalRelation(LocalRelation {
+                        site,
+                        binding_id,
+                        byte_size,
+                    }),
                     origin,
                 ))
             }
@@ -634,6 +648,11 @@ impl SpecTranslator<'_> {
                 num_partitions,
                 shuffle,
             } => {
+                if *num_partitions == 0 {
+                    return Err(PlanServiceError::InvalidInput(
+                        "number of partitions must be greater than 0".to_string(),
+                    ));
+                }
                 let origin = self.origins.record("Repartition", plan_id);
                 let input_id = self.translate_query(input)?;
                 let kind = if *shuffle {
@@ -655,17 +674,54 @@ impl SpecTranslator<'_> {
                 partition_expressions,
                 num_partitions,
             } => {
+                if *num_partitions == Some(0) {
+                    return Err(PlanServiceError::InvalidInput(
+                        "number of partitions must be greater than 0".to_string(),
+                    ));
+                }
                 let origin = self.origins.record("RepartitionByExpression", plan_id);
                 let input_id = self.translate_query(input)?;
-                let exprs = partition_expressions
+                let num_sort_orders = partition_expressions
                     .iter()
-                    .map(|e| self.translate_expression(e, plan_id))
-                    .collect::<PlanServiceResult<Vec<_>>>()?;
+                    .filter(|e| matches!(e, spec::Expr::SortOrder(_)))
+                    .count();
+                let is_range =
+                    num_sort_orders > 0 && num_sort_orders == partition_expressions.len();
+                let effective_partitions = num_partitions
+                    .map(|n| n as u32)
+                    .unwrap_or(self.graph.context().planning.shuffle_partitions.max(1));
+                let is_single = effective_partitions == 1;
+                if !is_range && num_sort_orders > 0 && !is_single {
+                    return Err(PlanServiceError::InvalidInput(
+                        "requirement failed: RepartitionByExpression expects that either all its `partitionExpressions` are of type `SortOrder`, which means `RangePartitioning`, or none of them are `SortOrder`, which means `HashPartitioning`".to_string(),
+                    ));
+                }
+                let kind = if is_range {
+                    let order = partition_expressions
+                        .iter()
+                        .map(|e| match e {
+                            spec::Expr::SortOrder(so) => self.translate_sort_order(so, plan_id),
+                            _ => unreachable!("all expressions checked as SortOrder"),
+                        })
+                        .collect::<PlanServiceResult<Vec<_>>>()?;
+                    RepartitionKind::Range { order }
+                } else {
+                    let exprs = partition_expressions
+                        .iter()
+                        .map(|e| match e {
+                            spec::Expr::SortOrder(so) => {
+                                self.translate_expression(&so.child, plan_id)
+                            }
+                            other => self.translate_expression(other, plan_id),
+                        })
+                        .collect::<PlanServiceResult<Vec<_>>>()?;
+                    RepartitionKind::Hash(exprs)
+                };
                 self.add_relation(Relation::new(
                     RelationKind::Repartition(Repartition {
                         input: input_id,
-                        kind: RepartitionKind::Hash(exprs),
-                        num_partitions: num_partitions.map(|n| n as u32),
+                        kind,
+                        num_partitions: Some(effective_partitions),
                     }),
                     origin,
                 ))
@@ -772,39 +828,94 @@ impl SpecTranslator<'_> {
             } => {
                 let origin = self.origins.record("Hint", plan_id);
                 let input_id = self.translate_query(input)?;
-                if name.eq_ignore_ascii_case("coalesce")
-                    && parameters.len() == 1
-                    && let Some(n) = try_extract_i64_literal(&parameters[0])
-                    && n > 0
-                {
+                if name.eq_ignore_ascii_case("coalesce") {
+                    let [param] = parameters.as_slice() else {
+                        return Err(PlanServiceError::DataFusion(
+                            datafusion_common::DataFusionError::Plan(
+                                "COALESCE hint requires exactly one partition count".to_string(),
+                            ),
+                        ));
+                    };
+                    let n = extract_hint_partition_count("COALESCE", param)?;
                     return self.add_relation(Relation::new(
                         RelationKind::Repartition(Repartition {
                             input: input_id,
-                            num_partitions: Some(n as u32),
+                            num_partitions: Some(n),
                             kind: RepartitionKind::Coalesce,
                         }),
                         origin,
                     ));
                 }
-                if name.eq_ignore_ascii_case("repartition") && !parameters.is_empty() {
-                    let (num_partitions, expr_slice) = match try_extract_i64_literal(&parameters[0])
-                    {
-                        Some(n) if n > 0 => (Some(n as u32), &parameters[1..]),
-                        _ => (None, parameters.as_slice()),
-                    };
-                    let kind = if expr_slice.is_empty() {
+                let is_range = name.eq_ignore_ascii_case("repartition_by_range");
+                if is_range || name.eq_ignore_ascii_case("repartition") {
+                    let upper = name.to_ascii_uppercase();
+                    let (num_partitions, col_slice) =
+                        if parameters.first().is_some_and(is_hint_partition_count_expr) {
+                            let n = extract_hint_partition_count(&upper, &parameters[0])?;
+                            (Some(n), &parameters[1..])
+                        } else {
+                            (None, parameters.as_slice())
+                        };
+                    let col_exprs = col_slice
+                        .iter()
+                        .map(|param| match param {
+                            spec::Expr::UnresolvedAttribute { .. } => {
+                                self.translate_expression(param, plan_id)
+                            }
+                            spec::Expr::Literal(spec::Literal::Utf8 { value: Some(text) }) => {
+                                let name = sail_sql_analyzer::expression::from_ast_object_name(
+                                    sail_sql_analyzer::parser::parse_object_name(text).map_err(
+                                        |e| {
+                                            PlanServiceError::DataFusion(
+                                                datafusion_common::DataFusionError::Plan(
+                                                    e.to_string(),
+                                                ),
+                                            )
+                                        },
+                                    )?,
+                                )
+                                .map_err(|e| {
+                                    PlanServiceError::DataFusion(
+                                        datafusion_common::DataFusionError::Plan(e.to_string()),
+                                    )
+                                })?;
+                                let attr = spec::Expr::UnresolvedAttribute {
+                                    name,
+                                    plan_id: None,
+                                    is_metadata_column: false,
+                                };
+                                self.translate_expression(&attr, plan_id)
+                            }
+                            _ => Err(PlanServiceError::DataFusion(
+                                datafusion_common::DataFusionError::Plan(format!(
+                                    "{upper} hint parameters must be column names after the optional partition count"
+                                )),
+                            )),
+                        })
+                        .collect::<PlanServiceResult<Vec<_>>>()?;
+                    let effective_partitions = num_partitions
+                        .unwrap_or(self.graph.context().planning.shuffle_partitions.max(1));
+                    let kind = if col_exprs.is_empty() {
                         RepartitionKind::RoundRobin
+                    } else if is_range {
+                        let order = col_exprs
+                            .into_iter()
+                            .map(|expression| SortOrderExpression {
+                                expression,
+                                ascending: true,
+                                nulls_first: true,
+                                explicit_direction: true,
+                                explicit_nulls: false,
+                            })
+                            .collect();
+                        RepartitionKind::Range { order }
                     } else {
-                        let exprs = expr_slice
-                            .iter()
-                            .map(|e| self.translate_expression(e, plan_id))
-                            .collect::<PlanServiceResult<Vec<_>>>()?;
-                        RepartitionKind::Hash(exprs)
+                        RepartitionKind::Hash(col_exprs)
                     };
                     return self.add_relation(Relation::new(
                         RelationKind::Repartition(Repartition {
                             input: input_id,
-                            num_partitions,
+                            num_partitions: Some(effective_partitions),
                             kind,
                         }),
                         origin,
@@ -1029,10 +1140,13 @@ impl SpecTranslator<'_> {
                     .iter()
                     .map(|s| self.intern(s))
                     .collect::<PlanServiceResult<Vec<_>>>()?;
+                let site = self.alloc_site()?;
                 self.add_relation(Relation::new(
                     RelationKind::SurfaceOp(SurfaceRelationOp::StatSummary {
+                        site,
                         input: input_id,
                         statistics: stats,
+                        resolved: Deferred::pending(),
                     }),
                     origin,
                 ))
@@ -1044,10 +1158,13 @@ impl SpecTranslator<'_> {
                     .iter()
                     .map(|c| self.intern(c.as_ref()))
                     .collect::<PlanServiceResult<Vec<_>>>()?;
+                let site = self.alloc_site()?;
                 self.add_relation(Relation::new(
                     RelationKind::SurfaceOp(SurfaceRelationOp::StatDescribe {
+                        site,
                         input: input_id,
                         columns: cols,
+                        resolved: Deferred::pending(),
                     }),
                     origin,
                 ))
@@ -1061,11 +1178,14 @@ impl SpecTranslator<'_> {
                 let input_id = self.translate_query(input)?;
                 let left_sym = self.intern(left_column.as_ref())?;
                 let right_sym = self.intern(right_column.as_ref())?;
+                let site = self.alloc_site()?;
                 self.add_relation(Relation::new(
                     RelationKind::SurfaceOp(SurfaceRelationOp::StatCrosstab {
+                        site,
                         input: input_id,
                         left_column: left_sym,
                         right_column: right_sym,
+                        resolved: Deferred::pending(),
                     }),
                     origin,
                 ))
@@ -1128,12 +1248,14 @@ impl SpecTranslator<'_> {
                         })
                     })
                     .collect::<PlanServiceResult<Vec<_>>>()?;
+                let resolved_seed =
+                    Some(seed.unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as i64));
                 self.add_relation(Relation::new(
                     RelationKind::SurfaceOp(SurfaceRelationOp::StatSampleBy {
                         input: input_id,
                         column: col,
                         fractions: fracs,
-                        seed: *seed,
+                        seed: resolved_seed,
                     }),
                     origin,
                 ))
@@ -1209,6 +1331,7 @@ impl SpecTranslator<'_> {
                         input: input_id,
                         recursive: *recursive,
                         ctes: translated_ctes,
+                        from_view: false,
                     }),
                     origin,
                 ))
@@ -1297,11 +1420,24 @@ impl SpecTranslator<'_> {
                             .collect::<PlanServiceResult<Vec<_>>>()
                     })
                     .transpose()?;
+                let generator = self
+                    .graph
+                    .add_named_call(
+                        func_syms,
+                        args,
+                        false,
+                        false,
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        origin,
+                    )
+                    .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))?;
                 self.add_relation(Relation::new(
                     RelationKind::SurfaceOp(SurfaceRelationOp::LateralView {
                         input: input_id,
-                        function: func_syms,
-                        arguments: args,
+                        generator,
                         table_alias: alias_syms,
                         column_aliases: col_syms,
                         outer: *outer,
@@ -1332,6 +1468,177 @@ impl SpecTranslator<'_> {
                     origin,
                 ))
             }
+            spec::QueryNode::GroupMap(map) => {
+                if !map.sorting_expressions.is_empty() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "sorting expressions not supported in group map".to_string(),
+                    ));
+                }
+                if map.initial_input.is_some() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "initial input not supported in group map".to_string(),
+                    ));
+                }
+                if !map.initial_grouping_expressions.is_empty() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "initial grouping expressions not supported in group map".to_string(),
+                    ));
+                }
+                if map.is_map_groups_with_state.is_some() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "is map groups with state not supported in group map".to_string(),
+                    ));
+                }
+                if map.output_mode.is_some() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "output mode not supported in group map".to_string(),
+                    ));
+                }
+                if map.timeout_conf.is_some() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "timeout configuration not supported in group map".to_string(),
+                    ));
+                }
+                if map.state_schema.is_some() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "state schema not supported in group map".to_string(),
+                    ));
+                }
+                if map.transform_with_state_info.is_some() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "transform with state info not supported in group map".to_string(),
+                    ));
+                }
+                let origin = self.origins.record("GroupMap", plan_id);
+                let input_id = self.translate_query(&map.input)?;
+                let mut items = Vec::with_capacity(
+                    map.function.arguments.len() + map.grouping_expressions.len(),
+                );
+                if map.function.arguments.is_empty() {
+                    items.push(SelectItem::Wildcard {
+                        qualifier: Vec::new(),
+                        options: Default::default(),
+                        plan_id: None,
+                    });
+                } else {
+                    for arg in &map.function.arguments {
+                        items.push(self.translate_select_item(arg, plan_id)?);
+                    }
+                }
+                let num_groups = map.grouping_expressions.len();
+                for (idx, g) in map.grouping_expressions.iter().enumerate() {
+                    let expr_id = self.translate_expression(g, plan_id)?;
+                    let alias = self.intern(&format!("__sail_gm_key_{idx}"))?;
+                    items.push(SelectItem::Expression {
+                        expression: expr_id,
+                        alias: Some(alias),
+                        metadata: None,
+                    });
+                }
+                let proj_id = self.add_relation(Relation::new(
+                    RelationKind::Project(Project {
+                        input: input_id,
+                        items,
+                    }),
+                    origin,
+                ))?;
+                let site = self.alloc_site()?;
+                let kind_sym = self.intern("GroupMap")?;
+                let udf = convert_inline_python_udf(&map.function, self.graph.context())?;
+                let ext_handle = self
+                    .catalog_state
+                    .register_extension(HostExtension::GroupMap { udf, num_groups })?;
+                self.add_relation(Relation::new(
+                    RelationKind::Extension(RelationExtension {
+                        site,
+                        kind: kind_sym,
+                        payload_id: ext_handle.0,
+                        inputs: vec![proj_id],
+                        effect: CommandEffects::read_only(),
+                        volatile: false,
+                    }),
+                    origin,
+                ))
+            }
+            spec::QueryNode::CoGroupMap(map) => {
+                if !map.input_sorting_expressions.is_empty()
+                    || !map.other_sorting_expressions.is_empty()
+                {
+                    return Err(PlanServiceError::InvalidInput(
+                        "sorting expressions not supported in co-group map".to_string(),
+                    ));
+                }
+                if map.input_grouping_expressions.len() != map.other_grouping_expressions.len() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "child plan grouping expressions must have the same length".to_string(),
+                    ));
+                }
+                let origin = self.origins.record("CoGroupMap", plan_id);
+                let left_id = self.translate_query(&map.input)?;
+                let right_id = self.translate_query(&map.other)?;
+                let num_groups = map.input_grouping_expressions.len();
+                let mut left_items = Vec::with_capacity(1 + num_groups);
+                left_items.push(SelectItem::Wildcard {
+                    qualifier: Vec::new(),
+                    options: Default::default(),
+                    plan_id: None,
+                });
+                for (idx, g) in map.input_grouping_expressions.iter().enumerate() {
+                    let expr_id = self.translate_expression(g, plan_id)?;
+                    let alias = self.intern(&format!("__sail_cgm_lkey_{idx}"))?;
+                    left_items.push(SelectItem::Expression {
+                        expression: expr_id,
+                        alias: Some(alias),
+                        metadata: None,
+                    });
+                }
+                let left_proj = self.add_relation(Relation::new(
+                    RelationKind::Project(Project {
+                        input: left_id,
+                        items: left_items,
+                    }),
+                    origin,
+                ))?;
+                let mut right_items = Vec::with_capacity(1 + num_groups);
+                right_items.push(SelectItem::Wildcard {
+                    qualifier: Vec::new(),
+                    options: Default::default(),
+                    plan_id: None,
+                });
+                for (idx, g) in map.other_grouping_expressions.iter().enumerate() {
+                    let expr_id = self.translate_expression(g, plan_id)?;
+                    let alias = self.intern(&format!("__sail_cgm_rkey_{idx}"))?;
+                    right_items.push(SelectItem::Expression {
+                        expression: expr_id,
+                        alias: Some(alias),
+                        metadata: None,
+                    });
+                }
+                let right_proj = self.add_relation(Relation::new(
+                    RelationKind::Project(Project {
+                        input: right_id,
+                        items: right_items,
+                    }),
+                    origin,
+                ))?;
+                let site = self.alloc_site()?;
+                let kind_sym = self.intern("CoGroupMap")?;
+                let udf = convert_inline_python_udf(&map.function, self.graph.context())?;
+                let ext_handle = self
+                    .catalog_state
+                    .register_extension(HostExtension::CoGroupMap { udf, num_groups })?;
+                self.add_relation(Relation::new(
+                    RelationKind::Extension(RelationExtension {
+                        site,
+                        kind: kind_sym,
+                        payload_id: ext_handle.0,
+                        inputs: vec![left_proj, right_proj],
+                        effect: CommandEffects::read_only(),
+                        volatile: false,
+                    }),
+                    origin,
+                ))
+            }
             other => {
                 let kind_label = query_extension_label(other);
                 let origin = self.origins.record(kind_label, plan_id);
@@ -1355,6 +1662,7 @@ impl SpecTranslator<'_> {
                         payload_id: ext_handle.0,
                         inputs,
                         effect: CommandEffects::read_only(),
+                        volatile: false,
                     }),
                     origin,
                 ))
@@ -1593,12 +1901,55 @@ fn query_extension_inputs(node: &spec::QueryNode) -> Vec<&spec::QueryPlan> {
     }
 }
 
+fn is_hint_partition_count_expr(expr: &spec::Expr) -> bool {
+    let inner = if let spec::Expr::UnresolvedFunction(func) = expr
+        && matches!(func.function_name.parts(), [name] if matches!(name.as_ref(), "+" | "-"))
+        && let [arg] = func.arguments.as_slice()
+    {
+        arg
+    } else {
+        expr
+    };
+    matches!(
+        inner,
+        spec::Expr::Literal(
+            spec::Literal::Int8 { .. }
+                | spec::Literal::Int16 { .. }
+                | spec::Literal::Int32 { .. }
+                | spec::Literal::Int64 { .. }
+        )
+    )
+}
+
+fn extract_hint_partition_count(hint_name: &str, expr: &spec::Expr) -> PlanServiceResult<u32> {
+    let Some(n) = try_extract_i64_literal(expr) else {
+        return Err(PlanServiceError::DataFusion(
+            datafusion_common::DataFusionError::Plan(format!(
+                "{hint_name} hint partition count must be an integer"
+            )),
+        ));
+    };
+    if n < 1 {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "{hint_name} hint requires at least one partition"
+        )));
+    }
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 fn try_extract_i64_literal(expr: &spec::Expr) -> Option<i64> {
     match expr {
         spec::Expr::Literal(spec::Literal::Int8 { value: Some(v) }) => Some(*v as i64),
         spec::Expr::Literal(spec::Literal::Int16 { value: Some(v) }) => Some(*v as i64),
         spec::Expr::Literal(spec::Literal::Int32 { value: Some(v) }) => Some(*v as i64),
         spec::Expr::Literal(spec::Literal::Int64 { value: Some(v) }) => Some(*v),
+        spec::Expr::UnresolvedFunction(f)
+            if f.function_name.parts().len() == 1
+                && f.function_name.parts()[0].as_ref() == "+"
+                && f.arguments.len() == 1 =>
+        {
+            try_extract_i64_literal(&f.arguments[0])
+        }
         spec::Expr::UnresolvedFunction(f)
             if f.function_name.parts().len() == 1
                 && f.function_name.parts()[0].as_ref() == "-"

@@ -5,7 +5,8 @@ mod logical;
 mod physical;
 mod udf;
 
-pub use crate::kernel::expression::cast::build_physical_cast;
+pub use crate::kernel::expression::cast::{build_physical_cast, build_physical_cast_by_name};
+pub(crate) use crate::kernel::expression::logical::physical_expr_to_datafusion_expr;
 pub use crate::kernel::expression::logical::{
     build_datafusion_expression, build_datafusion_expression_for_schema,
     build_datafusion_filter_expression,

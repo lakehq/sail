@@ -467,6 +467,56 @@ impl SpecTranslator<'_> {
         })
     }
 
+    pub(crate) fn translate_catalog_table_sort_columns(
+        &mut self,
+        sort_orders: &[spec::SortOrder],
+    ) -> PlanServiceResult<Vec<WriteSortColumn>> {
+        let mut out = Vec::with_capacity(sort_orders.len());
+        for order in sort_orders {
+            let column_str = match &*order.child {
+                spec::Expr::UnresolvedAttribute {
+                    name,
+                    plan_id: None,
+                    is_metadata_column: false,
+                } => {
+                    let parts: Vec<String> = name.clone().into();
+                    if parts.len() != 1 {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "expected single-part sort column name, got: {}",
+                            parts.join(".")
+                        )));
+                    }
+                    parts.into_iter().next().unwrap_or_default()
+                }
+                spec::Expr::UnresolvedFunction(func) => {
+                    translate_catalog_sort_transform_function(func)?
+                }
+                _ => {
+                    return Err(PlanServiceError::Unsupported(
+                        "sort column must be a column reference or transform function in CREATE TABLE statement"
+                            .to_string(),
+                    ));
+                }
+            };
+            let ascending = match order.direction {
+                spec::SortDirection::Ascending | spec::SortDirection::Unspecified => true,
+                spec::SortDirection::Descending => false,
+            };
+            if !matches!(order.null_ordering, spec::NullOrdering::Unspecified) {
+                return Err(PlanServiceError::Unsupported(
+                    "sort column null ordering in CREATE TABLE statement".to_string(),
+                ));
+            }
+            let sym = self.intern(&column_str)?;
+            out.push(WriteSortColumn {
+                column: ColumnPath::new(vec![sym]),
+                ascending,
+                nulls_first: ascending,
+            });
+        }
+        Ok(out)
+    }
+
     pub(crate) fn translate_write_sort_columns(
         &mut self,
         sort_orders: &[spec::SortOrder],
@@ -615,7 +665,7 @@ impl SpecTranslator<'_> {
                 }
             }
         }
-        let sort_by = self.translate_write_sort_columns(&def.sort_by)?;
+        let sort_by = self.translate_catalog_table_sort_columns(&def.sort_by)?;
         let bucket_by = self.translate_bucket_by(def.bucket_by.as_ref())?;
         let cluster_by = def
             .cluster_by
@@ -930,4 +980,132 @@ impl SpecTranslator<'_> {
             spec::ColumnPosition::After(name) => Ok(ColumnPosition::After(self.intern(name)?)),
         }
     }
+}
+
+fn translate_catalog_sort_transform_function(
+    func: &spec::UnresolvedFunction,
+) -> PlanServiceResult<String> {
+    let function_name: Vec<String> = func.function_name.clone().into();
+    if function_name.len() != 1 {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "unsupported sort transform function: {}",
+            function_name.join(".")
+        )));
+    }
+    let function_name = function_name.into_iter().next().unwrap_or_default();
+    let function_name_lower = function_name.to_ascii_lowercase();
+    match function_name_lower.as_str() {
+        "year" | "years" | "month" | "months" | "day" | "days" | "hour" | "hours" => {
+            if func.arguments.len() != 1 {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "{function_name} sort transform expects a single column"
+                )));
+            }
+            let column = extract_catalog_sort_column_arg(&func.arguments, 0)?;
+            Ok(format!("{function_name_lower}({column})"))
+        }
+        "bucket" => {
+            let num_buckets = extract_catalog_sort_int_arg(&func.arguments, 0, "bucket count")?;
+            let column = extract_catalog_sort_column_arg(&func.arguments, 1)?;
+            Ok(format!("bucket({num_buckets}, {column})"))
+        }
+        "truncate" => {
+            let (column, width) = extract_catalog_sort_truncate_args(&func.arguments)?;
+            Ok(format!("truncate({width}, {column})"))
+        }
+        _ => Err(PlanServiceError::InvalidInput(format!(
+            "unsupported sort transform function: {function_name}"
+        ))),
+    }
+}
+
+fn extract_catalog_sort_truncate_args(args: &[spec::Expr]) -> PlanServiceResult<(String, u32)> {
+    if let (Ok(column), Ok(width)) = (
+        extract_catalog_sort_column_arg(args, 0),
+        extract_catalog_sort_int_arg(args, 1, "truncate width"),
+    ) {
+        return Ok((column, width));
+    }
+    if let (Ok(width), Ok(column)) = (
+        extract_catalog_sort_int_arg(args, 0, "truncate width"),
+        extract_catalog_sort_column_arg(args, 1),
+    ) {
+        return Ok((column, width));
+    }
+    Err(PlanServiceError::InvalidInput(
+        "truncate sort transform expects a column reference and an integer literal width"
+            .to_string(),
+    ))
+}
+
+fn extract_catalog_sort_column_arg(args: &[spec::Expr], index: usize) -> PlanServiceResult<String> {
+    let arg = args.get(index).ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!(
+            "sort transform function requires argument at index {index}"
+        ))
+    })?;
+    match arg {
+        spec::Expr::UnresolvedAttribute {
+            name,
+            plan_id: None,
+            is_metadata_column: false,
+        } => {
+            let parts: Vec<String> = name.clone().into();
+            if parts.len() != 1 {
+                return Err(PlanServiceError::InvalidInput(
+                    "sort transform function argument must be a column reference".to_string(),
+                ));
+            }
+            Ok(parts.into_iter().next().unwrap_or_default())
+        }
+        _ => Err(PlanServiceError::InvalidInput(
+            "sort transform function argument must be a column reference".to_string(),
+        )),
+    }
+}
+
+fn extract_catalog_sort_int_arg(
+    args: &[spec::Expr],
+    index: usize,
+    description: &str,
+) -> PlanServiceResult<u32> {
+    let arg = args.get(index).ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!(
+            "sort transform function requires {description} at index {index}"
+        ))
+    })?;
+    let value = match arg {
+        spec::Expr::Literal(lit) => match lit {
+            spec::Literal::Int8 { value: Some(v) } => u32::try_from(*v).map_err(|_| {
+                PlanServiceError::InvalidInput(format!("{description} must be a positive integer"))
+            }),
+            spec::Literal::Int16 { value: Some(v) } => u32::try_from(*v).map_err(|_| {
+                PlanServiceError::InvalidInput(format!("{description} must be a positive integer"))
+            }),
+            spec::Literal::Int32 { value: Some(v) } => u32::try_from(*v).map_err(|_| {
+                PlanServiceError::InvalidInput(format!("{description} must be a positive integer"))
+            }),
+            spec::Literal::Int64 { value: Some(v) } => u32::try_from(*v).map_err(|_| {
+                PlanServiceError::InvalidInput(format!("{description} must be a positive integer"))
+            }),
+            spec::Literal::UInt8 { value: Some(v) } => Ok(u32::from(*v)),
+            spec::Literal::UInt16 { value: Some(v) } => Ok(u32::from(*v)),
+            spec::Literal::UInt32 { value: Some(v) } => Ok(*v),
+            spec::Literal::UInt64 { value: Some(v) } => u32::try_from(*v).map_err(|_| {
+                PlanServiceError::InvalidInput(format!("{description} must be a positive integer"))
+            }),
+            _ => Err(PlanServiceError::InvalidInput(format!(
+                "{description} must be an integer literal"
+            ))),
+        },
+        _ => Err(PlanServiceError::InvalidInput(format!(
+            "{description} must be an integer literal"
+        ))),
+    }?;
+    if value == 0 {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "{description} must be a positive integer"
+        )));
+    }
+    Ok(value)
 }

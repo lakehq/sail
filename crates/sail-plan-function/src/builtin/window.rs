@@ -89,10 +89,7 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ("any", F::aggregate(bool_and_or::bool_or_udaf)),
         ("any_value", F::custom(first_value)),
         ("approx_count_distinct", F::custom(approx_count_distinct)),
-        (
-            "approx_percentile",
-            F::aggregate(|| Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))),
-        ),
+        ("approx_percentile", F::custom(approx_percentile)),
         ("array_agg", F::custom(array_agg_compacted)),
         ("array_join", F::custom(listagg)),
         ("avg", F::custom(avg)),
@@ -165,10 +162,7 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
             F::aggregate(|| Arc::new(AggregateUDF::from(Mode::new()))),
         ),
         ("percentile", F::custom(percentile_exact_agg)),
-        (
-            "percentile_approx",
-            F::aggregate(|| Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))),
-        ),
+        ("percentile_approx", F::custom(approx_percentile)),
         ("percentile_cont", F::unknown("percentile_cont")),
         ("percentile_disc", F::unknown("percentile_disc")),
         ("product", F::custom(product)),
@@ -369,8 +363,21 @@ fn skewness(input: WinFunctionInput) -> PlanFunctionResult<WindowPlan> {
 
 fn hll_sketch_agg(input: WinFunctionInput) -> PlanFunctionResult<WindowPlan> {
     let args = hll_args_with_default_lg(input.arguments, "hll_sketch_agg")?;
+    let udf = if let Some(lg_expr) = args.get(1)
+        && let Some(scalar) = lg_expr.as_literal()
+        && let Some(v) = match scalar {
+            ScalarValue::Int32(Some(v)) => Some(*v),
+            ScalarValue::Int64(Some(v)) => i32::try_from(*v).ok(),
+            _ => None,
+        }
+        && let Ok(k) = HllSketchAgg::validate_lg_config_k(v)
+    {
+        HllSketchAgg::with_lg_config_k(k)
+    } else {
+        HllSketchAgg::new()
+    };
     WindowPlan::udf(
-        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(HllSketchAgg::new()))),
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(udf))),
         args,
         input.distinct,
         input.ignore_nulls.unwrap_or(false),
@@ -389,8 +396,24 @@ fn hll_union_agg(input: WinFunctionInput) -> PlanFunctionResult<WindowPlan> {
 
 fn count_min_sketch(input: WinFunctionInput) -> PlanFunctionResult<WindowPlan> {
     let args = count_min_sketch_args(input.arguments)?;
+    let udf = if args.len() == 4
+        && let Some(ScalarValue::Float64(Some(eps))) = args[1].as_literal()
+        && let Some(ScalarValue::Float64(Some(confidence))) = args[2].as_literal()
+        && let Some(seed) = args[3].as_literal().and_then(|s| match s {
+            ScalarValue::Int8(Some(v)) => Some(i32::from(*v)),
+            ScalarValue::Int16(Some(v)) => Some(i32::from(*v)),
+            ScalarValue::Int32(Some(v)) => Some(*v),
+            ScalarValue::Int64(Some(v)) => i32::try_from(*v).ok(),
+            _ => None,
+        })
+        && CountMinSketch::validate_config(*eps, *confidence).is_ok()
+    {
+        CountMinSketch::with_config(*eps, *confidence, seed)
+    } else {
+        CountMinSketch::new()
+    };
     WindowPlan::udf(
-        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(CountMinSketch::new()))),
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(udf))),
         args,
         input.distinct,
         input.ignore_nulls.unwrap_or(false),
@@ -411,6 +434,32 @@ fn theta_union_agg(input: WinFunctionInput) -> PlanFunctionResult<WindowPlan> {
     let args = theta_args_with_default_lg(input.arguments, "theta_union_agg")?;
     WindowPlan::udf(
         WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(ThetaUnionAgg::new()))),
+        args,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
+    )
+}
+
+fn approx_percentile(input: WinFunctionInput) -> PlanFunctionResult<WindowPlan> {
+    let mut args = input.arguments;
+    if args.len() >= 2
+        && let Ok(pct_dt) = args[1].data_type()
+        && matches!(
+            &pct_dt,
+            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _)
+                if matches!(f.data_type(), DataType::Null)
+        )
+    {
+        let target = DataType::List(Arc::new(arrow::datatypes::Field::new_list_field(
+            DataType::Float64,
+            true,
+        )));
+        args[1] = cast(args[1].clone(), target);
+    }
+    WindowPlan::udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
+            ApproxPercentileCont::new(),
+        ))),
         args,
         input.distinct,
         input.ignore_nulls.unwrap_or(false),

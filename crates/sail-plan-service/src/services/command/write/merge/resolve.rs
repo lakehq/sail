@@ -28,7 +28,13 @@ pub(crate) async fn resolve(
     }
     validate_merge_clause_order(&cmd.clauses)?;
     let table_parts = name_parts(graph, &cmd.target.name)?;
-    let resolved = resolve_row_level_target(&op.context, &op.config, &table_parts).await?;
+    let resolved = resolve_row_level_target(
+        &op.context,
+        &op.config,
+        &table_parts,
+        Some(&mut op.catalog_state),
+    )
+    .await?;
     let pre_evolve = resolved
         .lake_source
         .pre_evolves_merge_target_schema(&resolved.target.options)

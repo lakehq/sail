@@ -33,6 +33,7 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
             Field::new(column_b, int64_type, true),
         ]),
         capabilities: SourceCapabilities::batch_default(),
+        primary_key: Vec::new(),
     })?;
 
     let attribute_a = graph.allocate_attribute_id()?;
@@ -53,11 +54,7 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
             site: SiteId(0),
             source: Deferred::Ready(source_id),
             snapshot: Deferred::Ready(None),
-            read: Deferred::Ready(ScanRead {
-                projection: None,
-                pushed_filters: vec![],
-                partition_count: 1,
-            }),
+            read: Deferred::Ready(ScanRead::simple(None, vec![], 1)),
         }),
         schema: Deferred::Ready(scan_schema.clone()),
         origin: Origin::none(),
@@ -607,6 +604,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         function: Deferred::Ready(fn_id),
         arguments: vec![],
         argument_constants: vec![],
+        argument_metadata: vec![],
         is_distinct: false,
         ignore_nulls: None,
         filter: None,

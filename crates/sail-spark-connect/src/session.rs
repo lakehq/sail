@@ -151,6 +151,7 @@ impl SparkSession {
         );
         service_config.group_by_aliases = plan_config.group_by_aliases;
         service_config.group_by_ordinal = plan_config.group_by_ordinal;
+        service_config.order_by_ordinal = plan_config.order_by_ordinal;
         service_config.default_table_file_format = plan_config.default_table_file_format.clone();
         service_config.default_warehouse_directory =
             plan_config.default_warehouse_directory.clone();
@@ -173,10 +174,23 @@ impl SparkSession {
             plan_config.json_generator_ignore_null_fields;
         service_config.legacy_allow_parameterless_count =
             plan_config.legacy_allow_parameterless_count;
+        service_config.legacy_type_coercion_datetime_to_string =
+            plan_config.legacy_type_coercion_datetime_to_string;
+        service_config.legacy_char_varchar_as_string = plan_config.legacy_char_varchar_as_string;
+        service_config.legacy_skip_type_validation_on_alter_partition =
+            plan_config.legacy_skip_type_validation_on_alter_partition;
         service_config.pivot_max_values = plan_config.pivot_max_values;
+        service_config.tvf_allow_multiple_table_arguments =
+            plan_config.tvf_allow_multiple_table_arguments;
         service_config.lakehouse_options = plan_config.lakehouse_options.clone();
         service_config.property_redaction = plan_config.property_redaction.clone();
         service_config.pyspark_udf_config = Arc::clone(&plan_config.pyspark_udf_config);
+        service_config.planning_options.shuffle_partitions =
+            plan_config.shuffle_partitions.max(1).min(u32::MAX as usize) as u32;
+        service_config
+            .planning_options
+            .range_exchange_sample_size_per_partition =
+            plan_config.range_exchange_sample_size_per_partition;
         Ok(service_config)
     }
 

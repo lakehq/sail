@@ -8,14 +8,12 @@ use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::schema::rename_schema;
-use sail_data_source::listing::input_files::{input_files, input_files_from_physical_plan};
+use sail_data_source::listing::input_files::input_files;
 use sail_plan::explain::{ExplainOptions, explain_string};
 use sail_plan::resolver::PlanResolver;
 use sail_plan::resolver::plan::NamedPlan;
 use sail_plan::shared_cte::analyze_shared_ctes;
-use sail_plan_service::migration::{
-    self, build_physical_plan_with_placement, explain_plan, resolve_data_type,
-};
+use sail_plan_service::migration::{self, collect_input_files, explain_plan, resolve_data_type};
 use sail_session::unified_planner::Planner;
 
 use crate::config::get_pyspark_version;
@@ -194,14 +192,13 @@ pub(crate) async fn handle_analyze_input_files(
         Planner::Unified(unified) => {
             let service_config = spark.service_plan_config(ctx)?;
             let spec_plan = spec::Plan::Query(plan.try_into()?);
-            let built = build_physical_plan_with_placement(
+            collect_input_files(
                 ctx,
                 &service_config,
                 unified.kernels_for_config(&service_config),
                 &spec_plan,
             )
-            .await?;
-            input_files_from_physical_plan(&built.plan)?
+            .await?
         }
     };
     Ok(InputFilesResponse { files })

@@ -24,8 +24,8 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Deferred, Hint, MonotonicId, Origin, PlanGraph, PlanIdScope, Relation, RelationExtension,
-    RelationId, RelationKind, Sample, SchemaPivot, SeededRandom, SparkPartitionId, SymbolId, Tail,
-    Values,
+    RelationId, RelationKind, Sample, SchemaPivot, SeededRandom, SharedCteRef, SparkPartitionId,
+    SymbolId, Tail, Values,
 };
 use sail_plan_core::rewrite::{
     RelationRewriter, require_mapped_relation, rewrite_relations,
@@ -41,9 +41,10 @@ use crate::analysis::desugar::helpers::{
     contains_relation_id, intern_value_column_names, remap_inputs,
 };
 use crate::analysis::desugar::scope::{
-    ScopeInfo, ScopedColumn, collect_plan_root_relations, fill_scope_types_from_schema,
-    require_scope, scope_from_deferred_schema, scope_has_hidden_columns,
-    stamp_default_column_origins, strip_hidden_columns_from_relation,
+    ScopeInfo, ScopedColumn, append_seeded_random_scope_columns, collect_plan_root_relations,
+    fill_scope_types_from_schema, populate_values_scope_types, require_scope,
+    scope_from_deferred_schema, scope_has_hidden_columns, stamp_default_column_origins,
+    strip_hidden_columns_from_relation, update_shared_cte_scope_columns,
 };
 use crate::analysis::desugar::temporal::split_scan_qualifier;
 use crate::analysis::helpers::relation_inputs_unchanged;
@@ -64,17 +65,25 @@ impl DesugarPlan {
         let relation_count = graph.relations().len();
         let root_relations = collect_plan_root_relations(&graph);
         let outer_index_sentinel = graph.intern_symbol("__sail_outer_index")?;
+        let unqualified_file_meta_sentinel = graph.intern_symbol("__sail_unqualified_file_meta")?;
         let command_ids = reachable_commands_with_expressions(&graph);
         let preserve_wrappers = collect_deferred_command_wrapper_relations(&graph);
+        let has_plan_id_parent = collect_plan_id_scope_children(&graph);
+        let is_leaf_or_alias = collect_leaf_or_alias_rels(&graph);
         let mut rewriter = DesugarPlanRelationRewriter {
             case_sensitive: graph.context().semantic.case_sensitive,
             group_by_aliases: graph.context().semantic.group_by_aliases,
             group_by_ordinal: graph.context().semantic.group_by_ordinal,
+            order_by_ordinal: graph.context().semantic.order_by_ordinal,
             outer_index_sentinel,
+            unqualified_file_meta_sentinel,
             root_relations,
             preserve_wrappers,
+            has_plan_id_parent,
+            is_leaf_or_alias,
             scopes: vec![None; relation_count],
             mapped_relations: vec![None; relation_count],
+            plan_id_scopes: Vec::new(),
         };
         if !command_ids.is_empty() {
             let mapped = rewrite_relations_without_compact(&mut graph, &mut rewriter)?;
@@ -91,11 +100,66 @@ pub(crate) struct DesugarPlanRelationRewriter {
     pub(crate) case_sensitive: bool,
     pub(crate) group_by_aliases: bool,
     pub(crate) group_by_ordinal: bool,
+    pub(crate) order_by_ordinal: bool,
     pub(crate) outer_index_sentinel: SymbolId,
+    pub(crate) unqualified_file_meta_sentinel: SymbolId,
     pub(crate) root_relations: Vec<RelationId>,
     pub(crate) preserve_wrappers: Vec<bool>,
+    pub(crate) has_plan_id_parent: Vec<bool>,
+    pub(crate) is_leaf_or_alias: Vec<bool>,
     pub(crate) scopes: Vec<Option<ScopeInfo>>,
     pub(crate) mapped_relations: Vec<Option<RelationId>>,
+    pub(crate) plan_id_scopes: Vec<(i64, ScopeInfo)>,
+}
+
+fn collect_leaf_or_alias_rels(graph: &PlanGraph) -> Vec<bool> {
+    let relations = graph.relations();
+    let mut marked = vec![false; relations.len()];
+    let mut i = 0usize;
+    while i < relations.len() {
+        let mut cur = RelationId(i as u32);
+        let mut steps = 0usize;
+        let mut is_leaf = false;
+        while steps < relations.len() {
+            steps += 1;
+            let Some(rel) = graph.relation(cur) else {
+                break;
+            };
+            match &rel.kind {
+                RelationKind::Scan(_) => {
+                    is_leaf = true;
+                    break;
+                }
+                RelationKind::SubqueryAlias(a) => cur = a.input,
+                RelationKind::PlanIdScope(p) => cur = p.input,
+                RelationKind::Hint(h) => cur = h.input,
+                _ => break,
+            }
+        }
+        marked[i] = is_leaf;
+        i += 1;
+    }
+    marked
+}
+
+#[expect(clippy::collapsible_if)]
+fn collect_plan_id_scope_children(graph: &PlanGraph) -> Vec<bool> {
+    let relations = graph.relations();
+    let mut marked = vec![false; relations.len()];
+    let mut i = 0usize;
+    while i < relations.len() {
+        let child_opt = match &relations[i].kind {
+            RelationKind::PlanIdScope(scope) => Some(scope.input.0 as usize),
+            _ => None,
+        };
+        if let Some(child_idx) = child_opt {
+            if child_idx < marked.len() {
+                marked[child_idx] = true;
+            }
+        }
+        i += 1;
+    }
+    marked
 }
 
 impl RelationRewriter for DesugarPlanRelationRewriter {
@@ -213,6 +277,27 @@ impl DesugarPlanRelationRewriter {
                         payload_id: ext.payload_id,
                         inputs,
                         effect: ext.effect,
+                        volatile: ext.volatile,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::SharedCteRef(cte) => {
+                let mapped_body = require_mapped_relation(mapped, cte.body, origin)?;
+                let body_scope = require_scope(self.scopes.as_slice(), cte.body, origin)?;
+                let (mapped_body, mut body_scope) =
+                    strip_hidden_columns_from_relation(graph, mapped_body, body_scope, origin)?;
+                update_shared_cte_scope_columns(id, cte.renewed, &mut body_scope);
+                self.scopes[index] = Some(body_scope);
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::SharedCteRef(SharedCteRef {
+                        id: cte.id,
+                        name: cte.name,
+                        body: mapped_body,
+                        renewed: cte.renewed,
+                        nested: cte.nested,
+                        from_view: cte.from_view,
                     }),
                     schema: relation.schema,
                     origin,
@@ -223,7 +308,15 @@ impl DesugarPlanRelationRewriter {
                 let rows = self.desugar_value_rows(graph, values.rows.as_slice(), &empty_scope)?;
                 let column_count = if rows.is_empty() { 0 } else { rows[0].len() };
                 let names = intern_value_column_names(graph, column_count)?;
-                self.scopes[index] = Some(ScopeInfo::from_names(names.as_slice()));
+                let mut scope = ScopeInfo::from_names(names.as_slice());
+                populate_values_scope_types(
+                    graph,
+                    rows.as_slice(),
+                    &mut scope,
+                    &empty_scope,
+                    self.case_sensitive,
+                )?;
+                self.scopes[index] = Some(scope);
                 graph.add_relation_detached(Relation::new(
                     RelationKind::Values(Values { rows }),
                     origin,
@@ -240,11 +333,10 @@ impl DesugarPlanRelationRewriter {
             RelationKind::PlanIdScope(plan_scope) => {
                 let mapped_input = require_mapped_relation(mapped, plan_scope.input, origin)?;
                 let input_scope = require_scope(self.scopes.as_slice(), plan_scope.input, origin)?;
-                self.scopes[index] = Some(
-                    input_scope
-                        .with_plan_id(plan_scope.plan_id)
-                        .with_transparent_parent(plan_scope.input),
-                );
+                let scoped = input_scope.with_plan_id(plan_scope.plan_id);
+                self.plan_id_scopes
+                    .push((plan_scope.plan_id, scoped.clone()));
+                self.scopes[index] = Some(scoped.with_transparent_parent(plan_scope.input));
                 let keep_wrapper =
                     index < self.preserve_wrappers.len() && self.preserve_wrappers[index];
                 if keep_wrapper {
@@ -340,8 +432,10 @@ impl DesugarPlanRelationRewriter {
                 Ok(rewritten)
             }
             RelationKind::Distinct(distinct) => {
+                let is_dataframe = (id.0 as usize) < self.has_plan_id_parent.len()
+                    && self.has_plan_id_parent[id.0 as usize];
                 let (rewritten, output_scope) =
-                    self.desugar_distinct(graph, distinct, mapped, origin)?;
+                    self.desugar_distinct(graph, distinct, mapped, is_dataframe, origin)?;
                 self.scopes[index] = Some(output_scope);
                 Ok(rewritten)
             }
@@ -377,7 +471,7 @@ impl DesugarPlanRelationRewriter {
                     }),
                     origin,
                 ))?;
-                self.scopes[index] = Some(input_scope);
+                self.scopes[index] = Some(input_scope.with_transparent_parent(sample.input));
                 Ok(rewritten)
             }
             RelationKind::Tail(tail) => {
@@ -392,7 +486,7 @@ impl DesugarPlanRelationRewriter {
                     }),
                     origin,
                 ))?;
-                self.scopes[index] = Some(input_scope);
+                self.scopes[index] = Some(input_scope.with_transparent_parent(tail.input));
                 Ok(rewritten)
             }
             RelationKind::MonotonicId(node) => {
@@ -430,14 +524,11 @@ impl DesugarPlanRelationRewriter {
             RelationKind::SeededRandom(node) => {
                 let input = require_mapped_relation(mapped, node.input, origin)?;
                 let mut input_scope = require_scope(self.scopes.as_slice(), node.input, origin)?;
-                input_scope
-                    .columns
-                    .push(ScopedColumn::plain(node.column_name));
+                append_seeded_random_scope_columns(&mut input_scope, node.columns.as_slice());
                 let rewritten = graph.add_relation_detached(Relation::new(
                     RelationKind::SeededRandom(SeededRandom {
                         input,
-                        column_name: node.column_name,
-                        seed: node.seed,
+                        columns: node.columns,
                     }),
                     origin,
                 ))?;
@@ -460,7 +551,7 @@ impl DesugarPlanRelationRewriter {
             }
             RelationKind::SurfaceOp(operation) => {
                 let (rewritten, scope) =
-                    self.desugar_surface_op(graph, operation, mapped, origin)?;
+                    self.desugar_surface_op(graph, id, operation, mapped, origin)?;
                 self.scopes[index] = Some(scope);
                 Ok(rewritten)
             }
@@ -469,7 +560,12 @@ impl DesugarPlanRelationRewriter {
             | RelationKind::WithParameters(_)
             | RelationKind::NamedWindows(_)
             | RelationKind::ExchangeWrite(_)
-            | RelationKind::ExchangeRead(_) => Err(PlanError::ConstraintViolation { origin }),
+            | RelationKind::ExchangeRead(_)
+            | RelationKind::PartitionedTopK(_)
+            | RelationKind::LocalLimit(_)
+            | RelationKind::Buffer(_)
+            | RelationKind::Cooperative(_)
+            | RelationKind::OutputRequirement(_) => Err(PlanError::ConstraintViolation { origin }),
         }
     }
 }

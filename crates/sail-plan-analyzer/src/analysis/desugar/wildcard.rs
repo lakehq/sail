@@ -223,7 +223,20 @@ pub(crate) fn extract_wildcard_qualifier(
 ) -> Option<Vec<SymbolId>> {
     let expr = graph.expression(id)?;
     match &expr.kind {
-        ExpressionKind::Wildcard { qualifier } => Some(qualifier.clone()),
+        ExpressionKind::Wildcard { qualifier, .. } => Some(qualifier.clone()),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_wildcard_with_options(
+    graph: &PlanGraph,
+    id: ExpressionId,
+) -> Option<(Vec<SymbolId>, Option<WildcardOptions>)> {
+    let expr = graph.expression(id)?;
+    match &expr.kind {
+        ExpressionKind::Wildcard { qualifier, options } => {
+            Some((qualifier.clone(), options.clone()))
+        }
         _ => None,
     }
 }
@@ -367,7 +380,9 @@ fn is_empty_wildcard_expr(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
         return false;
     };
     match &expr.kind {
-        ExpressionKind::Wildcard { qualifier } => qualifier.is_empty(),
+        ExpressionKind::Wildcard { qualifier, options } => {
+            qualifier.is_empty() && options.is_none()
+        }
         _ => false,
     }
 }
@@ -475,6 +490,7 @@ fn append_visible_struct_wildcard_call_args(
         let expr = desugar_column_expression(
             graph,
             &visible_scope,
+            &[],
             ColumnReference::Unresolved(UnresolvedColumn {
                 qualifier: qualifier.to_vec(),
                 name: field_name,
@@ -484,6 +500,8 @@ fn append_visible_struct_wildcard_call_args(
             }),
             context.case_sensitive,
             context.recovered_start,
+            false,
+            None,
             context.origin,
         )?;
         out.push(CallArgument {

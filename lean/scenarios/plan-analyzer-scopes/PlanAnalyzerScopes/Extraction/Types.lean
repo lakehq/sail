@@ -27,12 +27,22 @@ set_option maxRecDepth 2048
 
 namespace sail_plan_analyzer
 
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::CteBinding]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 21:0-29:1 -/
+structure analysis.bind_scopes.worklist.CteBinding where
+  «name» : sail_plan_core.graph.id.SymbolId
+  cte_id : sail_plan_core.graph.id.CteId
+  body : sail_plan_core.graph.id.RelationId
+  is_parameter_view : Bool
+  nested : Bool
+  from_view : Bool
+  dep_cte_ids : alloc.vec.Vec sail_plan_core.graph.id.CteId
+
 /-- [sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 20:0-27:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 32:0-39:1 -/
 structure analysis.bind_scopes.worklist.LexicalScope where
   case_sensitive : Bool
-  ctes : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
-    sail_plan_core.graph.id.RelationId)
+  ctes : alloc.vec.Vec analysis.bind_scopes.worklist.CteBinding
   plan_relations : alloc.vec.Vec (Std.I64 ×
     sail_plan_core.graph.id.RelationId)
   positional_params : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
@@ -53,8 +63,13 @@ def analysis.bind_scopes.helpers.parse_positive_index_bytes.closure :=
 @[reducible]
 def analysis.bind_scopes.BindScopes := Unit
 
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::CollectSubqueryRelationsVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 772:0-774:1 -/
+structure analysis.bind_scopes.worklist.CollectSubqueryRelationsVisitor where
+  subqueries : alloc.vec.Vec sail_plan_core.graph.id.RelationId
+
 /-- [sail_plan_analyzer::analysis::bind_scopes::worklist::WorkItem]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 118:0-135:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 136:0-154:1 -/
 @[discriminant isize]
 inductive analysis.bind_scopes.worklist.WorkItem where
 | EvalRelation :
@@ -67,8 +82,12 @@ inductive analysis.bind_scopes.worklist.WorkItem where
   analysis.bind_scopes.worklist.LexicalScope →
   analysis.bind_scopes.worklist.WorkItem
 | PopScope : analysis.bind_scopes.worklist.WorkItem
+| WrapMissingInputBoundary :
+  sail_plan_core.graph.origin.Origin →
+  analysis.bind_scopes.worklist.WorkItem
 | BindCteResult :
   sail_plan_core.graph.id.SymbolId →
+  Bool →
   analysis.bind_scopes.worklist.WorkItem
 | BindPlanRelationResult :
   core.option.Option Std.I64 →
@@ -85,24 +104,21 @@ inductive analysis.bind_scopes.worklist.WorkItem where
   analysis.bind_scopes.worklist.WorkItem
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 137:0-142:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 156:0-163:1 -/
 structure analysis.bind_scopes.worklist.BindScopeState where
   scope_stack : alloc.vec.Vec analysis.bind_scopes.worklist.LexicalScope
   work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem
   value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId
   active_relations : alloc.vec.Vec Bool
+  next_cte_id : Std.U32
+  used_ctes : alloc.vec.Vec sail_plan_core.graph.id.CteId
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::BindScopesExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 182:0-186:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 189:0-193:1 -/
 structure analysis.bind_scopes.rewrite.BindScopesExpressionRewriter where
   scope : analysis.bind_scopes.worklist.LexicalScope
   sub_map : Slice (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.id.RelationId)
   next_positional : Std.Usize
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::CollectSubqueryRelationsVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 481:0-483:1 -/
-structure analysis.bind_scopes.worklist.CollectSubqueryRelationsVisitor where
-  subqueries : alloc.vec.Vec sail_plan_core.graph.id.RelationId
 
 end sail_plan_analyzer

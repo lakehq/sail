@@ -255,6 +255,31 @@ pub(crate) fn resolve_insert_partition_clause(
             static_values.push((col_idx, target.name.clone(), scalar));
         }
     }
+    if is_listing {
+        if seen.len() != partition_by.len() {
+            return plan_err!(
+                "PARTITION clause must specify all {} partition columns, got {}",
+                partition_by.len(),
+                seen.len()
+            );
+        }
+        let mut saw_dynamic = false;
+        for field in partition_by {
+            let is_static = static_values
+                .iter()
+                .any(|(_, name, _)| names_equal(name, &field.column));
+            if is_static {
+                if saw_dynamic {
+                    return plan_err!(
+                        "static partition column {} cannot follow a dynamic partition column",
+                        field.column
+                    );
+                }
+            } else {
+                saw_dynamic = true;
+            }
+        }
+    }
     Ok(ResolvedInsertPartitions { static_values })
 }
 
@@ -515,7 +540,11 @@ fn coerce_static_partition_scalar(
     let ansi = config.store_assignment_policy != StoreAssignmentPolicy::Legacy;
     if matches!(
         target_field.data_type(),
-        DataType::Boolean | DataType::Float32 | DataType::Float64
+        DataType::Boolean
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Date32
+            | DataType::Timestamp(_, _)
     ) && text != DEFAULT_PARTITION_NAME
     {
         return cast_catalog_partition_value(

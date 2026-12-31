@@ -48,9 +48,39 @@ pub(crate) async fn resolve_pivot_request(
     };
     let pivot = match fragment.relation(root_id).map(|r| &r.kind) {
         Some(RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(pivot))) => pivot.clone(),
+        Some(RelationKind::SurfaceOp(
+            SurfaceRelationOp::StatSummary { input, .. }
+            | SurfaceRelationOp::StatDescribe { input, .. },
+        )) => {
+            return resolve_stat_summary_schema(
+                op,
+                pivot_scope,
+                fragment,
+                *input,
+                metrics,
+                observer,
+            )
+            .await;
+        }
+        Some(RelationKind::SurfaceOp(SurfaceRelationOp::StatCrosstab {
+            input,
+            right_column,
+            ..
+        })) => {
+            return resolve_stat_crosstab_values(
+                op,
+                pivot_scope,
+                fragment,
+                *input,
+                *right_column,
+                metrics,
+                observer,
+            )
+            .await;
+        }
         _ => {
             return Err(PlanServiceError::InvalidInput(
-                "pivot request fragment root must be a PivotSyntax relation".to_string(),
+                "pivot request fragment root must be a PivotSyntax or Stat relation".to_string(),
             ));
         }
     };
@@ -250,6 +280,7 @@ fn build_aggregate_subgraph(
                 having: None,
                 with_grouping_expressions,
                 mode: AggregateMode::Single,
+                limit: None,
                 slot_mapping: None,
             }),
             Origin::none(),
@@ -387,6 +418,7 @@ fn build_distinct_limit_subgraph(
                 having: None,
                 with_grouping_expressions: true,
                 mode: AggregateMode::Single,
+                limit: None,
                 slot_mapping: None,
             }),
             Origin::none(),
@@ -678,5 +710,159 @@ fn pack_pivot_resolution(
         aggregate_names: portable_agg_names,
         uses_pivot_first,
         pivot_values: portable_values,
+    })
+}
+async fn resolve_stat_summary_schema(
+    op: &PlanningOperation,
+    pivot_scope: ScopeId,
+    fragment: &PlanGraph,
+    input: RelationId,
+    metrics: &mut PlanningMetrics,
+    observer: Option<StepObserver<'_, '_>>,
+) -> PlanServiceResult<ExternalPivotResolution> {
+    let mut input_graph = fragment.clone();
+    input_graph
+        .set_relation_root(input)
+        .map_err(PlanBackendError::from)?;
+    let mut input_graph = input_graph.compact().map_err(PlanBackendError::from)?;
+    let mut sub_op = op.child_with_pinned_resources();
+    input_graph.set_operation_id(sub_op.eval_context.operation_id);
+    let analyzed = analyze_graph_with_operation_observed(
+        &mut sub_op,
+        input_graph,
+        metrics,
+        Some(pivot_scope),
+        observer,
+    )
+    .await?;
+    let schema = analyzed_relation_arrow_schema(analyzed.graph())?;
+    drop(sub_op);
+
+    let mut symbols = SymbolTable::new();
+    let mut data_types = Vec::new();
+    let mut aggregate_names = Vec::with_capacity(schema.fields().len());
+    let mut pivot_col_types = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        aggregate_names.push(
+            symbols
+                .intern(field.name())
+                .map_err(PlanBackendError::from)?,
+        );
+        pivot_col_types.push(data_type_from_arrow(
+            &mut symbols,
+            &mut data_types,
+            field.data_type(),
+        )?);
+    }
+    Ok(ExternalPivotResolution {
+        symbols,
+        data_types,
+        values: ValueStore::new(),
+        pivot_col_types,
+        aggregate_names,
+        uses_pivot_first: false,
+        pivot_values: Vec::new(),
+    })
+}
+
+async fn resolve_stat_crosstab_values(
+    op: &PlanningOperation,
+    pivot_scope: ScopeId,
+    fragment: &PlanGraph,
+    input: RelationId,
+    right_column: sail_plan_core::graph::SymbolId,
+    metrics: &mut PlanningMetrics,
+    observer: Option<StepObserver<'_, '_>>,
+) -> PlanServiceResult<ExternalPivotResolution> {
+    let mut graph = fragment.clone();
+    let col_expr = graph
+        .add_expression(Expression::new(
+            ExpressionKind::Column(ColumnReference::Unresolved(
+                sail_plan_core::graph::UnresolvedColumn {
+                    qualifier: Vec::new(),
+                    name: right_column,
+                    plan_id: None,
+                    is_metadata_column: false,
+                    resolved_index: None,
+                },
+            )),
+            Origin::none(),
+        ))
+        .map_err(PlanBackendError::from)?;
+    let utf8_ty = graph
+        .add_data_type(DataType::Utf8)
+        .map_err(PlanBackendError::from)?;
+    let cast_expr = graph
+        .add_expression(Expression::new(
+            ExpressionKind::Cast(sail_plan_core::graph::CastExpression {
+                expression: col_expr,
+                target_type: utf8_ty,
+                naming: sail_plan_core::graph::CastNaming::Cast,
+                is_try: false,
+            }),
+            Origin::none(),
+        ))
+        .map_err(PlanBackendError::from)?;
+    let agg_id = graph
+        .add_relation_detached(Relation::new(
+            RelationKind::Aggregate(Aggregate {
+                input,
+                grouping: vec![cast_expr],
+                aggregates: Vec::new(),
+                aggregate_aliases: Vec::new(),
+                having: None,
+                with_grouping_expressions: true,
+                mode: AggregateMode::Single,
+                limit: None,
+                slot_mapping: None,
+            }),
+            Origin::none(),
+        ))
+        .map_err(PlanBackendError::from)?;
+    graph
+        .set_relation_root(agg_id)
+        .map_err(PlanBackendError::from)?;
+    let mut distinct_graph = graph.compact().map_err(PlanBackendError::from)?;
+    let distinct_op = op.child_with_pinned_resources();
+    distinct_graph.set_operation_id(distinct_op.eval_context.operation_id);
+    let mut stream = execute_graph_with_operation_observed(
+        distinct_op,
+        distinct_graph,
+        metrics,
+        Some(pivot_scope),
+        observer,
+    )
+    .await?;
+
+    let mut distinct_values = Vec::new();
+    while let Some(batch) = stream.try_next().await? {
+        if batch.num_columns() > 0 {
+            let col = batch.column(0);
+            for row in 0..batch.num_rows() {
+                if !col.is_null(row) {
+                    let scalar = ScalarValue::try_from_array(col, row)?;
+                    if let Some(s) = scalar.try_as_str().flatten()
+                        && !distinct_values.iter().any(|existing| existing == s)
+                    {
+                        distinct_values.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut symbols = SymbolTable::new();
+    let mut aggregate_names = Vec::with_capacity(distinct_values.len());
+    for val in &distinct_values {
+        aggregate_names.push(symbols.intern(val).map_err(PlanBackendError::from)?);
+    }
+    Ok(ExternalPivotResolution {
+        symbols,
+        data_types: Vec::new(),
+        values: ValueStore::new(),
+        pivot_col_types: Vec::new(),
+        aggregate_names,
+        uses_pivot_first: false,
+        pivot_values: Vec::new(),
     })
 }

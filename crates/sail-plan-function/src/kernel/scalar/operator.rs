@@ -11,6 +11,7 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::Operator;
 use datafusion_expr_common::type_coercion::binary::like_coercion;
 
+use crate::error::PlanFunctionError;
 use crate::kernel::scalar::bound::{BoundExpr, BoundExprValue, CaseBuilder};
 use crate::kernel::scalar::cast::{cast_physical_if_needed, coerce_bound_value_expr};
 use crate::kernel::scalar::env::{
@@ -100,7 +101,15 @@ pub(crate) fn case_expr(
         for (wv, tv) in wt_vals {
             let wp = match &when_target_dt {
                 Some(dt) => coerce_bound_value_expr(&env, &wv, dt, "case")?,
-                None => coerce_bound_value_expr(&env, &wv, &DataType::Boolean, "case")?,
+                None => {
+                    if !matches!(wv.field.data_type(), DataType::Boolean | DataType::Null) {
+                        return Err(PlanFunctionError::invalid(format!(
+                            "CASE/IF condition must be Boolean, got {:?}",
+                            wv.field.data_type()
+                        )));
+                    }
+                    coerce_bound_value_expr(&env, &wv, &DataType::Boolean, "case")?
+                }
             };
             let tp = coerce_bound_value_expr(&env, &tv, &target_then_dt, "case")?;
             phys_pairs.push((wp, tp));

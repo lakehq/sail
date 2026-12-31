@@ -11,6 +11,7 @@ use sail_plan_core::graph::{
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, rewrite_expression};
 
+use crate::analysis::desugar::aggregate::{expression_contains_aggregate, is_aggregate_call};
 use crate::analysis::desugar::helpers::{
     build_passthrough_items_by_index, derive_expression_name, make_indexed_unresolved_col,
     make_unresolved_col, push_usize_decimal,
@@ -41,11 +42,14 @@ impl ExpressionRewriter for ExtractPartitionOpsRewriter {
     fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
-        _id: ExpressionId,
+        id: ExpressionId,
         expression: Expression,
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
+        if is_aggregate_call(graph, id) {
+            return Ok(id);
+        }
         if let Some(call) = expression.kind.as_function_call()
             && call.arguments.is_empty()
             && let Some(kind) = classify_partition_op_call(graph, call)
@@ -71,11 +75,14 @@ impl ExpressionRewriter for ReplaceExistingPartitionOpsRewriter<'_> {
     fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
-        _id: ExpressionId,
+        id: ExpressionId,
         expression: Expression,
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
+        if is_aggregate_call(graph, id) {
+            return Ok(id);
+        }
         if let Some(call) = expression.kind.as_function_call()
             && call.arguments.is_empty()
             && let Some(kind) = classify_partition_op_call(graph, call)
@@ -175,8 +182,9 @@ pub(crate) fn extract_partition_ops_from_aggregate(
         reuse_existing: true,
     };
     let out_grouping = rewrite_expr_list_partition_ops(graph, grouping, &mut rewriter)?;
-    let out_aggregates = rewrite_expr_list_partition_ops(graph, aggregates, &mut rewriter)?;
     let extracted_ops = rewriter.ops.clone();
+    let out_aggregates =
+        replace_agg_partition_ops_list(graph, aggregates.as_slice(), extracted_ops.as_slice())?;
     let input = wrap_partition_op_list(graph, input, rewriter.ops, origin)?;
     Ok(ExtractedAggregatePartitionOps {
         input,
@@ -184,6 +192,26 @@ pub(crate) fn extract_partition_ops_from_aggregate(
         aggregates: out_aggregates,
         extracted_ops,
     })
+}
+
+fn replace_agg_partition_ops_list(
+    graph: &mut PlanGraph,
+    aggregates: &[ExpressionId],
+    extracted_ops: &[(PartitionOpKind, SymbolId)],
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut out_aggs = Vec::with_capacity(aggregates.len());
+    let mut i = 0usize;
+    while i < aggregates.len() {
+        let expr_id = aggregates[i];
+        if expression_contains_aggregate(graph, expr_id) || extracted_ops.is_empty() {
+            out_aggs.push(expr_id);
+        } else {
+            let rewritten = replace_existing_partition_ops(graph, expr_id, extracted_ops)?;
+            out_aggs.push(rewritten);
+        }
+        i += 1;
+    }
+    Ok(out_aggs)
 }
 
 pub(crate) fn extract_partition_ops_from_sort_orders(

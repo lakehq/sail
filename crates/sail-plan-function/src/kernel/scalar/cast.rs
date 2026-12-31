@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{CastExpr, TryCastExpr};
+use datafusion::physical_expr::expressions::{CastExpr, Literal, TryCastExpr};
 use datafusion_common::ScalarValue;
 
 use crate::error::{PlanFunctionError, PlanFunctionResult};
@@ -78,13 +78,36 @@ fn build_cast(expr: BoundExpr, data_type: DataType, safe: bool, private: bool) -
         }
         let nullable = safe || val.field.is_nullable();
         let constant = val.constant.as_ref().and_then(|sv| {
+            use datafusion::arrow::array::Array;
             if sv.is_null() {
                 ScalarValue::try_from(&data_type).ok()
+            } else if let (ScalarValue::List(arr), DataType::List(target_item)) = (sv, &data_type)
+                && arr.len() == 1
+                && !arr.is_null(0)
+                && arr.value(0).is_empty()
+            {
+                let empty_values =
+                    datafusion::arrow::array::new_empty_array(target_item.data_type());
+                let offsets = datafusion::arrow::buffer::OffsetBuffer::from_lengths([0]);
+                datafusion::arrow::array::ListArray::try_new(
+                    Arc::clone(target_item),
+                    offsets,
+                    empty_values,
+                    None,
+                )
+                .ok()
+                .map(|list| ScalarValue::List(Arc::new(list)))
             } else {
                 sv.cast_to(&data_type).ok()
             }
         });
-        let phys: Arc<dyn PhysicalExpr> = if safe {
+        let phys: Arc<dyn PhysicalExpr> = if !safe
+            && val.expression.downcast_ref::<Literal>().is_some()
+            && let Some(ref scalar) = constant
+            && scalar.data_type() == data_type
+        {
+            Arc::new(Literal::new(scalar.clone()))
+        } else if safe {
             Arc::new(TryCastExpr::new(val.expression, data_type.clone()))
         } else {
             Arc::new(CastExpr::new(val.expression, data_type.clone(), None))

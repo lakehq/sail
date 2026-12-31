@@ -8,8 +8,14 @@ pub(super) const PUBLIC_OPERATOR_NAMES: &[&str] = &[
     "~",
 ];
 
-pub(super) const PUBLIC_TABLE_FUNCTIONS: &[&str] =
-    &["range", "collations", "python_worker_logs", "sql_keywords"];
+pub(super) const PUBLIC_TABLE_FUNCTIONS: &[&str] = &[
+    "range",
+    "collations",
+    "python_worker_logs",
+    "sql_keywords",
+    "table_changes",
+    "table_changes_by_path",
+];
 
 pub(super) const INTERNAL_HELPER_NAMES: &[&str] = &[
     "spark_cast_to_udt",

@@ -203,7 +203,7 @@ pub(crate) fn normalize_insert_options(
     }
 }
 
-fn parse_replace_using_columns(
+pub(crate) fn parse_replace_using_columns(
     op: &mut PlanningOperation,
     value: &str,
 ) -> PlanServiceResult<Vec<String>> {
@@ -252,7 +252,7 @@ fn parse_replace_using_columns(
     Ok(columns)
 }
 
-fn parse_replace_on_expression(
+pub(crate) fn parse_replace_on_expression(
     op: &mut PlanningOperation,
     value: &str,
 ) -> PlanServiceResult<ExpressionFragment> {

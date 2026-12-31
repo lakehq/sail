@@ -29,7 +29,7 @@ set_option maxRecDepth 2048
 open sail_plan_core
 
 /-- [sail_plan_core::graph::data_type::{impl core::cmp::PartialEq<sail_plan_core::graph::data_type::Field> for sail_plan_core::graph::data_type::Field}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 217:16-217:25
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 221:16-221:25
     Visibility: public -/
 axiom graph.data_type.Field.Insts.CoreCmpPartialEqField.eq
   : graph.data_type.Field → graph.data_type.Field → RustM Bool
@@ -110,6 +110,12 @@ axiom
   graph.command.catalog.table.alter.AlterTableOperation → RustM
     graph.command.catalog.table.alter.AlterTableOperation
 
+/-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 123:9-123:14
+    Visibility: public -/
+axiom graph.PlanGraph.Insts.CoreCloneClone.clone
+  : graph.PlanGraph → RustM graph.PlanGraph
+
 /-- [sail_plan_core::graph::command::catalog::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::CatalogCommand}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 37:9-37:14
     Visibility: public -/
@@ -177,14 +183,8 @@ axiom graph.command.streaming.StartStream.Insts.CoreCloneClone.clone
 axiom graph.command.write.merge.Merge.Insts.CoreCloneClone.clone
   : graph.command.write.merge.Merge → RustM graph.command.write.merge.Merge
 
-/-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 121:9-121:14
-    Visibility: public -/
-axiom graph.PlanGraph.Insts.CoreCloneClone.clone
-  : graph.PlanGraph → RustM graph.PlanGraph
-
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrame> for sail_plan_core::graph::expression::WindowFrame}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 190:22-190:31
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 191:22-191:31
     Visibility: public -/
 axiom graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame.eq
   :
@@ -238,7 +238,7 @@ axiom
     RustM Bool
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameBoundary> for sail_plan_core::graph::expression::WindowFrameBoundary}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 178:22-178:31
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 179:22-179:31
     Visibility: public -/
 axiom
   graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
@@ -247,31 +247,31 @@ axiom
     → RustM Bool
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 287:9-287:14
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 288:9-288:14
     Visibility: public -/
 axiom graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
   : graph.expression.FunctionSyntax → RustM graph.expression.FunctionSyntax
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionCall}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 345:9-345:14
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 349:9-349:14
     Visibility: public -/
 axiom graph.expression.FunctionCall.Insts.CoreCloneClone.clone
   : graph.expression.FunctionCall → RustM graph.expression.FunctionCall
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardOptions}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 490:9-490:14
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 495:9-495:14
     Visibility: public -/
 axiom graph.expression.WildcardOptions.Insts.CoreCloneClone.clone
   : graph.expression.WildcardOptions → RustM graph.expression.WildcardOptions
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 557:9-557:14
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 562:9-562:14
     Visibility: public -/
 axiom graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
   : graph.expression.ExpressionKind → RustM graph.expression.ExpressionKind
 
 /-- [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::Aggregate}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 45:9-45:14
+    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 47:9-47:14
     Visibility: public -/
 axiom graph.relation.aggregate.Aggregate.Insts.CoreCloneClone.clone
   :
@@ -286,19 +286,19 @@ axiom graph.relation.join.JoinKind.Insts.CoreCmpPartialEqJoinKind.eq
   graph.relation.join.JoinKind → graph.relation.join.JoinKind → RustM Bool
 
 /-- [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::RelationKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 69:9-69:14
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 85:9-85:14
     Visibility: public -/
 axiom graph.relation.RelationKind.Insts.CoreCloneClone.clone
   : graph.relation.RelationKind → RustM graph.relation.RelationKind
 
 /-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::SourceSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 19:9-19:14
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 102:9-102:14
     Visibility: public -/
 axiom graph.relation.scan.SourceSyntax.Insts.CoreCloneClone.clone
   : graph.relation.scan.SourceSyntax → RustM graph.relation.scan.SourceSyntax
 
 /-- [sail_plan_core::graph::relation::scan::{impl core::cmp::PartialEq<sail_plan_core::graph::relation::scan::SourceSyntax> for sail_plan_core::graph::relation::scan::SourceSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 19:16-19:25
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 102:16-102:25
     Visibility: public -/
 axiom graph.relation.scan.SourceSyntax.Insts.CoreCmpPartialEqSourceSyntax.eq
   :
@@ -306,7 +306,7 @@ axiom graph.relation.scan.SourceSyntax.Insts.CoreCmpPartialEqSourceSyntax.eq
     RustM Bool
 
 /-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PivotSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 89:9-89:14
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 90:9-90:14
     Visibility: public -/
 axiom graph.relation.surface.PivotSyntax.Insts.CoreCloneClone.clone
   :
@@ -314,7 +314,7 @@ axiom graph.relation.surface.PivotSyntax.Insts.CoreCloneClone.clone
     graph.relation.surface.PivotSyntax
 
 /-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::SurfaceRelationOp}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 147:9-147:14
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 148:9-148:14
     Visibility: public -/
 axiom graph.relation.surface.SurfaceRelationOp.Insts.CoreCloneClone.clone
   :
@@ -322,7 +322,7 @@ axiom graph.relation.surface.SurfaceRelationOp.Insts.CoreCloneClone.clone
     graph.relation.surface.SurfaceRelationOp
 
 /-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::ExternalFunctionBinding}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 154:9-154:14
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 157:9-157:14
     Visibility: public -/
 axiom graph.resources.ExternalFunctionBinding.Insts.CoreCloneClone.clone
   :

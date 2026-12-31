@@ -1,4 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileNotice: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements. See the NOTICE file distributed with this work for additional information regarding copyright ownership.
+// SPDX-FileAttributionText: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/decorrelate.rs
+// SPDX-FileAttributionText: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/decorrelate_predicate_subquery.rs
+// SPDX-FileAttributionText: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/scalar_subquery_to_join.rs
+// SPDX-FileAttributionText: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/decorrelate_lateral_join.rs
+// SPDX-FileAttributionText: Notice: https://github.com/apache/datafusion/blob/56.0.0/NOTICE.txt
 
 mod exists;
 mod filter;
@@ -41,7 +47,8 @@ use crate::logical::rewrite_subqueries::join::{
     join_condition_contains_subquery, rewrite_join_with_subqueries, split_join_equi_keys,
 };
 use crate::logical::rewrite_subqueries::lateral::{
-    OneRowLateralInput, try_rewrite_one_row_lateral_join,
+    OneRowLateralInput, try_rewrite_one_row_lateral_join, try_rewrite_project_stack_lateral_join,
+    try_rewrite_seeded_global_agg_lateral_join,
 };
 use crate::logical::rewrite_subqueries::offset::{
     LateralTopLimitInput, try_handle_lateral_join_top_limit,
@@ -91,6 +98,8 @@ pub enum SubqueryPreparedCallKind {
     GroupingId,
     /// `row_number()` window function for correlated `LIMIT`/`OFFSET` rewriting.
     RowNumber,
+    /// `raise_error(Utf8)` scalar function for runtime scalar-subquery cardinality checks.
+    RaiseError,
 }
 
 /// Typed specification for one system-namespace call prepared before applying `RewriteSubqueries`.
@@ -143,6 +152,7 @@ pub fn prepare_subquery_rewrite_calls(graph: &PlanGraph) -> Vec<PreparedSystemCa
         count: None,
         grouping_id: None,
         row_number: None,
+        raise_error: None,
     };
 
     let reachable = graph.reachable_relations();
@@ -152,7 +162,7 @@ pub fn prepare_subquery_rewrite_calls(graph: &PlanGraph) -> Vec<PreparedSystemCa
             continue;
         }
         if let RelationKind::LateralJoin(lateral) = &relation.kind {
-            subquery_roots.push((lateral.right, false, relation.origin));
+            subquery_roots.push((lateral.right, false, false, relation.origin));
         }
         let mut exprs = Vec::new();
         relation.kind.push_root_expressions(&mut exprs);
@@ -160,7 +170,11 @@ pub fn prepare_subquery_rewrite_calls(graph: &PlanGraph) -> Vec<PreparedSystemCa
     }
 
     let relation_count = graph.relations().len();
-    for (sub_root, is_exists, sub_origin) in subquery_roots {
+    for (sub_root, is_exists, is_scalar, sub_origin) in subquery_roots {
+        if is_scalar {
+            origins.row_number = merge_origin(origins.row_number, Some(sub_origin));
+            origins.raise_error = merge_origin(origins.raise_error, Some(sub_origin));
+        }
         scan_subquery_root_for_prepared_calls(
             graph,
             relation_count,
@@ -211,6 +225,19 @@ pub fn prepare_subquery_rewrite_calls(graph: &PlanGraph) -> Vec<PreparedSystemCa
             origin,
         });
     }
+    if let Some(origin) = origins.raise_error {
+        specs.push(PreparedSystemCallSpec {
+            kind: SubqueryPreparedCallKind::RaiseError,
+            name: String::from("raise_error"),
+            argument_types: vec![(DataType::Utf8, false)],
+            is_distinct: false,
+            is_window: false,
+            is_generator: false,
+            expected_return_type: DataType::Null,
+            expected_nullable: true,
+            origin,
+        });
+    }
     specs
 }
 
@@ -252,6 +279,32 @@ impl RelationRewriter for RewriteSubqueriesRelationRewriter {
                     ctx,
                 )? {
                     return Ok(inlined);
+                }
+                if let Some(stacked) = try_rewrite_project_stack_lateral_join(
+                    graph,
+                    OneRowLateralInput {
+                        left,
+                        left_schema: &left_schema,
+                        right,
+                        kind: lateral.kind,
+                        condition: lateral.condition,
+                    },
+                    ctx,
+                )? {
+                    return Ok(stacked);
+                }
+                if let Some(seeded) = try_rewrite_seeded_global_agg_lateral_join(
+                    graph,
+                    OneRowLateralInput {
+                        left,
+                        left_schema: &left_schema,
+                        right,
+                        kind: lateral.kind,
+                        condition: lateral.condition,
+                    },
+                    ctx,
+                )? {
+                    return Ok(seeded);
                 }
                 if let Some(limited) = try_handle_lateral_join_top_limit(
                     graph,
@@ -442,6 +495,7 @@ struct PreparedCallOrigins {
     count: Option<Origin>,
     grouping_id: Option<Origin>,
     row_number: Option<Origin>,
+    raise_error: Option<Origin>,
 }
 
 fn has_any_subquery_or_lateral(graph: &PlanGraph) -> bool {
@@ -565,7 +619,7 @@ fn scan_subquery_root_for_prepared_calls(
 fn collect_subquery_roots_from_exprs(
     graph: &PlanGraph,
     roots: &[ExpressionId],
-    out: &mut Vec<(RelationId, bool, Origin)>,
+    out: &mut Vec<(RelationId, bool, bool, Origin)>,
 ) {
     let mut stack = roots.to_vec();
     while let Some(id) = stack.pop() {
@@ -574,18 +628,18 @@ fn collect_subquery_roots_from_exprs(
         };
         match &expr.kind {
             ExpressionKind::Exists { subquery, .. } => {
-                out.push((*subquery, true, expr.origin));
+                out.push((*subquery, true, false, expr.origin));
             }
             ExpressionKind::InSubquery {
                 expression,
                 subquery,
                 ..
             } => {
-                out.push((*subquery, false, expr.origin));
+                out.push((*subquery, false, false, expr.origin));
                 stack.push(*expression);
             }
             ExpressionKind::ScalarSubquery { subquery } => {
-                out.push((*subquery, false, expr.origin));
+                out.push((*subquery, false, true, expr.origin));
             }
             _ => expr.push_children(&mut stack),
         }

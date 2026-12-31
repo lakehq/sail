@@ -16,6 +16,7 @@ use sail_plan_core::rewrite::{
 };
 
 use crate::analysis::desugar::DesugarPlanRelationRewriter;
+use crate::analysis::desugar::aggregate::is_aggregate_call;
 use crate::analysis::desugar::helpers::{
     desugar_exprs_equal, extract_call_name_symbol, make_indexed_unresolved_col,
     make_unresolved_col, push_usize_decimal, symbol_in_slice,
@@ -178,11 +179,14 @@ impl ExpressionRewriter for ExtractWindowGeneratorsRewriter {
     fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
-        _id: ExpressionId,
+        id: ExpressionId,
         expression: Expression,
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
+        if is_aggregate_call(graph, id) {
+            return Ok(id);
+        }
         let is_window_gen = is_window_generator_kind(graph, &expression.kind);
         let rebuilt =
             rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)?;
@@ -215,11 +219,14 @@ impl ExpressionRewriter for ReplaceExistingWindowGenRewriter<'_> {
     fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
-        _id: ExpressionId,
+        id: ExpressionId,
         expression: Expression,
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
+        if is_aggregate_call(graph, id) {
+            return Ok(id);
+        }
         let is_window_gen = is_window_generator_kind(graph, &expression.kind);
         let rebuilt =
             rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)?;

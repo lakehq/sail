@@ -489,7 +489,7 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
             && let Some(element) = case
                 .else_expr()
                 .and_then(|e| e.downcast_ref::<ScalarFunctionExpr>())
-            && element.name() == "spark_array_element"
+            && matches!(element.name(), "spark_array_element" | "array_element")
         {
             let fallback = if let Some(cast) = error.downcast_ref::<CastExpr>()
                 && cast
@@ -594,7 +594,7 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         let [collection, key] = element.args() else {
             return Ok(None);
         };
-        if !key.is::<Literal>() {
+        if key.exists(|expr| Ok(expr.is::<Column>()))? {
             return Ok(None);
         }
         let ty = collection.data_type(self.logical_file_schema)?;

@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     BinaryOperator, BinaryOperatorKind, CallArgument, CaseExpression, CastExpression, CastNaming,
     ColumnReference, DataType, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind,
-    ExpressionProperties, Field, FunctionCall, GetStructField, GroupingSetExpression,
-    InListExpression, LambdaExpression, LambdaParameter, LikeExpression, Metadata, Origin,
-    PlanGraph, RelationSchema, SymbolId, SymbolTable, UnaryOperator, UpdateFields, Value,
-    WindowExpression, WindowFrameBoundary, WindowSpec,
+    ExpressionProperties, Field, FunctionCall, FunctionId, FunctionSyntax, GetStructField,
+    GroupingSetExpression, InListExpression, IntervalUnit, LambdaExpression, LambdaParameter,
+    LikeExpression, Metadata, Origin, PlanGraph, RelationId, RelationSchema, SymbolId, SymbolTable,
+    TimeUnit, TimestampZone, TypedValue, UnaryOperator, UpdateFields, Value, WindowExpression,
+    WindowFrameBoundary, WindowSpec,
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, require_mapped_expression, rewrite_expression};
 
@@ -17,8 +19,11 @@ use crate::analysis::helpers::{
     remap_mapped_exprs, remap_mapped_opt_expr, remap_mapped_sort_orders, remap_mapped_window_frame,
 };
 use crate::analysis::type_check::coercion::{
-    expression_data_type, find_common_type, find_comparison_type, is_infallible_widening_cast,
-    is_integer_type, is_temporal_or_interval, wrap_cast,
+    data_type_contains_map, expression_data_type, extract_timestamp_parts,
+    field_or_type_contains_variant, find_binary_comparison_type, find_common_type,
+    find_comparison_type, is_date_data_type, is_force_nullable_cast, is_infallible_widening_cast,
+    is_integer_type, is_non_ansi_non_null_cast, is_numeric_data_type, is_temporal_or_interval,
+    is_utf8_data_type, symbol_equals_bytes, wrap_cast,
 };
 use crate::analysis::type_check::lambda::find_known_lambda_parameter;
 use crate::analysis::type_check::{
@@ -42,9 +47,11 @@ impl TypeCheckRelationRewriter {
         root: ExpressionId,
         input_schema: &RelationSchema,
     ) -> PlanResult<ExpressionId> {
+        let discarded_hof_return_ok = collect_discarded_null_map_filter_cond_exprs(graph, root);
         let mut rewriter = TypeCheckExpressionRewriter {
             input_schema,
             types: self,
+            discarded_hof_return_ok,
         };
         rewrite_expression(graph, root, false, &mut rewriter)
     }
@@ -154,11 +161,15 @@ impl TypeCheckRelationRewriter {
         let either_nullable = operands.left_nullable || operands.right_nullable;
         match operator.kind() {
             BinaryOperatorKind::Logical => self.type_check_binary_logical(graph, operands, origin),
-            BinaryOperatorKind::Comparison => {
-                self.type_check_binary_comparison(graph, operands, either_nullable, origin)
-            }
+            BinaryOperatorKind::Comparison => self.type_check_binary_comparison(
+                graph,
+                operator,
+                operands,
+                either_nullable,
+                origin,
+            ),
             BinaryOperatorKind::NullSafeComparison => {
-                self.type_check_binary_comparison(graph, operands, false, origin)
+                self.type_check_binary_comparison(graph, operator, operands, false, origin)
             }
             BinaryOperatorKind::Arithmetic => {
                 self.type_check_binary_arithmetic(graph, operator, operands, origin)
@@ -309,18 +320,99 @@ impl TypeCheckRelationRewriter {
     fn type_check_binary_comparison(
         &self,
         graph: &mut PlanGraph,
+        operator: BinaryOperator,
         operands: &BinaryOperands,
         result_nullable: bool,
         origin: Origin,
     ) -> PlanResult<(ExpressionId, ExpressionId, DataTypeId, bool, bool)> {
-        let Some(common) =
-            find_comparison_type(graph, operands.left_type_id, operands.right_type_id)?
+        let is_equality_op = matches!(
+            operator,
+            BinaryOperator::Equal
+                | BinaryOperator::NotEqual
+                | BinaryOperator::IsDistinctFrom
+                | BinaryOperator::IsNotDistinctFrom
+        );
+        let has_struct = data_type_has_struct(graph, operands.left_type_id)
+            || data_type_has_struct(graph, operands.right_type_id);
+        let reject_map = (has_struct || !is_equality_op)
+            && (data_type_contains_map(graph, operands.left_type_id)
+                || data_type_contains_map(graph, operands.right_type_id));
+        if reject_map
+            || expr_field_has_variant(graph, operands.left)
+            || expr_field_has_variant(graph, operands.right)
+        {
+            return Err(PlanError::TypeMismatch { origin });
+        }
+        let Some(common) = find_binary_comparison_type(
+            graph,
+            operator,
+            operands.left_type_id,
+            operands.right_type_id,
+        )?
         else {
             return Err(PlanError::TypeMismatch { origin });
         };
         let left = wrap_cast(graph, operands.left, common, self.default_name, origin)?;
         let right = wrap_cast(graph, operands.right, common, self.default_name, origin)?;
-        Ok((left, right, self.boolean_type, result_nullable, false))
+        let left_nullable = expression_nullable_or(graph, left, result_nullable);
+        let right_nullable = expression_nullable_or(graph, right, result_nullable);
+        let final_nullable = if matches!(
+            operator,
+            BinaryOperator::IsDistinctFrom | BinaryOperator::IsNotDistinctFrom
+        ) {
+            false
+        } else {
+            result_nullable || left_nullable || right_nullable
+        };
+        Ok((left, right, self.boolean_type, final_nullable, false))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn type_check_timestamp_subtract(
+        &self,
+        graph: &mut PlanGraph,
+        left: ExpressionId,
+        right: ExpressionId,
+        l_unit: TimeUnit,
+        l_zone: TimestampZone,
+        r_unit: TimeUnit,
+        r_zone: TimestampZone,
+        left_nullable: bool,
+        right_nullable: bool,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, ExpressionId, DataTypeId, bool, bool)> {
+        let duration_type = graph.add_data_type(DataType::Duration {
+            unit: TimeUnit::Microsecond,
+        })?;
+        let is_mixed_ntz_ltz = (l_zone == TimestampZone::None) != (r_zone == TimestampZone::None);
+        let (left, right) = if is_mixed_ntz_ltz {
+            let ntz_us = graph.add_data_type(DataType::Timestamp {
+                unit: TimeUnit::Microsecond,
+                zone: TimestampZone::None,
+            })?;
+            (
+                wrap_cast(graph, left, ntz_us, self.default_name, origin)?,
+                wrap_cast(graph, right, ntz_us, self.default_name, origin)?,
+            )
+        } else if l_unit != TimeUnit::Microsecond || r_unit != TimeUnit::Microsecond {
+            let target_ts = graph.add_data_type(DataType::Timestamp {
+                unit: TimeUnit::Microsecond,
+                zone: l_zone,
+            })?;
+            (
+                wrap_cast(graph, left, target_ts, self.default_name, origin)?,
+                wrap_cast(graph, right, target_ts, self.default_name, origin)?,
+            )
+        } else {
+            (left, right)
+        };
+        Ok((
+            left,
+            right,
+            duration_type,
+            left_nullable || right_nullable,
+            false,
+        ))
     }
 
     fn resolve_arithmetic_result_type(
@@ -353,6 +445,7 @@ impl TypeCheckRelationRewriter {
         Ok((left, right))
     }
 
+    #[expect(clippy::collapsible_if)]
     fn type_check_binary_arithmetic(
         &self,
         graph: &mut PlanGraph,
@@ -362,6 +455,24 @@ impl TypeCheckRelationRewriter {
     ) -> PlanResult<(ExpressionId, ExpressionId, DataTypeId, bool, bool)> {
         let left_data_type = expression_data_type(graph, operands.left)?;
         let right_data_type = expression_data_type(graph, operands.right)?;
+        if operator == BinaryOperator::Subtract {
+            if let Some((l_unit, l_zone)) = extract_timestamp_parts(&left_data_type) {
+                if let Some((r_unit, r_zone)) = extract_timestamp_parts(&right_data_type) {
+                    return self.type_check_timestamp_subtract(
+                        graph,
+                        operands.left,
+                        operands.right,
+                        l_unit,
+                        l_zone,
+                        r_unit,
+                        r_zone,
+                        operands.left_nullable,
+                        operands.right_nullable,
+                        origin,
+                    );
+                }
+            }
+        }
         let left_temporal = is_temporal_or_interval(&left_data_type);
         let right_temporal = is_temporal_or_interval(&right_data_type);
         let any_temporal = left_temporal || right_temporal;
@@ -468,6 +579,19 @@ impl TypeCheckRelationRewriter {
             )?),
             None => None,
         };
+        for &(_, then_expr) in &coerced_when_then {
+            if let Some(f) = graph.expression_field(then_expr)
+                && f.nullable
+            {
+                nullable = true;
+            }
+        }
+        if let Some(el) = else_expression
+            && let Some(f) = graph.expression_field(el)
+            && f.nullable
+        {
+            nullable = true;
+        }
         let properties = combine_case_properties(
             graph,
             operand,
@@ -570,6 +694,12 @@ impl TypeCheckRelationRewriter {
             graph.require_expression_field_and_properties(expression, origin)?;
         let expression_data_type = expression_field.data_type;
         let expression_nullable = expression_field.nullable;
+        if data_type_contains_map(graph, expression_data_type)
+            || field_or_type_contains_variant(graph, expression_field)
+        {
+            return Err(PlanError::TypeMismatch { origin });
+        }
+        validate_in_list_items_no_map_or_variant(graph, list.as_slice(), origin)?;
         let (common, nullable) = compute_in_list_common_type(
             graph,
             expression_data_type,
@@ -669,14 +799,19 @@ impl TypeCheckRelationRewriter {
         };
         let child_properties = require_expression_properties(graph, child, origin)?;
         let ansi_mode = graph.context().semantic.ansi_mode;
-        let nullable = if ansi_mode {
-            child_field.nullable || cast.is_try
+        let infallible_widening =
+            is_infallible_widening_cast(graph, child_field.data_type, cast.target_type);
+        let non_null_non_ansi = !cast.is_try
+            && is_non_ansi_non_null_cast(graph, child_field.data_type, cast.target_type);
+        let force_nullable = is_force_nullable_cast(graph, child_field.data_type, cast.target_type);
+        let nullable = if force_nullable || cast.is_try {
+            true
+        } else if ansi_mode || infallible_widening || non_null_non_ansi {
+            child_field.nullable
         } else {
             true
         };
-        let cast_fallible = !cast.is_try
-            && ansi_mode
-            && !is_infallible_widening_cast(graph, child_field.data_type, cast.target_type);
+        let cast_fallible = !cast.is_try && ansi_mode && !infallible_widening;
         let fallible = child_properties.fallible || cast_fallible;
         let properties = ExpressionProperties {
             volatile: child_properties.volatile,
@@ -948,6 +1083,7 @@ impl TypeCheckRelationRewriter {
         existing_field: Deferred<Field>,
         existing_properties: Deferred<ExpressionProperties>,
         mapped: &[Option<ExpressionId>],
+        in_discarded_cond: bool,
         origin: Origin,
     ) -> PlanResult<ExpressionId> {
         let filter = remap_mapped_opt_expr(call.filter, mapped, origin)?;
@@ -965,14 +1101,30 @@ impl TypeCheckRelationRewriter {
                 }
                 other => other,
             };
-            let remapped_args =
+            let mut remapped_args =
                 remap_call_args_preserve_names(call.arguments.as_slice(), mapped, origin)?;
+            if in_discarded_cond
+                && remapped_args.len() == 2
+                && is_pending_map_filter_call(graph, &remapped_fn)
+            {
+                let pred_id = remapped_args[1].expression;
+                if let Some(rewritten) = maybe_rewrite_unchecked_map_filter_predicate(
+                    graph,
+                    pred_id,
+                    self.boolean_type,
+                    self.default_name,
+                    origin,
+                )? {
+                    remapped_args[1].expression = rewritten;
+                }
+            }
             return graph.add_expression(Expression {
                 kind: ExpressionKind::FunctionCall(FunctionCall {
                     site: call.site,
                     function: remapped_fn,
                     arguments: remapped_args,
                     argument_constants: call.argument_constants,
+                    argument_metadata: call.argument_metadata,
                     is_distinct: call.is_distinct,
                     ignore_nulls: call.ignore_nulls,
                     filter,
@@ -994,8 +1146,27 @@ impl TypeCheckRelationRewriter {
                 return Err(PlanError::UnresolvedFunction { origin });
             };
             let fn_options = fn_def.options;
-            let remapped_args =
+            let prim_name = fn_def.primitive.name;
+            let is_struct_fn = symbol_equals_bytes(graph, prim_name, b"spark.scalar.struct");
+            let is_map_filter_fn =
+                symbol_equals_bytes(graph, prim_name, b"spark.scalar.map_filter");
+            let mut remapped_args =
                 remap_call_args_preserve_names(call.arguments.as_slice(), mapped, origin)?;
+            if is_map_filter_fn && remapped_args.len() == 2 {
+                let pred_id = remapped_args[1].expression;
+                if let Some(pruned_pred) = maybe_prune_null_map_filter_predicate(
+                    graph,
+                    pred_id,
+                    self.boolean_type,
+                    self.default_name,
+                    origin,
+                )? {
+                    remapped_args[1].expression = pruned_pred;
+                }
+            }
+            if is_struct_fn {
+                populate_struct_fn_arg_names(graph, remapped_args.as_mut_slice());
+            }
             let mut volatile = properties.volatile;
             if !fn_options.deterministic {
                 volatile = true;
@@ -1046,6 +1217,7 @@ impl TypeCheckRelationRewriter {
                     function: Deferred::Ready(function_id),
                     arguments: remapped_args,
                     argument_constants: call.argument_constants,
+                    argument_metadata: call.argument_metadata,
                     is_distinct: call.is_distinct,
                     ignore_nulls: call.ignore_nulls,
                     filter,
@@ -1080,13 +1252,14 @@ impl TypeCheckRelationRewriter {
 struct TypeCheckExpressionRewriter<'a> {
     input_schema: &'a RelationSchema,
     types: &'a TypeCheckRelationRewriter,
+    discarded_hof_return_ok: Vec<bool>,
 }
 
 impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
     fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
-        _id: ExpressionId,
+        id: ExpressionId,
         expression: Expression,
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
@@ -1170,19 +1343,28 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
             ExpressionKind::UpdateFields(update) => {
                 types.type_check_update_fields(graph, update, mapped, origin)
             }
-            ExpressionKind::FunctionCall(call) => types.type_check_function_call(
-                graph,
-                call,
-                expression.field,
-                expression.properties,
-                mapped,
-                origin,
-            ),
+            ExpressionKind::FunctionCall(call) => {
+                let idx = id.0 as usize;
+                let in_discarded_cond =
+                    idx < self.discarded_hof_return_ok.len() && self.discarded_hof_return_ok[idx];
+                types.type_check_function_call(
+                    graph,
+                    call,
+                    expression.field,
+                    expression.properties,
+                    mapped,
+                    in_discarded_cond,
+                    origin,
+                )
+            }
             ExpressionKind::Window(window) => {
                 types.type_check_window_expr(graph, window, mapped, origin)
             }
             ExpressionKind::Lambda(lambda) => {
                 let body = require_mapped_expression(mapped, lambda.body, origin)?;
+                if is_lambda_expr(graph, body) {
+                    return Err(PlanError::TypeMismatch { origin });
+                }
                 let mut parameters = Vec::with_capacity(lambda.parameters.len());
                 let mut p = 0;
                 while p < lambda.parameters.len() {
@@ -1262,6 +1444,11 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
                 let left = require_mapped_expression(mapped, left, origin)?;
                 let subquery =
                     remap_typecheck_subquery(types.mapped_relations.as_slice(), subquery);
+                if expr_field_has_map_or_variant(graph, left)
+                    || subquery_first_attr_has_map_or_variant(graph, subquery)
+                {
+                    return Err(PlanError::TypeMismatch { origin });
+                }
                 let mut properties = combine_optional_expr_properties(
                     graph,
                     ExpressionProperties::pure_total(),
@@ -1286,16 +1473,17 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
             ExpressionKind::ScalarSubquery { subquery } => {
                 let subquery =
                     remap_typecheck_subquery(types.mapped_relations.as_slice(), subquery);
-                let Some(schema) = graph.relation_schema(subquery) else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                let Some(attribute) = schema.attributes.first() else {
-                    return Err(PlanError::InvalidProjection { origin });
-                };
-                let metadata = strip_column_metadata(graph, &attribute.field.metadata);
+                let first_field = extract_scalar_subquery_first_field(graph, subquery, origin)?;
+                if !types.strict && is_null_data_type_id(graph, first_field.data_type) {
+                    return graph.add_expression(Expression::new(
+                        ExpressionKind::ScalarSubquery { subquery },
+                        origin,
+                    ));
+                }
+                let metadata = strip_column_metadata(graph, &first_field.metadata);
                 let sub_field = Field {
-                    name: attribute.field.name,
-                    data_type: attribute.field.data_type,
+                    name: first_field.name,
+                    data_type: first_field.data_type,
                     nullable: true,
                     metadata,
                 };
@@ -1315,8 +1503,8 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
                     origin,
                 })
             }
-            ExpressionKind::Wildcard { qualifier } => graph.add_expression(Expression {
-                kind: ExpressionKind::Wildcard { qualifier },
+            ExpressionKind::Wildcard { qualifier, options } => graph.add_expression(Expression {
+                kind: ExpressionKind::Wildcard { qualifier, options },
                 field: Deferred::Ready(Field::new(types.default_name, types.int64_type, false)),
                 properties: Deferred::Ready(ExpressionProperties::constant_total()),
                 origin,
@@ -1366,20 +1554,595 @@ fn step_common_expr_type(
     Ok((next_common, next_nullable))
 }
 
-fn compute_in_list_common_type(
+fn is_lambda_expr(graph: &PlanGraph, id: ExpressionId) -> bool {
+    let Some(expr) = graph.expression(id) else {
+        return false;
+    };
+    matches!(expr.kind, ExpressionKind::Lambda(_))
+}
+
+fn expr_field_has_variant(graph: &PlanGraph, id: ExpressionId) -> bool {
+    let Some(field) = clone_expression_field(graph, id) else {
+        return false;
+    };
+    field_or_type_contains_variant(graph, &field)
+}
+
+fn data_type_has_struct(graph: &PlanGraph, root: DataTypeId) -> bool {
+    let mut cur = root;
+    let mut steps = 0usize;
+    let max_steps = graph.data_types().len().saturating_add(16);
+    while steps < max_steps {
+        steps += 1;
+        let Some(dt) = graph.data_type(cur) else {
+            return false;
+        };
+        match dt {
+            DataType::Struct { .. } => return true,
+            DataType::List { item }
+            | DataType::LargeList { item }
+            | DataType::FixedSizeList { item, .. } => {
+                cur = item.data_type;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn expr_field_has_map_or_variant(graph: &PlanGraph, id: ExpressionId) -> bool {
+    let Some(field) = clone_expression_field(graph, id) else {
+        return false;
+    };
+    data_type_contains_map(graph, field.data_type) || field_or_type_contains_variant(graph, &field)
+}
+
+fn subquery_first_attr_has_map_or_variant(graph: &PlanGraph, subquery: RelationId) -> bool {
+    let Some(schema) = graph.relation_schema(subquery) else {
+        return false;
+    };
+    if schema.attributes.is_empty() {
+        return false;
+    }
+    let field = &schema.attributes[0].field;
+    data_type_contains_map(graph, field.data_type) || field_or_type_contains_variant(graph, field)
+}
+
+fn is_null_data_type_id(graph: &PlanGraph, dt_id: DataTypeId) -> bool {
+    let Some(dt) = graph.data_type(dt_id) else {
+        return false;
+    };
+    matches!(dt, DataType::Null)
+}
+
+fn extract_scalar_subquery_first_field(
+    graph: &PlanGraph,
+    subquery: RelationId,
+    origin: Origin,
+) -> PlanResult<Field> {
+    let Some(schema) = graph.relation_schema(subquery) else {
+        return Err(PlanError::InvalidStorage { origin });
+    };
+    if schema.attributes.is_empty() {
+        return Err(PlanError::InvalidProjection { origin });
+    }
+    Ok(schema.attributes[0].field.clone())
+}
+
+fn expression_nullable_or(graph: &PlanGraph, id: ExpressionId, default: bool) -> bool {
+    let Some(f) = graph.expression_field(id) else {
+        return default;
+    };
+    f.nullable
+}
+
+fn validate_in_list_items_no_map_or_variant(
+    graph: &PlanGraph,
+    list: &[ExpressionId],
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < list.len() {
+        let (item_field, _) = graph.require_expression_field_and_properties(list[i], origin)?;
+        if data_type_contains_map(graph, item_field.data_type)
+            || field_or_type_contains_variant(graph, item_field)
+        {
+            return Err(PlanError::TypeMismatch { origin });
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn collect_in_list_types_and_nullability(
+    graph: &PlanGraph,
+    initial_dt: DataTypeId,
+    mut nullable: bool,
+    list: &[ExpressionId],
+    origin: Origin,
+) -> PlanResult<(Vec<DataTypeId>, bool)> {
+    let mut all_dts = Vec::with_capacity(list.len() + 1);
+    all_dts.push(initial_dt);
+    let mut i = 0usize;
+    while i < list.len() {
+        let (f, _) = graph.require_expression_field_and_properties(list[i], origin)?;
+        nullable = nullable || f.nullable;
+        all_dts.push(f.data_type);
+        i += 1;
+    }
+    Ok((all_dts, nullable))
+}
+
+fn fold_in_list_common_type(
     graph: &mut PlanGraph,
     mut common: DataTypeId,
     mut nullable: bool,
     list: &[ExpressionId],
     origin: Origin,
 ) -> PlanResult<(DataTypeId, bool)> {
-    for &item in list {
-        let (next_common, next_nullable) =
-            step_in_list_common_type(graph, common, nullable, item, origin)?;
+    let mut i = 0usize;
+    while i < list.len() {
+        let (next_common, next_null) =
+            step_in_list_common_type(graph, common, nullable, list[i], origin)?;
         common = next_common;
-        nullable = next_nullable;
+        nullable = next_null;
+        i += 1;
     }
     Ok((common, nullable))
+}
+
+fn compute_in_list_common_type(
+    graph: &mut PlanGraph,
+    common: DataTypeId,
+    nullable: bool,
+    list: &[ExpressionId],
+    origin: Origin,
+) -> PlanResult<(DataTypeId, bool)> {
+    let ansi_mode = graph.context().semantic.ansi_mode;
+    let (all_dts, nullable) =
+        collect_in_list_types_and_nullability(graph, common, nullable, list, origin)?;
+    if let Some(special) =
+        find_in_list_timestamp_string_common_type(graph, all_dts.as_slice(), ansi_mode)?
+    {
+        return Ok((special, nullable));
+    }
+    fold_in_list_common_type(graph, common, nullable, list, origin)
+}
+
+fn find_in_list_timestamp_string_common_type(
+    graph: &mut PlanGraph,
+    type_ids: &[DataTypeId],
+    ansi_mode: bool,
+) -> PlanResult<Option<DataTypeId>> {
+    let mut has_timestamp = false;
+    let mut has_timestamp_ltz = false;
+    let mut has_string = false;
+    let mut all_non_ansi_promotable = true;
+    let mut all_ansi_temporal_or_str = true;
+    let mut i = 0usize;
+    while i < type_ids.len() {
+        let Some(dt) = graph.data_type(type_ids[i]) else {
+            return Ok(None);
+        };
+        if matches!(dt, DataType::Null) {
+            i += 1;
+            continue;
+        }
+        if is_utf8_data_type(dt) {
+            has_string = true;
+        } else if let Some((_, zone)) = extract_timestamp_parts(dt) {
+            has_timestamp = true;
+            if zone != TimestampZone::None {
+                has_timestamp_ltz = true;
+            }
+        } else if is_date_data_type(dt) {
+            // Promotable in both modes.
+        } else if is_numeric_data_type(dt)
+            || matches!(
+                dt,
+                DataType::Duration { .. }
+                    | DataType::Time32 { .. }
+                    | DataType::Time64 { .. }
+                    | DataType::Interval {
+                        unit: IntervalUnit::YearMonth
+                    }
+            )
+        {
+            all_ansi_temporal_or_str = false;
+        } else {
+            all_non_ansi_promotable = false;
+            all_ansi_temporal_or_str = false;
+        }
+        i += 1;
+    }
+    if !has_timestamp || !has_string {
+        return Ok(None);
+    }
+    if !ansi_mode {
+        if all_non_ansi_promotable {
+            let utf8 = graph.add_data_type(DataType::Utf8)?;
+            return Ok(Some(utf8));
+        }
+        return Ok(None);
+    }
+    if all_ansi_temporal_or_str {
+        let zone = if has_timestamp_ltz {
+            TimestampZone::Local
+        } else {
+            TimestampZone::None
+        };
+        let ts = graph.add_data_type(DataType::Timestamp {
+            unit: TimeUnit::Microsecond,
+            zone,
+        })?;
+        return Ok(Some(ts));
+    }
+    Ok(None)
+}
+
+fn is_pending_map_filter_call(
+    graph: &PlanGraph,
+    function: &Deferred<FunctionId, FunctionSyntax>,
+) -> bool {
+    let Deferred::Pending(syntax) = function else {
+        return false;
+    };
+    let Some(&last_sym) = syntax.name.last() else {
+        return false;
+    };
+    match graph.symbols().get(last_sym) {
+        Some(name) => name.eq_ignore_ascii_case("map_filter"),
+        None => false,
+    }
+}
+
+fn is_any_map_filter_call(graph: &PlanGraph, call: &FunctionCall) -> bool {
+    match &call.function {
+        Deferred::Pending(syntax) => {
+            if syntax.name.is_empty() {
+                return false;
+            }
+            let last_sym = syntax.name[syntax.name.len() - 1];
+            match graph.symbols().get(last_sym) {
+                Some(name) => name.eq_ignore_ascii_case("map_filter"),
+                None => false,
+            }
+        }
+        Deferred::Ready(fn_id) => {
+            let Some(def) = graph.resources().function(*fn_id) else {
+                return false;
+            };
+            symbol_equals_bytes(graph, def.primitive.name, b"spark.scalar.map_filter")
+        }
+    }
+}
+
+fn is_untyped_null_literal(graph: &PlanGraph, id: ExpressionId) -> bool {
+    match graph.expression(id) {
+        Some(expr) => match &expr.kind {
+            ExpressionKind::Literal(tv) => tv.value.is_none(),
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn unwrap_lambda_body_or_self(graph: &PlanGraph, expr_id: ExpressionId) -> ExpressionId {
+    let Some(expr) = graph.expression(expr_id) else {
+        return expr_id;
+    };
+    match &expr.kind {
+        ExpressionKind::Lambda(lam) => lam.body,
+        _ => expr_id,
+    }
+}
+
+fn push_call_args_or_lambda_bodies(
+    graph: &PlanGraph,
+    call: &FunctionCall,
+    stack: &mut Vec<ExpressionId>,
+) {
+    let mut i = 0usize;
+    while i < call.arguments.len() {
+        let arg_id = call.arguments[i].expression;
+        stack.push(unwrap_lambda_body_or_self(graph, arg_id));
+        i += 1;
+    }
+}
+
+fn expr_contains_cast_or_bare_lambda(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    let limit = graph
+        .expressions()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(32);
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            return true;
+        }
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::Cast(_) | ExpressionKind::Lambda(_) => return true,
+            ExpressionKind::FunctionCall(call) => {
+                push_call_args_or_lambda_bodies(graph, call, &mut stack);
+            }
+            _ => expr.push_children(&mut stack),
+        }
+    }
+    false
+}
+
+#[expect(clippy::collapsible_if)]
+fn case_all_when_then_null(graph: &PlanGraph, case: &CaseExpression) -> bool {
+    if case.when_then.is_empty() {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < case.when_then.len() {
+        if !is_untyped_null_literal(graph, case.when_then[k].1) {
+            return false;
+        }
+        k += 1;
+    }
+    if let Some(e_id) = case.else_expression {
+        if !is_untyped_null_literal(graph, e_id) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_struct_expr(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+    let Some(f) = graph.expression_field(expr_id) else {
+        return false;
+    };
+    let Some(dt) = graph.data_type(f.data_type) else {
+        return false;
+    };
+    matches!(dt, DataType::Struct { .. })
+}
+
+#[expect(clippy::question_mark)]
+fn literal_utf8_symbol(graph: &PlanGraph, expr_id: ExpressionId) -> Option<SymbolId> {
+    let Some(ext_expr) = graph.expression(expr_id) else {
+        return None;
+    };
+    let ExpressionKind::Literal(tv) = &ext_expr.kind else {
+        return None;
+    };
+    let val_id = tv.value?;
+    let Some(val) = graph.value(val_id) else {
+        return None;
+    };
+    match val {
+        Value::Utf8(sym) => Some(*sym),
+        _ => None,
+    }
+}
+
+#[expect(clippy::question_mark)]
+fn infer_struct_fn_arg_name(graph: &PlanGraph, expr_id: ExpressionId) -> Option<SymbolId> {
+    let Some(arg_expr) = graph.expression(expr_id) else {
+        return None;
+    };
+    match &arg_expr.kind {
+        ExpressionKind::GetStructField(get) => Some(get.field_name),
+        ExpressionKind::ExtractValue { child, extraction } => {
+            if is_struct_expr(graph, *child) {
+                literal_utf8_symbol(graph, *extraction)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn populate_struct_fn_arg_names(graph: &PlanGraph, remapped_args: &mut [CallArgument]) {
+    let mut a_i = 0usize;
+    while a_i < remapped_args.len() {
+        if remapped_args[a_i].name.is_none() {
+            remapped_args[a_i].name =
+                infer_struct_fn_arg_name(graph, remapped_args[a_i].expression);
+        }
+        a_i += 1;
+    }
+}
+
+fn push_case_when_exprs(
+    when_then: &[(ExpressionId, ExpressionId)],
+    cond_roots: &mut Vec<ExpressionId>,
+) {
+    let mut w = 0usize;
+    while w < when_then.len() {
+        cond_roots.push(when_then[w].0);
+        w += 1;
+    }
+}
+
+fn maybe_collect_discarded_map_filter_conds(
+    graph: &PlanGraph,
+    expr: &Expression,
+    cond_roots: &mut Vec<ExpressionId>,
+) {
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return;
+    };
+    if call.arguments.len() != 2 || !is_any_map_filter_call(graph, call) {
+        return;
+    }
+    let body_id = unwrap_lambda_body_or_self(graph, call.arguments[1].expression);
+    let Some(be) = graph.expression(body_id) else {
+        return;
+    };
+    let ExpressionKind::Case(case) = &be.kind else {
+        return;
+    };
+    if case.operand.is_some() || !case_all_when_then_null(graph, case) {
+        return;
+    }
+    push_case_when_exprs(case.when_then.as_slice(), cond_roots);
+}
+
+fn scan_discarded_map_filter_cond_roots(
+    graph: &PlanGraph,
+    root: ExpressionId,
+) -> Vec<ExpressionId> {
+    let mut scan_stack = vec![root];
+    let mut cond_roots = Vec::new();
+    let mut steps = 0usize;
+    let limit = graph
+        .expressions()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(32);
+    while let Some(id) = scan_stack.pop() {
+        steps += 1;
+        if steps > limit {
+            return cond_roots;
+        }
+        if let Some(expr) = graph.expression(id) {
+            maybe_collect_discarded_map_filter_conds(graph, expr, &mut cond_roots);
+            expr.push_children(&mut scan_stack);
+        }
+    }
+    cond_roots
+}
+
+fn mark_reachable_expr_ids(graph: &PlanGraph, mut mark_stack: Vec<ExpressionId>) -> Vec<bool> {
+    let mut marked = vec![false; graph.expressions().len()];
+    while let Some(id) = mark_stack.pop() {
+        let idx = id.0 as usize;
+        if idx < marked.len() && !marked[idx] {
+            marked[idx] = true;
+            if let Some(expr) = graph.expression(id) {
+                expr.push_children(&mut mark_stack);
+            }
+        }
+    }
+    marked
+}
+
+fn collect_discarded_null_map_filter_cond_exprs(
+    graph: &PlanGraph,
+    root: ExpressionId,
+) -> Vec<bool> {
+    let cond_roots = scan_discarded_map_filter_cond_roots(graph, root);
+    if cond_roots.is_empty() {
+        return Vec::new();
+    }
+    mark_reachable_expr_ids(graph, cond_roots)
+}
+
+fn maybe_rewrite_unchecked_map_filter_predicate(
+    graph: &mut PlanGraph,
+    pred_id: ExpressionId,
+    boolean_type: DataTypeId,
+    default_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Option<ExpressionId>> {
+    let Some(pred_expr) = graph.expression(pred_id).cloned() else {
+        return Ok(None);
+    };
+    let ExpressionKind::Lambda(lam) = pred_expr.kind else {
+        return Ok(None);
+    };
+    let Some(body_field) = graph.expression_field(lam.body).cloned() else {
+        return Ok(None);
+    };
+    let Some(body_dt) = graph.data_type(body_field.data_type).cloned() else {
+        return Ok(None);
+    };
+    if matches!(body_dt, DataType::Boolean | DataType::Null) {
+        return Ok(None);
+    }
+    if expr_contains_cast_or_bare_lambda(graph, lam.body) {
+        return Ok(None);
+    }
+    let null_bool = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: boolean_type,
+            value: None,
+        }),
+        field: Deferred::Ready(Field::new(default_name, boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties::constant_total()),
+        origin,
+    })?;
+    let new_lambda = graph.add_expression(Expression {
+        kind: ExpressionKind::Lambda(LambdaExpression {
+            parameters: lam.parameters,
+            body: null_bool,
+        }),
+        field: Deferred::Ready(Field::new(default_name, boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties {
+            volatile: false,
+            fallible: false,
+            constant: false,
+        }),
+        origin: pred_expr.origin,
+    })?;
+    Ok(Some(new_lambda))
+}
+
+fn maybe_prune_null_map_filter_predicate(
+    graph: &mut PlanGraph,
+    pred_id: ExpressionId,
+    boolean_type: DataTypeId,
+    default_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Option<ExpressionId>> {
+    let Some(pred_expr) = graph.expression(pred_id).cloned() else {
+        return Ok(None);
+    };
+    let (params_opt, body_id) = match pred_expr.kind {
+        ExpressionKind::Lambda(lam) => (Some(lam.parameters), lam.body),
+        _ => (None, pred_id),
+    };
+    let Some(body_field) = graph.expression_field(body_id).cloned() else {
+        return Ok(None);
+    };
+    let Some(body_dt) = graph.data_type(body_field.data_type).cloned() else {
+        return Ok(None);
+    };
+    if body_dt != DataType::Null {
+        return Ok(None);
+    }
+    if expr_contains_cast_or_bare_lambda(graph, body_id) {
+        return Ok(None);
+    }
+    let null_bool = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: boolean_type,
+            value: None,
+        }),
+        field: Deferred::Ready(Field::new(default_name, boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties::constant_total()),
+        origin,
+    })?;
+    match params_opt {
+        Some(parameters) => {
+            let new_lambda = graph.add_expression(Expression {
+                kind: ExpressionKind::Lambda(LambdaExpression {
+                    parameters,
+                    body: null_bool,
+                }),
+                field: Deferred::Ready(Field::new(default_name, boolean_type, true)),
+                properties: Deferred::Ready(ExpressionProperties {
+                    volatile: false,
+                    fallible: false,
+                    constant: false,
+                }),
+                origin: pred_expr.origin,
+            })?;
+            Ok(Some(new_lambda))
+        }
+        None => Ok(Some(null_bool)),
+    }
 }
 
 fn step_in_list_common_type(
@@ -1721,17 +2484,94 @@ fn find_struct_member(
     Ok(fields[idx].clone())
 }
 
-fn compute_updated_struct_fields(
+fn find_first_matching_field_index(
     graph: &PlanGraph,
+    fields: &[Field],
+    target: SymbolId,
+    case_sensitive: bool,
+) -> Option<usize> {
+    let mut i = 0usize;
+    while i < fields.len() {
+        if graph
+            .symbols()
+            .matches(fields[i].name, target, case_sensitive)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_struct_child_fields(graph: &PlanGraph, dt_id: DataTypeId) -> PlanResult<Vec<Field>> {
+    let Some(dt) = graph.data_type(dt_id) else {
+        return Err(PlanError::TypeMismatch {
+            origin: Origin::none(),
+        });
+    };
+    match dt.as_struct_fields() {
+        Some(cf) => Ok(cf.to_vec()),
+        None => Err(PlanError::TypeMismatch {
+            origin: Origin::none(),
+        }),
+    }
+}
+
+fn unwind_updated_struct_frames(
+    graph: &mut PlanGraph,
+    mut frames: Vec<(Vec<Field>, usize)>,
+    mut cur_fields: Vec<Field>,
+) -> PlanResult<Vec<Field>> {
+    while let Some((mut parent_fields, idx)) = frames.pop() {
+        let updated_dt = graph.add_data_type(DataType::Struct { fields: cur_fields })?;
+        parent_fields[idx].data_type = updated_dt;
+        cur_fields = parent_fields;
+    }
+    Ok(cur_fields)
+}
+
+#[expect(clippy::type_complexity)]
+fn descend_struct_update_path(
+    graph: &PlanGraph,
+    mut cur_fields: Vec<Field>,
+    field_path: &[SymbolId],
+    case_sensitive: bool,
+) -> PlanResult<(Vec<(Vec<Field>, usize)>, Vec<Field>, bool)> {
+    let mut frames: Vec<(Vec<Field>, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let last_depth = field_path.len() - 1;
+    while depth < last_depth {
+        let head = field_path[depth];
+        let Some(matched_idx) =
+            find_first_matching_field_index(graph, cur_fields.as_slice(), head, case_sensitive)
+        else {
+            return Ok((frames, cur_fields, false));
+        };
+        let child_fields = extract_struct_child_fields(graph, cur_fields[matched_idx].data_type)?;
+        frames.push((cur_fields, matched_idx));
+        cur_fields = child_fields;
+        depth += 1;
+    }
+    Ok((frames, cur_fields, true))
+}
+
+fn compute_updated_struct_fields(
+    graph: &mut PlanGraph,
     fields: Vec<Field>,
     field_path: &[SymbolId],
     value_expression: Option<ExpressionId>,
     case_sensitive: bool,
 ) -> PlanResult<Vec<Field>> {
-    let Some(&target_name) = field_path.last() else {
+    if field_path.is_empty() {
         return Ok(fields);
-    };
-    match value_expression {
+    }
+    let (frames, cur_fields, reached_leaf) =
+        descend_struct_update_path(graph, fields, field_path, case_sensitive)?;
+    if !reached_leaf {
+        return unwind_updated_struct_frames(graph, frames, cur_fields);
+    }
+    let target_name = field_path[field_path.len() - 1];
+    let leaf_updated = match value_expression {
         Some(value_id) => {
             let value_field =
                 graph
@@ -1746,21 +2586,17 @@ fn compute_updated_struct_fields(
                 nullable: value_field.nullable,
                 metadata: value_field.metadata,
             };
-            Ok(replace_or_append_struct_field(
+            replace_or_append_struct_field(
                 graph,
-                fields,
+                cur_fields,
                 updated_field,
                 target_name,
                 case_sensitive,
-            ))
+            )
         }
-        None => Ok(drop_struct_field(
-            graph,
-            fields,
-            target_name,
-            case_sensitive,
-        )),
-    }
+        None => drop_struct_field(graph, cur_fields, target_name, case_sensitive),
+    };
+    unwind_updated_struct_frames(graph, frames, leaf_updated)
 }
 
 fn replace_or_append_struct_field(

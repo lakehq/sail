@@ -11,10 +11,11 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::windows::{WindowAggExec, create_window_expr};
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 use datafusion_common::{JoinType, NullEquality};
 use datafusion_expr::{WindowFrame, WindowFunctionDefinition};
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
@@ -71,12 +72,18 @@ pub fn build_distinct_execution_plan(
                 })
                 .collect::<PlanBackendResult<Vec<_>>>()?;
             let filter_exprs = vec![None; aggr_exprs.len()];
+            let single_input: Arc<dyn ExecutionPlan> =
+                if input.output_partitioning().partition_count() > 1 {
+                    Arc::new(CoalescePartitionsExec::new(input))
+                } else {
+                    input
+                };
             let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
                 AggregateMode::Single,
                 group_by,
                 aggr_exprs,
                 filter_exprs,
-                input,
+                single_input,
                 input_schema,
             )?);
             let agg_schema = agg_exec.schema();
@@ -124,6 +131,26 @@ fn build_full_distinct(
         })
         .collect();
     let group_by = PhysicalGroupBy::new_single(group_exprs);
+    if input.output_partitioning().partition_count() > 1 {
+        let partial: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            Vec::new(),
+            Vec::new(),
+            input,
+            Arc::clone(&input_schema),
+        )?);
+        let coalesced: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(partial));
+        let final_agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            Vec::new(),
+            Vec::new(),
+            coalesced,
+            input_schema,
+        )?);
+        return Ok(final_agg);
+    }
     let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
         AggregateMode::Single,
         group_by,
@@ -133,6 +160,51 @@ fn build_full_distinct(
         input_schema,
     )?);
     Ok(agg_exec)
+}
+
+fn build_set_op_hash_join(
+    left: Arc<dyn ExecutionPlan>,
+    right: Arc<dyn ExecutionPlan>,
+    on: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)>,
+    join_type: JoinType,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let left_parts = left.output_partitioning().partition_count();
+    let right_parts = right.output_partitioning().partition_count();
+    if left_parts <= 1 && right_parts <= 1 {
+        return Ok(Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &join_type,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNull,
+            false,
+        )?));
+    }
+    let partitions = left_parts.max(right_parts).max(2);
+    let left_keys: Vec<Arc<dyn PhysicalExpr>> = on.iter().map(|(l, _)| Arc::clone(l)).collect();
+    let right_keys: Vec<Arc<dyn PhysicalExpr>> = on.iter().map(|(_, r)| Arc::clone(r)).collect();
+    let left_part: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+        left,
+        Partitioning::Hash(left_keys, partitions),
+    )?);
+    let right_part: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+        right,
+        Partitioning::Hash(right_keys, partitions),
+    )?);
+    Ok(Arc::new(HashJoinExec::try_new(
+        left_part,
+        right_part,
+        on,
+        None,
+        &join_type,
+        None,
+        PartitionMode::Partitioned,
+        NullEquality::NullEqualsNull,
+        false,
+    )?))
 }
 
 /// Builds a physical plan for `SetOperation` (`Union`, `Intersect`, `Except`).
@@ -173,17 +245,7 @@ pub fn build_set_op_execution_plan(
                         )
                     })
                     .collect();
-                let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
-                    left,
-                    right,
-                    on,
-                    None,
-                    &JoinType::LeftSemi,
-                    None,
-                    PartitionMode::Auto,
-                    NullEquality::NullEqualsNull,
-                    false,
-                )?);
+                let join = build_set_op_hash_join(left, right, on, JoinType::LeftSemi)?;
                 build_full_distinct(join, expected_schema)
             }
         }
@@ -205,17 +267,7 @@ pub fn build_set_op_execution_plan(
                         )
                     })
                     .collect();
-                let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
-                    left,
-                    right,
-                    on,
-                    None,
-                    &JoinType::LeftAnti,
-                    None,
-                    PartitionMode::Auto,
-                    NullEquality::NullEqualsNull,
-                    false,
-                )?);
+                let join = build_set_op_hash_join(left, right, on, JoinType::LeftAnti)?;
                 build_full_distinct(join, expected_schema)
             }
         }
@@ -248,17 +300,7 @@ fn build_multiset_set_op(
             )
         })
         .collect();
-    let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
-        left_tagged,
-        right_tagged,
-        on,
-        None,
-        &join_type,
-        None,
-        PartitionMode::Auto,
-        NullEquality::NullEqualsNull,
-        false,
-    )?);
+    let join = build_set_op_hash_join(left_tagged, right_tagged, on, join_type)?;
     let join_schema = join.schema();
     let proj_exprs: Vec<ProjectionExpr> = expected_schema
         .fields()
@@ -279,6 +321,11 @@ fn attach_multiset_row_number(
     plan: Arc<dyn ExecutionPlan>,
     rn_col_name: &str,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let plan: Arc<dyn ExecutionPlan> = if plan.output_partitioning().partition_count() > 1 {
+        Arc::new(CoalescePartitionsExec::new(plan))
+    } else {
+        plan
+    };
     let schema = plan.schema();
     let partition_by: Vec<Arc<dyn PhysicalExpr>> = schema
         .fields()

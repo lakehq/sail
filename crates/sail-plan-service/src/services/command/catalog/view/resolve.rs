@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arrow_schema::Schema;
 use datafusion::prelude::SessionContext;
+use datafusion_common::DataFusionError;
 use sail_catalog::command;
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
@@ -69,7 +70,15 @@ pub(crate) async fn resolve(
             op.registry.register_site_builder(scope_id, site, builder);
             build_schema_description(&schema, None, effects, req)
         }
-        CatalogCommand::CreateView(_) => {
+        CatalogCommand::CreateView(c) => {
+            if relation_contains_with_relations(graph, c.input) {
+                let view_name = name_parts(graph, &c.view)?.join(".");
+                return Err(PlanServiceError::DataFusion(DataFusionError::Plan(
+                    format!(
+                        "Cannot create view {view_name} that references a temporary relation parameter"
+                    ),
+                )));
+            }
             let schema = bool_result_schema();
             let mut desc =
                 build_schema_description(&schema, None, CommandEffects::catalog_only(), true)?;
@@ -182,12 +191,46 @@ pub(crate) async fn resolve(
     }
 }
 
+pub(crate) fn relation_contains_with_relations(graph: &PlanGraph, root: RelationId) -> bool {
+    let mut stack = vec![root];
+    let mut visited = vec![false; graph.relations().len()];
+    while let Some(rel_id) = stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(rel) = graph.relation(rel_id) else {
+            continue;
+        };
+        if matches!(rel.kind, RelationKind::WithRelations(_)) {
+            return true;
+        }
+        rel.kind.push_inputs(&mut stack);
+        let mut exprs = Vec::new();
+        rel.kind.push_root_expressions(&mut exprs);
+        let mut visited_exprs = vec![false; graph.expressions().len()];
+        while let Some(eid) = exprs.pop() {
+            let eidx = eid.0 as usize;
+            if eidx >= visited_exprs.len() || visited_exprs[eidx] {
+                continue;
+            }
+            visited_exprs[eidx] = true;
+            if let Some(expr) = graph.expression(eid) {
+                expr.push_subquery_relations(&mut stack);
+                expr.push_children(&mut exprs);
+            }
+        }
+    }
+    false
+}
+
 /// Extracts `input` from `source_graph` into a reusable portable `PlanGraph` with captured
 /// host-owned resources, expanding references to existing temporary views via `PlanGraph`
 /// fragment import and qualifying base catalog tables so subsequent `USE <db>` or view
 /// replacements preserve Spark view semantics.
 async fn prepare_temp_view_graph(
-    op: &PlanningOperation,
+    op: &mut PlanningOperation,
     manager: &CatalogManager,
     source_graph: &PlanGraph,
     origins: &OriginMap,
@@ -266,7 +309,28 @@ async fn prepare_temp_view_graph(
                 if is_latest
                     && !is_sampled
                     && opt_pairs.is_empty()
-                    && let Ok(Some(status)) = manager.find_temporary_view(&parts).await
+                    && let Some(status) = {
+                        if let Some((cached, _)) = op.catalog_state.get_cached(&parts, false) {
+                            if matches!(
+                                cached.kind,
+                                TableKind::TemporaryView { .. }
+                                    | TableKind::GlobalTemporaryView { .. }
+                            ) {
+                                Some(cached.clone())
+                            } else {
+                                None
+                            }
+                        } else if let Ok(Some(view)) = manager.find_temporary_view(&parts).await {
+                            op.catalog_state.insert_cached(
+                                parts.clone(),
+                                (view.clone(), None),
+                                false,
+                            );
+                            Some(view)
+                        } else {
+                            None
+                        }
+                    }
                 {
                     let stored = match status.kind {
                         TableKind::TemporaryView {
@@ -361,43 +425,100 @@ async fn prepare_temp_view_graph(
                         captured.push(src);
                     }
                 } else {
-                    let table_exists = match manager.get_table_or_view(&parts).await {
-                        Ok(_) => true,
+                    let fqn_opt = op
+                        .eval_context
+                        .qualify_object_name(&parts)
+                        .or_else(|| manager.resolve_fully_qualified_object_name(&parts).ok());
+                    let lookup_parts = fqn_opt.as_deref().unwrap_or(parts.as_slice());
+                    let table_status = match manager.get_table_or_view(lookup_parts).await {
+                        Ok(status) => Some(status),
                         Err(
                             CatalogError::NotFound(_, _)
                             | CatalogError::NotSupported(_)
                             | CatalogError::InvalidNamespace(_)
                             | CatalogError::InvalidArgument(_),
-                        ) => false,
+                        ) => None,
                         Err(err) => return Err(err.into()),
                     };
-                    if table_exists
-                        && let Ok(fqn) = manager.resolve_fully_qualified_object_name(&parts)
+                    if let Some(status) = table_status
+                        && let Some(fqn) = fqn_opt
                     {
-                        if parts.len() <= 2 {
-                            let fqn_syms = fqn
-                                .iter()
-                                .map(|p| graph.intern_symbol(p))
-                                .collect::<Result<Vec<_>, _>>()
-                                .map_err(PlanBackendError::from)?;
+                        let lake_selects_version = match &status.kind {
+                            TableKind::Table { format, .. } => {
+                                lake_source_for_format(context, &format.to_ascii_lowercase())
+                                    .is_some_and(|src| src.selects_table_version(&opt_pairs))
+                            }
+                            _ => false,
+                        };
+                        let effective_pinned = !is_latest || lake_selects_version;
+                        let pinned_local_target = if effective_pinned
+                            && let TableKind::Table {
+                                format,
+                                location: Some(loc),
+                                properties,
+                                ..
+                            } = &status.kind
+                            && lake_source_for_format(context, &format.to_ascii_lowercase())
+                                .is_some()
+                            && !properties.iter().any(|(k, v)| {
+                                (k.eq_ignore_ascii_case("delta.feature.catalogManaged")
+                                    || k.eq_ignore_ascii_case("delta.feature.catalogOwned")
+                                    || k.eq_ignore_ascii_case("delta.feature.catalogOwned-preview"))
+                                    && v.trim().eq_ignore_ascii_case("supported")
+                            })
+                            && !manager
+                                .catalog_vended_credentials_enabled(
+                                    fqn.first().map(String::as_str).unwrap_or(""),
+                                )
+                                .unwrap_or(false)
+                        {
+                            Some((format.to_ascii_lowercase(), loc.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((fmt, loc)) = pinned_local_target {
+                            let fmt_sym =
+                                graph.intern_symbol(&fmt).map_err(PlanBackendError::from)?;
+                            let loc_sym =
+                                graph.intern_symbol(&loc).map_err(PlanBackendError::from)?;
                             if let Some(relation) = graph.relation_mut(relation_id)
                                 && let RelationKind::Scan(ref mut scan) = relation.kind
-                                && let Deferred::Pending(SourceSyntax::NamedTable {
-                                    ref mut name,
-                                    ..
-                                }) = scan.source
                             {
-                                *name = fqn_syms;
+                                scan.source = Deferred::Pending(SourceSyntax::DataSource {
+                                    format: Some(fmt_sym),
+                                    schema: None,
+                                    paths: vec![loc_sym],
+                                    options,
+                                    predicates: Vec::new(),
+                                    is_streaming: false,
+                                });
                             }
-                        }
-                        if !is_pinned
-                            && !has_cdf_option_pairs(&opt_pairs)
-                            && let Some(src) = capture_live_catalog_table_source(
-                                context, config, manager, &fqn, None, &opt_pairs, is_global,
-                            )
-                            .await?
-                        {
-                            captured.push(src);
+                        } else {
+                            if parts.len() <= 2 {
+                                let fqn_syms = fqn
+                                    .iter()
+                                    .map(|p| graph.intern_symbol(p))
+                                    .collect::<Result<Vec<_>, _>>()
+                                    .map_err(PlanBackendError::from)?;
+                                if let Some(relation) = graph.relation_mut(relation_id)
+                                    && let RelationKind::Scan(ref mut scan) = relation.kind
+                                    && let Deferred::Pending(SourceSyntax::NamedTable {
+                                        ref mut name,
+                                        ..
+                                    }) = scan.source
+                                {
+                                    *name = fqn_syms;
+                                }
+                            }
+                            if !effective_pinned
+                                && !has_cdf_option_pairs(&opt_pairs)
+                                && let Some(src) = capture_live_catalog_table_source(
+                                    context, config, manager, &fqn, None, &opt_pairs, is_global,
+                                )
+                                .await?
+                            {
+                                captured.push(src);
+                            }
                         }
                     }
                 }
@@ -440,7 +561,16 @@ async fn prepare_temp_view_graph(
                     && !is_url_like(path)
                     && let Ok(name_parts) = parse_multipart_identifier(path)
                 {
-                    let table_exists = match manager.get_table_or_view(&name_parts).await {
+                    let fqn_opt = op
+                        .eval_context
+                        .qualify_object_name(&name_parts)
+                        .or_else(|| {
+                            manager
+                                .resolve_fully_qualified_object_name(&name_parts)
+                                .ok()
+                        });
+                    let lookup_parts = fqn_opt.as_deref().unwrap_or(name_parts.as_slice());
+                    let table_exists = match manager.get_table_or_view(lookup_parts).await {
                         Ok(_) => true,
                         Err(
                             CatalogError::NotFound(_, _)
@@ -450,9 +580,7 @@ async fn prepare_temp_view_graph(
                         ) => false,
                         Err(err) => return Err(err.into()),
                     };
-                    if table_exists
-                        && let Ok(fqn) = manager.resolve_fully_qualified_object_name(&name_parts)
-                    {
+                    if table_exists && let Some(fqn) = fqn_opt {
                         let mut remaining_opts = opt_pairs.clone();
                         if name_parts.len() <= 2 {
                             let qualified = fqn

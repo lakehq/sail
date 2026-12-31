@@ -7,7 +7,7 @@ mod sketch;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::functions_aggregate::{correlation, covariance, grouping, stddev, variance};
+use datafusion::functions_aggregate::{correlation, covariance, stddev, variance};
 use datafusion_expr::AggregateUDF;
 use lazy_static::lazy_static;
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
@@ -21,8 +21,8 @@ use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
 
 use crate::builtin::aggregate::collection::{
-    array_agg_compacted, collect_set, first_value, grouping_id, last_value, listagg, max_by,
-    min_by, mode, schema_of_variant_agg,
+    array_agg_compacted, collect_set, first_value, grouping_fn, grouping_id, last_value, listagg,
+    max_by, min_by, mode, schema_of_variant_agg,
 };
 pub(super) use crate::builtin::aggregate::numeric::coerce_string_sum_arguments;
 use crate::builtin::aggregate::numeric::{
@@ -107,7 +107,7 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("every", F::default(bool_and_or::bool_and_udaf)),
         ("first", F::custom(first_value)),
         ("first_value", F::custom(first_value)),
-        ("grouping", F::default(grouping::grouping_udaf)),
+        ("grouping", F::custom(grouping_fn)),
         ("grouping_id", F::custom(grouping_id)),
         ("histogram_numeric", F::custom(histogram_numeric)),
         ("hll_sketch_agg", F::custom(hll_sketch_agg)),

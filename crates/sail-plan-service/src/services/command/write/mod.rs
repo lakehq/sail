@@ -3,6 +3,7 @@
 pub(crate) mod assignment;
 pub(crate) mod constraint;
 pub(crate) mod delete;
+pub(crate) mod delta_overwrite;
 pub(crate) mod evolution;
 pub(crate) mod helpers;
 pub(crate) mod input;
@@ -11,12 +12,12 @@ pub(crate) mod load;
 pub(crate) mod merge;
 pub(crate) mod partition;
 pub(crate) mod replace;
+pub(crate) mod subquery;
 pub(crate) mod target;
 pub(crate) mod truncate;
 pub(crate) mod update;
 
 use std::collections::HashMap;
-#[cfg(test)]
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -80,6 +81,8 @@ pub(crate) struct PreAnalyzedWriteMetadata {
     pub has_existing_target: bool,
     pub is_temp_view: bool,
     pub is_format_path: bool,
+    pub snapshot_pins: Option<Arc<sail_common_datafusion::datasource::LakeSnapshotPins>>,
+    pub delta_retry_validation_error: Option<sail_common_datafusion::error::WriteValidationError>,
 }
 
 /// Pre-analyzed `REPLACE ON` predicate expression built from the authoritative `PlanGraph`

@@ -100,9 +100,15 @@ impl PlanningOperation {
     /// local relations, site builders, and bound functions) while assigning a fresh child
     /// operation identity and isolating newly allocated provisional resources from the parent.
     pub fn child_with_pinned_resources(&self) -> Self {
-        let child_op_id = next_operation_id();
+        self.child_with_pinned_resources_for_operation(next_operation_id())
+    }
+
+    /// Creates a child planning operation inheriting already-pinned resources and bound to a
+    /// specific `operation_id` (used when compiling an extracted subgraph that already carries an
+    /// `operation_id` in its `PlanContext`).
+    pub fn child_with_pinned_resources_for_operation(&self, operation_id: u64) -> Self {
         let mut child_eval = self.eval_context.clone();
-        child_eval.operation_id = child_op_id;
+        child_eval.operation_id = operation_id;
         let mut pinned_config = self.config.clone();
         pinned_config.operation_timestamp_microseconds =
             Some(child_eval.operation_timestamp_microseconds);
@@ -111,7 +117,7 @@ impl PlanningOperation {
             config: pinned_config,
             eval_context: child_eval,
             kernels: Arc::clone(&self.kernels),
-            registry: self.registry.fork_with_pinned_resources(child_op_id),
+            registry: self.registry.fork_with_pinned_resources(operation_id),
             catalog_state: self.catalog_state.clone(),
             sql_frontend: self.sql_frontend.clone(),
             pending_explain_observations: None,
@@ -238,5 +244,15 @@ impl EvaluationContext {
             }
             _ => Some(parts.to_vec()),
         }
+    }
+
+    /// Returns the captured `ViewResolutionContext` snapshot for persistent views.
+    pub fn view_resolution_context(
+        &self,
+    ) -> Option<sail_common_datafusion::catalog::ViewResolutionContext> {
+        Some(sail_common_datafusion::catalog::ViewResolutionContext {
+            catalog: self.default_catalog.clone()?,
+            namespace: self.default_database.clone()?,
+        })
     }
 }

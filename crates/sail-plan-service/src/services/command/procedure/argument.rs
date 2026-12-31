@@ -62,6 +62,11 @@ pub(super) fn evaluate_procedure_argument(
     source: &DataType,
     data_type: LakeProcedureDataType,
 ) -> PlanServiceResult<LakeProcedureValue> {
+    if data_type == LakeProcedureDataType::TimestampMicros && source.is_numeric() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "Procedure argument cannot be implicitly cast from {source} to Timestamp"
+        )));
+    }
     if matches!(
         data_type,
         LakeProcedureDataType::Boolean

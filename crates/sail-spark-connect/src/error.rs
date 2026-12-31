@@ -128,6 +128,11 @@ impl From<PlanServiceError> for SparkError {
             PlanServiceError::Common(error) => SparkError::from(error),
             PlanServiceError::Unsupported(message) => SparkError::NotSupported(message),
             PlanServiceError::InvalidInput(message) => SparkError::InvalidArgument(message),
+            PlanServiceError::Planning {
+                diagnostic,
+                message,
+                ..
+            } if diagnostic.code == "UNSUPPORTED_FEATURE" => SparkError::NotImplemented(message),
             PlanServiceError::Planning { message, .. } => SparkError::AnalysisError(message),
             PlanServiceError::Catalog(error) => match error {
                 CatalogError::DataFusionError(error) => SparkError::DataFusionError(error),

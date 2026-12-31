@@ -116,6 +116,13 @@ pub(crate) async fn analyze_lake_procedure(
         arguments: values,
         procedure,
     };
+    let needs_sql_predicate = invocation.procedure.parameters.iter().any(|p| {
+        p.data_type == LakeProcedureDataType::SqlPredicate
+            && matches!(
+                invocation.argument(&p.name),
+                Some(LakeProcedureValue::Utf8(_))
+            )
+    });
 
     if lake_caps.staged_table_replace
         && matches!(
@@ -277,7 +284,7 @@ pub(crate) async fn analyze_lake_procedure(
                     table_name_for_display(&table_status)
                 )));
             }
-            if let Some(loc) = location.clone() {
+            if needs_sql_predicate && let Some(loc) = location.clone() {
                 let mut canonical_table = vec![resolved_table.catalog().to_string()];
                 canonical_table.extend(table_status.database.iter().cloned());
                 canonical_table.push(table_status.name.clone());

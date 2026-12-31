@@ -72,6 +72,103 @@ pub(crate) fn build_generate_execution_plan(
             version: def.primitive.version,
         });
     }
+    if let Some(bound_id) = crate::registry::parse_leased_udf_id(&primitive_name)
+        && let Some(crate::registry::BoundFunctionImplementation::GeneratorUdtf(gen_udtf)) =
+            bound_functions.bound_function(bound_id)
+    {
+        use sail_common::udf::PySparkUdfType;
+        use sail_common_datafusion::udf::StreamUDF as _;
+        use sail_python_udf::cereal::pyspark_udtf::PySparkUdtfPayload;
+        use sail_python_udf::get_udf_name;
+        use sail_python_udf::udf::pyspark_udtf::{PySparkUDTF, PySparkUdtfKind};
+
+        let raw_args = call
+            .arguments
+            .iter()
+            .map(|a| {
+                build_physical_expression(
+                    graph,
+                    a.expression,
+                    &input_schema,
+                    kernels,
+                    bound_functions,
+                )
+            })
+            .collect::<PlanBackendResult<Vec<_>>>()?;
+        let (input, raw_args) = stage_input_file_metadata(input, raw_args)?;
+        let (input, raw_args) = stage_seeded_random_calls(input, raw_args)?;
+        let staged_schema = input.schema();
+        let passthrough_columns = input_len;
+        let mut pre_exprs = Vec::with_capacity(passthrough_columns + raw_args.len());
+        for i in 0..passthrough_columns {
+            let f = staged_schema.field(i);
+            pre_exprs.push(ProjectionExpr::new(
+                Arc::new(Column::new(f.name(), i)),
+                f.name().clone(),
+            ));
+        }
+        let arg_count = raw_args.len();
+        for (idx, expr) in raw_args.into_iter().enumerate() {
+            pre_exprs.push(ProjectionExpr::new(expr, format!("__sail_udtf_arg_{idx}")));
+        }
+        let pre_proj: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(pre_exprs, input)?);
+        let pre_schema = pre_proj.schema();
+        let input_names: Vec<String> = pre_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let input_types: Vec<DataType> = pre_schema
+            .fields()
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        let kind = match gen_udtf.eval_type {
+            PySparkUdfType::Table => PySparkUdtfKind::Table,
+            PySparkUdfType::ArrowTable | PySparkUdfType::ArrowUdtf => PySparkUdtfKind::ArrowTable,
+            other => {
+                return Err(PlanBackendError::InvalidArgument(format!(
+                    "unsupported PySpark UDTF type: {other:?}"
+                )));
+            }
+        };
+        let payload = PySparkUdtfPayload::build(
+            &gen_udtf.python_version,
+            &gen_udtf.command,
+            gen_udtf.eval_type,
+            arg_count,
+            &input_types,
+            passthrough_columns,
+            &gen_udtf.kwargs,
+            &gen_udtf.return_type,
+            &gen_udtf.config,
+        )
+        .map_err(|e| {
+            PlanBackendError::DataFusion(datafusion_common::DataFusionError::Execution(
+                e.to_string(),
+            ))
+        })?;
+        let udtf = PySparkUDTF::try_new(
+            kind,
+            get_udf_name(&gen_udtf.name, &payload),
+            payload,
+            input_names,
+            input_types,
+            passthrough_columns,
+            gen_udtf.return_type.clone(),
+            None,
+            gen_udtf.deterministic,
+            Arc::clone(&gen_udtf.config),
+        )?;
+        let out_schema = udtf.output_schema();
+        let map_exec: Arc<dyn ExecutionPlan> =
+            Arc::new(sail_physical_plan::map_partitions::MapPartitionsExec::new(
+                pre_proj,
+                Arc::new(udtf),
+                out_schema,
+            ));
+        return crate::kernel::project::project_to_schema(map_exec, expected_schema.as_ref());
+    }
     let gen_name = require_symbol(graph.symbols(), def.key.name)?.to_ascii_lowercase();
     let is_inline_wrapped = gen_name == "variant_explode"
         || gen_name == "variant_explode_outer"
@@ -170,7 +267,9 @@ pub(crate) fn build_generate_execution_plan(
     } else {
         NullHandling::Drop
     };
-    let options = UnnestOptions::new().with_null_handling(null_handling);
+    let options = UnnestOptions::new()
+        .with_preserve_nulls(generate.outer)
+        .with_null_handling(null_handling);
 
     let mut pre_exprs: Vec<ProjectionExpr> = input_schema
         .fields()

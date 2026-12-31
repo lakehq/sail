@@ -9,7 +9,7 @@ use sail_plan_core::graph::{
     ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext, JoinCriteriaSyntax,
     Origin, PlanGraph, Relation, RelationExtension, RelationId, RelationKind, RelationSchema,
     Schema, SchemaBinding, SelectItem, SiteId, SnapshotDefinition, SnapshotId, SnapshotKey,
-    SnapshotMetadata, SourceDefinition, SourceId, SourceKey, SubqueryAlias, SymbolId,
+    SnapshotMetadata, SourceDefinition, SourceId, SourceKey, SourceSyntax, SubqueryAlias, SymbolId,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, rewrite_expression,
@@ -118,18 +118,31 @@ fn import_resolved_table_source(
     Ok(())
 }
 
-fn require_view_scan_origin(
+fn require_view_scan_origin_and_qualifier(
     graph: &PlanGraph,
     relation_id: RelationId,
     site: SiteId,
-) -> PlanResult<Origin> {
+) -> PlanResult<(Origin, Vec<SymbolId>)> {
     let Some(relation) = graph.relation(relation_id) else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
         });
     };
     match &relation.kind {
-        RelationKind::Scan(scan) if scan.site == site => Ok(relation.origin),
+        RelationKind::Scan(scan) if scan.site == site => {
+            let mut qualifier = Vec::new();
+            if let Deferred::Pending(SourceSyntax::NamedTable { name, .. }) = &scan.source
+                && name.len() > 1
+            {
+                let prefix_len = name.len() - 1;
+                let mut qi = 0usize;
+                while qi < prefix_len {
+                    qualifier.push(name[qi]);
+                    qi += 1;
+                }
+            }
+            Ok((relation.origin, qualifier))
+        }
         _ => Err(PlanError::InvalidResponse {
             origin: relation.origin,
         }),
@@ -140,6 +153,7 @@ fn wrap_imported_view_alias(
     graph: &mut PlanGraph,
     view: &ExternalViewDescription,
     imported_root: RelationId,
+    qualifier: Vec<SymbolId>,
     origin: Origin,
 ) -> PlanResult<RelationId> {
     let Some(alias_sym) = view.alias else {
@@ -153,7 +167,7 @@ fn wrap_imported_view_alias(
         RelationKind::SubqueryAlias(SubqueryAlias {
             input: imported_root,
             alias: mapped_alias,
-            qualifier: Vec::new(),
+            qualifier,
             columns: mapped_columns,
         }),
         origin,
@@ -171,9 +185,10 @@ fn import_resolved_view_source(
             origin: Origin::none(),
         });
     };
-    let origin = require_view_scan_origin(graph, relation_id, entry.site)?;
+    let (origin, qualifier) =
+        require_view_scan_origin_and_qualifier(graph, relation_id, entry.site)?;
     let imported_root = import_plan_graph_fragment(graph, &view.fragment, origin)?;
-    let wrapped = wrap_imported_view_alias(graph, view, imported_root, origin)?;
+    let wrapped = wrap_imported_view_alias(graph, view, imported_root, qualifier, origin)?;
     view_replacements.push((relation_id, wrapped));
     Ok(())
 }
@@ -206,7 +221,10 @@ fn import_resolved_schema_relation(
             payload_id: 0,
             inputs: Vec::new(),
             effect: description.effects,
+            volatile: description.volatile,
         });
+    } else if let RelationKind::Extension(ext) = &mut relation.kind {
+        ext.volatile = ext.volatile || description.volatile;
     }
     relation.schema = Deferred::Ready(relation_schema);
     Ok(())
@@ -418,6 +436,7 @@ fn import_external_source(
         },
         schema: schema.clone(),
         capabilities: description.capabilities,
+        primary_key: description.primary_key.clone(),
     })?;
 
     let snapshot_id = match description.snapshot_version {

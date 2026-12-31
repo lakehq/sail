@@ -201,43 +201,67 @@ impl SpecTranslator<'_> {
             spec::Literal::TimestampSecond {
                 seconds,
                 timestamp_type,
-            } => (
-                DataType::Timestamp {
-                    unit: TimeUnit::Second,
-                    zone: self.timestamp_zone(timestamp_type),
-                },
-                seconds.map(Value::Timestamp),
-            ),
+            } => {
+                let zone = self.timestamp_zone(timestamp_type);
+                let val = seconds
+                    .map(|v| self.make_timestamp_value(v, TimeUnit::Second, zone))
+                    .transpose()?;
+                (
+                    DataType::Timestamp {
+                        unit: TimeUnit::Second,
+                        zone,
+                    },
+                    val,
+                )
+            }
             spec::Literal::TimestampMillisecond {
                 milliseconds,
                 timestamp_type,
-            } => (
-                DataType::Timestamp {
-                    unit: TimeUnit::Millisecond,
-                    zone: self.timestamp_zone(timestamp_type),
-                },
-                milliseconds.map(Value::Timestamp),
-            ),
+            } => {
+                let zone = self.timestamp_zone(timestamp_type);
+                let val = milliseconds
+                    .map(|v| self.make_timestamp_value(v, TimeUnit::Millisecond, zone))
+                    .transpose()?;
+                (
+                    DataType::Timestamp {
+                        unit: TimeUnit::Millisecond,
+                        zone,
+                    },
+                    val,
+                )
+            }
             spec::Literal::TimestampMicrosecond {
                 microseconds,
                 timestamp_type,
-            } => (
-                DataType::Timestamp {
-                    unit: TimeUnit::Microsecond,
-                    zone: self.timestamp_zone(timestamp_type),
-                },
-                microseconds.map(Value::Timestamp),
-            ),
+            } => {
+                let zone = self.timestamp_zone(timestamp_type);
+                let val = microseconds
+                    .map(|v| self.make_timestamp_value(v, TimeUnit::Microsecond, zone))
+                    .transpose()?;
+                (
+                    DataType::Timestamp {
+                        unit: TimeUnit::Microsecond,
+                        zone,
+                    },
+                    val,
+                )
+            }
             spec::Literal::TimestampNanosecond {
                 nanoseconds,
                 timestamp_type,
-            } => (
-                DataType::Timestamp {
-                    unit: TimeUnit::Nanosecond,
-                    zone: self.timestamp_zone(timestamp_type),
-                },
-                nanoseconds.map(Value::Timestamp),
-            ),
+            } => {
+                let zone = self.timestamp_zone(timestamp_type);
+                let val = nanoseconds
+                    .map(|v| self.make_timestamp_value(v, TimeUnit::Nanosecond, zone))
+                    .transpose()?;
+                (
+                    DataType::Timestamp {
+                        unit: TimeUnit::Nanosecond,
+                        zone,
+                    },
+                    val,
+                )
+            }
             spec::Literal::DurationSecond { seconds } => (
                 DataType::Duration {
                     unit: TimeUnit::Second,
@@ -308,6 +332,68 @@ impl SpecTranslator<'_> {
             })
             .transpose()?;
         Ok(TypedValue { data_type, value })
+    }
+
+    fn make_timestamp_value(
+        &mut self,
+        raw: i64,
+        unit: TimeUnit,
+        zone: TimestampZone,
+    ) -> PlanServiceResult<Value> {
+        let display_str = self.format_timestamp_literal(raw, unit, zone);
+        let display = display_str.map(|s| self.intern(&s)).transpose()?;
+        Ok(Value::Timestamp {
+            value: raw,
+            display,
+        })
+    }
+
+    fn format_timestamp_literal(
+        &self,
+        raw: i64,
+        unit: TimeUnit,
+        zone: TimestampZone,
+    ) -> Option<String> {
+        use chrono::Timelike;
+        let utc = match unit {
+            TimeUnit::Second => chrono::DateTime::from_timestamp(raw, 0)?,
+            TimeUnit::Millisecond => chrono::DateTime::from_timestamp_millis(raw)?,
+            TimeUnit::Microsecond => chrono::DateTime::from_timestamp_micros(raw)?,
+            TimeUnit::Nanosecond => chrono::DateTime::from_timestamp_nanos(raw),
+        };
+        let (prefix, naive) = match zone {
+            TimestampZone::None => ("TIMESTAMP_NTZ", utc.naive_utc()),
+            TimestampZone::Local | TimestampZone::Named(_) => {
+                let tz_name = match zone {
+                    TimestampZone::Named(sym) => self
+                        .graph
+                        .symbols()
+                        .get(sym)
+                        .unwrap_or(&self.graph.context().semantic.session_timezone),
+                    _ => &self.graph.context().semantic.session_timezone,
+                };
+                let naive = match sail_common_datafusion::utils::datetime::SparkZone::parse(tz_name)
+                {
+                    Ok(sail_common_datafusion::utils::datetime::SparkZone::Fixed(offset)) => {
+                        utc.with_timezone(&offset).naive_local()
+                    }
+                    Ok(sail_common_datafusion::utils::datetime::SparkZone::Named(tz)) => {
+                        utc.with_timezone(&tz).naive_local()
+                    }
+                    Err(_) => utc.naive_utc(),
+                };
+                ("TIMESTAMP", naive)
+            }
+        };
+        let base = naive.format("%Y-%m-%d %H:%M:%S");
+        let nanos = naive.nanosecond();
+        if nanos == 0 {
+            Some(format!("{prefix} '{base}'"))
+        } else {
+            let frac = format!("{nanos:09}");
+            let trimmed = frac.trim_end_matches('0');
+            Some(format!("{prefix} '{base}.{trimmed}'"))
+        }
     }
 
     fn timestamp_zone(&self, timestamp_type: &spec::TimestampType) -> TimestampZone {

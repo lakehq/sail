@@ -28,13 +28,13 @@ set_option maxRecDepth 2048
 namespace sail_plan_analyzer
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::PureAggregates]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 45:0-48:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 50:0-53:1 -/
 structure analysis.desugar.aggregate.PureAggregates where
   expressions : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
   aliases : alloc.vec.Vec (core.option.Option sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::DesugaredAggregateList]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 59:0-63:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 64:0-68:1 -/
 structure analysis.desugar.aggregate.DesugaredAggregateList where
   expressions : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
   explicit_aliases : alloc.vec.Vec (core.option.Option
@@ -42,24 +42,28 @@ structure analysis.desugar.aggregate.DesugaredAggregateList where
   names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_analyzer::analysis::desugar::scope::ScopedColumn]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/scope.rs', lines 21:0-29:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/scope.rs', lines 22:0-34:1 -/
 structure analysis.desugar.scope.ScopedColumn where
   «name» : sail_plan_core.graph.id.SymbolId
   qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
   plan_ids : alloc.vec.Vec Std.I64
   data_type : core.option.Option sail_plan_core.graph.id.DataTypeId
   hidden_metadata : Bool
+  through_projection : Bool
+  bound_for_outer : Bool
   hidden_using_key : Bool
   origin : core.option.Option (sail_plan_core.graph.id.RelationId × Std.U32)
+  from_unrenewed_cte : Bool
+  recovery_depth : Std.Usize
 
 /-- [sail_plan_analyzer::analysis::desugar::scope::ScopeInfo]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/scope.rs', lines 59:0-62:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/scope.rs', lines 72:0-75:1 -/
 structure analysis.desugar.scope.ScopeInfo where
   columns : alloc.vec.Vec analysis.desugar.scope.ScopedColumn
   transparent_parent : core.option.Option sail_plan_core.graph.id.RelationId
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::BareAggregateSpec]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 65:0-76:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 70:0-81:1 -/
 structure analysis.desugar.aggregate.BareAggregateSpec where
   input : sail_plan_core.graph.id.RelationId
   grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
@@ -74,14 +78,14 @@ structure analysis.desugar.aggregate.BareAggregateSpec where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::partition::PartitionOpKind]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 23:0-26:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 24:0-27:1 -/
 @[discriminant isize]
 inductive analysis.desugar.partition.PartitionOpKind where
 | SparkPartitionId : analysis.desugar.partition.PartitionOpKind
 | MonotonicId : analysis.desugar.partition.PartitionOpKind
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::MixedAggregateSpec]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 78:0-94:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 83:0-99:1 -/
 structure analysis.desugar.aggregate.MixedAggregateSpec where
   input : sail_plan_core.graph.id.RelationId
   grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
@@ -105,7 +109,7 @@ structure analysis.desugar.aggregate.MixedAggregateSpec where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::AggregateHavingContext]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 97:0-105:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 102:0-110:1 -/
 structure analysis.desugar.aggregate.AggregateHavingContext where
   input_scope : analysis.desugar.scope.ScopeInfo
   aggregates : Slice sail_plan_core.graph.id.ExpressionId
@@ -119,7 +123,7 @@ structure analysis.desugar.aggregate.AggregateHavingContext where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::MixedAggregateExtractSpec]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 108:0-115:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 113:0-120:1 -/
 structure analysis.desugar.aggregate.MixedAggregateExtractSpec where
   aggregates : Slice sail_plan_core.graph.id.ExpressionId
   explicit_aliases : Slice (core.option.Option
@@ -130,20 +134,20 @@ structure analysis.desugar.aggregate.MixedAggregateExtractSpec where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::ExtractedMixedAggregates]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 117:0-121:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 122:0-126:1 -/
 structure analysis.desugar.aggregate.ExtractedMixedAggregates where
   pure_aggregates : analysis.desugar.aggregate.PureAggregates
   project_items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem
   output_names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::ExtractedGlobalAggregates]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 123:0-126:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 128:0-131:1 -/
 structure analysis.desugar.aggregate.ExtractedGlobalAggregates where
   pure_aggregates : analysis.desugar.aggregate.PureAggregates
   rewritten_items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::MixedAggregateScopeContext]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 129:0-137:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 134:0-142:1 -/
 structure analysis.desugar.aggregate.MixedAggregateScopeContext where
   with_grouping_expressions : Bool
   flat_grouping : Slice sail_plan_core.graph.id.ExpressionId
@@ -155,13 +159,13 @@ structure analysis.desugar.aggregate.MixedAggregateScopeContext where
   preserve_plan_ids : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::ContainsAggregateVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 139:0-142:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 144:0-147:1 -/
 structure analysis.desugar.aggregate.ContainsAggregateVisitor where
   window_functions : Slice sail_plan_core.graph.id.ExpressionId
   found : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::ExtractAggregateRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 159:0-164:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 164:0-169:1 -/
 structure analysis.desugar.aggregate.ExtractAggregateRewriter where
   pure_aggregates : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
   pure_aliases : alloc.vec.Vec (core.option.Option
@@ -170,14 +174,14 @@ structure analysis.desugar.aggregate.ExtractAggregateRewriter where
   window_function_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
 
 /-- [sail_plan_analyzer::analysis::desugar::window::ExtractWindowGeneratorsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 172:0-175:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 173:0-176:1 -/
 structure analysis.desugar.window.ExtractWindowGeneratorsRewriter where
   windows : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
     sail_plan_core.graph.id.SymbolId)
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::window::ExtractedAggregateWindowGenerators]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 26:0-31:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 27:0-32:1 -/
 structure analysis.desugar.window.ExtractedAggregateWindowGenerators where
   input : sail_plan_core.graph.id.RelationId
   grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
@@ -186,14 +190,25 @@ structure analysis.desugar.window.ExtractedAggregateWindowGenerators where
     sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::partition::ExtractPartitionOpsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 35:0-38:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 36:0-39:1 -/
 structure analysis.desugar.partition.ExtractPartitionOpsRewriter where
   ops : alloc.vec.Vec (analysis.desugar.partition.PartitionOpKind ×
     sail_plan_core.graph.id.SymbolId)
   reuse_existing : Bool
 
+/-- [sail_plan_analyzer::analysis::desugar::partition::ReplaceExistingPartitionOpsRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 70:0-72:1 -/
+structure analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter where
+  ops : Slice (analysis.desugar.partition.PartitionOpKind ×
+    sail_plan_core.graph.id.SymbolId)
+
+/-- [sail_plan_analyzer::analysis::desugar::window::CollectWindowFunctionIdsVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 80:0-82:1 -/
+structure analysis.desugar.window.CollectWindowFunctionIdsVisitor where
+  result : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
+
 /-- [sail_plan_analyzer::analysis::desugar::partition::ExtractedAggregatePartitionOps]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 28:0-33:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 29:0-34:1 -/
 structure analysis.desugar.partition.ExtractedAggregatePartitionOps where
   input : sail_plan_core.graph.id.RelationId
   grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
@@ -202,27 +217,32 @@ structure analysis.desugar.partition.ExtractedAggregatePartitionOps where
     sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 90:0-99:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 99:0-113:1 -/
 structure analysis.desugar.DesugarPlanRelationRewriter where
   case_sensitive : Bool
   group_by_aliases : Bool
   group_by_ordinal : Bool
+  order_by_ordinal : Bool
   outer_index_sentinel : sail_plan_core.graph.id.SymbolId
+  unqualified_file_meta_sentinel : sail_plan_core.graph.id.SymbolId
   root_relations : alloc.vec.Vec sail_plan_core.graph.id.RelationId
   preserve_wrappers : alloc.vec.Vec Bool
+  has_plan_id_parent : alloc.vec.Vec Bool
+  is_leaf_or_alias : alloc.vec.Vec Bool
   scopes : alloc.vec.Vec (core.option.Option analysis.desugar.scope.ScopeInfo)
   mapped_relations : alloc.vec.Vec (core.option.Option
     sail_plan_core.graph.id.RelationId)
+  plan_id_scopes : alloc.vec.Vec (Std.I64 × analysis.desugar.scope.ScopeInfo)
 
 /-- [sail_plan_analyzer::analysis::desugar::grouping::GroupingExpandOptions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 29:0-33:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 31:0-35:1 -/
 structure analysis.desugar.grouping.GroupingExpandOptions where
   case_sensitive : Bool
   group_by_aliases : Bool
   group_by_ordinal : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::grouping::GroupingExpandContext]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 36:0-41:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 38:0-43:1 -/
 structure analysis.desugar.grouping.GroupingExpandContext where
   aggregates : Slice sail_plan_core.graph.id.ExpressionId
   explicit_aliases : Slice (core.option.Option
@@ -230,13 +250,8 @@ structure analysis.desugar.grouping.GroupingExpandContext where
   input_scope : analysis.desugar.scope.ScopeInfo
   options : analysis.desugar.grouping.GroupingExpandOptions
 
-/-- [sail_plan_analyzer::analysis::desugar::window::CollectWindowFunctionIdsVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 79:0-81:1 -/
-structure analysis.desugar.window.CollectWindowFunctionIdsVisitor where
-  result : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
-
 /-- [sail_plan_analyzer::analysis::desugar::grouping::AliasRefVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 101:0-106:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 159:0-164:1 -/
 structure analysis.desugar.grouping.AliasRefVisitor where
   aliases : Slice sail_plan_core.graph.id.SymbolId
   input_scope : analysis.desugar.scope.ScopeInfo
@@ -291,7 +306,7 @@ structure analysis.desugar.wildcard.WildcardCallContext where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::recovery::StructFieldMatch]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 37:0-42:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 38:0-43:1 -/
 @[discriminant isize]
 inductive analysis.desugar.recovery.StructFieldMatch where
 | Unknown : analysis.desugar.recovery.StructFieldMatch
@@ -300,14 +315,43 @@ inductive analysis.desugar.recovery.StructFieldMatch where
 | Ambiguous : analysis.desugar.recovery.StructFieldMatch
 
 /-- [sail_plan_analyzer::analysis::desugar::expression::DesugarPlanExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/expression.rs', lines 36:0-42:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/expression.rs', lines 40:0-50:1 -/
 structure analysis.desugar.expression.DesugarPlanExpressionRewriter where
   scope : analysis.desugar.scope.ScopeInfo
+  scopes : Slice (core.option.Option analysis.desugar.scope.ScopeInfo)
   mapped_relations : Slice (core.option.Option
     sail_plan_core.graph.id.RelationId)
+  plan_id_scopes : Slice (Std.I64 × analysis.desugar.scope.ScopeInfo)
   case_sensitive : Bool
   recovered_start : core.option.Option Std.Usize
+  prefer_recovered : Bool
   outer_index_sentinel : sail_plan_core.graph.id.SymbolId
+  unqualified_file_meta_sentinel : sail_plan_core.graph.id.SymbolId
+
+/-- [sail_plan_analyzer::analysis::desugar::aggregate::ReplaceLateralAliasesRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 917:0-920:1 -/
+structure analysis.desugar.aggregate.ReplaceLateralAliasesRewriter where
+  replacements : Slice (sail_plan_core.graph.id.SymbolId × Std.Usize ×
+    sail_plan_core.graph.id.SymbolId)
+  case_sensitive : Bool
+
+/-- [sail_plan_analyzer::analysis::desugar::recovery::CollectRawUnresolvedColumnsVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 126:0-128:1 -/
+structure analysis.desugar.recovery.CollectRawUnresolvedColumnsVisitor where
+  out : alloc.vec.Vec sail_plan_core.graph.expression.UnresolvedColumn
+
+/-- [sail_plan_analyzer::analysis::desugar::helpers::DesugarFmtWork]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/helpers.rs', lines 671:0-675:1 -/
+@[discriminant isize]
+inductive analysis.desugar.helpers.DesugarFmtWork where
+| Static : Str → analysis.desugar.helpers.DesugarFmtWork
+| DataType :
+  sail_plan_core.graph.id.DataTypeId →
+  analysis.desugar.helpers.DesugarFmtWork
+| Expr :
+  sail_plan_core.graph.id.ExpressionId →
+  Std.Usize →
+  analysis.desugar.helpers.DesugarFmtWork
 
 /-- [sail_plan_analyzer::analysis::desugar::wildcard::ExpandedSelectItems]
     Source: 'crates/sail-plan-analyzer/src/analysis/desugar/wildcard.rs', lines 29:0-32:1 -/
@@ -324,49 +368,49 @@ structure analysis.desugar.wildcard.WildcardSpec where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::window::ContainsInputFileVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 122:0-124:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 123:0-125:1 -/
 structure analysis.desugar.window.ContainsInputFileVisitor where
   found : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::window::StageInputFileRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 141:0-144:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 142:0-145:1 -/
 structure analysis.desugar.window.StageInputFileRewriter where
   base_len : Std.Usize
   staged : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
     sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::window::ContainsWindowVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 33:0-35:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 34:0-36:1 -/
 structure analysis.desugar.window.ContainsWindowVisitor where
   found : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::window::ReferencesAnySymbolVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 97:0-101:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 98:0-102:1 -/
 structure analysis.desugar.window.ReferencesAnySymbolVisitor where
   targets : Slice sail_plan_core.graph.id.SymbolId
   case_sensitive : Bool
   found : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::window::ExtractWindowRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 52:0-55:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 53:0-56:1 -/
 structure analysis.desugar.window.ExtractWindowRewriter where
   window_items : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem
   base_index : Std.Usize
 
 /-- [sail_plan_analyzer::analysis::desugar::generator::ContainsGeneratorVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 70:0-72:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 72:0-74:1 -/
 structure analysis.desugar.generator.ContainsGeneratorVisitor where
   found : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::generator::ExtractNestedGeneratorRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 89:0-93:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 91:0-95:1 -/
 structure analysis.desugar.generator.ExtractNestedGeneratorRewriter where
   current_input : sail_plan_core.graph.id.RelationId
   gen_counter : Std.Usize
   skip_root : core.option.Option sail_plan_core.graph.id.ExpressionId
 
 /-- [sail_plan_analyzer::analysis::desugar::generator::GeneratorExtractState]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 63:0-68:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 65:0-70:1 -/
 structure analysis.desugar.generator.GeneratorExtractState where
   current_input : sail_plan_core.graph.id.RelationId
   gen_counter : Std.Usize
@@ -374,14 +418,14 @@ structure analysis.desugar.generator.GeneratorExtractState where
   names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_analyzer::analysis::desugar::generator::GeneratorExtractContext]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 57:0-61:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 59:0-63:1 -/
 structure analysis.desugar.generator.GeneratorExtractContext where
   input_scope : analysis.desugar.scope.ScopeInfo
   case_sensitive : Bool
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::generator::ProjectGeneratorsInput]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 39:0-47:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 40:0-48:1 -/
 structure analysis.desugar.generator.ProjectGeneratorsInput where
   input : sail_plan_core.graph.id.RelationId
   items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem
@@ -393,26 +437,20 @@ structure analysis.desugar.generator.ProjectGeneratorsInput where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::grouping::ReplaceGroupingExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 77:0-80:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 135:0-138:1 -/
 structure analysis.desugar.grouping.ReplaceGroupingExprRewriter where
   flat_grouping : Slice sail_plan_core.graph.id.ExpressionId
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::window::ReplaceExistingWindowGenRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 209:0-212:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/window.rs', lines 213:0-216:1 -/
 structure analysis.desugar.window.ReplaceExistingWindowGenRewriter where
   windows : Slice (sail_plan_core.graph.id.ExpressionId ×
     sail_plan_core.graph.id.SymbolId)
   case_sensitive : Bool
 
-/-- [sail_plan_analyzer::analysis::desugar::partition::ReplaceExistingPartitionOpsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 66:0-68:1 -/
-structure analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter where
-  ops : Slice (analysis.desugar.partition.PartitionOpKind ×
-    sail_plan_core.graph.id.SymbolId)
-
 /-- [sail_plan_analyzer::analysis::desugar::grouping::HavingAliasContext]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 44:0-50:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 46:0-52:1 -/
 structure analysis.desugar.grouping.HavingAliasContext where
   aggregates : Slice sail_plan_core.graph.id.ExpressionId
   explicit_aliases : Slice (core.option.Option
@@ -422,9 +460,10 @@ structure analysis.desugar.grouping.HavingAliasContext where
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::grouping::SubstituteHavingAliasesRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 52:0-54:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/grouping.rs', lines 54:0-57:1 -/
 structure analysis.desugar.grouping.SubstituteHavingAliasesRewriter where
   context : analysis.desugar.grouping.HavingAliasContext
+  changed : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::command::DesugarCommandExprRewriter]
     Source: 'crates/sail-plan-analyzer/src/analysis/desugar/command.rs', lines 19:0-21:1 -/
@@ -447,11 +486,10 @@ structure analysis.desugar.command.MergeUnqualifiedDisambiguator where
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::generator::LateralViewSpec]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 29:0-37:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 31:0-38:1 -/
 structure analysis.desugar.generator.LateralViewSpec where
   input : core.option.Option sail_plan_core.graph.id.RelationId
-  function : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
-  arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument
+  generator : sail_plan_core.graph.id.ExpressionId
   table_alias : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
   column_aliases : core.option.Option (alloc.vec.Vec
     sail_plan_core.graph.id.SymbolId)
@@ -459,16 +497,17 @@ structure analysis.desugar.generator.LateralViewSpec where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::generator::LateralViewGenerateSpec]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 49:0-54:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/generator.rs', lines 50:0-56:1 -/
 structure analysis.desugar.generator.LateralViewGenerateSpec where
   table_alias : Slice sail_plan_core.graph.id.SymbolId
   column_aliases : core.option.Option (alloc.vec.Vec
     sail_plan_core.graph.id.SymbolId)
   outer : Bool
+  case_sensitive : Bool
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::helpers::RenameUnresolvedColumnRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/helpers.rs', lines 18:0-21:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/helpers.rs', lines 20:0-23:1 -/
 structure analysis.desugar.helpers.RenameUnresolvedColumnRewriter where
   «from» : sail_plan_core.graph.id.SymbolId
   «to» : sail_plan_core.graph.id.SymbolId
@@ -518,35 +557,49 @@ structure analysis.desugar.join.UsingJoinProjection where
   columns : alloc.vec.Vec analysis.desugar.scope.ScopedColumn
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlan]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 60:0-60:23
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 61:0-61:23
     Visibility: public -/
 @[reducible]
 def analysis.desugar.DesugarPlan := Unit
 
 /-- [sail_plan_analyzer::analysis::desugar::surface::FillNaContext]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/surface.rs', lines 50:0-56:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/surface.rs', lines 54:0-61:1 -/
 structure analysis.desugar.surface.FillNaContext where
   coalesce_symbol : sail_plan_core.graph.id.SymbolId
+  isnan_symbol : sail_plan_core.graph.id.SymbolId
   columns : Slice sail_plan_core.graph.id.SymbolId
   values : Slice sail_plan_core.graph.id.ExpressionId
   input_scope : analysis.desugar.scope.ScopeInfo
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::surface::WithColumnEntryStep]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/surface.rs', lines 44:0-47:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/surface.rs', lines 48:0-51:1 -/
 structure analysis.desugar.surface.WithColumnEntryStep where
   entry : core.option.Option (sail_plan_core.graph.expression.SelectItem ×
     analysis.desugar.scope.ScopedColumn)
   replaced : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::surface::WithColumnSpec]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/surface.rs', lines 36:0-42:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/surface.rs', lines 40:0-46:1 -/
 structure analysis.desugar.surface.WithColumnSpec where
   column_name : sail_plan_core.graph.id.SymbolId
   expression : sail_plan_core.graph.id.ExpressionId
   metadata : core.option.Option sail_plan_core.graph.metadata.Metadata
   case_sensitive : Bool
   origin : sail_plan_core.graph.origin.Origin
+
+/-- [sail_plan_analyzer::analysis::desugar::surface::StatKind]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/surface.rs', lines 1733:0-1742:1 -/
+@[discriminant isize]
+inductive analysis.desugar.surface.StatKind where
+| Count : analysis.desugar.surface.StatKind
+| Mean : analysis.desugar.surface.StatKind
+| Stddev : analysis.desugar.surface.StatKind
+| Min : analysis.desugar.surface.StatKind
+| P25 : analysis.desugar.surface.StatKind
+| P50 : analysis.desugar.surface.StatKind
+| P75 : analysis.desugar.surface.StatKind
+| Max : analysis.desugar.surface.StatKind
 
 /-- [sail_plan_analyzer::analysis::desugar::pivot::UnpivotProjectionSpec]
     Source: 'crates/sail-plan-analyzer/src/analysis/desugar/pivot.rs', lines 78:0-86:1 -/
@@ -597,8 +650,14 @@ structure analysis.desugar.pivot.PivotSyntaxContext where
   input_scope : analysis.desugar.scope.ScopeInfo
   origin : sail_plan_core.graph.origin.Origin
 
+/-- [sail_plan_analyzer::analysis::desugar::recovery::CollectExtractFieldRefsVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 90:0-92:1 -/
+structure analysis.desugar.recovery.CollectExtractFieldRefsVisitor where
+  out : alloc.vec.Vec (sail_plan_core.graph.expression.UnresolvedColumn ×
+    sail_plan_core.graph.id.SymbolId)
+
 /-- [sail_plan_analyzer::analysis::desugar::sort::SortProjectExtras]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 48:0-53:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 53:0-58:1 -/
 structure analysis.desugar.sort.SortProjectExtras where
   added_aliases : Slice sail_plan_core.graph.id.SymbolId
   flat_grouping : Slice sail_plan_core.graph.id.ExpressionId
@@ -606,7 +665,7 @@ structure analysis.desugar.sort.SortProjectExtras where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::sort::ReplaceSortGroupingExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 55:0-60:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 60:0-65:1 -/
 structure analysis.desugar.sort.ReplaceSortGroupingExprRewriter where
   flat_grouping : Slice sail_plan_core.graph.id.ExpressionId
   work_scope : analysis.desugar.scope.ScopeInfo
@@ -614,20 +673,20 @@ structure analysis.desugar.sort.ReplaceSortGroupingExprRewriter where
   added_groups : alloc.vec.Vec (Std.Usize × sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::sort::SortOrderGroupingRewrite]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 42:0-45:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 47:0-50:1 -/
 structure analysis.desugar.sort.SortOrderGroupingRewrite where
   orders : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression
   added_groups : alloc.vec.Vec (Std.Usize × sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::sort::SortOrderAggregateRewrite]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 36:0-40:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 41:0-45:1 -/
 structure analysis.desugar.sort.SortOrderAggregateRewrite where
   orders : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression
   added_aggregates : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
   added_aliases : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_analyzer::analysis::desugar::sort::AggregateStack]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 29:0-34:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 34:0-39:1 -/
 structure analysis.desugar.sort.AggregateStack where
   project : core.option.Option (sail_plan_core.graph.relation.project.Project
     × sail_plan_core.graph.origin.Origin)
@@ -639,31 +698,20 @@ structure analysis.desugar.sort.AggregateStack where
   aggregate_id : sail_plan_core.graph.id.RelationId
 
 /-- [sail_plan_analyzer::analysis::desugar::recovery::RecoveredColumn]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 49:0-53:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 56:0-60:1 -/
 structure analysis.desugar.recovery.RecoveredColumn where
   depth : Std.Usize
   source_index : Std.Usize
   column : analysis.desugar.scope.ScopedColumn
 
-/-- [sail_plan_analyzer::analysis::desugar::recovery::CollectRawUnresolvedColumnsVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 119:0-121:1 -/
-structure analysis.desugar.recovery.CollectRawUnresolvedColumnsVisitor where
-  out : alloc.vec.Vec sail_plan_core.graph.expression.UnresolvedColumn
-
-/-- [sail_plan_analyzer::analysis::desugar::recovery::CollectExtractFieldRefsVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 83:0-85:1 -/
-structure analysis.desugar.recovery.CollectExtractFieldRefsVisitor where
-  out : alloc.vec.Vec (sail_plan_core.graph.expression.UnresolvedColumn ×
-    sail_plan_core.graph.id.SymbolId)
-
-/-- [sail_plan_analyzer::analysis::desugar::recovery::CollectExtractFieldPathsVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 55:0-57:1 -/
-structure analysis.desugar.recovery.CollectExtractFieldPathsVisitor where
+/-- [sail_plan_analyzer::analysis::desugar::recovery::CollectDynamicExtractTargetsVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 1191:0-1193:1 -/
+structure analysis.desugar.recovery.CollectDynamicExtractTargetsVisitor where
   out : alloc.vec.Vec (sail_plan_core.graph.expression.UnresolvedColumn ×
     (alloc.vec.Vec sail_plan_core.graph.id.SymbolId))
 
 /-- [sail_plan_analyzer::analysis::desugar::recovery::StructFieldStep]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 44:0-47:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 45:0-48:1 -/
 @[discriminant isize]
 inductive analysis.desugar.recovery.StructFieldStep where
 | Next :
@@ -673,8 +721,25 @@ inductive analysis.desugar.recovery.StructFieldStep where
   analysis.desugar.recovery.StructFieldMatch →
   analysis.desugar.recovery.StructFieldStep
 
+/-- [sail_plan_analyzer::analysis::desugar::recovery::AncestorLookup]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 50:0-54:1 -/
+@[discriminant isize]
+inductive analysis.desugar.recovery.AncestorLookup where
+| NotFound : analysis.desugar.recovery.AncestorLookup
+| Found :
+  Std.Usize →
+  analysis.desugar.scope.ScopedColumn →
+  analysis.desugar.recovery.AncestorLookup
+| Failed : analysis.desugar.recovery.AncestorLookup
+
+/-- [sail_plan_analyzer::analysis::desugar::recovery::CollectExtractFieldPathsVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 62:0-64:1 -/
+structure analysis.desugar.recovery.CollectExtractFieldPathsVisitor where
+  out : alloc.vec.Vec (sail_plan_core.graph.expression.UnresolvedColumn ×
+    (alloc.vec.Vec sail_plan_core.graph.id.SymbolId))
+
 /-- [sail_plan_analyzer::analysis::desugar::recovery::RecoveryRequest]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 27:0-35:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 27:0-36:1 -/
 structure analysis.desugar.recovery.RecoveryRequest where
   input_pre : sail_plan_core.graph.id.RelationId
   mapped_input : sail_plan_core.graph.id.RelationId
@@ -682,17 +747,18 @@ structure analysis.desugar.recovery.RecoveryRequest where
   raw_expressions : Slice sail_plan_core.graph.id.ExpressionId
   mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId)
   allow_shadowed_extract_recovery : Bool
+  resolve_independently : Bool
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::project::SelectExpressionSpec]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/project.rs', lines 54:0-58:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/project.rs', lines 58:0-62:1 -/
 structure analysis.desugar.project.SelectExpressionSpec where
   expression : sail_plan_core.graph.id.ExpressionId
   «alias» : core.option.Option sail_plan_core.graph.id.SymbolId
   metadata : core.option.Option sail_plan_core.graph.metadata.Metadata
 
 /-- [sail_plan_analyzer::analysis::desugar::project::ProjectItemOutput]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/project.rs', lines 46:0-51:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/project.rs', lines 50:0-55:1 -/
 structure analysis.desugar.project.ProjectItemOutput where
   items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem
   output_names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
@@ -701,14 +767,14 @@ structure analysis.desugar.project.ProjectItemOutput where
   explicit_alias : core.option.Option sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_analyzer::analysis::desugar::project::ProjectItemContext]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/project.rs', lines 40:0-44:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/project.rs', lines 44:0-48:1 -/
 structure analysis.desugar.project.ProjectItemContext where
   input_scope : analysis.desugar.scope.ScopeInfo
   has_hidden_metadata : Bool
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::maybe_strip_root_hidden_columns::{closure}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 135:58-135:71 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 199:58-199:71 -/
 @[reducible]
 def analysis.desugar.DesugarPlanRelationRewriter.maybe_strip_root_hidden_columns.closure
   :=

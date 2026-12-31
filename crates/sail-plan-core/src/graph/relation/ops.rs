@@ -148,11 +148,16 @@ impl RelationKind {
             Self::Filter(filter) => Some(filter.input),
             Self::Aggregate(aggregate) => Some(aggregate.input),
             Self::Window(window) => Some(window.input),
+            Self::PartitionedTopK(top_k) => Some(top_k.input),
             Self::Sort(sort) => Some(sort.input),
             Self::Limit(limit) => Some(limit.input),
+            Self::LocalLimit(limit) => Some(limit.input),
             Self::Distinct(distinct) => Some(distinct.input),
             Self::Generate(generate) => Some(generate.input),
             Self::Repartition(repartition) => Some(repartition.input),
+            Self::Buffer(buffer) => Some(buffer.input),
+            Self::Cooperative(coop) => Some(coop.input),
+            Self::OutputRequirement(req) => Some(req.input),
             Self::Sample(sample) => Some(sample.input),
             Self::Tail(tail) => Some(tail.input),
             Self::MonotonicId(node) => Some(node.input),
@@ -176,6 +181,7 @@ impl RelationKind {
             | Self::LocalRelation(_)
             | Self::Empty(_)
             | Self::Extension(_)
+            | Self::SharedCteRef(_)
             | Self::FragmentInput(_)
             | Self::WithCtes(_)
             | Self::WithRelations(_) => None,
@@ -207,6 +213,9 @@ impl RelationKind {
                 for &input in &extension.inputs {
                     stack.push(input);
                 }
+            }
+            Self::SharedCteRef(cte) => {
+                stack.push(cte.body);
             }
             Self::WithCtes(with_ctes) => {
                 for &(_, cte_relation) in &with_ctes.ctes {
@@ -260,6 +269,9 @@ impl RelationKind {
                 if let Deferred::Ready(read) = &scan.read {
                     for filter in &read.pushed_filters {
                         stack.push(filter.expression);
+                    }
+                    for order in &read.output_ordering {
+                        stack.push(order.expression);
                     }
                 }
             }
@@ -318,6 +330,14 @@ impl RelationKind {
                     stack.push(item.expression);
                 }
             }
+            Self::PartitionedTopK(top_k) => {
+                for &expression in &top_k.partition_by {
+                    stack.push(expression);
+                }
+                for order in &top_k.order_by {
+                    stack.push(order.expression);
+                }
+            }
             Self::Sort(sort) => {
                 for order in &sort.order {
                     stack.push(order.expression);
@@ -329,6 +349,12 @@ impl RelationKind {
                 }
                 if let Some(fetch) = limit.fetch {
                     stack.push(fetch);
+                }
+            }
+            Self::LocalLimit(_) | Self::Buffer(_) | Self::Cooperative(_) => {}
+            Self::OutputRequirement(req) => {
+                for order in &req.ordering {
+                    stack.push(order.expression);
                 }
             }
             Self::Distinct(distinct) => {
@@ -346,13 +372,33 @@ impl RelationKind {
                 }
             }
             Self::Generate(generate) => stack.push(generate.generator),
-            Self::Repartition(repartition) => {
-                if let RepartitionKind::Hash(expressions) = &repartition.kind {
+            Self::SeededRandom(node) => {
+                for column in &node.columns {
+                    stack.push(column.expression);
+                }
+            }
+            Self::Repartition(repartition) => match &repartition.kind {
+                RepartitionKind::Hash(expressions)
+                | RepartitionKind::OptimizerHash {
+                    keys: expressions, ..
+                }
+                | RepartitionKind::KeyDistribution(expressions) => {
                     for &expression in expressions {
                         stack.push(expression);
                     }
                 }
-            }
+                RepartitionKind::Range { order }
+                | RepartitionKind::SortPreservingMerge { order, .. } => {
+                    for item in order {
+                        stack.push(item.expression);
+                    }
+                }
+                RepartitionKind::RoundRobin
+                | RepartitionKind::Coalesce
+                | RepartitionKind::OptimizerRoundRobin
+                | RepartitionKind::LoweredCoalesce
+                | RepartitionKind::Single { .. } => {}
+            },
             Self::Tail(tail) => stack.push(tail.limit),
             Self::ExchangeWrite(write) => {
                 if let ExchangeDistribution::Hash { keys, .. } = &write.distribution {
@@ -387,9 +433,9 @@ impl RelationKind {
             | Self::Sample(_)
             | Self::MonotonicId(_)
             | Self::SparkPartitionId(_)
-            | Self::SeededRandom(_)
             | Self::SchemaPivot(_)
             | Self::Extension(_)
+            | Self::SharedCteRef(_)
             | Self::ExchangeRead(_)
             | Self::FragmentInput(_)
             | Self::SubqueryAlias(_)

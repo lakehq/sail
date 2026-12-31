@@ -68,9 +68,6 @@ pub fn classify_insert_target(
             && (matches!(save_mode, Some(WriteSaveMode::Append))
                 || facts.existing_in_place_overwrite));
     if !keep_as_insert {
-        if facts.supports_replace_on_or_using && facts.has_replace_matching_options {
-            return Err(InsertTargetClassificationError::CreateReplaceIncompatibleReplaceOnOrUsing);
-        }
         let effective_mode = match save_mode {
             Some(mode) => mode,
             None => WriteSaveMode::ErrorIfExists,

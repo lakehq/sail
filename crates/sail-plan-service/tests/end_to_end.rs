@@ -45,11 +45,11 @@ use sail_plan_core::graph::{
     AlterView, AlterViewOperation, AnalyzeTable, AnalyzeTables, Assignment, BinaryOperator,
     CacheCommand, CacheTable, CallArgument, CallProcedure, CallTableProcedure, CaseExpression,
     CatalogCommand, Checkpoint, ColumnMapping, ColumnPath, ColumnReference, Command,
-    CommandEffects, CommandKind, CommentOnCatalog, CommentOnDatabase, CreateCatalog,
-    CreateDatabase, CreateTable, CreateTableMode as GraphCreateTableMode, CreateTemporaryView,
-    DataType as GraphDataType, DataTypeId, Deferred, Delete, DescribeCatalog, DescribeQuery,
-    DisplayCommand, DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, Explain,
-    ExplainMode, Expression, ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext,
+    CommandEffects, CommandKind, CommentOnCatalog, CreateCatalog, CreateDatabase, CreateTable,
+    CreateTableMode as GraphCreateTableMode, CreateTemporaryView, DataType as GraphDataType,
+    DataTypeId, Deferred, Delete, DescribeCatalog, DescribeQuery, DisplayCommand,
+    DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, Explain, ExplainMode,
+    Expression, ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext,
     Field as GraphField, Filter, Insert, InsertMode, IsCached, Join, JoinCriteriaSyntax, JoinKind,
     ListCatalogs, Load, MaintenanceCommand, Merge, MergeActionKind, MergeClause, MergeClauseKind,
     Metadata, ObjectName, Origin, PartitionItem, PartitionSpec, PathTarget, PivotSyntax,
@@ -3504,6 +3504,7 @@ async fn pinned_function_handle_failure_and_sibling_operation_isolation() -> Tes
         &discover_req,
     )?;
     let pinned_handle = caps
+        .capabilities
         .target_handle
         .ok_or("expected pinned target handle from discovery")?;
 
@@ -3543,6 +3544,7 @@ async fn pinned_function_handle_failure_and_sibling_operation_isolation() -> Tes
         arguments: vec![FunctionBindArgumentDescriptor {
             field: arg_field.clone(),
             alias: None,
+            is_column: true,
             lambda_parameters: None,
             literal_value: None,
             constant_fragment: None,
@@ -4061,6 +4063,7 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
                 having: None,
                 with_grouping_expressions: false,
                 mode: AggregateMode::Single,
+                limit: None,
                 slot_mapping: None,
             }),
             Origin::none(),
@@ -4130,6 +4133,7 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
                 having: None,
                 with_grouping_expressions: false,
                 mode: AggregateMode::Single,
+                limit: None,
                 slot_mapping: None,
             }),
             Origin::none(),
@@ -4197,6 +4201,7 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
                 having: None,
                 with_grouping_expressions: false,
                 mode: AggregateMode::Single,
+                limit: None,
                 slot_mapping: None,
             }),
             Origin::none(),
@@ -4443,7 +4448,8 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
                 assert!(text1.contains("== Input Unified Plan =="));
                 assert!(text1.contains("== Planning Steps =="));
                 assert!(text1.contains("== Analyzed Unified Plan =="));
-                assert!(text1.contains("== Backend Physical Optimization =="));
+                assert!(text1.contains("== Optimized Physical Unified Plan =="));
+                assert!(!text1.contains("== Backend Physical Optimization =="));
             }
             _ => {}
         }
@@ -4524,7 +4530,7 @@ async fn handle_exhaustion_and_all_unsupported_command_dispositions() -> TestRes
             .is_err()
     );
 
-    // 2. Explicit negative coverage for all 17 intentionally unsupported catalog and maintenance
+    // 2. Explicit negative coverage for all 16 intentionally unsupported catalog and maintenance
     //    command variants through direct PlanGraph execution.
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
@@ -4563,18 +4569,6 @@ async fn handle_exhaustion_and_all_unsupported_command_dispositions() -> TestRes
                 Ok(CommandKind::Catalog(CatalogCommand::CommentOnCatalog(
                     CommentOnCatalog {
                         catalog: ObjectName::new(vec![s]),
-                        value: None,
-                    },
-                )))
-            }),
-        ),
-        (
-            "CommentOnDatabase",
-            Box::new(|g| {
-                let s = g.intern_symbol("db")?;
-                Ok(CommandKind::Catalog(CatalogCommand::CommentOnDatabase(
-                    CommentOnDatabase {
-                        database: ObjectName::new(vec![s]),
                         value: None,
                     },
                 )))
@@ -4723,7 +4717,7 @@ async fn handle_exhaustion_and_all_unsupported_command_dispositions() -> TestRes
         ),
     ];
 
-    assert_eq!(unsupported_builders.len(), 17);
+    assert_eq!(unsupported_builders.len(), 16);
     for (label, builder) in unsupported_builders {
         let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
@@ -5488,6 +5482,7 @@ async fn pinned_aggregate_missing_handle_and_two_signatures() -> TestResult {
         &discover_req,
     )?;
     let pinned_handle = caps
+        .capabilities
         .target_handle
         .ok_or("expected pinned aggregate handle")?;
 
@@ -5526,6 +5521,7 @@ async fn pinned_aggregate_missing_handle_and_two_signatures() -> TestResult {
             arguments: vec![FunctionBindArgumentDescriptor {
                 field: GraphField::new(name, ty, true),
                 alias: None,
+                is_column: true,
                 lambda_parameters: None,
                 literal_value: None,
                 constant_fragment: None,
@@ -5575,6 +5571,7 @@ async fn pinned_aggregate_missing_handle_and_two_signatures() -> TestResult {
         arguments: vec![FunctionBindArgumentDescriptor {
             field: GraphField::new(name, ty, true),
             alias: None,
+            is_column: true,
             lambda_parameters: None,
             literal_value: None,
             constant_fragment: None,
@@ -6007,6 +6004,7 @@ async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing(
                 having: None,
                 with_grouping_expressions: false,
                 mode: AggregateMode::Single,
+                limit: None,
                 slot_mapping: None,
             }),
             Origin::none(),

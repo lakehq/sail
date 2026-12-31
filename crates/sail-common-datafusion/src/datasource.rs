@@ -448,6 +448,8 @@ pub struct PhysicalSinkInfo {
     pub metadata_only: bool,
     pub mode: SinkMode,
     pub delta_append_predicate: Option<DeltaAppendPredicate>,
+    /// A Delta overwrite must fail validation unless its transaction is already committed.
+    pub delta_retry_validation_error: Option<crate::error::WriteValidationError>,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
@@ -549,6 +551,8 @@ pub struct MergeIntoOptions {
     pub residual_predicates: Vec<Expr>,
     /// Predicates from ON that only touch target columns (useful for early pruning)
     pub target_only_predicates: Vec<Expr>,
+    /// Precomputed file-level pruning predicates derived from bounded source join keys.
+    pub key_file_predicates: Vec<Expr>,
     /// Generation expressions for generated columns in the target table.
     /// Each entry is `(column_name, resolved_expr)` where `resolved_expr` initially
     /// references target schema field IDs and is rewritten to actual column names
@@ -682,6 +686,12 @@ pub trait DataSource: Send + Sync {
         None
     }
 
+    /// Returns an optional format-owned metadata rewriter for exact metadata-only aggregates,
+    /// metadata grouping, and empty-projection limits.
+    fn metadata_rewriter(&self) -> Option<Box<dyn crate::logical_rewriter::LogicalRewriter>> {
+        None
+    }
+
     /// Creates a logical [`TableSource`] for read.
     async fn create_source(
         &self,
@@ -745,6 +755,15 @@ pub trait DataSource: Send + Sync {
 
     /// Creates a logical plan for write.
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan>;
+
+    /// Marks a `TableSource` as requiring file provenance so scans disable metadata-only
+    /// row-count shortcuts when input file metadata functions are requested.
+    fn with_input_file_metadata_required(
+        &self,
+        source: Arc<dyn TableSource>,
+    ) -> Arc<dyn TableSource> {
+        source
+    }
 
     /// Creates a physical execution plan for reading `source` without constructing a DataFusion
     /// `LogicalPlan` or `TableScan`.

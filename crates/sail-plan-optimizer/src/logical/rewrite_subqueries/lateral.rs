@@ -6,16 +6,23 @@ use alloc::vec::Vec;
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
     CaseExpression, CastExpression, CastNaming, ColumnReference, Deferred, Expression,
-    ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, JoinKind, Origin, PlanGraph,
-    Project, Relation, RelationId, RelationKind, RelationSchema, SelectItem, TypedValue,
+    ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, Join, JoinCondition,
+    JoinKind, Origin, PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema,
+    SelectItem, TypedValue,
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, rewrite_expression};
 
 use crate::logical::helpers::rebuild_analyzed_expression;
+use crate::logical::rewrite_subqueries::filter::strip_outer_filter;
+use crate::logical::rewrite_subqueries::grouping::{
+    build_null_safe_domain_join_keys, try_seed_correlated_global_aggregate,
+};
 use crate::logical::rewrite_subqueries::helpers::{
     SubqueryRewriteContext, append_attrs_to_vec, append_passthrough_select_items,
-    combine_optional_filters, expression_has_outer_ref,
+    build_join_schema, combine_optional_filters, expression_has_outer_ref,
+    is_expr_null_literal_or_null_cast, project_to_attributes, relation_contains_outer_ref,
 };
+use crate::logical::rewrite_subqueries::join::split_join_equi_keys;
 
 #[derive(Clone, Copy)]
 pub(crate) struct OneRowLateralInput<'a> {
@@ -172,13 +179,23 @@ pub(crate) fn try_rewrite_one_row_scalar_subquery(
     else {
         return Ok(None);
     };
-    let Some(SelectItem::Expression { expression, .. }) = items.first() else {
-        return Ok(None);
-    };
-    if !has_any_outer_ref(graph, *expression, filter_pred) {
+    if items.is_empty() {
         return Ok(None);
     }
-    let converted_expr = convert_outer_refs_in_schema(graph, *expression, left_schema)?;
+    let SelectItem::Expression { expression, .. } = &items[0] else {
+        return Ok(None);
+    };
+    let expr_id = *expression;
+    if !has_any_outer_ref(graph, expr_id, filter_pred) {
+        if filter_pred.is_none()
+            && let Some(folded) =
+                try_fold_constant_one_row_scalar_expr(graph, expr_id, orig_nullable)?
+        {
+            return Ok(Some(folded));
+        }
+        return Ok(None);
+    }
+    let converted_expr = convert_outer_refs_in_schema(graph, expr_id, left_schema)?;
     if expression_has_outer_ref(graph, converted_expr) {
         return Ok(None);
     }
@@ -472,4 +489,312 @@ fn rewrite_one_row_lateral_inner(
         None => proj,
     };
     Ok(Some(final_relation))
+}
+
+fn try_fold_constant_one_row_scalar_expr(
+    graph: &mut PlanGraph,
+    expression: ExpressionId,
+    orig_nullable: bool,
+) -> PlanResult<Option<ExpressionId>> {
+    let Some(expr_node) = graph.expression(expression).cloned() else {
+        return Ok(None);
+    };
+    let Deferred::Ready(props) = expr_node.properties else {
+        return Ok(None);
+    };
+    if !props.constant || props.volatile || props.fallible {
+        return Ok(None);
+    }
+    let Deferred::Ready(mut field) = expr_node.field else {
+        return Ok(None);
+    };
+    if matches!(expr_node.kind, ExpressionKind::Literal(_)) {
+        if field.nullable == orig_nullable {
+            return Ok(Some(expression));
+        }
+        field.nullable = orig_nullable;
+        let adjusted = graph.add_expression(Expression {
+            kind: expr_node.kind,
+            field: Deferred::Ready(field),
+            properties: expr_node.properties,
+            origin: expr_node.origin,
+        })?;
+        return Ok(Some(adjusted));
+    }
+    if is_expr_null_literal_or_null_cast(graph, expression) {
+        field.nullable = true;
+        let null_lit = graph.add_expression(Expression {
+            kind: ExpressionKind::Literal(TypedValue {
+                data_type: field.data_type,
+                value: None,
+            }),
+            field: Deferred::Ready(field),
+            properties: Deferred::Ready(ExpressionProperties::constant_total()),
+            origin: expr_node.origin,
+        })?;
+        return Ok(Some(null_lit));
+    }
+    Ok(None)
+}
+
+pub(crate) fn select_items_contain_outer_ref(graph: &PlanGraph, items: &[SelectItem]) -> bool {
+    let mut i = 0usize;
+    while i < items.len() {
+        if let SelectItem::Expression { expression, .. } = &items[i]
+            && expression_has_outer_ref(graph, *expression)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+type LateralProjectLayer = (Vec<SelectItem>, RelationSchema, Origin);
+
+fn collect_lateral_project_layers(
+    graph: &PlanGraph,
+    right: RelationId,
+    origin: Origin,
+) -> PlanResult<(Vec<LateralProjectLayer>, RelationId, bool)> {
+    let mut layers: Vec<LateralProjectLayer> = Vec::new();
+    let mut cur = right;
+    let mut visited = vec![false; graph.relations().len()];
+    let mut is_one_row_empty = false;
+    let mut done = false;
+    while !done {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            done = true;
+        } else {
+            visited[idx] = true;
+            let rel = graph.require_relation(cur, origin)?.clone();
+            match rel.kind {
+                RelationKind::SubqueryAlias(alias) => {
+                    cur = alias.input;
+                }
+                RelationKind::Project(proj) => {
+                    if let Deferred::Ready(schema) = rel.schema {
+                        layers.push((proj.items, schema, rel.origin));
+                        cur = proj.input;
+                    } else {
+                        done = true;
+                    }
+                }
+                RelationKind::Empty(empty) if empty.produce_one_row => {
+                    is_one_row_empty = true;
+                    done = true;
+                }
+                _ => {
+                    done = true;
+                }
+            }
+        }
+    }
+    Ok((layers, cur, is_one_row_empty))
+}
+
+fn any_lateral_layer_has_outer_ref(graph: &PlanGraph, layers: &[LateralProjectLayer]) -> bool {
+    let mut li = 0usize;
+    while li < layers.len() {
+        if select_items_contain_outer_ref(graph, layers[li].0.as_slice()) {
+            return true;
+        }
+        li += 1;
+    }
+    false
+}
+
+fn append_select_items_slice(dest: &mut Vec<SelectItem>, src: &[SelectItem]) {
+    let mut i = 0usize;
+    while i < src.len() {
+        dest.push(src[i].clone());
+        i += 1;
+    }
+}
+
+fn apply_lateral_project_layers(
+    graph: &mut PlanGraph,
+    mut cur: RelationId,
+    left_schema: &RelationSchema,
+    layers: &[LateralProjectLayer],
+) -> PlanResult<RelationId> {
+    let mut rev = layers.len();
+    while rev > 0 {
+        rev -= 1;
+        let (ref raw_items, ref layer_schema, layer_origin) = layers[rev];
+        let mut proj_items = Vec::with_capacity(left_schema.attributes.len() + raw_items.len());
+        let mut out_attrs = Vec::with_capacity(left_schema.attributes.len() + raw_items.len());
+        append_passthrough_select_items(
+            graph,
+            left_schema.attributes.as_slice(),
+            layer_origin,
+            &mut proj_items,
+            &mut out_attrs,
+        )?;
+        let right_items = convert_one_row_select_items(
+            graph,
+            raw_items.as_slice(),
+            left_schema,
+            None,
+            layer_origin,
+        )?;
+        append_select_items_slice(&mut proj_items, right_items.as_slice());
+        append_attrs_to_vec(&mut out_attrs, layer_schema.attributes.as_slice());
+        let next_schema = RelationSchema::new(out_attrs);
+        cur = graph.add_relation_detached(Relation {
+            kind: RelationKind::Project(Project {
+                input: cur,
+                items: proj_items,
+            }),
+            schema: Deferred::Ready(next_schema),
+            origin: layer_origin,
+        })?;
+    }
+    Ok(cur)
+}
+
+pub(crate) fn try_rewrite_project_stack_lateral_join(
+    graph: &mut PlanGraph,
+    input: OneRowLateralInput<'_>,
+    ctx: SubqueryRewriteContext<'_>,
+) -> PlanResult<Option<RelationId>> {
+    let origin = ctx.origin;
+    if !matches!(
+        input.kind,
+        JoinKind::Inner | JoinKind::Cross | JoinKind::LeftOuter
+    ) {
+        return Ok(None);
+    }
+    let (layers, base_cur, is_one_row_empty) =
+        collect_lateral_project_layers(graph, input.right, origin)?;
+    if layers.is_empty() {
+        return Ok(None);
+    }
+    let any_layer_outer = any_lateral_layer_has_outer_ref(graph, layers.as_slice());
+    let base_rel = if !is_one_row_empty {
+        if !any_layer_outer || !matches!(input.kind, JoinKind::Inner | JoinKind::Cross) {
+            return Ok(None);
+        }
+        let (clean_base, base_corr) = strip_outer_filter(graph, base_cur, ctx)?;
+        if relation_contains_outer_ref(graph, clean_base) {
+            return Ok(None);
+        }
+        let base_schema = graph.require_relation_schema(clean_base, origin)?.clone();
+        let (equi_keys, residual_filter) = split_join_equi_keys(
+            graph,
+            base_corr,
+            input.left_schema,
+            &base_schema,
+            ctx.boolean_type,
+            ctx.and_name,
+            origin,
+        )?;
+        let join_kind = if equi_keys.is_empty() && residual_filter.is_none() {
+            JoinKind::Cross
+        } else {
+            JoinKind::Inner
+        };
+        let join_schema = build_join_schema(join_kind, input.left_schema, &base_schema);
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Join(Join {
+                left: input.left,
+                right: clean_base,
+                kind: join_kind,
+                condition: Deferred::Ready(JoinCondition {
+                    equi_keys,
+                    filter: residual_filter,
+                    null_aware: false,
+                }),
+                join_data_type: None,
+                strategy: Deferred::pending(),
+            }),
+            schema: Deferred::Ready(join_schema),
+            origin,
+        })?
+    } else {
+        if matches!(input.kind, JoinKind::LeftOuter) && input.condition.is_some() {
+            return Ok(None);
+        }
+        input.left
+    };
+
+    let mut cur =
+        apply_lateral_project_layers(graph, base_rel, input.left_schema, layers.as_slice())?;
+    if let Some(cond) = input.condition {
+        let converted_cond = convert_outer_refs_in_schema(graph, cond, input.left_schema)?;
+        let cur_schema = graph.require_relation_schema(cur, origin)?.clone();
+        cur = graph.add_relation_detached(Relation {
+            kind: RelationKind::Filter(Filter {
+                input: cur,
+                predicate: converted_cond,
+            }),
+            schema: Deferred::Ready(cur_schema),
+            origin,
+        })?;
+    }
+    Ok(Some(cur))
+}
+
+pub(crate) fn try_rewrite_seeded_global_agg_lateral_join(
+    graph: &mut PlanGraph,
+    input: OneRowLateralInput<'_>,
+    ctx: SubqueryRewriteContext<'_>,
+) -> PlanResult<Option<RelationId>> {
+    let origin = ctx.origin;
+    if !matches!(
+        input.kind,
+        JoinKind::Inner | JoinKind::Cross | JoinKind::LeftOuter
+    ) {
+        return Ok(None);
+    }
+    let orig_right_schema = graph.require_relation_schema(input.right, origin)?.clone();
+    let Some((seeded_rel, domain_attrs, outer_attrs)) = try_seed_correlated_global_aggregate(
+        graph,
+        input.left,
+        input.left_schema,
+        input.right,
+        ctx,
+    )?
+    else {
+        return Ok(None);
+    };
+    let seeded_schema = graph.require_relation_schema(seeded_rel, origin)?.clone();
+    let equi_keys = build_null_safe_domain_join_keys(graph, &outer_attrs, &domain_attrs, origin)?;
+    let join_kind = if matches!(input.kind, JoinKind::LeftOuter) {
+        JoinKind::LeftOuter
+    } else {
+        JoinKind::Inner
+    };
+    let joined_schema = build_join_schema(join_kind, input.left_schema, &seeded_schema);
+    let joined = graph.add_relation_detached(Relation {
+        kind: RelationKind::Join(Join {
+            left: input.left,
+            right: seeded_rel,
+            kind: join_kind,
+            condition: Deferred::Ready(JoinCondition {
+                equi_keys,
+                filter: input.condition,
+                null_aware: false,
+            }),
+            join_data_type: None,
+            strategy: Deferred::pending(),
+        }),
+        schema: Deferred::Ready(joined_schema),
+        origin,
+    })?;
+    let mut keep_attrs =
+        Vec::with_capacity(input.left_schema.attributes.len() + orig_right_schema.attributes.len());
+    append_attrs_to_vec(&mut keep_attrs, input.left_schema.attributes.as_slice());
+    let mut r_i = 0usize;
+    while r_i < orig_right_schema.attributes.len() {
+        let mut attr = orig_right_schema.attributes[r_i].clone();
+        if matches!(input.kind, JoinKind::LeftOuter) {
+            attr.field.nullable = true;
+        }
+        keep_attrs.push(attr);
+        r_i += 1;
+    }
+    let projected = project_to_attributes(graph, joined, keep_attrs.as_slice(), origin)?;
+    Ok(Some(projected))
 }

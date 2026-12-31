@@ -333,6 +333,7 @@ impl PlanResolver<'_> {
             join_key_pairs,
             residual_predicates,
             target_only_predicates,
+            key_file_predicates: Vec::new(),
             generated_column_exprs,
             identity_columns,
             default_column_exprs,

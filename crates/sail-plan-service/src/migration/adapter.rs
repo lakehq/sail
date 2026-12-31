@@ -4,9 +4,12 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Schema};
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::session::shared_cte::{SharedCteConfig, SharedCteExecution};
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::graph::{ExpressionFragment, Origin, PlanContext, PlanGraph};
 use sail_plan_engine::schedule::AnalyzedPlan;
@@ -202,14 +205,45 @@ pub async fn compile_spec_with_metrics(
     Ok((observed.compiled, observed.metrics))
 }
 
+fn plan_context_for_plan(
+    op: &PlanningOperation,
+    plan: &spec::Plan,
+    explicit_explain_mode: Option<&spec::ExplainMode>,
+) -> PlanContext {
+    let mut plan_context = op.plan_context();
+    let is_explain_analyze = matches!(explicit_explain_mode, Some(spec::ExplainMode::Analyze))
+        || matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::Explain {
+                    mode: spec::ExplainMode::Analyze,
+                    ..
+                },
+                ..
+            })
+        );
+    // EXPLAIN ANALYZE collects metrics directly on the driver, bypassing worker stages.
+    if is_explain_analyze
+        && let Ok(config) = op.context.extension::<SharedCteConfig>()
+        && matches!(config.execution(), SharedCteExecution::Workers)
+        && matches!(
+            op.context.runtime_env().memory_pool.memory_limit(),
+            MemoryLimit::Finite(_)
+        )
+    {
+        plan_context.planning.share_deterministic_ctes = false;
+    }
+    plan_context
+}
+
 /// Compiles a `spec::Plan` inside `op`.
 pub async fn compile_spec_with_operation(
     mut op: PlanningOperation,
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
     ensure_sql_frontend(&mut op);
-    let (graph, origins) =
-        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    let plan_context = plan_context_for_plan(&op, plan, None);
+    let (graph, origins) = translate_plan_for_operation(plan, plan_context, &mut op.catalog_state)?;
     compile_graph_with_operation(op, origins, graph).await
 }
 
@@ -224,8 +258,8 @@ where
     F: FnMut(&PlanGraph) -> String + Send,
 {
     ensure_sql_frontend(&mut op);
-    let (graph, origins) =
-        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    let plan_context = plan_context_for_plan(&op, plan, None);
+    let (graph, origins) = translate_plan_for_operation(plan, plan_context, &mut op.catalog_state)?;
     compile_observed_with_operation(op, origins, graph, options, render_graph).await
 }
 
@@ -271,8 +305,8 @@ pub async fn explain_plan_with_operation_and_metrics(
     mode: spec::ExplainMode,
 ) -> PlanServiceResult<(String, PlanningMetrics)> {
     ensure_sql_frontend(&mut op);
-    let (graph, origins) =
-        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    let plan_context = plan_context_for_plan(&op, plan, Some(&mode));
+    let (graph, origins) = translate_plan_for_operation(plan, plan_context, &mut op.catalog_state)?;
     explain_graph_with_operation_and_metrics(op, origins, graph, translate_explain_mode(&mode))
         .await
 }
@@ -318,8 +352,8 @@ pub async fn build_physical_plan_with_placement_and_operation(
     plan: &spec::Plan,
 ) -> PlanServiceResult<BuiltExecutionPlan> {
     ensure_sql_frontend(&mut op);
-    let (graph, origins) =
-        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    let plan_context = plan_context_for_plan(&op, plan, None);
+    let (graph, origins) = translate_plan_for_operation(plan, plan_context, &mut op.catalog_state)?;
     build_graph_with_operation(op, origins, graph).await
 }
 
@@ -331,8 +365,8 @@ pub async fn execute_plan(
     plan: &spec::Plan,
 ) -> PlanServiceResult<SendableRecordBatchStream> {
     let mut op = new_spec_operation(context, config, kernels);
-    let (graph, origins) =
-        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    let plan_context = plan_context_for_plan(&op, plan, None);
+    let (graph, origins) = translate_plan_for_operation(plan, plan_context, &mut op.catalog_state)?;
     execute_graph_with_operation(op, origins, graph).await
 }
 
@@ -344,6 +378,106 @@ pub fn resolve_data_type(
 ) -> PlanServiceResult<DataType> {
     let plan_context = config.next_plan_context();
     spec_data_type_to_arrow(data_type, &plan_context)
+}
+
+/// Collects deduplicated, percent-encoded input file URIs referenced by `plan`, matching Spark
+/// `DataFrame.inputFiles` semantics (including 0-byte listing files and registered partitions).
+pub async fn collect_input_files(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<Vec<String>> {
+    use sail_plan_backend::kernel::{
+        build_datafusion_expression_for_schema, build_datafusion_filter_expression,
+    };
+    use sail_plan_backend::registry::build_binding_key;
+    use sail_plan_core::graph::{Deferred, RelationId, RelationKind};
+
+    let mut op = new_spec_operation(context, config, kernels);
+    ensure_sql_frontend(&mut op);
+    let (graph, origins) =
+        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    let compiled = compile_graph_with_operation(op, origins, graph).await?;
+    let lease = compiled.lease();
+    let compiled_graph = compiled.graph();
+    let reachable = compiled_graph.reachable_relations();
+    let mut listing_scans = Vec::new();
+    let mut has_non_listing_scan = false;
+    for (idx, is_reachable) in reachable.iter().enumerate() {
+        if !*is_reachable {
+            continue;
+        }
+        let Some(rel) = compiled_graph.relation(RelationId(idx as u32)) else {
+            continue;
+        };
+        let RelationKind::Scan(scan) = &rel.kind else {
+            continue;
+        };
+        let (Deferred::Ready(source_id), Deferred::Ready(snapshot_id), Deferred::Ready(read)) =
+            (&scan.source, &scan.snapshot, &scan.read)
+        else {
+            continue;
+        };
+        let key = build_binding_key(compiled_graph, *source_id, *snapshot_id)?;
+        let Some(pinned) = lease.source(&key) else {
+            continue;
+        };
+        let sources = pinned.provider.listing_table_sources();
+        let has_listing = sources.iter().any(|s| {
+            s.downcast_ref::<sail_data_source::listing::table::ListingTableSource>()
+                .is_some()
+                || s.downcast_ref::<sail_data_source::listing::RegisteredTableSource>()
+                    .is_some()
+        });
+        if has_listing {
+            let filters = read
+                .pushed_filters
+                .iter()
+                .filter_map(|filter| {
+                    match build_datafusion_expression_for_schema(
+                        compiled_graph,
+                        filter.expression,
+                        &pinned.arrow_schema,
+                        None,
+                        compiled.kernels(),
+                        lease,
+                    ) {
+                        Ok(Some(expr)) => Some(Ok(expr)),
+                        _ => build_datafusion_filter_expression(
+                            compiled_graph,
+                            filter.expression,
+                            pinned.arrow_schema.as_ref(),
+                            None,
+                        )
+                        .transpose(),
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for src in sources {
+                listing_scans.push((src, filters.clone()));
+            }
+        } else {
+            has_non_listing_scan = true;
+        }
+    }
+    let mut files = if !listing_scans.is_empty() {
+        sail_data_source::listing::input_files::input_files_from_sources(context, listing_scans)
+            .await
+            .map_err(sail_plan_backend::error::PlanBackendError::from)?
+    } else {
+        Vec::new()
+    };
+    if has_non_listing_scan {
+        let built = crate::execute::build(context, &compiled).await?;
+        let phys_files =
+            sail_data_source::listing::input_files::input_files_from_physical_plan(&built.plan)
+                .map_err(sail_plan_backend::error::PlanBackendError::from)?;
+        files.extend(phys_files);
+        files.sort();
+        files.dedup();
+    }
+    Ok(files)
 }
 
 fn ensure_sql_frontend(op: &mut PlanningOperation) {

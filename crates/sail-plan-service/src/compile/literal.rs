@@ -79,7 +79,10 @@ pub(crate) fn scalar_value_to_expression(
                     unit: TimeUnit::Microsecond,
                     zone,
                 },
-                v.map(Value::Timestamp),
+                v.map(|value| Value::Timestamp {
+                    value,
+                    display: None,
+                }),
             )
         }
         ScalarValue::Decimal128(v, precision, scale) => add_literal(
@@ -170,9 +173,11 @@ fn add_internal_function_call(
                     filter: None,
                     order_by: Vec::new(),
                     capabilities: Deferred::Pending(()),
+                    output_field_names: Vec::new(),
                 }),
                 arguments,
                 argument_constants: Vec::new(),
+                argument_metadata: Vec::new(),
                 is_distinct: false,
                 ignore_nulls: None,
                 filter: None,

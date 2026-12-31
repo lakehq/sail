@@ -58,12 +58,27 @@ pub struct JoinDataType {
     pub is_right_struct: bool,
 }
 
+/// Partitioning mode selected for a physical hash join.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
+pub enum JoinPartitionMode {
+    Auto,
+    CollectLeft,
+    Partitioned,
+}
+
 /// Physical join execution strategy selected during physical planning.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum JoinStrategy {
-    Hash,
-    NestedLoop,
+    Hash {
+        mode: JoinPartitionMode,
+        projection: Option<Vec<u32>>,
+    },
+    SortMerge,
+    NestedLoop {
+        projection: Option<Vec<u32>>,
+    },
     Cross,
 }
 

@@ -5,9 +5,10 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    ColumnReference, Distinct, ExpressionId, ExpressionKind, Filter, Limit, Metadata, Origin,
-    PlanGraph, Project, Relation, RelationId, RelationKind, Repartition, RepartitionKind,
-    SelectItem, SetOperation, SubqueryAlias, SymbolId,
+    ColumnReference, DataType, Distinct, Expression, ExpressionId, ExpressionKind, Filter, Limit,
+    Metadata, Origin, PlanGraph, Project, Relation, RelationId, RelationKind, Repartition,
+    RepartitionKind, SelectItem, SetOpKind, SetOperation, SubqueryAlias, SymbolId, TypedValue,
+    Value,
 };
 use sail_plan_core::rewrite::require_mapped_relation;
 
@@ -22,14 +23,17 @@ use crate::analysis::desugar::helpers::{
 };
 use crate::analysis::desugar::partition::{
     extract_partition_ops_from_expr, extract_partition_ops_from_expr_list,
-    extract_partition_ops_from_project,
+    extract_partition_ops_from_project, extract_partition_ops_from_sort_orders,
 };
 use crate::analysis::desugar::recovery::RecoveryRequest;
 use crate::analysis::desugar::scope::{
     ScopeInfo, build_project_output_scope, build_visible_indexed_column_expr_list,
-    build_visible_rename_projection_items, count_visible_columns, renamed_visible_scope,
+    build_visible_rename_projection_items, carry_through_projection_metadata,
+    count_visible_columns, mark_bound_through_projection_metadata_in_scope, renamed_visible_scope,
     require_scope, scope_contains_name, scope_has_hidden_columns, scope_has_hidden_metadata,
-    shadow_hidden_metadata_by_aliases, strip_hidden_columns_from_relation,
+    scope_has_through_projection_metadata, shadow_hidden_metadata_by_aliases,
+    strip_connector_metadata_from_relation, strip_hidden_columns_from_relation,
+    strip_hidden_metadata_on_explicit_project_items,
 };
 use crate::analysis::desugar::wildcard::{ExpandedSelectItems, WildcardSpec};
 use crate::analysis::desugar::window::{
@@ -66,8 +70,16 @@ impl DesugarPlanRelationRewriter {
         keep_wrapper: bool,
         origin: Origin,
     ) -> PlanResult<(RelationId, ScopeInfo)> {
-        let mapped_input = require_mapped_relation(mapped, alias.input, origin)?;
-        let input_scope = require_scope(self.scopes.as_slice(), alias.input, origin)?;
+        let orig_input = alias.input;
+        let mapped_input = require_mapped_relation(mapped, orig_input, origin)?;
+        let input_scope = require_scope(self.scopes.as_slice(), orig_input, origin)?;
+        let strips_connector_metadata = !((orig_input.0 as usize) < self.is_leaf_or_alias.len()
+            && self.is_leaf_or_alias[orig_input.0 as usize]);
+        let (mapped_input, input_scope) = if strips_connector_metadata {
+            strip_connector_metadata_from_relation(graph, mapped_input, input_scope, origin)?
+        } else {
+            (mapped_input, input_scope)
+        };
         let raw_alias = alias.alias;
         let raw_qualifier = alias.qualifier.clone();
         let mut qualifier = alias.qualifier;
@@ -159,6 +171,7 @@ impl DesugarPlanRelationRewriter {
         graph: &mut PlanGraph,
         distinct: Distinct,
         mapped: &[Option<RelationId>],
+        is_dataframe: bool,
         origin: Origin,
     ) -> PlanResult<(RelationId, ScopeInfo)> {
         let input = require_mapped_relation(mapped, distinct.input, origin)?;
@@ -167,14 +180,25 @@ impl DesugarPlanRelationRewriter {
         let on_expressions = match distinct.on_expressions {
             Some(exprs) => Some(self.desugar_expr_list(graph, exprs.as_slice(), &input_scope)?),
             None => {
-                if scope_has_hidden_columns(&input_scope)
-                    && count_visible_columns(input_scope.columns.as_slice()) > 0
-                {
-                    Some(build_visible_indexed_column_expr_list(
-                        graph,
-                        input_scope.columns.as_slice(),
-                        origin,
-                    )?)
+                if is_dataframe && scope_has_hidden_columns(&input_scope) {
+                    if count_visible_columns(input_scope.columns.as_slice()) > 0 {
+                        Some(build_visible_indexed_column_expr_list(
+                            graph,
+                            input_scope.columns.as_slice(),
+                            origin,
+                        )?)
+                    } else {
+                        let int32_type = graph.add_data_type(DataType::Int32)?;
+                        let zero_val = graph.add_value(Value::Int32(0))?;
+                        let zero_lit = graph.add_expression(Expression::new(
+                            ExpressionKind::Literal(TypedValue {
+                                data_type: int32_type,
+                                value: Some(zero_val),
+                            }),
+                            origin,
+                        ))?;
+                        Some(vec![zero_lit])
+                    }
                 } else {
                     None
                 }
@@ -188,7 +212,7 @@ impl DesugarPlanRelationRewriter {
             origin,
         ))?;
         let mut output_scope = input_scope;
-        if is_on {
+        if is_on || is_dataframe {
             output_scope.transparent_parent = Some(distinct.input);
         } else {
             output_scope.transparent_parent = None;
@@ -216,7 +240,12 @@ impl DesugarPlanRelationRewriter {
         } else {
             left_scope
         };
-        output_scope.transparent_parent = None;
+        if matches!(operation.kind, SetOpKind::Union) {
+            clear_union_scope_qualifiers_and_non_cte_plan_ids(&mut output_scope);
+            output_scope.transparent_parent = None;
+        } else {
+            output_scope.transparent_parent = Some(operation.left);
+        }
         let rewritten = graph.add_relation_detached(Relation::new(
             RelationKind::SetOperation(SetOperation {
                 left,
@@ -240,15 +269,71 @@ impl DesugarPlanRelationRewriter {
     ) -> PlanResult<(RelationId, ScopeInfo)> {
         let input = require_mapped_relation(mapped, repartition.input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), repartition.input, origin)?;
+        let raw_expressions = match &repartition.kind {
+            RepartitionKind::Hash(exprs) => exprs.clone(),
+            RepartitionKind::Range { order } => {
+                let mut exprs = Vec::with_capacity(order.len());
+                let mut i = 0usize;
+                while i < order.len() {
+                    exprs.push(order[i].expression);
+                    i += 1;
+                }
+                exprs
+            }
+            _ => Vec::new(),
+        };
+        let (work_input, work_scope, recovered) = if raw_expressions.is_empty() {
+            (input, input_scope.clone(), false)
+        } else {
+            let request = RecoveryRequest {
+                input_pre: repartition.input,
+                mapped_input: input,
+                input_scope: &input_scope,
+                raw_expressions: raw_expressions.as_slice(),
+                mapped,
+                allow_shadowed_extract_recovery: false,
+                resolve_independently: true,
+                origin,
+            };
+            self.recover_missing_inputs(graph, request)?
+        };
+        let recovered_start = if recovered {
+            Some(input_scope.columns.len())
+        } else {
+            None
+        };
         let (repartition_input, kind, extra_partition_cols) = match repartition.kind {
-            RepartitionKind::RoundRobin => (input, RepartitionKind::RoundRobin, 0),
-            RepartitionKind::Coalesce => (input, RepartitionKind::Coalesce, 0),
+            RepartitionKind::RoundRobin => (work_input, RepartitionKind::RoundRobin, 0),
+            RepartitionKind::Coalesce => (work_input, RepartitionKind::Coalesce, 0),
             RepartitionKind::Hash(exprs) => {
-                let desugared = self.desugar_expr_list(graph, exprs.as_slice(), &input_scope)?;
+                let desugared = self.desugar_exprs_with_recovered(
+                    graph,
+                    exprs.as_slice(),
+                    &work_scope,
+                    recovered_start,
+                )?;
                 let (next_input, rewritten_exprs, extra) =
-                    extract_partition_ops_from_expr_list(graph, input, desugared, origin)?;
+                    extract_partition_ops_from_expr_list(graph, work_input, desugared, origin)?;
                 (next_input, RepartitionKind::Hash(rewritten_exprs), extra)
             }
+            RepartitionKind::Range { order } => {
+                let desugared = self.desugar_sort_orders_with_recovered(
+                    graph,
+                    order.as_slice(),
+                    &work_scope,
+                    recovered_start,
+                )?;
+                let (next_input, rewritten_order, extra) =
+                    extract_partition_ops_from_sort_orders(graph, work_input, desugared, origin)?;
+                (
+                    next_input,
+                    RepartitionKind::Range {
+                        order: rewritten_order,
+                    },
+                    extra,
+                )
+            }
+            other => (work_input, other, 0),
         };
         let mut rewritten = graph.add_relation_detached(Relation::new(
             RelationKind::Repartition(Repartition {
@@ -258,7 +343,7 @@ impl DesugarPlanRelationRewriter {
             }),
             origin,
         ))?;
-        if extra_partition_cols > 0 {
+        if recovered || extra_partition_cols > 0 {
             let restore_items = build_passthrough_items_by_index(
                 graph,
                 input_scope.columns.as_slice(),
@@ -296,6 +381,7 @@ impl DesugarPlanRelationRewriter {
             raw_expressions: raw_expressions.as_slice(),
             mapped,
             allow_shadowed_extract_recovery: false,
+            resolve_independently: false,
             origin,
         };
         let (work_input, work_scope, recovered) = self.recover_missing_inputs(graph, request)?;
@@ -314,6 +400,8 @@ impl DesugarPlanRelationRewriter {
             extract_partition_ops_from_expr(graph, work_input, predicate, origin)?;
         let (work_input, predicate, extra_window_cols) =
             extract_windows_from_filter_expr(graph, work_input, predicate, origin)?;
+        let mut output_scope = input_scope.with_transparent_parent(filter.input);
+        mark_bound_through_projection_metadata_in_scope(graph, &mut output_scope, &[predicate]);
         let filtered = graph.add_relation_detached(Relation::new(
             RelationKind::Filter(Filter {
                 input: work_input,
@@ -322,10 +410,10 @@ impl DesugarPlanRelationRewriter {
             origin,
         ))?;
         if recovered || extra_partition_cols > 0 || extra_window_cols > 0 {
-            let orig_len = input_scope.columns.len();
+            let orig_len = output_scope.columns.len();
             let restore_items = build_passthrough_items_by_index(
                 graph,
-                input_scope.columns.as_slice(),
+                output_scope.columns.as_slice(),
                 orig_len,
                 origin,
             )?;
@@ -336,9 +424,9 @@ impl DesugarPlanRelationRewriter {
                 }),
                 origin,
             ))?;
-            Ok((restored, input_scope.with_transparent_parent(filter.input)))
+            Ok((restored, output_scope))
         } else {
-            Ok((filtered, input_scope.with_transparent_parent(filter.input)))
+            Ok((filtered, output_scope))
         }
     }
 
@@ -392,16 +480,16 @@ impl DesugarPlanRelationRewriter {
             },
         )?;
 
-        // Extract any sibling partition-aware functions after generators.
-        let (input, desugared) =
-            extract_partition_ops_from_project(graph, input, desugared, origin)?;
-
-        // Extract global aggregate calls from `Project` BEFORE windows
-        // (e.g. `SELECT sum(count(*)) OVER () FROM t`).
+        // Extract global aggregate calls from `Project` BEFORE sibling partition ops and windows
+        // (e.g. `SELECT sum(count(*)) OVER () FROM t` or `SELECT max(id), monotonically_increasing_id()`).
         let before_global_agg = input;
         let (input, desugared) =
             extract_global_aggregates_from_project(graph, input, desugared, origin)?;
         let has_global_agg = input != before_global_agg;
+
+        // Extract any sibling partition-aware functions after generators and global aggregates.
+        let (input, desugared) =
+            extract_partition_ops_from_project(graph, input, desugared, origin)?;
 
         // Extract window expressions inside projection items into a `WindowRelation` below `Project`.
         let allow_stage_input_file = input.0 == original_input.0;
@@ -415,13 +503,32 @@ impl DesugarPlanRelationRewriter {
             origin,
         )?;
 
-        let output_scope = build_project_output_scope(
+        let mut output_scope = build_project_output_scope(
             graph,
             desugared.as_slice(),
             output_names.as_slice(),
             input_scope,
             self.case_sensitive,
         )?;
+        let mut desugared = desugared;
+        // Clear hidden metadata tags on any explicit user projection of a hidden metadata column
+        // so it becomes a regular visible output column.
+        strip_hidden_metadata_on_explicit_project_items(
+            graph,
+            desugared.as_mut_slice(),
+            input_scope,
+        );
+        // Spark file-source metadata (`through_projection == true`) flows through non-aggregate
+        // projections as hidden columns.
+        if !has_global_agg && scope_has_through_projection_metadata(input_scope) {
+            carry_through_projection_metadata(
+                graph,
+                input_scope,
+                &mut desugared,
+                &mut output_scope,
+                origin,
+            )?;
+        }
         let rewritten = graph.add_relation_detached(Relation::new(
             RelationKind::Project(Project {
                 input,
@@ -558,6 +665,18 @@ impl DesugarPlanRelationRewriter {
             },
             derived_name,
         ))
+    }
+}
+
+fn clear_union_scope_qualifiers_and_non_cte_plan_ids(scope: &mut ScopeInfo) {
+    let mut i = 0usize;
+    while i < scope.columns.len() {
+        scope.columns[i].qualifier.clear();
+        if !scope.columns[i].from_unrenewed_cte {
+            scope.columns[i].plan_ids.clear();
+        }
+        scope.columns[i].from_unrenewed_cte = false;
+        i += 1;
     }
 }
 

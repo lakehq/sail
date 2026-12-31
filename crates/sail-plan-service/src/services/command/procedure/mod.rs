@@ -176,6 +176,11 @@ async fn find_procedure_for_command(
                 ProcedureTarget::Table(name) => name_parts(graph, name)?,
                 ProcedureTarget::Path(path_sym) => {
                     let path = require_symbol(graph.symbols(), *path_sym)?;
+                    if path.trim().is_empty() {
+                        return Err(PlanServiceError::InvalidInput(
+                            "table path cannot be empty".to_string(),
+                        ));
+                    }
                     let url = normalize_table_location_url(&path)?;
                     vec![format.clone(), url]
                 }

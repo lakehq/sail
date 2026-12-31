@@ -310,25 +310,40 @@ impl FunctionResolver {
     /// Lists all public built-in functions, aliases, operators, and table functions for catalog
     /// discovery (`SHOW FUNCTIONS`, `spark.catalog.listFunctions()`, `getFunction`).
     pub fn list_public_function_statuses(&self) -> Vec<FunctionStatus> {
-        let mut statuses: Vec<FunctionStatus> = self
-            .entries
-            .values()
-            .filter(|entry| entry.is_public)
-            .map(|entry| FunctionStatus {
-                name: entry.name.clone(),
-                catalog: None,
-                namespace: None,
-                signatures: Vec::new(),
-                usage: None,
-                arguments: None,
-                examples: None,
-                note: None,
-                since: None,
-                deprecated: None,
-                class_name: String::new(),
-                is_temporary: true,
-            })
-            .collect();
+        let mut by_name: HashMap<String, FunctionStatus> = HashMap::new();
+        for status in crate::metadata::all_built_in_public_function_statuses() {
+            by_name.insert(status.name.clone(), status);
+        }
+        for entry in self.entries.values() {
+            if !entry.is_public || by_name.contains_key(&entry.name) {
+                continue;
+            }
+            let status = crate::metadata::built_in_public_function_status(&entry.name)
+                .or_else(|| {
+                    crate::metadata::built_in_public_function_status(&entry.target).map(
+                        |mut status| {
+                            status.name = entry.name.clone();
+                            status
+                        },
+                    )
+                })
+                .unwrap_or_else(|| FunctionStatus {
+                    name: entry.name.clone(),
+                    catalog: None,
+                    namespace: None,
+                    signatures: Vec::new(),
+                    usage: None,
+                    arguments: None,
+                    examples: None,
+                    note: None,
+                    since: None,
+                    deprecated: None,
+                    class_name: String::new(),
+                    is_temporary: true,
+                });
+            by_name.insert(status.name.clone(), status);
+        }
+        let mut statuses: Vec<FunctionStatus> = by_name.into_values().collect();
         statuses.sort_by(|a, b| a.name.cmp(&b.name));
         statuses
     }

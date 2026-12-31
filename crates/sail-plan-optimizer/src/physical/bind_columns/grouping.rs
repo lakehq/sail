@@ -23,6 +23,7 @@ pub(crate) fn build_aggregate_slot_mapping(
     origin: Origin,
 ) -> PlanResult<AggregateSlotMapping> {
     let mut flat_group_expressions = Vec::new();
+    let mut raw_group_slots = Vec::new();
     let mut current_masks = vec![Vec::new()];
     let mut has_grouping_set_expr = false;
 
@@ -33,6 +34,7 @@ pub(crate) fn build_aggregate_slot_mapping(
             graph,
             expr_id,
             &mut flat_group_expressions,
+            &mut raw_group_slots,
             &mut current_masks,
             &mut has_grouping_set_expr,
             origin,
@@ -55,29 +57,45 @@ pub(crate) fn build_aggregate_slot_mapping(
     );
     let mut output_slots = Vec::with_capacity(
         (if with_grouping_expressions {
-            flat_group_expressions.len()
+            if schema_group_count > flat_group_expressions.len() {
+                schema_group_count
+            } else {
+                flat_group_expressions.len()
+            }
         } else {
             0
         }) + aggregates.len(),
     );
     if with_grouping_expressions {
-        let use_dedup_output =
-            schema_group_count > 0 && schema_group_count < flat_group_expressions.len();
-        let mut g = 0usize;
-        let mut emitted = 0usize;
-        while g < flat_group_expressions.len() {
-            let duplicate_prev = use_dedup_output
-                && has_prior_structurally_equal_expr(
-                    graph,
-                    flat_group_expressions.as_slice(),
-                    g,
-                    flat_group_expressions[g],
-                );
-            if !duplicate_prev && (!use_dedup_output || emitted < schema_group_count) {
-                output_slots.push(AggregateOutputSlot::GroupingExpression(g as u32));
-                emitted += 1;
+        if schema_group_count == raw_group_slots.len()
+            && raw_group_slots.len() > flat_group_expressions.len()
+        {
+            let mut r = 0usize;
+            while r < raw_group_slots.len() {
+                output_slots.push(AggregateOutputSlot::GroupingExpression(
+                    raw_group_slots[r] as u32,
+                ));
+                r += 1;
             }
-            g += 1;
+        } else {
+            let use_dedup_output =
+                schema_group_count > 0 && schema_group_count < flat_group_expressions.len();
+            let mut g = 0usize;
+            let mut emitted = 0usize;
+            while g < flat_group_expressions.len() {
+                let duplicate_prev = use_dedup_output
+                    && has_prior_structurally_equal_expr(
+                        graph,
+                        flat_group_expressions.as_slice(),
+                        g,
+                        flat_group_expressions[g],
+                    );
+                if !duplicate_prev && (!use_dedup_output || emitted < schema_group_count) {
+                    output_slots.push(AggregateOutputSlot::GroupingExpression(g as u32));
+                    emitted += 1;
+                }
+                g += 1;
+            }
         }
     }
     let mut a = 0usize;
@@ -111,6 +129,21 @@ fn has_prior_structurally_equal_expr(
     false
 }
 
+fn find_prior_structurally_equal_expr_index(
+    graph: &PlanGraph,
+    exprs: &[ExpressionId],
+    needle: ExpressionId,
+) -> Option<usize> {
+    let mut i = 0usize;
+    while i < exprs.len() {
+        if expressions_equal_bound_display_key(graph, exprs[i], needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn extract_grouping_set_expr(
     graph: &PlanGraph,
     expr_id: ExpressionId,
@@ -126,6 +159,7 @@ fn step_group_expr(
     graph: &PlanGraph,
     expr_id: ExpressionId,
     flat_group_expressions: &mut Vec<ExpressionId>,
+    raw_group_slots: &mut Vec<usize>,
     current_masks: &mut Vec<Vec<bool>>,
     has_grouping_set_expr: &mut bool,
     origin: Origin,
@@ -133,61 +167,88 @@ fn step_group_expr(
     if let Some((gs, expr_origin)) = extract_grouping_set_expr(graph, expr_id) {
         *has_grouping_set_expr = true;
         let (sub_ids, sub_masks) = expand_grouping_set_masks(graph, gs, expr_origin)?;
-        *current_masks =
-            cross_product_masks(current_masks.as_slice(), sub_masks.as_slice(), origin)?;
-        append_expr_ids(flat_group_expressions, sub_ids.as_slice());
+        merge_grouping_step(
+            graph,
+            flat_group_expressions,
+            raw_group_slots,
+            current_masks,
+            sub_ids.as_slice(),
+            sub_masks.as_slice(),
+            origin,
+        )?;
     } else {
-        flat_group_expressions.push(expr_id);
-        append_false_to_masks(current_masks);
+        let single_mask = vec![vec![false]];
+        merge_grouping_step(
+            graph,
+            flat_group_expressions,
+            raw_group_slots,
+            current_masks,
+            &[expr_id],
+            single_mask.as_slice(),
+            origin,
+        )?;
     }
     Ok(())
 }
 
-fn append_expr_ids(dst: &mut Vec<ExpressionId>, src: &[ExpressionId]) {
-    sail_plan_core::graph::remap::append_cloned(dst, src);
-}
-
-fn append_false_to_masks(masks: &mut [Vec<bool>]) {
-    let mut i = 0usize;
-    while i < masks.len() {
-        masks[i].push(false);
-        i += 1;
-    }
-}
-
-fn cross_product_masks(
-    left: &[Vec<bool>],
-    right: &[Vec<bool>],
+fn merge_grouping_step(
+    graph: &PlanGraph,
+    flat_group_expressions: &mut Vec<ExpressionId>,
+    raw_group_slots: &mut Vec<usize>,
+    current_masks: &mut Vec<Vec<bool>>,
+    sub_ids: &[ExpressionId],
+    sub_masks: &[Vec<bool>],
     origin: Origin,
-) -> PlanResult<Vec<Vec<bool>>> {
-    let left_len = left.len();
-    let right_len = right.len();
+) -> PlanResult<()> {
+    let left_len = current_masks.len();
+    let right_len = sub_masks.len();
     if left_len > 0 && right_len > MAX_GROUPING_SET_MASKS / left_len {
         return Err(PlanError::ConstraintViolation { origin });
     }
-    let total = left_len * right_len;
-    let mut out = Vec::with_capacity(total);
+    let mut sub_slots = Vec::with_capacity(sub_ids.len());
+    let mut s = 0usize;
+    while s < sub_ids.len() {
+        let slot = match find_prior_structurally_equal_expr_index(
+            graph,
+            flat_group_expressions.as_slice(),
+            sub_ids[s],
+        ) {
+            Some(existing) => existing,
+            None => {
+                let idx = flat_group_expressions.len();
+                flat_group_expressions.push(sub_ids[s]);
+                idx
+            }
+        };
+        sub_slots.push(slot);
+        raw_group_slots.push(slot);
+        s += 1;
+    }
+    let new_width = flat_group_expressions.len();
+    let mut out = Vec::with_capacity(left_len * right_len);
     let mut i = 0usize;
     while i < left_len {
-        append_combined_masks(&mut out, left[i].as_slice(), right);
+        let mut j = 0usize;
+        while j < right_len {
+            let mut combined = vec![true; new_width];
+            let mut k = 0usize;
+            while k < current_masks[i].len() {
+                combined[k] = current_masks[i][k];
+                k += 1;
+            }
+            let mut m = 0usize;
+            while m < sub_slots.len() && m < sub_masks[j].len() {
+                let slot = sub_slots[m];
+                combined[slot] = combined[slot] && sub_masks[j][m];
+                m += 1;
+            }
+            out.push(combined);
+            j += 1;
+        }
         i += 1;
     }
-    Ok(out)
-}
-
-fn append_combined_masks(out: &mut Vec<Vec<bool>>, base: &[bool], right: &[Vec<bool>]) {
-    let mut j = 0usize;
-    while j < right.len() {
-        let mut combined = Vec::with_capacity(base.len() + right[j].len());
-        append_bools(&mut combined, base);
-        append_bools(&mut combined, right[j].as_slice());
-        out.push(combined);
-        j += 1;
-    }
-}
-
-fn append_bools(dst: &mut Vec<bool>, src: &[bool]) {
-    sail_plan_core::graph::remap::append_cloned(dst, src);
+    *current_masks = out;
+    Ok(())
 }
 
 fn expand_grouping_set_masks(
@@ -204,8 +265,7 @@ fn expand_grouping_set_masks(
             let mut masks = Vec::with_capacity(n + 1);
             let mut step = 0usize;
             while step <= n {
-                let keep = n - step;
-                masks.push(build_prefix_mask(n, keep));
+                masks.push(build_prefix_mask(n, step));
                 step += 1;
             }
             Ok((items.clone(), masks))

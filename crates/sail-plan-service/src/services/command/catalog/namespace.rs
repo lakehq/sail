@@ -126,10 +126,24 @@ pub(crate) fn resolve(
             },
             CommandEffects::read_only(),
         )?,
-        CatalogCommand::CommentOnDatabase(_) => {
-            return Err(PlanServiceError::Unsupported(
-                "COMMENT ON DATABASE is not yet supported in unified planner".to_string(),
-            ));
+        CatalogCommand::CommentOnDatabase(c) => {
+            let options = match optional_symbol_string(graph, c.value)? {
+                Some(value) => AlterDatabaseOptions::SetProperties {
+                    properties: vec![("comment".to_string(), value)],
+                },
+                None => AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["comment".to_string()],
+                    if_exists: true,
+                },
+            };
+            catalog_builder(
+                context,
+                command::CatalogCommand::AlterDatabase {
+                    database: name_parts(graph, &c.database)?,
+                    options,
+                },
+                CommandEffects::catalog_only(),
+            )?
         }
         _ => {
             return Err(PlanServiceError::InvalidInput(

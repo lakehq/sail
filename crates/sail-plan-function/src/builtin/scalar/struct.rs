@@ -16,7 +16,7 @@ fn r#struct(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         .map(|(i, (expr, name))| {
             if let Some(alias) = expr.alias_name() {
                 alias
-            } else if !name.is_empty() && expr.as_literal().is_none() {
+            } else if !name.is_empty() {
                 name.clone()
             } else {
                 format!("col{}", i + 1)

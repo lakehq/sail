@@ -22,13 +22,15 @@ use sail_plan_analyzer::analysis::{
 };
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::error::PlanBackendResult;
+use sail_plan_backend::finalize::{
+    finalize_provider_execution_plan, without_datafusion_optimizers,
+};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{CommandEffects, CommandId, Deferred, Field, PlanGraph, Update};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::execute::optimize_required_physical_plan;
 use crate::operation::{PlanningOperation, WriteTargetHandle};
 use crate::services::command::write::assignment::{
     DefaultColumnContext, build_write_expression, resolve_default_column_from_analyzed,
@@ -58,7 +60,13 @@ pub(crate) async fn resolve(
         ));
     }
     let table_parts = name_parts(graph, &cmd.target.name)?;
-    let resolved = resolve_row_level_target(&op.context, &op.config, &table_parts).await?;
+    let resolved = resolve_row_level_target(
+        &op.context,
+        &op.config,
+        &table_parts,
+        Some(&mut op.catalog_state),
+    )
+    .await?;
     let output_schema = resolved
         .lake_source
         .write_output_schema(WriteOutputKind::Update);
@@ -105,10 +113,69 @@ pub(crate) async fn analyze(
             .iter()
             .map(|attr| attr.field.clone())
             .collect();
+        let table_alias_str = optional_symbol_string(graph, cmd.target.alias)?;
+        let alias_str = table_alias_str.as_deref();
+        let parsed_target_identifier = name_parts(graph, &cmd.target.name)?;
+        let resolved_table_name = op
+            .catalog_state
+            .write_target(WriteTargetHandle(site))
+            .map(|resolved| resolved.target.table_name.clone())
+            .unwrap_or_default();
+        let case_sensitive = op.config.case_sensitive;
+        let names_equal = |left: &str, right: &str| {
+            if case_sensitive {
+                left == right
+            } else {
+                left.eq_ignore_ascii_case(right)
+            }
+        };
+        let field_names: Vec<&str> = target_fields
+            .iter()
+            .filter_map(|f| graph.symbols().get(f.name))
+            .collect();
+        let stripped_assignments: Vec<_> = cmd
+            .assignments
+            .iter()
+            .map(|assignment| {
+                let mut stripped = assignment.clone();
+                let parts: Vec<&str> = stripped
+                    .column
+                    .0
+                    .iter()
+                    .filter_map(|&sym| graph.symbols().get(sym))
+                    .collect();
+                if parts.len() == stripped.column.0.len() {
+                    let has_alias_qualifier = parts.len() > 1
+                        && alias_str.is_some_and(|alias| names_equal(alias, parts[0]));
+                    if has_alias_qualifier {
+                        stripped.column.0.remove(0);
+                    } else if let Some(root_position) = parts
+                        .iter()
+                        .position(|part| field_names.iter().any(|name| names_equal(name, part)))
+                        && root_position > 0
+                    {
+                        let qualifier = &parts[..root_position];
+                        let matches_suffix = |ident: &[String]| {
+                            qualifier.len() <= ident.len()
+                                && qualifier
+                                    .iter()
+                                    .zip(&ident[ident.len() - qualifier.len()..])
+                                    .all(|(left, right)| names_equal(left, right))
+                        };
+                        if matches_suffix(&resolved_table_name)
+                            || matches_suffix(&parsed_target_identifier)
+                        {
+                            stripped.column.0.drain(..root_position);
+                        }
+                    }
+                }
+                stripped
+            })
+            .collect();
         let resolved_dests = resolve_assignment_destinations(
             graph.symbols(),
             graph.data_types(),
-            cmd.assignments.as_slice(),
+            stripped_assignments.as_slice(),
             target_fields.as_slice(),
             op.config.case_sensitive,
         )
@@ -284,6 +351,15 @@ fn build_physical_update_request(
         };
         let root_field = resolved.schema.field(root_index);
         let root_name = root_field.name().clone();
+        if resolved.target.format.eq_ignore_ascii_case("delta")
+            && sail_common_datafusion::column_features::ColumnFeatures::from_field(root_field)
+                .identity()
+                .is_some()
+        {
+            return Err(PlanServiceError::Unsupported(format!(
+                "UPDATE cannot assign Delta identity column '{root_name}'"
+            )));
+        }
         let mut canonical_path = vec![root_name.clone()];
         let mut data_type = root_field.data_type().clone();
         for requested in &parts[1..] {
@@ -423,13 +499,84 @@ impl PinnedPlanBuilder for PhysicalUpdateBuilder {
         _inputs: Vec<Arc<dyn ExecutionPlan>>,
         state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-        let plan = self
-            .lake_source
-            .plan_physical_update(state, self.request.clone())
-            .await?;
-        Ok(optimize_required_physical_plan(
-            plan,
-            state.config_options().as_ref(),
-        )?)
+        let no_opt_state = without_datafusion_optimizers(state);
+        let has_subquery =
+            self.request.condition.as_ref().is_some_and(|c| {
+                crate::services::command::write::subquery::expr_contains_subquery(&c.expr)
+            }) || self.request.assignments.iter().any(|a| {
+                crate::services::command::write::subquery::expr_contains_subquery(&a.value)
+            });
+        let plan = if !has_subquery {
+            self.lake_source
+                .plan_physical_update(&no_opt_state, self.request.clone())
+                .await?
+        } else {
+            let request = self.request.clone();
+            let table_source = self
+                .lake_source
+                .create_source(&no_opt_state, request.source_info)
+                .await?;
+            let table_name = request
+                .target
+                .table_name
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "target".to_string());
+            let mut target_plan =
+                datafusion_expr::LogicalPlanBuilder::scan(table_name, table_source, None)?
+                    .build()?;
+            if let Some(alias) = request.table_alias {
+                target_plan = datafusion_expr::LogicalPlan::SubqueryAlias(
+                    datafusion_expr::SubqueryAlias::try_new(
+                        Arc::new(target_plan),
+                        datafusion_common::TableReference::Bare {
+                            table: Arc::from(alias),
+                        },
+                    )?,
+                );
+            }
+            let input_schema = target_plan.schema().clone();
+            let resolved_target_field_names: Vec<String> = input_schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            let update_info = sail_common_datafusion::datasource::UpdateInfo {
+                target_plan: Arc::new(target_plan),
+                target: request.target,
+                condition: request.condition,
+                assignments: request.assignments,
+                input_schema,
+                resolved_target_field_names,
+                case_sensitive: request.case_sensitive,
+                generated_column_exprs: request.generated_column_expressions,
+                check_constraint_exprs: request.check_constraint_expressions,
+            };
+            match self
+                .lake_source
+                .plan_row_level_operation(
+                    &no_opt_state,
+                    sail_common_datafusion::lakesource::RowLevelOperation::Update(Box::new(
+                        update_info,
+                    )),
+                )
+                .await
+            {
+                Ok(logical_plan) => {
+                    let logical_plan =
+                        crate::services::command::write::subquery::decorrelate_row_level_plan(
+                            logical_plan,
+                        )?;
+                    no_opt_state.create_physical_plan(&logical_plan).await?
+                }
+                Err(datafusion_common::DataFusionError::NotImplemented(_)) => {
+                    self.lake_source
+                        .plan_physical_update(&no_opt_state, self.request.clone())
+                        .await?
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        finalize_provider_execution_plan(plan, state.config_options().as_ref())
     }
 }

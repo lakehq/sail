@@ -5,10 +5,11 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    AttributeId, ColumnReference, CommandKind, DataType, DataTypeId, Deferred, Expression,
-    ExpressionId, ExpressionKind, Filter, InputIndex, InputSlot, Origin, PlanGraph, PlanRoot,
-    PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan, ScanRead, SelectItem,
-    SiteId, SnapshotId, SourceId, SymbolId,
+    Attribute, AttributeId, ColumnReference, CommandKind, DataType, DataTypeId, Deferred,
+    Expression, ExpressionId, ExpressionKind, Field, Filter, InputIndex, InputSlot, JoinKind,
+    Origin, PlanGraph, PlanRoot, Project, PushedFilter, Relation, RelationId, RelationKind,
+    RelationSchema, RepartitionKind, Scan, ScanRead, SelectItem, SiteId, SnapshotId, SourceId,
+    SymbolId,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, collect_referenced_attributes, combine_conjuncts,
@@ -17,7 +18,9 @@ use sail_plan_core::rewrite::{
 };
 use sail_plan_macro::rule;
 
-use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
+use crate::logical::helpers::{
+    expr_contains_subquery_or_outer, rebuild_analyzed_expression, remap_relation_children,
+};
 
 /// Provider pushdown classification for one candidate filter conjunct.
 #[derive(Clone, Copy)]
@@ -53,6 +56,9 @@ pub struct ScanReadDecision {
     pub filter_statuses: Vec<FilterPushdownStatus>,
     pub required_from_above: Vec<AttributeId>,
     pub partition_count: u32,
+    pub statistics: sail_plan_core::graph::ScanStatistics,
+    pub is_file_scan: bool,
+    pub supports_limit_pushdown: bool,
 }
 
 /// Imports validated scan read decisions (`Exact`, `Inexact`, `Unsupported` pushdown and projection
@@ -165,7 +171,7 @@ fn seed_root_demand(graph: &PlanGraph, root: PlanRoot, demanded: &mut [Vec<Attri
                     current = explain.target;
                 } else {
                     let mut inputs = Vec::new();
-                    command.push_executable_relations(&mut inputs);
+                    command.push_input_relations(&mut inputs);
                     for input in inputs {
                         seed_relation_demand(graph, input, demanded);
                     }
@@ -226,16 +232,30 @@ impl RelationRewriter for ImportScanReadsRelationRewriter<'_> {
             }
             Err(kind) => kind,
         };
-        remap_relation_children(
+        let kind = match kind.into_project() {
+            Ok(project) => {
+                let mapped_input = require_mapped_relation(mapped, project.input, origin)?;
+                return graph.add_relation_detached(Relation {
+                    kind: RelationKind::Project(Project {
+                        input: mapped_input,
+                        items: project.items,
+                    }),
+                    schema,
+                    origin,
+                });
+            }
+            Err(kind) => kind,
+        };
+        let synced = sync_pruned_relation_schema(
             graph,
-            id,
             Relation {
                 kind,
                 schema,
                 origin,
             },
             mapped,
-        )
+        )?;
+        remap_relation_children(graph, id, synced, mapped)
     }
 }
 
@@ -320,6 +340,13 @@ impl ImportScanReadsRelationRewriter<'_> {
                     projection,
                     pushed_filters,
                     partition_count: decision.partition_count,
+                    limit: None,
+                    statistics: decision.statistics,
+                    is_file_scan: decision.is_file_scan,
+                    wrap_input_file_metadata: false,
+                    optimize_row_group_partitions: false,
+                    supports_limit_pushdown: decision.supports_limit_pushdown,
+                    output_ordering: Vec::new(),
                 }),
             }),
             schema: Deferred::Ready(schema),
@@ -418,6 +445,47 @@ fn propagate_demand(
     Ok(())
 }
 
+fn bump_parent_count(parent_count: &mut [u32], idx: usize) {
+    if idx < parent_count.len() {
+        let next = parent_count[idx].saturating_add(1);
+        parent_count[idx] = next;
+    }
+}
+
+fn propagate_join_demand(
+    graph: &PlanGraph,
+    join: &sail_plan_core::graph::Join,
+    current_demand: Vec<AttributeId>,
+    parent_count: &mut [u32],
+    demanded: &mut [Vec<AttributeId>],
+) -> PlanResult<()> {
+    let left_idx = join.left.0 as usize;
+    let right_idx = join.right.0 as usize;
+    bump_parent_count(parent_count, left_idx);
+    bump_parent_count(parent_count, right_idx);
+    let mut join_needed = current_demand;
+    if let Deferred::Ready(ref cond) = join.condition {
+        collect_join_equi_key_refs(graph, cond.equi_keys.as_slice(), &mut join_needed)?;
+        if let Some(f) = cond.filter {
+            let f_refs = collect_referenced_attributes(graph, f)?;
+            push_unique_attributes(&mut join_needed, f_refs.as_slice());
+        }
+    }
+    if left_idx < demanded.len()
+        && let Some(left_schema) = graph.relation_schema(join.left)
+    {
+        let filtered = filter_attrs_in_schema(left_schema, join_needed.as_slice());
+        push_unique_attributes(&mut demanded[left_idx], filtered.as_slice());
+    }
+    if right_idx < demanded.len()
+        && let Some(right_schema) = graph.relation_schema(join.right)
+    {
+        let filtered = filter_attrs_in_schema(right_schema, join_needed.as_slice());
+        push_unique_attributes(&mut demanded[right_idx], filtered.as_slice());
+    }
+    Ok(())
+}
+
 fn propagate_relation_demand(
     graph: &PlanGraph,
     relation_index: usize,
@@ -459,6 +527,119 @@ fn propagate_relation_demand(
                 push_unique_attributes(&mut demanded[input_index], current_demand.as_slice());
             }
         }
+        RelationKind::Cooperative(coop) => {
+            let input_index = coop.input.0 as usize;
+            if input_index < parent_count.len() {
+                parent_count[input_index] = parent_count[input_index].saturating_add(1);
+            }
+            if input_index < demanded.len() {
+                push_unique_attributes(&mut demanded[input_index], current_demand.as_slice());
+            }
+        }
+        RelationKind::Sort(sort) => {
+            let input_index = sort.input.0 as usize;
+            if input_index < parent_count.len() {
+                parent_count[input_index] = parent_count[input_index].saturating_add(1);
+            }
+            if input_index < demanded.len() {
+                push_unique_attributes(&mut demanded[input_index], current_demand.as_slice());
+                collect_sort_order_refs(graph, sort.order.as_slice(), &mut demanded[input_index])?;
+            }
+        }
+        RelationKind::Limit(limit) => {
+            let input_index = limit.input.0 as usize;
+            if input_index < parent_count.len() {
+                parent_count[input_index] = parent_count[input_index].saturating_add(1);
+            }
+            if input_index < demanded.len() {
+                push_unique_attributes(&mut demanded[input_index], current_demand.as_slice());
+            }
+        }
+        RelationKind::Sample(sample) => {
+            let input_index = sample.input.0 as usize;
+            if input_index < parent_count.len() {
+                parent_count[input_index] = parent_count[input_index].saturating_add(1);
+            }
+            if input_index < demanded.len() {
+                push_unique_attributes(&mut demanded[input_index], current_demand.as_slice());
+            }
+        }
+        RelationKind::SeededRandom(node) => {
+            let input_index = node.input.0 as usize;
+            if input_index < parent_count.len() {
+                parent_count[input_index] = parent_count[input_index].saturating_add(1);
+            }
+            if input_index < demanded.len() {
+                propagate_seeded_random_demand(
+                    graph,
+                    node,
+                    &relation.schema,
+                    current_demand.as_slice(),
+                    &mut demanded[input_index],
+                )?;
+            }
+        }
+        RelationKind::Repartition(rep) => {
+            let input_index = rep.input.0 as usize;
+            if input_index < parent_count.len() {
+                parent_count[input_index] = parent_count[input_index].saturating_add(1);
+            }
+            if input_index < demanded.len() {
+                push_unique_attributes(&mut demanded[input_index], current_demand.as_slice());
+                match &rep.kind {
+                    RepartitionKind::Hash(keys) | RepartitionKind::KeyDistribution(keys) => {
+                        collect_expr_list_refs(graph, keys.as_slice(), &mut demanded[input_index])?;
+                    }
+                    RepartitionKind::OptimizerHash { keys, .. } => {
+                        collect_expr_list_refs(graph, keys.as_slice(), &mut demanded[input_index])?;
+                    }
+                    RepartitionKind::Range { order }
+                    | RepartitionKind::SortPreservingMerge { order, .. } => {
+                        collect_sort_order_refs(
+                            graph,
+                            order.as_slice(),
+                            &mut demanded[input_index],
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        RelationKind::Aggregate(agg) => {
+            let input_index = agg.input.0 as usize;
+            if input_index < parent_count.len() {
+                parent_count[input_index] = parent_count[input_index].saturating_add(1);
+            }
+            if input_index < demanded.len() {
+                collect_expr_list_refs(graph, agg.grouping.as_slice(), &mut demanded[input_index])?;
+                collect_expr_list_refs(
+                    graph,
+                    agg.aggregates.as_slice(),
+                    &mut demanded[input_index],
+                )?;
+                if let Some(having) = agg.having {
+                    let refs = collect_referenced_attributes(graph, having)?;
+                    push_unique_attributes(&mut demanded[input_index], refs.as_slice());
+                }
+            }
+        }
+        RelationKind::Window(window) => {
+            let input_index = window.input.0 as usize;
+            if input_index < parent_count.len() {
+                parent_count[input_index] = parent_count[input_index].saturating_add(1);
+            }
+            if input_index < demanded.len() {
+                push_unique_attributes(&mut demanded[input_index], current_demand.as_slice());
+                collect_window_item_refs(
+                    graph,
+                    window.items.as_slice(),
+                    &mut demanded[input_index],
+                )?;
+            }
+        }
+        RelationKind::Join(join) if join.join_data_type.is_none() => {
+            propagate_join_demand(graph, join, current_demand, parent_count, demanded)?;
+        }
         RelationKind::ExchangeWrite(write) => {
             let input_index = write.input.0 as usize;
             if input_index < parent_count.len() {
@@ -487,6 +668,296 @@ fn propagate_relation_demand(
         }
     }
     Ok(())
+}
+
+fn collect_sort_order_refs(
+    graph: &PlanGraph,
+    orders: &[sail_plan_core::graph::SortOrderExpression],
+    target: &mut Vec<AttributeId>,
+) -> PlanResult<()> {
+    let mut k = 0usize;
+    while k < orders.len() {
+        let refs = collect_referenced_attributes(graph, orders[k].expression)?;
+        push_unique_attributes(target, refs.as_slice());
+        k += 1;
+    }
+    Ok(())
+}
+
+fn collect_window_item_refs(
+    graph: &PlanGraph,
+    items: &[sail_plan_core::graph::WindowItem],
+    target: &mut Vec<AttributeId>,
+) -> PlanResult<()> {
+    let mut k = 0usize;
+    while k < items.len() {
+        let refs = collect_referenced_attributes(graph, items[k].expression)?;
+        push_unique_attributes(target, refs.as_slice());
+        k += 1;
+    }
+    Ok(())
+}
+
+fn collect_join_equi_key_refs(
+    graph: &PlanGraph,
+    keys: &[sail_plan_core::graph::JoinKeyPair],
+    target: &mut Vec<AttributeId>,
+) -> PlanResult<()> {
+    let mut k = 0usize;
+    while k < keys.len() {
+        let l_refs = collect_referenced_attributes(graph, keys[k].left)?;
+        push_unique_attributes(target, l_refs.as_slice());
+        let r_refs = collect_referenced_attributes(graph, keys[k].right)?;
+        push_unique_attributes(target, r_refs.as_slice());
+        k += 1;
+    }
+    Ok(())
+}
+
+fn collect_expr_list_refs(
+    graph: &PlanGraph,
+    exprs: &[ExpressionId],
+    out: &mut Vec<AttributeId>,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < exprs.len() {
+        let refs = collect_referenced_attributes(graph, exprs[i])?;
+        push_unique_attributes(out, refs.as_slice());
+        i += 1;
+    }
+    Ok(())
+}
+
+fn filter_attrs_in_schema(schema: &RelationSchema, attrs: &[AttributeId]) -> Vec<AttributeId> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < attrs.len() {
+        if schema.find_position(attrs[i]).is_some() {
+            out.push(attrs[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn append_attrs_with_nullability(
+    out: &mut Vec<Attribute>,
+    attrs: &[Attribute],
+    force_nullable: bool,
+) {
+    let mut i = 0usize;
+    while i < attrs.len() {
+        let a = &attrs[i];
+        out.push(Attribute {
+            id: a.id,
+            field: Field {
+                name: a.field.name,
+                data_type: a.field.data_type,
+                nullable: a.field.nullable || force_nullable,
+                metadata: a.field.metadata.clone(),
+            },
+        });
+        i += 1;
+    }
+}
+
+fn rebuild_join_pruned_schema(
+    kind: JoinKind,
+    left_schema: &RelationSchema,
+    right_schema: &RelationSchema,
+    old_schema: &RelationSchema,
+) -> RelationSchema {
+    let mut attrs = Vec::new();
+    match kind {
+        JoinKind::LeftSemi | JoinKind::LeftAnti => {
+            append_attrs_with_nullability(&mut attrs, left_schema.attributes.as_slice(), false);
+        }
+        JoinKind::RightSemi | JoinKind::RightAnti => {
+            append_attrs_with_nullability(&mut attrs, right_schema.attributes.as_slice(), false);
+        }
+        JoinKind::LeftMark => {
+            append_attrs_with_nullability(&mut attrs, left_schema.attributes.as_slice(), false);
+            if let Some(mark) = old_schema.attributes.last() {
+                attrs.push(mark.clone());
+            }
+        }
+        JoinKind::RightMark => {
+            append_attrs_with_nullability(&mut attrs, right_schema.attributes.as_slice(), false);
+            if let Some(mark) = old_schema.attributes.last() {
+                attrs.push(mark.clone());
+            }
+        }
+        _ => {
+            let left_null = matches!(kind, JoinKind::RightOuter | JoinKind::FullOuter);
+            let right_null = matches!(kind, JoinKind::LeftOuter | JoinKind::FullOuter);
+            append_attrs_with_nullability(&mut attrs, left_schema.attributes.as_slice(), left_null);
+            append_attrs_with_nullability(
+                &mut attrs,
+                right_schema.attributes.as_slice(),
+                right_null,
+            );
+        }
+    }
+    RelationSchema {
+        attributes: attrs,
+        metadata: old_schema.metadata.clone(),
+    }
+}
+
+fn attr_slice_contains_id(slice: &[AttributeId], target: AttributeId) -> bool {
+    let mut i = 0usize;
+    while i < slice.len() {
+        if slice[i].0 == target.0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn propagate_seeded_random_demand(
+    graph: &PlanGraph,
+    node: &sail_plan_core::graph::SeededRandom,
+    rel_schema_deferred: &Deferred<RelationSchema, ()>,
+    current_demand: &[AttributeId],
+    child_demanded: &mut Vec<AttributeId>,
+) -> PlanResult<()> {
+    let Some(child_schema) = graph.relation_schema(node.input) else {
+        return Ok(());
+    };
+    let mut i = 0usize;
+    while i < current_demand.len() {
+        let attr_id = current_demand[i];
+        if child_schema.find_attribute(attr_id).is_some() {
+            push_unique_attributes(child_demanded, &[attr_id]);
+        }
+        i += 1;
+    }
+    let Deferred::Ready(rel_schema) = rel_schema_deferred else {
+        return Ok(());
+    };
+    let appended = node.columns.len();
+    let prefix_len = rel_schema.attributes.len().saturating_sub(appended);
+    let demand_empty = current_demand.is_empty();
+    let mut c = 0usize;
+    while c < appended {
+        let attr_id = rel_schema.attributes[prefix_len + c].id;
+        let in_demand = attr_slice_contains_id(current_demand, attr_id);
+        if demand_empty | in_demand {
+            let refs = collect_referenced_attributes(graph, node.columns[c].expression)?;
+            push_unique_attributes(child_demanded, refs.as_slice());
+        }
+        c += 1;
+    }
+    Ok(())
+}
+
+fn build_synced_schema(
+    graph: &PlanGraph,
+    child_id: RelationId,
+    old_schema: &RelationSchema,
+) -> Option<RelationSchema> {
+    let cs = graph.relation_schema(child_id)?;
+    Some(RelationSchema {
+        attributes: cs.attributes.clone(),
+        metadata: old_schema.metadata.clone(),
+    })
+}
+
+fn sync_pruned_relation_schema(
+    graph: &PlanGraph,
+    mut relation: Relation,
+    mapped: &[Option<RelationId>],
+) -> PlanResult<Relation> {
+    let origin = relation.origin;
+    let Deferred::Ready(ref old_schema) = relation.schema else {
+        return Ok(relation);
+    };
+    let updated_schema = match &relation.kind {
+        RelationKind::SubqueryAlias(a) => {
+            let m = require_mapped_relation(mapped, a.input, origin)?;
+            build_synced_schema(graph, m, old_schema)
+        }
+        RelationKind::Sort(s) => {
+            let m = require_mapped_relation(mapped, s.input, origin)?;
+            build_synced_schema(graph, m, old_schema)
+        }
+        RelationKind::Limit(l) => {
+            let m = require_mapped_relation(mapped, l.input, origin)?;
+            build_synced_schema(graph, m, old_schema)
+        }
+        RelationKind::Sample(s) => {
+            let m = require_mapped_relation(mapped, s.input, origin)?;
+            build_synced_schema(graph, m, old_schema)
+        }
+        RelationKind::SeededRandom(sr) => {
+            let m = require_mapped_relation(mapped, sr.input, origin)?;
+            if old_schema.attributes.len() >= sr.columns.len()
+                && let Some(cs) = graph.relation_schema(m)
+            {
+                let old_base = old_schema.attributes.len() - sr.columns.len();
+                let mut attrs = cs.attributes.clone();
+                let mut i = 0usize;
+                while i < sr.columns.len() {
+                    attrs.push(old_schema.attributes[old_base + i].clone());
+                    i += 1;
+                }
+                Some(RelationSchema {
+                    attributes: attrs,
+                    metadata: old_schema.metadata.clone(),
+                })
+            } else {
+                None
+            }
+        }
+        RelationKind::Repartition(r) => {
+            let m = require_mapped_relation(mapped, r.input, origin)?;
+            build_synced_schema(graph, m, old_schema)
+        }
+        RelationKind::Cooperative(c) => {
+            let m = require_mapped_relation(mapped, c.input, origin)?;
+            build_synced_schema(graph, m, old_schema)
+        }
+        RelationKind::Window(w) => {
+            let m = require_mapped_relation(mapped, w.input, origin)?;
+            if old_schema.attributes.len() >= w.items.len()
+                && let Some(cs) = graph.relation_schema(m)
+            {
+                let old_base = old_schema.attributes.len() - w.items.len();
+                let mut attrs = cs.attributes.clone();
+                let mut i = 0usize;
+                while i < w.items.len() {
+                    attrs.push(old_schema.attributes[old_base + i].clone());
+                    i += 1;
+                }
+                Some(RelationSchema {
+                    attributes: attrs,
+                    metadata: old_schema.metadata.clone(),
+                })
+            } else {
+                None
+            }
+        }
+        RelationKind::Join(j) if j.join_data_type.is_none() => {
+            let ml = require_mapped_relation(mapped, j.left, origin)?;
+            let mr = require_mapped_relation(mapped, j.right, origin)?;
+            #[expect(clippy::manual_map)]
+            if let Some(ls) = graph.relation_schema(ml) {
+                if let Some(rs) = graph.relation_schema(mr) {
+                    Some(rebuild_join_pruned_schema(j.kind, ls, rs, old_schema))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(new_schema) = updated_schema {
+        relation.schema = Deferred::Ready(new_schema);
+    }
+    Ok(relation)
 }
 
 fn demand_all_inputs(
@@ -646,19 +1117,36 @@ fn filter_predicate(graph: &PlanGraph, id: RelationId) -> Option<ExpressionId> {
     }
 }
 
+fn is_conjunct_non_volatile(graph: &PlanGraph, conjunct: ExpressionId) -> bool {
+    let Some(expr) = graph.expression(conjunct) else {
+        return false;
+    };
+    match &expr.properties {
+        Deferred::Ready(p) => !p.volatile,
+        Deferred::Pending(_) => false,
+    }
+}
+
 fn classify_conjuncts(
     graph: &PlanGraph,
     conjuncts: &[ExpressionId],
 ) -> (Vec<ExpressionId>, Vec<ExpressionId>) {
     let enable_pushdown = graph.context().planning.enable_filter_pushdown;
+    let single_conjunct = conjuncts.len() == 1;
     let mut candidate_filters = Vec::new();
     let mut non_pushable_filters = Vec::new();
-    for &conjunct in conjuncts {
-        if enable_pushdown && is_pure_total_expression(graph, conjunct) {
+    let mut i = 0usize;
+    while i < conjuncts.len() {
+        let conjunct = conjuncts[i];
+        let non_volatile = is_conjunct_non_volatile(graph, conjunct);
+        let no_subquery = !expr_contains_subquery_or_outer(graph, conjunct);
+        let pure_total = is_pure_total_expression(graph, conjunct);
+        if enable_pushdown && no_subquery && (pure_total || (single_conjunct && non_volatile)) {
             candidate_filters.push(conjunct);
         } else {
             non_pushable_filters.push(conjunct);
         }
+        i += 1;
     }
     (candidate_filters, non_pushable_filters)
 }
@@ -748,8 +1236,20 @@ fn maybe_prune_scan_schema(
     original_schema: RelationSchema,
     needed_attributes: &[AttributeId],
 ) -> (Option<Vec<u32>>, RelationSchema) {
-    if !enable_projection_pruning || !supports_projection || needed_attributes.is_empty() {
+    if !enable_projection_pruning || !supports_projection {
         return (None, original_schema);
+    }
+    if needed_attributes.is_empty() {
+        if original_schema.attributes.is_empty() {
+            return (None, original_schema);
+        }
+        return (
+            Some(Vec::new()),
+            RelationSchema {
+                attributes: Vec::new(),
+                metadata: original_schema.metadata,
+            },
+        );
     }
     prune_scan_schema(original_schema, needed_attributes)
 }

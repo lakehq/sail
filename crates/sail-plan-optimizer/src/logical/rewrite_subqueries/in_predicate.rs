@@ -403,7 +403,7 @@ fn subquery_has_only_outer_only_corr_filters(graph: &PlanGraph, root: RelationId
     visitor.all_outer_only
 }
 
-fn strip_alias_expr(graph: &PlanGraph, mut expr_id: ExpressionId) -> ExpressionId {
+pub(crate) fn strip_alias_expr(graph: &PlanGraph, mut expr_id: ExpressionId) -> ExpressionId {
     let mut visited = vec![false; graph.expressions().len()];
     let mut keep_going = true;
     while keep_going {
@@ -657,6 +657,13 @@ fn step_rel_equiv(
             };
             ea.produce_one_row == eb.produce_one_row
         }
+        RelationKind::SharedCteRef(ca) => {
+            if let RelationKind::SharedCteRef(cb) = &rb.kind {
+                ca.id == cb.id
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -826,7 +833,11 @@ fn exprs_membership_equiv(graph: &PlanGraph, a_id: ExpressionId, b_id: Expressio
     matched
 }
 
-fn literal_values_equal(graph: &PlanGraph, a: Option<ValueId>, b: Option<ValueId>) -> bool {
+pub(crate) fn literal_values_equal(
+    graph: &PlanGraph,
+    a: Option<ValueId>,
+    b: Option<ValueId>,
+) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(va), Some(vb)) => match (graph.value(va), graph.value(vb)) {
@@ -1043,6 +1054,7 @@ fn simplify_in_function_call_arm(
             function: call.function,
             arguments: mapped_args,
             argument_constants: call.argument_constants,
+            argument_metadata: call.argument_metadata,
             is_distinct: call.is_distinct,
             ignore_nulls: call.ignore_nulls,
             filter: call.filter,

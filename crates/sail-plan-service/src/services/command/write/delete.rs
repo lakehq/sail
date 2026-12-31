@@ -10,12 +10,14 @@ use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::error::PlanBackendResult;
+use sail_plan_backend::finalize::{
+    finalize_provider_execution_plan, without_datafusion_optimizers,
+};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{CommandEffects, Delete, PlanGraph};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::execute::optimize_required_physical_plan;
 use crate::operation::{PlanningOperation, WriteTargetHandle};
 use crate::services::command::write::assignment::build_write_expression;
 use crate::services::command::write::is_expression_volatile;
@@ -32,7 +34,13 @@ pub(crate) async fn resolve(
     cmd: &Delete,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
     let table_parts = name_parts(graph, &cmd.target.name)?;
-    let resolved = resolve_row_level_target(&op.context, &op.config, &table_parts).await?;
+    let resolved = resolve_row_level_target(
+        &op.context,
+        &op.config,
+        &table_parts,
+        Some(&mut op.catalog_state),
+    )
+    .await?;
     let output_schema = resolved
         .lake_source
         .write_output_schema(WriteOutputKind::Delete);
@@ -88,11 +96,12 @@ impl PinnedPlanBuilder for PhysicalDeleteBuilder {
         _inputs: Vec<Arc<dyn ExecutionPlan>>,
         state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let no_opt_state = without_datafusion_optimizers(state);
         let plan = self
             .lake_source
-            .plan_physical_delete(state, self.request.clone())
+            .plan_physical_delete(&no_opt_state, self.request.clone())
             .await?;
-        let plan = optimize_required_physical_plan(plan, state.config_options().as_ref())?;
+        let plan = finalize_provider_execution_plan(plan, state.config_options().as_ref())?;
         if self.empty_output {
             Ok(wrap_empty_barrier(plan))
         } else {

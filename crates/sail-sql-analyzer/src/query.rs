@@ -458,7 +458,7 @@ fn from_ast_table(
         }
         match &table {
             TableFactor::TableFunction { .. } => {
-                query_plan_with_lateral_table_factor(input, table, true)
+                query_plan_with_lateral_table_factor(input, table, false)
             }
             TableFactor::Query { .. } => {
                 query_plan_with_lateral_subquery(input, table, None, spec::JoinType::Cross)
@@ -954,10 +954,8 @@ fn query_plan_with_join(left: spec::QueryPlan, join: TableJoin) -> SqlResult<spe
                     ));
                 }
                 let outer = match operator {
-                    None | Some(JoinOperator::Inner(_)) => false,
-                    Some(JoinOperator::LeftOuter(_, _))
-                    | Some(JoinOperator::Left(_))
-                    | Some(JoinOperator::Cross(_)) => true,
+                    None | Some(JoinOperator::Inner(_)) | Some(JoinOperator::Cross(_)) => false,
+                    Some(JoinOperator::LeftOuter(_, _)) | Some(JoinOperator::Left(_)) => true,
                     _ => return Err(SqlError::invalid("LATERAL JOIN operator")),
                 };
                 query_plan_with_lateral_table_factor(Some(left), right, outer)

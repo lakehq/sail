@@ -213,7 +213,7 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
                 left_type,
                 &right,
                 right_type,
-                &function_context.plan_config.session_timezone_label(),
+                &function_context.plan_config.session_timezone,
             )
         {
             return Ok(expr);
@@ -422,26 +422,29 @@ fn ceil_floor(input: ScalarFunctionInput, name: &str) -> PlanFunctionResult<Boun
     let arguments = if arguments.len() == 2 {
         let (arg, target_scale) = arguments.two()?;
         let target_scale = if let Some(scalar) = target_scale.as_literal() {
-            Ok(lit(scalar.clone()))
+            match scalar {
+                ScalarValue::Int8(_) | ScalarValue::Int16(_) | ScalarValue::Int32(_) => {
+                    Ok(lit(scalar.clone()))
+                }
+                other => Err(generic_exec_err(
+                    name,
+                    format!("Target scale must be INT literal, got {other}").as_str(),
+                )),
+            }
         } else if let Some(scalar) = target_scale.as_negated_literal() {
             match scalar {
                 ScalarValue::Int8(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -v as i32)))),
                 ScalarValue::Int16(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -v as i32)))),
                 ScalarValue::Int32(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -v)))),
-                ScalarValue::Int64(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
-                ScalarValue::UInt8(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
-                ScalarValue::UInt16(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
-                ScalarValue::UInt32(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
-                ScalarValue::UInt64(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
                 other => Err(generic_exec_err(
-                    "ceil",
-                    format!("Target scale must be Integer literal, got {other}").as_str(),
+                    name,
+                    format!("Target scale must be INT literal, got {other}").as_str(),
                 )),
             }
         } else {
             Err(generic_exec_err(
-                "ceil",
-                format!("Target scale must be Integer literal, got {target_scale:?}").as_str(),
+                name,
+                format!("Target scale must be INT literal, got {target_scale:?}").as_str(),
             ))
         }?;
         vec![arg, target_scale]

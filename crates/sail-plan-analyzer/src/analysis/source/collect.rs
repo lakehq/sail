@@ -111,7 +111,12 @@ fn is_site_relation(relation: &Relation) -> bool {
         RelationKind::Scan(_)
             | RelationKind::LocalRelation(_)
             | RelationKind::Extension(_)
-            | RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(_))
+            | RelationKind::SurfaceOp(
+                SurfaceRelationOp::Pivot(_)
+                    | SurfaceRelationOp::StatSummary { .. }
+                    | SurfaceRelationOp::StatDescribe { .. }
+                    | SurfaceRelationOp::StatCrosstab { .. }
+            )
     )
 }
 

@@ -5,12 +5,14 @@ use alloc::vec::Vec;
 use crate::graph::id::{ExpressionId, RelationId, SymbolId};
 
 /// Physical aggregation mode.
-#[derive(Clone, Copy)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum AggregateMode {
     Single,
+    SinglePartitioned,
     Partial,
     Final,
+    FinalPartitioned,
 }
 
 /// Explicit output column slot produced by an `Aggregate` operator.
@@ -52,6 +54,7 @@ pub struct Aggregate {
     pub having: Option<ExpressionId>,
     pub with_grouping_expressions: bool,
     pub mode: AggregateMode,
+    pub limit: Option<u64>,
     pub slot_mapping: Option<AggregateSlotMapping>,
 }
 

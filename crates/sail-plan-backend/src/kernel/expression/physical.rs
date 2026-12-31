@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::i256;
-use arrow_schema::{DataType, Field, IntervalUnit, Schema};
+use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use datafusion::arrow::compute::CastOptions;
 use datafusion::config::ConfigOptions;
 use datafusion::functions::core::get_field;
@@ -15,7 +16,7 @@ use datafusion_physical_expr::expressions::{
     Literal, NegativeExpr, NotExpr, TryCastExpr, in_list,
 };
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY;
+use sail_common::metadata::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
 use sail_function::scalar::collection::element::CollectionElement;
 use sail_function::scalar::datetime::negate_duration::NegateDuration;
 use sail_function::scalar::math::negative::Negative;
@@ -23,14 +24,15 @@ use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
 use sail_function::scalar::r#struct::drop_struct_field::DropStructField;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_plan_core::graph::{
-    BinaryOperator, ColumnReference, Deferred, ExpressionId, ExpressionKind, FunctionKind,
-    FunctionPrimitiveKey, LambdaId, PlanGraph, RelationSchema, UnaryOperator,
+    BinaryOperator, CastNaming, ColumnReference, Deferred, ExpressionId, ExpressionKind,
+    FunctionKind, FunctionPrimitiveKey, LambdaId, PlanGraph, RelationSchema, UnaryOperator,
 };
 
 use crate::arrow::{data_type_to_arrow, field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::cast::{
-    build_physical_cast_with_interval_meta, build_positional_struct_rename_type, wrap_struct_rename,
+    build_physical_cast_with_interval_meta, build_physical_cast_with_options,
+    build_positional_struct_rename_type, subminute_offset_seconds, wrap_struct_rename,
 };
 use crate::registry::{
     BoundFunctionImplementation, BoundFunctionLookup, FunctionKernels, FunctionPolicyOptions,
@@ -274,12 +276,12 @@ pub(crate) fn build_physical_expression_inner(
         }
         ExpressionKind::Binary {
             operator,
-            left,
-            right,
+            left: left_id,
+            right: right_id,
         } => {
             let left = build_physical_expression_inner(
                 graph,
-                *left,
+                *left_id,
                 input_schema,
                 multi_input,
                 lambda_vars,
@@ -287,7 +289,7 @@ pub(crate) fn build_physical_expression_inner(
             )?;
             let right = build_physical_expression_inner(
                 graph,
-                *right,
+                *right_id,
                 input_schema,
                 multi_input,
                 lambda_vars,
@@ -361,12 +363,74 @@ pub(crate) fn build_physical_expression_inner(
                     | BinaryOperator::IsDistinctFrom
                     | BinaryOperator::IsNotDistinctFrom
             );
+            if is_cmp {
+                if let Some((unwrapped, wall)) = try_unwrap_ntz_comparison_pair(
+                    graph,
+                    *left_id,
+                    &right,
+                    input_schema,
+                    multi_input,
+                    lambda_vars,
+                    kernels,
+                )? {
+                    return Ok(Arc::new(BinaryExpr::new(
+                        unwrapped,
+                        to_datafusion_operator(*operator),
+                        wall,
+                    )));
+                }
+                if let Some((unwrapped, wall)) = try_unwrap_ntz_comparison_pair(
+                    graph,
+                    *right_id,
+                    &left,
+                    input_schema,
+                    multi_input,
+                    lambda_vars,
+                    kernels,
+                )? {
+                    return Ok(Arc::new(BinaryExpr::new(
+                        wall,
+                        to_datafusion_operator(*operator),
+                        unwrapped,
+                    )));
+                }
+            }
             if is_cmp
                 && let (Ok(left_dt), Ok(right_dt)) = (
                     left.data_type(schema.as_ref()),
                     right.data_type(schema.as_ref()),
                 )
             {
+                if contains_list_view(&left_dt) || contains_list_view(&right_dt) {
+                    let target_left = normalize_list_view_recursive(&left_dt);
+                    let target_right = normalize_list_view_recursive(&right_dt);
+                    let left: Arc<dyn PhysicalExpr> = if left_dt == target_left {
+                        left
+                    } else {
+                        Arc::new(CastExpr::new(left, target_left.clone(), None))
+                    };
+                    let right: Arc<dyn PhysicalExpr> = if right_dt == target_right {
+                        right
+                    } else {
+                        Arc::new(CastExpr::new(right, target_right.clone(), None))
+                    };
+                    let right = if target_left != target_right {
+                        let renamed =
+                            build_positional_struct_rename_type(&target_right, &target_left);
+                        if renamed != target_right {
+                            wrap_struct_rename(right, renamed, schema.as_ref())?
+                        } else {
+                            right
+                        }
+                    } else {
+                        right
+                    };
+                    return Ok(Arc::new(BinaryExpr::new(
+                        left,
+                        to_datafusion_operator(*operator),
+                        right,
+                    )));
+                }
                 if let (DataType::Struct(left_fields), DataType::Struct(right_fields)) =
                     (&left_dt, &right_dt)
                     && left_fields.len() == right_fields.len()
@@ -470,26 +534,9 @@ pub(crate) fn build_physical_expression_inner(
                 .map(|f| f.name().clone())
                 .unwrap_or_else(|_| "cast".to_string());
             let target_field = Field::new(target_name, target_type, true);
-            let source_interval_meta = graph
-                .expression(cast.expression)
-                .and_then(|e| match &e.field {
-                    Deferred::Ready(f) => f.metadata.entries.iter().find_map(|entry| {
-                        let key = graph.symbols().get(entry.key)?;
-                        if key == SAIL_SPARK_INTERVAL_METADATA_KEY {
-                            graph.symbols().get(entry.value).map(str::to_owned)
-                        } else {
-                            None
-                        }
-                    }),
-                    Deferred::Pending(_) => None,
-                })
-                .or_else(|| {
-                    child
-                        .return_field(schema.as_ref())
-                        .ok()
-                        .and_then(|f| f.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY).cloned())
-                });
-            build_physical_cast_with_interval_meta(
+            let source_interval_meta =
+                extract_spark_interval_meta(graph, cast.expression, &child, schema.as_ref());
+            build_physical_cast_with_options(
                 child,
                 &target_field,
                 cast.is_try,
@@ -497,6 +544,8 @@ pub(crate) fn build_physical_expression_inner(
                 &graph.context().semantic.session_timezone,
                 schema.as_ref(),
                 source_interval_meta,
+                cast.naming == CastNaming::ByName,
+                graph.context().semantic.case_sensitive,
             )
         }
         ExpressionKind::Case(case) => {
@@ -556,14 +605,6 @@ pub(crate) fn build_physical_expression_inner(
             )?))
         }
         ExpressionKind::InList(in_list_expr) => {
-            let expr = build_physical_expression_inner(
-                graph,
-                in_list_expr.expression,
-                input_schema,
-                multi_input,
-                lambda_vars,
-                kernels,
-            )?;
             let list = in_list_expr
                 .list
                 .iter()
@@ -579,6 +620,30 @@ pub(crate) fn build_physical_expression_inner(
                 })
                 .collect::<PlanBackendResult<Vec<_>>>()?;
             let schema = multi_input.effective_schema(input_schema);
+            if let Some((unwrapped, walls)) = try_unwrap_ntz_in_list(
+                graph,
+                in_list_expr.expression,
+                &list,
+                input_schema,
+                multi_input,
+                lambda_vars,
+                kernels,
+            )? {
+                return Ok(in_list(
+                    unwrapped,
+                    walls,
+                    &in_list_expr.negated,
+                    schema.as_ref(),
+                )?);
+            }
+            let expr = build_physical_expression_inner(
+                graph,
+                in_list_expr.expression,
+                input_schema,
+                multi_input,
+                lambda_vars,
+                kernels,
+            )?;
             Ok(in_list(expr, list, &in_list_expr.negated, schema.as_ref())?)
         }
         ExpressionKind::Like(like) => {
@@ -628,8 +693,24 @@ pub(crate) fn build_physical_expression_inner(
             let udf = get_field();
             let schema = multi_input.effective_schema(input_schema);
             let child_field = child.return_field(schema.as_ref())?;
+            let resolved_name = if let DataType::Struct(fields) = child_field.data_type() {
+                fields
+                    .iter()
+                    .find(|f| f.name() == &field_name)
+                    .or_else(|| {
+                        (!graph.context().semantic.case_sensitive).then(|| {
+                            fields
+                                .iter()
+                                .find(|f| f.name().eq_ignore_ascii_case(&field_name))
+                        })?
+                    })
+                    .map(|f| f.name().clone())
+                    .unwrap_or(field_name)
+            } else {
+                field_name
+            };
             let name_expr: Arc<dyn PhysicalExpr> =
-                Arc::new(Literal::new(ScalarValue::Utf8(Some(field_name))));
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(resolved_name))));
             let is_nullable = child_field.is_nullable() || return_field.is_nullable();
             Ok(Arc::new(
                 ScalarFunctionExpr::new(
@@ -672,10 +753,30 @@ pub(crate) fn build_physical_expression_inner(
             let schema = multi_input.effective_schema(input_schema);
             let child_dt = child_phys.data_type(schema.as_ref())?;
             match child_dt {
-                DataType::Struct(_) => {
-                    let field_lit: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(
-                        ScalarValue::Utf8(Some(return_field.name().clone())),
-                    ));
+                DataType::Struct(fields) => {
+                    let req_name = ext_phys
+                        .downcast_ref::<Literal>()
+                        .and_then(|l| match l.value() {
+                            ScalarValue::Utf8(Some(s))
+                            | ScalarValue::LargeUtf8(Some(s))
+                            | ScalarValue::Utf8View(Some(s)) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| return_field.name().clone());
+                    let resolved_name = fields
+                        .iter()
+                        .find(|f| f.name() == &req_name)
+                        .or_else(|| {
+                            (!graph.context().semantic.case_sensitive).then(|| {
+                                fields
+                                    .iter()
+                                    .find(|f| f.name().eq_ignore_ascii_case(&req_name))
+                            })?
+                        })
+                        .map(|f| f.name().clone())
+                        .unwrap_or(req_name);
+                    let field_lit: Arc<dyn PhysicalExpr> =
+                        Arc::new(Literal::new(ScalarValue::Utf8(Some(resolved_name))));
                     Ok(Arc::new(ScalarFunctionExpr::new(
                         "get_field",
                         get_field(),
@@ -761,17 +862,43 @@ pub(crate) fn build_physical_expression_inner(
                 }
                 _ => {
                     // Spark array indexing `arr[i]` is 0-based. DataFusion `array_element` is 1-based `Int64`.
-                    let idx_i64: Arc<dyn PhysicalExpr> =
-                        Arc::new(CastExpr::new(ext_phys, DataType::Int64, None));
-                    let one_based: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-                        idx_i64,
-                        Operator::Plus,
-                        Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
-                    ));
+                    let folded_zero_based =
+                        ext_phys
+                            .downcast_ref::<Literal>()
+                            .and_then(|lit| match lit.value() {
+                                ScalarValue::Int8(Some(v)) => Some(Some(i64::from(*v))),
+                                ScalarValue::Int16(Some(v)) => Some(Some(i64::from(*v))),
+                                ScalarValue::Int32(Some(v)) => Some(Some(i64::from(*v))),
+                                ScalarValue::Int64(Some(v)) => Some(Some(*v)),
+                                ScalarValue::Null
+                                | ScalarValue::Int8(None)
+                                | ScalarValue::Int16(None)
+                                | ScalarValue::Int32(None)
+                                | ScalarValue::Int64(None) => Some(None),
+                                _ => None,
+                            });
+                    let idx_i64: Arc<dyn PhysicalExpr> = match folded_zero_based {
+                        Some(v) => Arc::new(Literal::new(ScalarValue::Int64(v))),
+                        None => {
+                            Arc::new(CastExpr::new(Arc::clone(&ext_phys), DataType::Int64, None))
+                        }
+                    };
+                    let one_based: Arc<dyn PhysicalExpr> = match folded_zero_based {
+                        Some(v) => Arc::new(Literal::new(ScalarValue::Int64(
+                            v.map(|n| n.saturating_add(1)),
+                        ))),
+                        None => Arc::new(BinaryExpr::new(
+                            Arc::clone(&idx_i64),
+                            Operator::Plus,
+                            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+                        )),
+                    };
                     let array_elem_return_field = match &child_dt {
                         DataType::List(item)
                         | DataType::LargeList(item)
-                        | DataType::FixedSizeList(item, _) => Arc::new(
+                        | DataType::FixedSizeList(item, _)
+                        | DataType::ListView(item)
+                        | DataType::LargeListView(item) => Arc::new(
                             return_field
                                 .as_ref()
                                 .clone()
@@ -779,13 +906,93 @@ pub(crate) fn build_physical_expression_inner(
                         ),
                         _ => return_field,
                     };
-                    Ok(Arc::new(ScalarFunctionExpr::new(
+                    let element: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
                         "array_element",
                         array_element_udf(),
-                        vec![child_phys, one_based],
-                        array_elem_return_field,
+                        vec![Arc::clone(&child_phys), one_based],
+                        Arc::clone(&array_elem_return_field),
                         Arc::new(ConfigOptions::default()),
-                    )))
+                    ));
+                    if graph.context().semantic.ansi_mode {
+                        let config_opts = Arc::new(ConfigOptions::default());
+                        let len_u64: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+                            "array_length",
+                            datafusion::functions_nested::length::array_length_udf(),
+                            vec![Arc::clone(&child_phys)],
+                            Arc::new(Field::new("array_length", DataType::UInt64, true)),
+                            Arc::clone(&config_opts),
+                        ));
+                        let length: Arc<dyn PhysicalExpr> =
+                            Arc::new(CastExpr::new(len_u64, DataType::Int64, None));
+                        let idx_str: Arc<dyn PhysicalExpr> =
+                            Arc::new(CastExpr::new(Arc::clone(&idx_i64), DataType::Utf8, None));
+                        let len_str: Arc<dyn PhysicalExpr> =
+                            Arc::new(CastExpr::new(Arc::clone(&length), DataType::Utf8, None));
+                        let message: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+                            "concat",
+                            datafusion::functions::string::concat(),
+                            vec![
+                                Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                                    "[INVALID_ARRAY_INDEX] The index ".to_string(),
+                                )))),
+                                idx_str,
+                                Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                                    " is out of bounds. The array has ".to_string(),
+                                )))),
+                                len_str,
+                                Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                                    " elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.".to_string(),
+                                )))),
+                            ],
+                            Arc::new(Field::new("concat", DataType::Utf8, true)),
+                            Arc::clone(&config_opts),
+                        ));
+                        let raise_udf = Arc::new(ScalarUDF::from(
+                            sail_function::scalar::misc::raise_error::RaiseError::new(),
+                        ));
+                        let raise_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+                            "raise_error",
+                            raise_udf,
+                            vec![message],
+                            Arc::new(Field::new("raise_error", DataType::Null, true)),
+                            config_opts,
+                        ));
+                        let error_expr: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+                            raise_expr,
+                            array_elem_return_field.data_type().clone(),
+                            None,
+                        ));
+                        let arr_not_null: Arc<dyn PhysicalExpr> =
+                            Arc::new(IsNotNullExpr::new(child_phys));
+                        let out_of_bounds: Arc<dyn PhysicalExpr> = match folded_zero_based {
+                            Some(Some(i)) if i < 0 => arr_not_null,
+                            Some(Some(_)) => Arc::new(BinaryExpr::new(
+                                arr_not_null,
+                                Operator::And,
+                                Arc::new(BinaryExpr::new(length, Operator::LtEq, idx_i64)),
+                            )),
+                            Some(None) => Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))),
+                            None => {
+                                let idx_neg: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                                    Arc::clone(&idx_i64),
+                                    Operator::Lt,
+                                    Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+                                ));
+                                let idx_ge_len: Arc<dyn PhysicalExpr> =
+                                    Arc::new(BinaryExpr::new(length, Operator::LtEq, idx_i64));
+                                let bad_idx: Arc<dyn PhysicalExpr> =
+                                    Arc::new(BinaryExpr::new(idx_neg, Operator::Or, idx_ge_len));
+                                Arc::new(BinaryExpr::new(arr_not_null, Operator::And, bad_idx))
+                            }
+                        };
+                        Ok(Arc::new(CaseExpr::try_new(
+                            None,
+                            vec![(out_of_bounds, error_expr)],
+                            Some(element),
+                        )?))
+                    } else {
+                        Ok(element)
+                    }
                 }
             }
         }
@@ -906,13 +1113,71 @@ pub(crate) fn build_physical_expression_inner(
                         "missing ready field on function call argument".to_string(),
                     ));
                 };
-                let arrow_field =
+                let mut arrow_field =
                     field_to_arrow(graph.symbols(), graph.data_types(), argument_field)?;
+                if let Ok(phys_field) = argument_expressions[arg_idx].return_field(input_schema)
+                    && matches!(
+                        phys_field.data_type(),
+                        DataType::ListView(_) | DataType::LargeListView(_)
+                    )
+                {
+                    arrow_field = arrow_field.with_data_type(phys_field.data_type().clone());
+                }
+                if let Some(Some(meta)) = call.argument_metadata.get(arg_idx) {
+                    let mut map = HashMap::with_capacity(meta.entries.len());
+                    for entry in &meta.entries {
+                        let k = require_symbol(graph.symbols(), entry.key)?;
+                        let v = require_symbol(graph.symbols(), entry.value)?;
+                        map.insert(k, v);
+                    }
+                    arrow_field = arrow_field.with_metadata(map);
+                }
                 let alias = argument
                     .name
                     .map(|sym| require_symbol(graph.symbols(), sym))
                     .transpose()?;
-                argument_names.push(alias.clone().unwrap_or_else(|| arrow_field.name().clone()));
+                let (is_column, extracted_name) = match &argument_node.kind {
+                    ExpressionKind::Column(_) | ExpressionKind::LambdaVariable { .. } => {
+                        (true, None)
+                    }
+                    ExpressionKind::GetStructField(get) => {
+                        (true, Some(require_symbol(graph.symbols(), get.field_name)?))
+                    }
+                    ExpressionKind::ExtractValue { child, extraction } => {
+                        let child_is_struct = graph
+                            .expression_field(*child)
+                            .and_then(|f| graph.data_type(f.data_type))
+                            .is_some_and(|dt| {
+                                matches!(dt, sail_plan_core::graph::DataType::Struct { .. })
+                            });
+                        let ext_name = if child_is_struct {
+                            match graph.expression(*extraction).map(|e| &e.kind) {
+                                Some(ExpressionKind::Literal(tv)) => {
+                                    match tv.value.and_then(|v| graph.value(v)) {
+                                        Some(sail_plan_core::graph::Value::Utf8(sym)) => {
+                                            Some(require_symbol(graph.symbols(), *sym)?)
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        (ext_name.is_some(), ext_name)
+                    }
+                    _ => (false, None),
+                };
+                argument_names.push(if let Some(alias) = &alias {
+                    alias.clone()
+                } else if let Some(ext_name) = extracted_name {
+                    ext_name
+                } else if is_column {
+                    arrow_field.name().clone()
+                } else {
+                    String::new()
+                });
                 argument_aliases.push(alias);
                 argument_fields.push(Arc::new(arrow_field));
                 let lambda_parameters = match &argument_node.kind {
@@ -1123,5 +1388,428 @@ fn zero_scalar_for_type(dt: &DataType) -> Option<ScalarValue> {
         DataType::Decimal128(p, s) => Some(ScalarValue::Decimal128(Some(0), *p, *s)),
         DataType::Decimal256(p, s) => Some(ScalarValue::Decimal256(Some(i256::ZERO), *p, *s)),
         _ => ScalarValue::new_zero(dt).ok(),
+    }
+}
+
+fn extract_spark_interval_meta(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    child: &Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+) -> Option<String> {
+    if let Some(meta) = graph.expression(id).and_then(|e| match &e.field {
+        Deferred::Ready(f) => f.metadata.entries.iter().find_map(|entry| {
+            let key = graph.symbols().get(entry.key)?;
+            if key == SAIL_SPARK_INTERVAL_METADATA_KEY {
+                graph.symbols().get(entry.value).map(str::to_owned)
+            } else {
+                None
+            }
+        }),
+        Deferred::Pending(_) => None,
+    }) {
+        return Some(meta);
+    }
+    if let Some(meta) = child
+        .return_field(schema)
+        .ok()
+        .and_then(|f| f.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY).cloned())
+    {
+        return Some(meta);
+    }
+    let dt = child.data_type(schema).ok()?;
+    if !matches!(
+        dt,
+        DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
+    ) {
+        return None;
+    }
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut combined: Option<SparkIntervalMetadata> = None;
+    let _ = child.apply(|node| {
+        if let Ok(field) = node.return_field(schema)
+            && let Some(raw) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY)
+            && let Ok(cand) = SparkIntervalMetadata::from_json(raw)
+        {
+            combined = match combined {
+                None => Some(cand),
+                Some(cur) => cur.wider(cand),
+            };
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    if let Some(meta) = combined {
+        return meta.to_json().ok();
+    }
+    // Also walk PlanGraph children in case metadata was carried on graph fields before lowering.
+    let mut stack = vec![id];
+    let mut graph_combined: Option<SparkIntervalMetadata> = None;
+    let mut visited = 0usize;
+    while let Some(cur_id) = stack.pop() {
+        visited += 1;
+        if visited > 64 {
+            break;
+        }
+        let Some(expr) = graph.expression(cur_id) else {
+            continue;
+        };
+        if let Deferred::Ready(f) = &expr.field
+            && let Some(raw) = f.metadata.entries.iter().find_map(|entry| {
+                let key = graph.symbols().get(entry.key)?;
+                if key == SAIL_SPARK_INTERVAL_METADATA_KEY {
+                    graph.symbols().get(entry.value)
+                } else {
+                    None
+                }
+            })
+            && let Ok(cand) = SparkIntervalMetadata::from_json(raw)
+        {
+            graph_combined = match graph_combined {
+                None => Some(cand),
+                Some(cur) => cur.wider(cand),
+            };
+            continue;
+        }
+        expr.push_children(&mut stack);
+    }
+    graph_combined.and_then(|m| m.to_json().ok())
+}
+
+pub(crate) fn graph_expression_arrow_type(graph: &PlanGraph, id: ExpressionId) -> Option<DataType> {
+    let expr = graph.expression(id)?;
+    let Deferred::Ready(field) = &expr.field else {
+        return None;
+    };
+    data_type_to_arrow(graph.symbols(), graph.data_types(), field.data_type).ok()
+}
+
+fn is_foldable_graph_expr(graph: &PlanGraph, id: ExpressionId) -> bool {
+    let Some(expr) = graph.expression(id) else {
+        return false;
+    };
+    if matches!(&expr.properties, Deferred::Ready(p) if p.volatile) {
+        return false;
+    }
+    match &expr.kind {
+        ExpressionKind::Literal(_) => true,
+        ExpressionKind::Cast(cast) => is_foldable_graph_expr(graph, cast.expression),
+        ExpressionKind::Unary { expression, .. } => is_foldable_graph_expr(graph, *expression),
+        ExpressionKind::Binary { left, right, .. } => {
+            is_foldable_graph_expr(graph, *left) && is_foldable_graph_expr(graph, *right)
+        }
+        ExpressionKind::FunctionCall(call) => {
+            if call.arguments.is_empty()
+                && let Deferred::Ready(fn_id) = call.function
+                && let Some(def) = graph.resources().function(fn_id)
+                && let Some(name) = graph.symbols().get(def.primitive.name)
+            {
+                let lower = name.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "current_timestamp"
+                        | "now"
+                        | "current_date"
+                        | "current_time"
+                        | "localtimestamp"
+                        | "spark.scalar.current_timestamp"
+                        | "spark.scalar.now"
+                        | "spark.scalar.current_date"
+                        | "spark.scalar.current_time"
+                        | "spark.scalar.localtimestamp"
+                ) {
+                    return false;
+                }
+            }
+            call.arguments
+                .iter()
+                .all(|arg| is_foldable_graph_expr(graph, arg.expression))
+        }
+        _ => false,
+    }
+}
+
+fn is_foldable_physical_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut foldable = true;
+    let _ = expr.apply(|node| {
+        if node.downcast_ref::<Column>().is_some()
+            || node.downcast_ref::<LambdaVariable>().is_some()
+        {
+            foldable = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        if let Some(sf) = node.downcast_ref::<ScalarFunctionExpr>() {
+            match sf.fun().signature().volatility {
+                datafusion_expr::Volatility::Immutable => {}
+                datafusion_expr::Volatility::Stable if sf.args().is_empty() => {
+                    foldable = false;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                datafusion_expr::Volatility::Stable => {}
+                datafusion_expr::Volatility::Volatile => {
+                    foldable = false;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    foldable
+}
+
+fn eval_constant_physical_scalar(expr: &Arc<dyn PhysicalExpr>) -> Option<ScalarValue> {
+    if let Some(lit) = expr.downcast_ref::<Literal>() {
+        return Some(lit.value().clone());
+    }
+    if !is_foldable_physical_expr(expr) {
+        return None;
+    }
+    let options =
+        datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1));
+    let batch = datafusion::arrow::record_batch::RecordBatch::try_new_with_options(
+        Arc::new(Schema::empty()),
+        vec![],
+        &options,
+    )
+    .ok()?;
+    match expr.evaluate(&batch).ok()? {
+        datafusion_expr::ColumnarValue::Scalar(s) => Some(s),
+        datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
+            ScalarValue::try_from_array(&arr, 0).ok()
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn scalar_timestamp_to_wall_clock_ntz(
+    scalar: &ScalarValue,
+    unit: TimeUnit,
+    session_timezone: &str,
+) -> Option<ScalarValue> {
+    use chrono::{DateTime, Offset, TimeZone};
+    let instant: DateTime<chrono::Utc> = match (scalar, unit) {
+        (ScalarValue::TimestampSecond(Some(v), Some(_)), TimeUnit::Second) => {
+            DateTime::from_timestamp(*v, 0)?
+        }
+        (ScalarValue::TimestampMillisecond(Some(v), Some(_)), TimeUnit::Millisecond) => {
+            DateTime::from_timestamp_millis(*v)?
+        }
+        (ScalarValue::TimestampMicrosecond(Some(v), Some(_)), TimeUnit::Microsecond) => {
+            DateTime::from_timestamp_micros(*v)?
+        }
+        (ScalarValue::TimestampNanosecond(Some(v), Some(_)), TimeUnit::Nanosecond) => {
+            DateTime::from_timestamp_nanos(*v)
+        }
+        _ => return None,
+    };
+    let tz_label = sail_common_datafusion::utils::datetime::arrow_timezone_label(session_timezone);
+    let tz = tz_label
+        .parse::<datafusion::arrow::array::timezone::Tz>()
+        .ok()?;
+    let utc = instant.naive_utc();
+    let wall = utc.checked_add_offset(tz.offset_from_utc_datetime(&utc).fix())?;
+    if tz.from_local_datetime(&wall).earliest()?.naive_utc() != utc {
+        return None;
+    }
+    let wall_utc = wall.and_utc();
+    let ticks = match unit {
+        TimeUnit::Second => wall_utc.timestamp(),
+        TimeUnit::Millisecond => wall_utc.timestamp_millis(),
+        TimeUnit::Microsecond => wall_utc.timestamp_micros(),
+        TimeUnit::Nanosecond => wall_utc.timestamp_nanos_opt()?,
+    };
+    Some(match unit {
+        TimeUnit::Second => ScalarValue::TimestampSecond(Some(ticks), None),
+        TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(Some(ticks), None),
+        TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(Some(ticks), None),
+        TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(Some(ticks), None),
+    })
+}
+
+pub(crate) fn try_unwrap_ntz_cast_target(
+    graph: &PlanGraph,
+    cast_expr_id: ExpressionId,
+) -> Option<(ExpressionId, TimeUnit, TimeUnit)> {
+    let session_timezone = &graph.context().semantic.session_timezone;
+    if subminute_offset_seconds(session_timezone).is_some() {
+        return None;
+    }
+    let expr = graph.expression(cast_expr_id)?;
+    let ExpressionKind::Cast(cast) = &expr.kind else {
+        return None;
+    };
+    if cast.is_try || is_foldable_graph_expr(graph, cast.expression) {
+        return None;
+    }
+    let target_dt =
+        data_type_to_arrow(graph.symbols(), graph.data_types(), cast.target_type).ok()?;
+    let DataType::Timestamp(target_unit, Some(_)) = target_dt else {
+        return None;
+    };
+    let src_dt = graph_expression_arrow_type(graph, cast.expression)?;
+    let DataType::Timestamp(src_unit, None) = src_dt else {
+        return None;
+    };
+    Some((cast.expression, src_unit, target_unit))
+}
+
+#[expect(clippy::type_complexity)]
+fn try_unwrap_ntz_comparison_pair(
+    graph: &PlanGraph,
+    cast_expr_id: ExpressionId,
+    constant_phys: &Arc<dyn PhysicalExpr>,
+    input_schema: &Arc<Schema>,
+    multi_input: ColumnResolver<'_>,
+    lambda_vars: &[(LambdaId, usize, Arc<Field>)],
+    kernels: ExprBuildEnv<'_>,
+) -> PlanBackendResult<Option<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)>> {
+    let Some((inner_id, src_unit, target_unit)) = try_unwrap_ntz_cast_target(graph, cast_expr_id)
+    else {
+        return Ok(None);
+    };
+    let Some(const_scalar) = eval_constant_physical_scalar(constant_phys) else {
+        return Ok(None);
+    };
+    let Some(wall_scalar) = scalar_timestamp_to_wall_clock_ntz(
+        &const_scalar,
+        target_unit,
+        &graph.context().semantic.session_timezone,
+    ) else {
+        return Ok(None);
+    };
+    let inner_phys = build_physical_expression_inner(
+        graph,
+        inner_id,
+        input_schema,
+        multi_input,
+        lambda_vars,
+        kernels,
+    )?;
+    let value: Arc<dyn PhysicalExpr> = if src_unit == target_unit {
+        inner_phys
+    } else {
+        Arc::new(CastExpr::new(
+            inner_phys,
+            DataType::Timestamp(target_unit, None),
+            None,
+        ))
+    };
+    Ok(Some((value, Arc::new(Literal::new(wall_scalar)))))
+}
+
+#[expect(clippy::type_complexity)]
+fn try_unwrap_ntz_in_list(
+    graph: &PlanGraph,
+    cast_expr_id: ExpressionId,
+    list_phys: &[Arc<dyn PhysicalExpr>],
+    input_schema: &Arc<Schema>,
+    multi_input: ColumnResolver<'_>,
+    lambda_vars: &[(LambdaId, usize, Arc<Field>)],
+    kernels: ExprBuildEnv<'_>,
+) -> PlanBackendResult<Option<(Arc<dyn PhysicalExpr>, Vec<Arc<dyn PhysicalExpr>>)>> {
+    if list_phys.is_empty() {
+        return Ok(None);
+    }
+    let Some((inner_id, src_unit, target_unit)) = try_unwrap_ntz_cast_target(graph, cast_expr_id)
+    else {
+        return Ok(None);
+    };
+    let session_timezone = &graph.context().semantic.session_timezone;
+    let mut walls = Vec::with_capacity(list_phys.len());
+    for item in list_phys {
+        let Some(const_scalar) = eval_constant_physical_scalar(item) else {
+            return Ok(None);
+        };
+        let Some(wall_scalar) =
+            scalar_timestamp_to_wall_clock_ntz(&const_scalar, target_unit, session_timezone)
+        else {
+            return Ok(None);
+        };
+        walls.push(Arc::new(Literal::new(wall_scalar)) as Arc<dyn PhysicalExpr>);
+    }
+    let inner_phys = build_physical_expression_inner(
+        graph,
+        inner_id,
+        input_schema,
+        multi_input,
+        lambda_vars,
+        kernels,
+    )?;
+    let value: Arc<dyn PhysicalExpr> = if src_unit == target_unit {
+        inner_phys
+    } else {
+        Arc::new(CastExpr::new(
+            inner_phys,
+            DataType::Timestamp(target_unit, None),
+            None,
+        ))
+    };
+    Ok(Some((value, walls)))
+}
+
+fn contains_list_view(dt: &DataType) -> bool {
+    match dt {
+        DataType::ListView(_) | DataType::LargeListView(_) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => contains_list_view(f.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| contains_list_view(f.data_type())),
+        _ => false,
+    }
+}
+
+fn normalize_list_view_recursive(dt: &DataType) -> DataType {
+    match dt {
+        DataType::ListView(f) => DataType::List(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(normalize_list_view_recursive(f.data_type())),
+        )),
+        DataType::LargeListView(f) => DataType::LargeList(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(normalize_list_view_recursive(f.data_type())),
+        )),
+        DataType::List(f) => DataType::List(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(normalize_list_view_recursive(f.data_type())),
+        )),
+        DataType::LargeList(f) => DataType::LargeList(Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(normalize_list_view_recursive(f.data_type())),
+        )),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(
+            Arc::new(
+                f.as_ref()
+                    .clone()
+                    .with_data_type(normalize_list_view_recursive(f.data_type())),
+            ),
+            *n,
+        ),
+        DataType::Map(f, sorted) => DataType::Map(
+            Arc::new(
+                f.as_ref()
+                    .clone()
+                    .with_data_type(normalize_list_view_recursive(f.data_type())),
+            ),
+            *sorted,
+        ),
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| {
+                    Arc::new(
+                        f.as_ref()
+                            .clone()
+                            .with_data_type(normalize_list_view_recursive(f.data_type())),
+                    )
+                })
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }

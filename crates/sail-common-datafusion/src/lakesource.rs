@@ -157,6 +157,7 @@ pub struct PhysicalMergeRequest {
     pub join_key_pairs: Vec<(Expr, Expr)>,
     pub residual_predicates: Vec<Expr>,
     pub target_only_predicates: Vec<Expr>,
+    pub key_file_predicates: Vec<Expr>,
     pub generated_column_expressions: Vec<(String, Expr)>,
     pub default_column_expressions: Vec<(String, Expr)>,
     pub check_constraint_expressions: Vec<DeltaCheckConstraintExpr>,
@@ -184,8 +185,10 @@ impl TableProvider for StreamingExecTableProvider {
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let plan =
+            datafusion::physical_plan::execution_plan::reset_plan_states(Arc::clone(&self.plan))?;
         if let Some(indices) = projection {
-            let schema = self.plan.schema();
+            let schema = plan.schema();
             let exprs: Vec<_> = indices
                 .iter()
                 .map(|&idx| {
@@ -193,12 +196,9 @@ impl TableProvider for StreamingExecTableProvider {
                     ProjectionExpr::new(Arc::new(Column::new(&name, idx)), name)
                 })
                 .collect();
-            Ok(Arc::new(ProjectionExec::try_new(
-                exprs,
-                Arc::clone(&self.plan),
-            )?))
+            Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
         } else {
-            Ok(Arc::clone(&self.plan))
+            Ok(plan)
         }
     }
 }
@@ -1218,6 +1218,7 @@ pub trait LakeSource: DataSource {
             join_key_pairs: request.join_key_pairs,
             residual_predicates: request.residual_predicates,
             target_only_predicates: request.target_only_predicates,
+            key_file_predicates: request.key_file_predicates,
             generated_column_exprs: request.generated_column_expressions,
             identity_columns,
             default_column_exprs: request.default_column_expressions,

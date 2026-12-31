@@ -26,6 +26,14 @@ pub struct Limit {
     pub resolved_fetch: Option<u64>,
 }
 
+/// Partition-local row limit (`LocalLimitExec`).
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct LocalLimit {
+    pub input: RelationId,
+    pub fetch: u64,
+}
+
 /// Tail relation operator returning the last `limit` rows.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]

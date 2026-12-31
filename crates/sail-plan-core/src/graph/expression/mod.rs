@@ -143,6 +143,7 @@ pub enum CastNaming {
     Cast,
     SqlProjectionItem,
     DataFrameProjectionItem,
+    ByName,
 }
 
 /// Cast expression retaining target type, naming mode, and `is_try` flag.
@@ -297,6 +298,7 @@ pub struct FunctionSyntax {
     pub filter: Option<ExpressionId>,
     pub order_by: Vec<SortOrderExpression>,
     pub capabilities: Deferred<FunctionInvocationCapabilities>,
+    pub output_field_names: Vec<SymbolId>,
 }
 
 impl FunctionSyntax {
@@ -312,6 +314,7 @@ impl FunctionSyntax {
             filter: None,
             order_by: Vec::new(),
             capabilities: Deferred::pending(),
+            output_field_names: Vec::new(),
         }
     }
 
@@ -329,6 +332,7 @@ impl FunctionSyntax {
             filter: None,
             order_by: Vec::new(),
             capabilities: Deferred::pending(),
+            output_field_names: Vec::new(),
         }
     }
 }
@@ -349,6 +353,7 @@ pub struct FunctionCall {
     pub function: Deferred<FunctionId, FunctionSyntax>,
     pub arguments: Vec<CallArgument>,
     pub argument_constants: Vec<Option<TypedValue>>,
+    pub argument_metadata: Vec<Option<Metadata>>,
     pub is_distinct: bool,
     pub ignore_nulls: Option<bool>,
     pub filter: Option<ExpressionId>,
@@ -603,6 +608,7 @@ pub enum ExpressionKind {
     },
     Wildcard {
         qualifier: Vec<SymbolId>,
+        options: Option<WildcardOptions>,
     },
     TableArgument {
         relation: RelationId,

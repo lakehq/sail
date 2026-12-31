@@ -12,6 +12,7 @@ use crate::graph::expression::{
 };
 use crate::graph::origin::Origin;
 use crate::graph::remap::GraphIdMaps;
+use crate::graph::remap::relation::remap_wildcard_options;
 
 /// Returns `true` when `kind` is allowed inside an `ExpressionFragment`.
 pub fn is_fragment_expression_kind(kind: &ExpressionKind) -> bool {
@@ -146,9 +147,16 @@ pub fn remap_expression_kind(
             subquery: maps.relation(*subquery, origin)?,
             negated: *negated,
         }),
-        ExpressionKind::Wildcard { qualifier } => Ok(ExpressionKind::Wildcard {
-            qualifier: maps.symbol_list(qualifier.as_slice(), origin)?,
-        }),
+        ExpressionKind::Wildcard { qualifier, options } => {
+            let options = match options {
+                Some(options) => Some(remap_wildcard_options(options, maps, origin)?),
+                None => None,
+            };
+            Ok(ExpressionKind::Wildcard {
+                qualifier: maps.symbol_list(qualifier.as_slice(), origin)?,
+                options,
+            })
+        }
         ExpressionKind::TableArgument { relation } => Ok(ExpressionKind::TableArgument {
             relation: maps.relation(*relation, origin)?,
         }),
@@ -253,15 +261,18 @@ pub fn remap_function_call(
             filter: maps.opt_expression(syntax.filter, origin)?,
             order_by: maps.sort_orders(syntax.order_by.as_slice(), origin)?,
             capabilities: syntax.capabilities,
+            output_field_names: maps.symbol_list(syntax.output_field_names.as_slice(), origin)?,
         }),
     };
     let arguments = maps.call_arguments(call.arguments.as_slice(), origin)?;
     let argument_constants = maps.opt_typed_values(call.argument_constants.as_slice(), origin)?;
+    let argument_metadata = maps.opt_metadata_list(call.argument_metadata.as_slice(), origin)?;
     Ok(FunctionCall {
         site: call.site,
         function,
         arguments,
         argument_constants,
+        argument_metadata,
         is_distinct: call.is_distinct,
         ignore_nulls: call.ignore_nulls,
         filter: maps.opt_expression(call.filter, origin)?,

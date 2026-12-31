@@ -49,6 +49,11 @@ def alloc.string.String.push_str
   let prefix_ : _root_.String := self
   ok (prefix_ ++ suffix)
 
+def alloc.string.String.push
+    (self : alloc.string.String) (ch : Char) : RustM alloc.string.String :=
+  let prefix_ : _root_.String := self
+  ok (prefix_.push ch)
+
 def alloc.string.String.Insts.CoreConvertFromShared0Str.from
     (value : Str) : RustM alloc.string.String :=
   RustStd.String.strToString value

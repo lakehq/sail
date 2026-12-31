@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -7,6 +8,7 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CallArgument, Command, Deferred, Expression, ExpressionId, ExpressionKind,
     FunctionInvocationCapabilities, FunctionSyntax, Origin, PlanGraph, RelationKind, SiteId,
+    SymbolId,
 };
 use sail_plan_macro::rule;
 
@@ -31,6 +33,7 @@ pub struct DiscoveredFunctionEntry {
     pub expression: ExpressionId,
     pub site: SiteId,
     pub capabilities: FunctionInvocationCapabilities,
+    pub output_field_names: Vec<String>,
 }
 
 /// Pending function call collected for external contract binding in `sail-plan-function`.
@@ -189,10 +192,21 @@ fn maybe_push_pending_discovery(
     }
 }
 
+fn intern_output_field_names(graph: &mut PlanGraph, names: &[String]) -> PlanResult<Vec<SymbolId>> {
+    let mut out = Vec::with_capacity(names.len());
+    let mut i = 0usize;
+    while i < names.len() {
+        out.push(graph.intern_symbol(names[i].as_str())?);
+        i += 1;
+    }
+    Ok(out)
+}
+
 fn import_discovered_function(
     graph: &mut PlanGraph,
     entry: &DiscoveredFunctionEntry,
 ) -> PlanResult<()> {
+    let output_field_names = intern_output_field_names(graph, entry.output_field_names.as_slice())?;
     let Some(expr) = graph.expression_mut(entry.expression) else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
@@ -209,6 +223,7 @@ fn import_discovered_function(
         return Err(PlanError::InvalidResponse { origin });
     };
     syntax.capabilities = Deferred::Ready(entry.capabilities);
+    syntax.output_field_names = output_field_names;
     Ok(())
 }
 

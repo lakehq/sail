@@ -12,6 +12,7 @@ public import PlanAnalyzerDesugar.Extraction
 public import PlanAnalyzerColumns.Extraction
 public import PlanAnalyzerTypes.Extraction
 public import PlanOptimizerLogical.Extraction
+public import PlanOptimizerLogicalRules.Extraction
 public import PlanOptimizerSubqueries.Extraction
 public import PlanOptimizerPhysical.Extraction
 @[expose] public section
@@ -152,8 +153,64 @@ impl_def runtime.messages.RequestKind.Insts.CoreCmpPartialEqRequestKind :
     runtime.messages.RequestKind.Insts.CoreCmpPartialEqRequestKind
 }
 
+/-- [sail_plan_engine::runtime::messages::{impl core::clone::Clone for sail_plan_engine::runtime::messages::FunctionDiscoveryResponse}::clone]:
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 85:9-85:14
+    Visibility: public -/
+def runtime.messages.FunctionDiscoveryResponse.Insts.CoreCloneClone.clone
+  (self : runtime.messages.FunctionDiscoveryResponse) :
+  RustM runtime.messages.FunctionDiscoveryResponse
+  := do
+  let fic ←
+    sail_plan_core.graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone.clone
+      self.capabilities
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      alloc.string.String.Insts.CoreCloneClone self.output_field_names
+  ok { capabilities := fic, output_field_names := v }
+
+/-- Trait implementation: [sail_plan_engine::runtime::messages::{impl core::clone::Clone for sail_plan_engine::runtime::messages::FunctionDiscoveryResponse}]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 85:9-85:14 -/
+@[reducible]
+impl_def runtime.messages.FunctionDiscoveryResponse.Insts.CoreCloneClone :
+  core.clone.Clone runtime.messages.FunctionDiscoveryResponse := {
+  clone :=
+    runtime.messages.FunctionDiscoveryResponse.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    runtime.messages.FunctionDiscoveryResponse.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_engine::runtime::messages::{sail_plan_engine::runtime::messages::FunctionDiscoveryResponse}::from_capabilities]:
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 93:4-98:5
+    Visibility: public -/
+def runtime.messages.FunctionDiscoveryResponse.from_capabilities
+  (capabilities :
+  sail_plan_core.graph.expression.FunctionInvocationCapabilities) :
+  RustM runtime.messages.FunctionDiscoveryResponse
+  := do
+  let v ← alloc.vec.Vec.new alloc.string.String
+  ok { capabilities, output_field_names := v }
+
+/-- [sail_plan_engine::runtime::messages::{sail_plan_engine::runtime::messages::ScanReadLookupResponse}::simple]:
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 301:4-309:5
+    Visibility: public -/
+def runtime.messages.ScanReadLookupResponse.simple
+  (filter_statuses : alloc.vec.Vec
+  sail_plan_optimizer.physical.import_scan_reads.FilterPushdownStatus)
+  (partition_count : Std.U32) :
+  RustM runtime.messages.ScanReadLookupResponse
+  := do
+  let ss ← sail_plan_core.graph.relation.scan.ScanStatistics.unknown
+  ok
+    {
+      filter_statuses,
+      partition_count,
+      statistics := ss,
+      is_file_scan := false,
+      supports_limit_pushdown := false
+    }
+
 /-- [sail_plan_engine::runtime::messages::{impl core::clone::Clone for sail_plan_engine::runtime::messages::CommandPrepareResponse}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 272:9-272:14
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 315:9-315:14
     Visibility: public -/
 def runtime.messages.CommandPrepareResponse.Insts.CoreCloneClone.clone
   (self : runtime.messages.CommandPrepareResponse) :
@@ -162,7 +219,7 @@ def runtime.messages.CommandPrepareResponse.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::messages::{impl core::clone::Clone for sail_plan_engine::runtime::messages::CommandPrepareResponse}]
-    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 272:9-272:14 -/
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 315:9-315:14 -/
 @[reducible]
 impl_def runtime.messages.CommandPrepareResponse.Insts.CoreCloneClone :
   core.clone.Clone runtime.messages.CommandPrepareResponse := {
@@ -172,7 +229,7 @@ impl_def runtime.messages.CommandPrepareResponse.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_engine::runtime::messages::{impl core::default::Default for sail_plan_engine::runtime::messages::CommandPrepareResponse}::default]:
-    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 272:22-272:29
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 315:22-315:29
     Visibility: public -/
 def runtime.messages.CommandPrepareResponse.Insts.CoreDefaultDefault.default
   : RustM runtime.messages.CommandPrepareResponse := do
@@ -180,7 +237,7 @@ def runtime.messages.CommandPrepareResponse.Insts.CoreDefaultDefault.default
   ok { requires_driver_handle := o }
 
 /-- Trait implementation: [sail_plan_engine::runtime::messages::{impl core::default::Default for sail_plan_engine::runtime::messages::CommandPrepareResponse}]
-    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 272:22-272:29 -/
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 315:22-315:29 -/
 @[reducible]
 def runtime.messages.CommandPrepareResponse.Insts.CoreDefaultDefault :
   core.default.Default runtime.messages.CommandPrepareResponse := {
@@ -2497,7 +2554,7 @@ def schedule.pipeline.state.StateHead.into_state
     }
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_bind_columns]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 625:4-637:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1250:4-1262:5 -/
 def schedule.pipeline.transitions.StateHead.step_bind_columns
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.ExchangesValidMarker) :
@@ -2774,7 +2831,7 @@ def schedule.steps.checks.collect_pending_command_preparations
     reachable items 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_command_prepare_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 313:4-323:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 317:4-327:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.enqueue_command_prepare_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -2821,7 +2878,7 @@ def schedule.pipeline.requests.enqueue_command_prepare_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_command_prepare_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 313:4-323:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 317:4-327:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.enqueue_command_prepare_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -2842,7 +2899,7 @@ def schedule.pipeline.requests.enqueue_command_prepare_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_command_prepare_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 308:0-323:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 312:0-327:1 -/
 def schedule.pipeline.requests.enqueue_command_prepare_requests
   (runtime1 : runtime.state.PlanningRuntime)
   (pairs : alloc.vec.Vec (schedule.steps.checks.PendingCommandPrepareItem ×
@@ -2863,7 +2920,7 @@ def schedule.pipeline.requests.enqueue_command_prepare_requests
     runtime1 waits
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_command_preparations]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 607:4-623:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1232:4-1248:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_command_preparations
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.SourcesPreparedMarker) :
@@ -2908,7 +2965,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_command_preparations
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::requests::snapshot_version]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 667:0-681:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 847:0-861:1 -/
 def schedule.steps.requests.snapshot_version
   (graph1 : sail_plan_core.graph.PlanGraph)
   (candidate :
@@ -3000,10 +3057,16 @@ def schedule.steps.checks.verify_scan_site
     | sail_plan_core.graph.relation.RelationKind.Window _ =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         relation.origin))
+    | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        relation.origin))
     | sail_plan_core.graph.relation.RelationKind.Sort _ =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         relation.origin))
     | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        relation.origin))
+    | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         relation.origin))
     | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
@@ -3033,6 +3096,15 @@ def schedule.steps.checks.verify_scan_site
     | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         relation.origin))
+    | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        relation.origin))
+    | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        relation.origin))
+    | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        relation.origin))
     | sail_plan_core.graph.relation.RelationKind.Sample _ =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         relation.origin))
@@ -3052,6 +3124,9 @@ def schedule.steps.checks.verify_scan_site
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         relation.origin))
     | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        relation.origin))
+    | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         relation.origin))
     | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
@@ -3089,7 +3164,7 @@ def schedule.steps.checks.verify_scan_site
         relation.origin))
 
 /-- [sail_plan_engine::schedule::steps::requests::build_scan_read_request]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 645:8-647:9 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 825:8-827:9 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_scan_read_request_loop.body
   (iter : core.ops.range.Range Std.Usize) (indices : alloc.vec.Vec Std.U32) :
@@ -3107,7 +3182,7 @@ def schedule.steps.requests.build_scan_read_request_loop.body
     ok (cont (iter1, indices1))
 
 /-- [sail_plan_engine::schedule::steps::requests::build_scan_read_request]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 645:8-647:9 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 825:8-827:9 -/
 @[rust_loop]
 def schedule.steps.requests.build_scan_read_request_loop
   (iter : core.ops.range.Range Std.Usize) (indices : alloc.vec.Vec Std.U32) :
@@ -3119,7 +3194,7 @@ def schedule.steps.requests.build_scan_read_request_loop
     (iter, indices)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_scan_read_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 623:0-665:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 803:0-845:1 -/
 def schedule.steps.requests.build_scan_read_request
   (graph1 : sail_plan_core.graph.PlanGraph)
   (candidate :
@@ -3323,7 +3398,7 @@ def schedule.steps.requests.build_scan_read_requests
   schedule.steps.requests.build_scan_read_requests_loop iter graph1 pairs
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_scan_read_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 263:4-273:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 264:4-274:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.enqueue_scan_read_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -3370,7 +3445,7 @@ def schedule.pipeline.requests.enqueue_scan_read_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_scan_read_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 263:4-273:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 264:4-274:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.enqueue_scan_read_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -3391,7 +3466,7 @@ def schedule.pipeline.requests.enqueue_scan_read_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_scan_read_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 258:0-273:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 259:0-274:1 -/
 def schedule.pipeline.requests.enqueue_scan_read_requests
   (runtime1 : runtime.state.PlanningRuntime)
   (pairs : alloc.vec.Vec
@@ -3413,7 +3488,7 @@ def schedule.pipeline.requests.enqueue_scan_read_requests
     waits
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_scan_reads]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 588:4-605:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1213:4-1230:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_scan_reads
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.LogicalInvariant) :
@@ -3514,188 +3589,2367 @@ def schedule.pipeline.transitions.StateHead.step_collect_scan_reads
       schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
       sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_logical_optimize_projections]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 553:4-586:5 -/
-def schedule.pipeline.transitions.StateHead.step_logical_optimize_projections
+/-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_physical_post_req]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1006:4-1211:5 -/
+def schedule.pipeline.transitions.StateHead.step_physical_post_req
   (self : schedule.pipeline.state.StateHead)
-  (plan : schedule.markers.Plan schedule.markers.LogicalInvariant)
-  (round_changed : Bool) (rounds_remaining : Std.U32) :
+  (plan : schedule.markers.Plan schedule.markers.RequirementsMetMarker)
+  (pass : schedule.pipeline.state.PhysicalPostReqPass) :
   RustM (core.result.Result schedule.pipeline.state.StepOutcome
     sail_plan_core.error.PlanError)
   := do
-  let pg ← schedule.markers.Plan.impl.graph plan
-  let pc ← sail_plan_core.graph.access.PlanGraph.context pg
-  if pc.planning.enable_projection_pruning
-  then
+  match pass with
+  | schedule.pipeline.state.PhysicalPostReqPass.OptimizeScanPartitions =>
     let r ←
-      schedule.markers.Plan.apply_tracked
-        (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleApplicable
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
-        sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleTrackedRule
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
         plan ()
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let (plan1, changed) := val
-      let plan2 ←
-        schedule.markers.summarize_logical_invariant
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDesugared
-          schedule.markers.LogicalInvariant))
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
-          schedule.markers.LogicalInvariant))
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
-          schedule.markers.LogicalInvariant))
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMWellTyped
-          schedule.markers.LogicalInvariant))
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDecorrelated
-          schedule.markers.LogicalInvariant)) plan1
-      let round_changed1 ← if round_changed
-                             then ok true
-                             else ok changed
-      let next_remaining ← core.num.U32.saturating_sub rounds_remaining 1#u32
-      let next_stage ←
-        if next_remaining = 0#u32
-        then ok (schedule.pipeline.state.EngineStage.CollectScanReads plan2)
-        else
-          if round_changed1
-          then
-            ok (schedule.pipeline.state.EngineStage.LogicalSimplify plan2 false
-              next_remaining)
-          else ok (schedule.pipeline.state.EngineStage.CollectScanReads plan2)
-      let state ←
-        schedule.pipeline.state.StateHead.into_state self next_stage
-      let s ←
-        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
-          "OptimizeProjections")
-      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
-        state s))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
-        sail_plan_core.error.PlanError) residual
-  else
-    let round_changed1 ← if round_changed
-                           then ok true
-                           else ok false
-    let next_remaining ← core.num.U32.saturating_sub rounds_remaining 1#u32
-    let next_stage ←
-      if next_remaining = 0#u32
-      then ok (schedule.pipeline.state.EngineStage.CollectScanReads plan)
-      else
-        if round_changed1
-        then
-          ok (schedule.pipeline.state.EngineStage.LogicalSimplify plan false
-            next_remaining)
-        else ok (schedule.pipeline.state.EngineStage.CollectScanReads plan)
-    let state ← schedule.pipeline.state.StateHead.into_state self next_stage
-    ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Continue
-      state))
-
-/-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_logical_push_down]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 524:4-551:5 -/
-def schedule.pipeline.transitions.StateHead.step_logical_push_down
-  (self : schedule.pipeline.state.StateHead)
-  (plan : schedule.markers.Plan schedule.markers.LogicalInvariant)
-  (round_changed : Bool) (rounds_remaining : Std.U32) :
-  RustM (core.result.Result schedule.pipeline.state.StepOutcome
-    sail_plan_core.error.PlanError)
-  := do
-  let pg ← schedule.markers.Plan.impl.graph plan
-  let pc ← sail_plan_core.graph.access.PlanGraph.context pg
-  if pc.planning.enable_filter_pushdown
-  then
-    let r ←
-      schedule.markers.Plan.apply_tracked
-        (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleApplicable
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
-        sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleTrackedRule
-        plan ()
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let (plan1, changed) := val
-      let plan2 ←
-        schedule.markers.summarize_logical_invariant
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
-          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMDesugared
-          schedule.markers.LogicalInvariant))
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
-          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
-          schedule.markers.LogicalInvariant))
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
-          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
-          schedule.markers.LogicalInvariant))
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
-          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMWellTyped
-          schedule.markers.LogicalInvariant))
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
-          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMDecorrelated
-          schedule.markers.LogicalInvariant)) plan1
-      let b ← if round_changed
-                then ok true
-                else ok changed
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.scan_partitions.OptimizeScanPartitions.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
       let ps ←
         schedule.pipeline.state.StateHead.into_state self
-          (schedule.pipeline.state.EngineStage.LogicalOptimizeProjections plan2
-          b rounds_remaining)
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.CombinePartialFinalAggregate)
       let s ←
         alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
-          "PushDownFilter")
+          "OptimizeScanPartitions")
       ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
         ps s))
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
-  else
-    let ps ←
-      schedule.pipeline.state.StateHead.into_state self
-        (schedule.pipeline.state.EngineStage.LogicalOptimizeProjections plan
-        round_changed rounds_remaining)
-    ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Continue
-      ps))
+  | schedule.pipeline.state.PhysicalPostReqPass.CombinePartialFinalAggregate =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.combine_partial_final_agg.CombinePartialFinalAggregate.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.OptimizeAggregateOrder)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "CombinePartialFinalAggregate")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.OptimizeAggregateOrder =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.optimize_aggregate_order.OptimizeAggregateOrder.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.PushDownStructFieldAccess)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "OptimizeAggregateOrder")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.PushDownStructFieldAccess =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.struct_field_pushdown.PushDownStructFieldAccess.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.ContextSafeProjectionPushdownFirst)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "PushDownStructFieldAccess")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  |
+    schedule.pipeline.state.PhysicalPostReqPass.ContextSafeProjectionPushdownFirst
+    =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.RemoveOutputRequirements)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "ContextSafeProjectionPushdown")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.RemoveOutputRequirements =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.RemoveOutputRequirements.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.TopKAggregation)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "RemoveOutputRequirements")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.TopKAggregation =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_aggregation.TopKAggregation.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.LimitPushPastWindows)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "TopKAggregation")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.LimitPushPastWindows =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_push_past_windows.LimitPushPastWindows.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.HashJoinBuffering)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "LimitPushPastWindows")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.HashJoinBuffering =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.hash_join_buffering.HashJoinBuffering.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.LimitPushdown)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "HashJoinBuffering")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.LimitPushdown =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limit_pushdown.LimitPushdown.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.TopKRepartition)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "LimitPushdown")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.TopKRepartition =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.topk_repartition.TopKRepartition.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.ContextSafeProjectionPushdownSecond)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "TopKRepartition")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  |
+    schedule.pipeline.state.PhysicalPostReqPass.ContextSafeProjectionPushdownSecond
+    =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.projection_pushdown.ContextSafeProjectionPushdown.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.PushdownSort)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "ContextSafeProjectionPushdown")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.PushdownSort =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.pushdown_sort.PushdownSort.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.EnsureCooperative)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "PushdownSort")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.EnsureCooperative =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.ensure_cooperative.EnsureCooperative.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.PostFilterPushdown)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "EnsureCooperative")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.PostFilterPushdown =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PostFilterPushdown.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.RewriteInputFileMetadataFallback)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "PostFilterPushdown")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  |
+    schedule.pipeline.state.PhysicalPostReqPass.RewriteInputFileMetadataFallback
+    =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.RewriteInputFileMetadataFallback.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.KeepPartitionSensitiveInputs)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "RewriteInputFileMetadataFallback")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.KeepPartitionSensitiveInputs =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.partition_sensitive.KeepPartitionSensitiveInputs.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.RemoveSatisfiedKeyDistribution)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "KeepPartitionSensitiveInputs")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.RemoveSatisfiedKeyDistribution
+    =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.key_distribution.RemoveSatisfiedKeyDistribution.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.RewriteExplicitRepartition)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "RemoveSatisfiedKeyDistribution")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.RewriteExplicitRepartition =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.explicit_repartition.RewriteExplicitRepartition.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.RewriteCollectLeftHashJoin)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "RewriteExplicitRepartition")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPostReqPass.RewriteCollectLeftHashJoin =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
+        schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_requirements_met
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.RequirementsMetMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.collect_left.RewriteCollectLeftHashJoin.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+          schedule.markers.RequirementsMetMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.ValidateExchanges plan1)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "RewriteCollectLeftHashJoin")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_logical_simplify]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 491:4-522:5 -/
-def schedule.pipeline.transitions.StateHead.step_logical_simplify
+/-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_physical_post_strategy]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 930:4-1004:5 -/
+def schedule.pipeline.transitions.StateHead.step_physical_post_strategy
+  (self : schedule.pipeline.state.StateHead)
+  (plan : schedule.markers.Plan schedule.markers.StrategiesSelectedMarker)
+  (pass : schedule.pipeline.state.PhysicalStrategyPass) :
+  RustM (core.result.Result schedule.pipeline.state.StepOutcome
+    sail_plan_core.error.PlanError)
+  := do
+  match pass with
+  | schedule.pipeline.state.PhysicalStrategyPass.SelectSemiJoinBuildSide =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_strategies_selected
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.select_semi_join_build_side.SelectSemiJoinBuildSide.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.StrategiesSelectedMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostStrategy plan1
+          schedule.pipeline.state.PhysicalStrategyPass.LimitedDistinctAggregation)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "SelectSemiJoinBuildSide")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalStrategyPass.LimitedDistinctAggregation =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_strategies_selected
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.limited_distinct_aggregation.LimitedDistinctAggregation.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.StrategiesSelectedMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostStrategy plan1
+          schedule.pipeline.state.PhysicalStrategyPass.OptimizeCorrelationCasts)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "LimitedDistinctAggregation")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalStrategyPass.OptimizeCorrelationCasts =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_strategies_selected
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.correlation_cast.OptimizeCorrelationCasts.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.StrategiesSelectedMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostStrategy plan1
+          schedule.pipeline.state.PhysicalStrategyPass.PhysicalFilterPushdown)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "OptimizeCorrelationCasts")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalStrategyPass.PhysicalFilterPushdown =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_strategies_selected
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.filter_pushdown.PhysicalFilterPushdown.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.StrategiesSelectedMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostStrategy plan1
+          schedule.pipeline.state.PhysicalStrategyPass.WindowTopN)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "PhysicalFilterPushdown")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalStrategyPass.WindowTopN =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_strategies_selected
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.window_topn.WindowTopN.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.StrategiesSelectedMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostStrategy plan1
+          schedule.pipeline.state.PhysicalStrategyPass.WrapInputFileMetadataSource)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "WindowTopN")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalStrategyPass.WrapInputFileMetadataSource =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_strategies_selected
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.WrapInputFileMetadataSource.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.StrategiesSelectedMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPostStrategy plan1
+          schedule.pipeline.state.PhysicalStrategyPass.PushDownInputFileMetadata)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "WrapInputFileMetadataSource")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalStrategyPass.PushDownInputFileMetadata =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
+        schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_strategies_selected
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.StrategiesSelectedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.input_file_metadata.PushDownInputFileMetadata.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+          schedule.markers.StrategiesSelectedMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.EnforcePhysicalRequirements
+          plan1)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "PushDownInputFileMetadata")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+
+/-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_physical_pre_strategy]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 884:4-928:5 -/
+def schedule.pipeline.transitions.StateHead.step_physical_pre_strategy
+  (self : schedule.pipeline.state.StateHead)
+  (plan : schedule.markers.Plan schedule.markers.DomainsConsistentMarker)
+  (pass : schedule.pipeline.state.PhysicalPreStrategyPass) :
+  RustM (core.result.Result schedule.pipeline.state.StepOutcome
+    sail_plan_core.error.PlanError)
+  := do
+  match pass with
+  | schedule.pipeline.state.PhysicalPreStrategyPass.AddOutputRequirements =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.output_requirements.AddOutputRequirements.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_domains_consistent
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.AddOutputRequirements.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.AddOutputRequirements.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.AddOutputRequirements.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.AddOutputRequirements.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.AddOutputRequirements.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.AddOutputRequirements.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.AddOutputRequirements.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.output_requirements.AddOutputRequirements.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.DomainsConsistentMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPreStrategy plan1
+          schedule.pipeline.state.PhysicalPreStrategyPass.AggregateStatistics)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "AddOutputRequirements")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPreStrategyPass.AggregateStatistics =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.aggregate_statistics.AggregateStatistics.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_domains_consistent
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.aggregate_statistics.AggregateStatistics.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.aggregate_statistics.AggregateStatistics.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.aggregate_statistics.AggregateStatistics.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.aggregate_statistics.AggregateStatistics.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.aggregate_statistics.AggregateStatistics.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.aggregate_statistics.AggregateStatistics.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.aggregate_statistics.AggregateStatistics.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.aggregate_statistics.AggregateStatistics.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.DomainsConsistentMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPreStrategy plan1
+          schedule.pipeline.state.PhysicalPreStrategyPass.EliminateConstantJoin)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "AggregateStatistics")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPreStrategyPass.EliminateConstantJoin =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.eliminate_constant_join.EliminateConstantJoin.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_domains_consistent
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.eliminate_constant_join.EliminateConstantJoin.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.eliminate_constant_join.EliminateConstantJoin.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.eliminate_constant_join.EliminateConstantJoin.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.eliminate_constant_join.EliminateConstantJoin.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.eliminate_constant_join.EliminateConstantJoin.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.eliminate_constant_join.EliminateConstantJoin.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.eliminate_constant_join.EliminateConstantJoin.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.eliminate_constant_join.EliminateConstantJoin.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.DomainsConsistentMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.PhysicalPreStrategy plan1
+          schedule.pipeline.state.PhysicalPreStrategyPass.JoinReorder)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "EliminateConstantJoin")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.PhysicalPreStrategyPass.JoinReorder =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.physical.join_reorder.JoinReorder.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
+        schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_domains_consistent
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.join_reorder.JoinReorder.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.join_reorder.JoinReorder.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.join_reorder.JoinReorder.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.join_reorder.JoinReorder.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.join_reorder.JoinReorder.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.join_reorder.JoinReorder.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.join_reorder.JoinReorder.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+          schedule.markers.DomainsConsistentMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.physical.join_reorder.JoinReorder.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+          schedule.markers.DomainsConsistentMarker)) val
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.SelectPhysicalStrategies plan1)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "JoinReorder")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+
+/-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_logical_post]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 856:4-882:5 -/
+def schedule.pipeline.transitions.StateHead.step_logical_post
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.LogicalInvariant)
-  (round_changed : Bool) (rounds_remaining : Std.U32) :
+  (pass : schedule.pipeline.state.LogicalPostPass) :
+  RustM (core.result.Result schedule.pipeline.state.StepOutcome
+    sail_plan_core.error.PlanError)
+  := do
+  match pass with
+  | schedule.pipeline.state.LogicalPostPass.RewriteBinaryGrouping =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.aggregate_rewrites.RewriteBinaryGrouping.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.aggregate_rewrites.RewriteBinaryGrouping.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, _) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.RewriteBinaryGrouping.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.RewriteBinaryGrouping.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.RewriteBinaryGrouping.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.RewriteBinaryGrouping.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.RewriteBinaryGrouping.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalPost plan2
+          schedule.pipeline.state.LogicalPostPass.RefreshLambdaVariables)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "RewriteBinaryGrouping")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalPostPass.RefreshLambdaVariables =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.refresh_lambda_variables.RefreshLambdaVariables.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.refresh_lambda_variables.RefreshLambdaVariables.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, _) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.refresh_lambda_variables.RefreshLambdaVariables.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.refresh_lambda_variables.RefreshLambdaVariables.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.refresh_lambda_variables.RefreshLambdaVariables.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.refresh_lambda_variables.RefreshLambdaVariables.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.refresh_lambda_variables.RefreshLambdaVariables.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.CollectScanReads plan2)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "RefreshLambdaVariables")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+
+/-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_logical_loop]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 548:4-854:5 -/
+def schedule.pipeline.transitions.StateHead.step_logical_loop
+  (self : schedule.pipeline.state.StateHead)
+  (plan : schedule.markers.Plan schedule.markers.LogicalInvariant)
+  (pass : schedule.pipeline.state.LogicalLoopPass) (round_changed : Bool)
+  (rounds_remaining : Std.U32) :
   RustM (core.result.Result schedule.pipeline.state.StepOutcome
     sail_plan_core.error.PlanError)
   := do
   let pg ← schedule.markers.Plan.impl.graph plan
   let pc ← sail_plan_core.graph.access.PlanGraph.context pg
-  if pc.planning.enable_predicate_simplification
-  then
+  let pc1 ← sail_plan_core.graph.access.PlanGraph.context pg
+  let pc2 ← sail_plan_core.graph.access.PlanGraph.context pg
+  match pass with
+  | schedule.pipeline.state.LogicalLoopPass.OptimizeUnions =>
     let r ←
       schedule.markers.Plan.apply_tracked
-        (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleApplicable
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
-        sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleTrackedRule
+        (sail_plan_optimizer.logical.optimize_unions.OptimizeUnions.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.optimize_unions.OptimizeUnions.Insts.Sail_plan_coreRuleTrackedRule
         plan ()
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -3705,23 +5959,461 @@ def schedule.pipeline.transitions.StateHead.step_logical_simplify
         schedule.markers.summarize_logical_invariant
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDesugared
-          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared))
+          (sail_plan_optimizer.logical.optimize_unions.OptimizeUnions.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
-          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved))
+          (sail_plan_optimizer.logical.optimize_unions.OptimizeUnions.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
-          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved))
+          (sail_plan_optimizer.logical.optimize_unions.OptimizeUnions.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          (sail_plan_optimizer.logical.optimize_unions.OptimizeUnions.Insts.Sail_plan_coreRuleProvidesMWellTyped
           schedule.markers.LogicalInvariant))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          (sail_plan_optimizer.logical.optimize_unions.OptimizeUnions.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.SimplifyPredicates b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "OptimizeUnions")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.SimplifyPredicates =>
+    if pc.planning.enable_predicate_simplification
+    then
+      let r ←
+        schedule.markers.Plan.apply_tracked
+          (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleApplicable
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+          sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleTrackedRule
+          plan ()
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let (plan1, changed) := val
+        let plan2 ←
+          schedule.markers.summarize_logical_invariant
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDesugared
+            schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+            schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+            schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMWellTyped
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+            schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated))
+            plan1
+        let b ← if round_changed
+                  then ok true
+                  else ok changed
+        let ps ←
+          schedule.pipeline.state.StateHead.into_state self
+            (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+            schedule.pipeline.state.LogicalLoopPass.ReplaceDistinctWithAggregate
+            b rounds_remaining)
+        let s ←
+          alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+            "SimplifyPredicates")
+        ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+          ps s))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+    else
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan
+          schedule.pipeline.state.LogicalLoopPass.ReplaceDistinctWithAggregate
+          round_changed rounds_remaining)
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Continue
+        ps))
+  | schedule.pipeline.state.LogicalLoopPass.ReplaceDistinctWithAggregate =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.replace_distinct.ReplaceDistinctWithAggregate.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.replace_distinct.ReplaceDistinctWithAggregate.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.replace_distinct.ReplaceDistinctWithAggregate.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.replace_distinct.ReplaceDistinctWithAggregate.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.replace_distinct.ReplaceDistinctWithAggregate.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.replace_distinct.ReplaceDistinctWithAggregate.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.replace_distinct.ReplaceDistinctWithAggregate.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.EliminateJoin b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "ReplaceDistinctWithAggregate")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.EliminateJoin =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.eliminate_join.EliminateJoin.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.eliminate_join.EliminateJoin.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_join.EliminateJoin.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_join.EliminateJoin.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_join.EliminateJoin.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_join.EliminateJoin.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_join.EliminateJoin.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.ExtractEquijoinPredicate b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "EliminateJoin")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.ExtractEquijoinPredicate =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.extract_equijoin_predicate.ExtractEquijoinPredicate.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.extract_equijoin_predicate.ExtractEquijoinPredicate.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.extract_equijoin_predicate.ExtractEquijoinPredicate.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.extract_equijoin_predicate.ExtractEquijoinPredicate.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.extract_equijoin_predicate.ExtractEquijoinPredicate.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.extract_equijoin_predicate.ExtractEquijoinPredicate.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.extract_equijoin_predicate.ExtractEquijoinPredicate.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.EliminateDuplicatedExpr b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "ExtractEquijoinPredicate")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.EliminateDuplicatedExpr =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.EliminateFilter b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "EliminateDuplicatedExpr")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.EliminateFilter =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.eliminate_filter.EliminateFilter.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.eliminate_filter.EliminateFilter.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_filter.EliminateFilter.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_filter.EliminateFilter.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_filter.EliminateFilter.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_filter.EliminateFilter.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_filter.EliminateFilter.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.EliminateCrossJoin b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "EliminateFilter")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.EliminateCrossJoin =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.eliminate_cross_join.EliminateCrossJoin.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.eliminate_cross_join.EliminateCrossJoin.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_cross_join.EliminateCrossJoin.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_cross_join.EliminateCrossJoin.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_cross_join.EliminateCrossJoin.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_cross_join.EliminateCrossJoin.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_cross_join.EliminateCrossJoin.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.EliminateLimit b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "EliminateCrossJoin")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.EliminateLimit =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+        sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleProvidesMDecorrelated
           schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated))
           plan1
       let b ← if round_changed
@@ -3729,27 +6421,595 @@ def schedule.pipeline.transitions.StateHead.step_logical_simplify
                 else ok changed
       let ps ←
         schedule.pipeline.state.StateHead.into_state self
-          (schedule.pipeline.state.EngineStage.LogicalPushDown plan2 b
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.PropagateEmptyRelation b
           rounds_remaining)
       let s ←
         alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
-          "SimplifyPredicates")
+          "EliminateLimit")
       ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
         ps s))
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
-  else
-    let ps ←
-      schedule.pipeline.state.StateHead.into_state self
-        (schedule.pipeline.state.EngineStage.LogicalPushDown plan round_changed
-        rounds_remaining)
-    ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Continue
-      ps))
+  | schedule.pipeline.state.LogicalLoopPass.PropagateEmptyRelation =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.propagate_empty_relation.PropagateEmptyRelation.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.propagate_empty_relation.PropagateEmptyRelation.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.propagate_empty_relation.PropagateEmptyRelation.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.propagate_empty_relation.PropagateEmptyRelation.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.propagate_empty_relation.PropagateEmptyRelation.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.propagate_empty_relation.PropagateEmptyRelation.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.propagate_empty_relation.PropagateEmptyRelation.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.FilterNullJoinKeys b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "PropagateEmptyRelation")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.FilterNullJoinKeys =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.filter_null_join_keys.FilterNullJoinKeys.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.filter_null_join_keys.FilterNullJoinKeys.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.filter_null_join_keys.FilterNullJoinKeys.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.filter_null_join_keys.FilterNullJoinKeys.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.filter_null_join_keys.FilterNullJoinKeys.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.filter_null_join_keys.FilterNullJoinKeys.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.filter_null_join_keys.FilterNullJoinKeys.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.EliminateOuterJoin b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "FilterNullJoinKeys")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.EliminateOuterJoin =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.eliminate_outer_join.EliminateOuterJoin.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.eliminate_outer_join.EliminateOuterJoin.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_outer_join.EliminateOuterJoin.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_outer_join.EliminateOuterJoin.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_outer_join.EliminateOuterJoin.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_outer_join.EliminateOuterJoin.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_outer_join.EliminateOuterJoin.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.EliminateSorts b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "EliminateOuterJoin")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.EliminateSorts =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+        sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated))
+          plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.PushDownLimit b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "EliminateSorts")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.PushDownLimit =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.push_down_limit.PushDownLimit.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.push_down_limit.PushDownLimit.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.push_down_limit.PushDownLimit.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.push_down_limit.PushDownLimit.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.push_down_limit.PushDownLimit.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.push_down_limit.PushDownLimit.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.push_down_limit.PushDownLimit.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.PushDownFilter b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "PushDownLimit")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.PushDownFilter =>
+    if pc1.planning.enable_filter_pushdown
+    then
+      let r ←
+        schedule.markers.Plan.apply_tracked
+          (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleApplicable
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+          sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleTrackedRule
+          plan ()
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let (plan1, changed) := val
+        let plan2 ←
+          schedule.markers.summarize_logical_invariant
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMDesugared
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMWellTyped
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+            schedule.markers.LogicalInvariant)) plan1
+        let b ← if round_changed
+                  then ok true
+                  else ok changed
+        let ps ←
+          schedule.pipeline.state.StateHead.into_state self
+            (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+            schedule.pipeline.state.LogicalLoopPass.OptimizeAggregates b
+            rounds_remaining)
+        let s ←
+          alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+            "PushDownFilter")
+        ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+          ps s))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+    else
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan
+          schedule.pipeline.state.LogicalLoopPass.OptimizeAggregates
+          round_changed rounds_remaining)
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Continue
+        ps))
+  | schedule.pipeline.state.LogicalLoopPass.OptimizeAggregates =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.aggregate_rewrites.OptimizeAggregates.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.aggregate_rewrites.OptimizeAggregates.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.OptimizeAggregates.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.OptimizeAggregates.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.OptimizeAggregates.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.OptimizeAggregates.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.aggregate_rewrites.OptimizeAggregates.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.CommonSubexprEliminate b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "OptimizeAggregates")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.CommonSubexprEliminate =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.common_subexpr_eliminate.CommonSubexprEliminate.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.common_subexpr_eliminate.CommonSubexprEliminate.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.common_subexpr_eliminate.CommonSubexprEliminate.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.common_subexpr_eliminate.CommonSubexprEliminate.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.common_subexpr_eliminate.CommonSubexprEliminate.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.common_subexpr_eliminate.CommonSubexprEliminate.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.common_subexpr_eliminate.CommonSubexprEliminate.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let b ← if round_changed
+                then ok true
+                else ok changed
+      let ps ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+          schedule.pipeline.state.LogicalLoopPass.OptimizeProjections b
+          rounds_remaining)
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "CommonSubexprEliminate")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.LogicalLoopPass.OptimizeProjections =>
+    if pc2.planning.enable_projection_pruning
+    then
+      let r ←
+        schedule.markers.Plan.apply_tracked
+          (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleApplicable
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+          sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleTrackedRule
+          plan ()
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let (plan1, changed) := val
+        let plan2 ←
+          schedule.markers.summarize_logical_invariant
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDesugared
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMWellTyped
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+            schedule.markers.LogicalInvariant)) plan1
+        let round_changed1 ← if round_changed
+                               then ok true
+                               else ok changed
+        let state ←
+          schedule.pipeline.state.StateHead.into_state self
+            (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+            schedule.pipeline.state.LogicalLoopPass.OptimizeSharedCtes
+            round_changed1 rounds_remaining)
+        let s ←
+          alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+            "OptimizeProjections")
+        ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+          state s))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+    else
+      let round_changed1 ← if round_changed
+                             then ok true
+                             else ok false
+      let state ←
+        schedule.pipeline.state.StateHead.into_state self
+          (schedule.pipeline.state.EngineStage.LogicalLoop plan
+          schedule.pipeline.state.LogicalLoopPass.OptimizeSharedCtes
+          round_changed1 rounds_remaining)
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Continue
+        state))
+  | schedule.pipeline.state.LogicalLoopPass.OptimizeSharedCtes =>
+    let r ←
+      schedule.markers.Plan.apply_tracked
+        (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+        sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleTrackedRule
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (plan1, changed) := val
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant)) plan1
+      let round_changed1 ← if round_changed
+                             then ok true
+                             else ok changed
+      let next_remaining ← core.num.U32.saturating_sub rounds_remaining 1#u32
+      let next_stage ←
+        if next_remaining = 0#u32
+        then
+          ok (schedule.pipeline.state.EngineStage.LogicalPost plan2
+            schedule.pipeline.state.LogicalPostPass.RewriteBinaryGrouping)
+        else
+          if round_changed1
+          then
+            ok (schedule.pipeline.state.EngineStage.LogicalLoop plan2
+              schedule.pipeline.state.LogicalLoopPass.OptimizeUnions false
+              next_remaining)
+          else
+            ok (schedule.pipeline.state.EngineStage.LogicalPost plan2
+              schedule.pipeline.state.LogicalPostPass.RewriteBinaryGrouping)
+      let ps ← schedule.pipeline.state.StateHead.into_state self next_stage
+      let s ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "OptimizeSharedCtes")
+      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+        ps s))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::requests::build_prepared_arg_descriptors]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 410:4-426:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 512:4-529:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_prepared_arg_descriptors_loop.body
   (argument_types : Slice (sail_plan_core.graph.data_type.DataType × Bool))
@@ -3785,6 +7045,7 @@ def schedule.steps.requests.build_prepared_arg_descriptors_loop.body
           ({
              field := f,
              «alias» := core.option.Option.None,
+             is_column := true,
              lambda_parameters := core.option.Option.None,
              literal_value := core.option.Option.None,
              constant_fragment := core.option.Option.None
@@ -3801,7 +7062,7 @@ def schedule.steps.requests.build_prepared_arg_descriptors_loop.body
   else ok (done (core.result.Result.Ok (arguments, data_types), symbols))
 
 /-- [sail_plan_engine::schedule::steps::requests::build_prepared_arg_descriptors]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 410:4-426:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 512:4-529:1 -/
 @[rust_loop]
 def schedule.steps.requests.build_prepared_arg_descriptors_loop
   (argument_types : Slice (sail_plan_core.graph.data_type.DataType × Bool))
@@ -3821,7 +7082,7 @@ def schedule.steps.requests.build_prepared_arg_descriptors_loop
     (symbols, arguments, data_types, index)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_prepared_arg_descriptors]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 403:0-426:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 505:0-529:1 -/
 def schedule.steps.requests.build_prepared_arg_descriptors
   (argument_types : Slice (sail_plan_core.graph.data_type.DataType × Bool))
   (symbols : sail_plan_core.graph.symbol.SymbolTable) :
@@ -3840,7 +7101,7 @@ def schedule.steps.requests.build_prepared_arg_descriptors
     symbols arguments data_types 0#usize
 
 /-- [sail_plan_engine::schedule::steps::requests::build_prepared_subquery_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 372:0-401:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 474:0-503:1 -/
 def schedule.steps.requests.build_prepared_subquery_request
   (site : sail_plan_core.graph.id.SiteId)
   (spec :
@@ -3992,7 +7253,7 @@ def schedule.steps.requests.build_prepared_subquery_requests
     requests 0#u32
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::apply_subquery_rewrite]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 469:4-489:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 520:4-546:5 -/
 def schedule.pipeline.transitions.StateHead.apply_subquery_rewrite
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.AnalyzedMarker)
@@ -4034,25 +7295,104 @@ def schedule.pipeline.transitions.StateHead.apply_subquery_rewrite
         sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
         (sail_plan_optimizer.logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMDecorrelated
         schedule.markers.AnalyzedMarker)) val
-    let next_stage ←
-      if self.max_optimization_rounds = 0#u32
-      then ok (schedule.pipeline.state.EngineStage.CollectScanReads plan1)
-      else
-        ok (schedule.pipeline.state.EngineStage.LogicalSimplify plan1 false
-          self.max_optimization_rounds)
-    let ps ← schedule.pipeline.state.StateHead.into_state self next_stage
-    let s ←
-      alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
-        "RewriteSubqueries")
-    ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced ps
-      s))
+    let r1 ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+        plan1 ()
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let plan2 ←
+        schedule.markers.summarize_logical_invariant
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.LogicalInvariant))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated))
+          val1
+      let r2 ←
+        schedule.markers.Plan.apply
+          (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleApplicable
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+          plan2 ()
+      let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let plan3 ←
+          schedule.markers.summarize_logical_invariant
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleProvidesMDesugared
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleProvidesMWellTyped
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+            schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated))
+            val2
+        let next_stage ←
+          if self.max_optimization_rounds = 0#u32
+          then
+            ok (schedule.pipeline.state.EngineStage.LogicalPost plan3
+              schedule.pipeline.state.LogicalPostPass.RewriteBinaryGrouping)
+          else
+            ok (schedule.pipeline.state.EngineStage.LogicalLoop plan3
+              schedule.pipeline.state.LogicalLoopPass.OptimizeUnions false
+              self.max_optimization_rounds)
+        let ps ← schedule.pipeline.state.StateHead.into_state self next_stage
+        let s ←
+          alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+            "RewriteSubqueries")
+        ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+          ps s))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
       schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_prepared_subquery_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 225:4-235:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 226:4-236:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.enqueue_prepared_subquery_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -4100,7 +7440,7 @@ def schedule.pipeline.requests.enqueue_prepared_subquery_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_prepared_subquery_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 225:4-235:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 226:4-236:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.enqueue_prepared_subquery_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -4121,7 +7461,7 @@ def schedule.pipeline.requests.enqueue_prepared_subquery_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_prepared_subquery_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 220:0-235:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 221:0-236:1 -/
 def schedule.pipeline.requests.enqueue_prepared_subquery_requests
   (runtime1 : runtime.state.PlanningRuntime)
   (pairs : alloc.vec.Vec
@@ -4142,8 +7482,54 @@ def schedule.pipeline.requests.enqueue_prepared_subquery_requests
   schedule.pipeline.requests.enqueue_prepared_subquery_requests_loop iter
     runtime1 waits
 
+/-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_prepare_subquery_rewrite]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 504:4-518:5 -/
+def schedule.pipeline.transitions.StateHead.step_prepare_subquery_rewrite
+  (self : schedule.pipeline.state.StateHead)
+  (plan : schedule.markers.Plan schedule.markers.AnalyzedMarker) :
+  RustM (core.result.Result schedule.pipeline.state.StepOutcome
+    sail_plan_core.error.PlanError)
+  := do
+  let pg ← schedule.markers.Plan.impl.graph plan
+  let specs ←
+    sail_plan_optimizer.logical.rewrite_subqueries.prepare_subquery_rewrite_calls
+      pg
+  let b ← alloc.vec.Vec.is_empty specs
+  if b
+  then
+    let psf ←
+      sail_plan_optimizer.logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreDefaultDefault.default
+    schedule.pipeline.transitions.StateHead.apply_subquery_rewrite self plan
+      psf
+  else
+    let r ← schedule.steps.requests.build_prepared_subquery_requests pg specs
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, pr) ←
+        schedule.pipeline.requests.enqueue_prepared_subquery_requests
+          self.runtime val
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let ps ←
+          schedule.pipeline.state.StateHead.into_state
+            { self with runtime := pr }
+            (schedule.pipeline.state.EngineStage.WaitPreparedSubqueryFunctions
+            plan val1)
+        ok (core.result.Result.Ok
+          (schedule.pipeline.state.StepOutcome.Suspended ps))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_finish_or_optimize]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 442:4-467:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 486:4-502:5 -/
 def schedule.pipeline.transitions.StateHead.step_finish_or_optimize
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.AnalyzedMarker) :
@@ -4169,44 +7555,11 @@ def schedule.pipeline.transitions.StateHead.step_finish_or_optimize
       ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Complete
         (schedule.pipeline.state.PlanningOutput.Analyzed ap)))
   | schedule.pipeline.state.ScheduleMode.Compile =>
-    let pg ← schedule.markers.Plan.impl.graph plan
-    let specs ←
-      sail_plan_optimizer.logical.rewrite_subqueries.prepare_subquery_rewrite_calls
-        pg
-    let b ← alloc.vec.Vec.is_empty specs
-    if b
-    then
-      let psf ←
-        sail_plan_optimizer.logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreDefaultDefault.default
-      schedule.pipeline.transitions.StateHead.apply_subquery_rewrite self plan
-        psf
-    else
-      let r ←
-        schedule.steps.requests.build_prepared_subquery_requests pg specs
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let (r1, pr) ←
-          schedule.pipeline.requests.enqueue_prepared_subquery_requests
-            self.runtime val
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let ps ←
-            schedule.pipeline.state.StateHead.into_state
-              { self with runtime := pr }
-              (schedule.pipeline.state.EngineStage.WaitPreparedSubqueryFunctions
-              plan val1)
-          ok (core.result.Result.Ok
-            (schedule.pipeline.state.StepOutcome.Suspended ps))
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
+    let ps ←
+      schedule.pipeline.state.StateHead.into_state self
+        (schedule.pipeline.state.EngineStage.PreSubqueryPullUp plan)
+    ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Continue
+      ps))
 
 /-- [sail_plan_engine::schedule::steps::requests::build_command_analysis_requests]: loop body 0:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 139:4-151:1 -/
@@ -4372,7 +7725,7 @@ def schedule.steps.checks.collect_pending_command_analyses
     items 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_command_analysis_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 187:4-197:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 188:4-198:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.enqueue_command_analysis_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -4419,7 +7772,7 @@ def schedule.pipeline.requests.enqueue_command_analysis_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_command_analysis_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 187:4-197:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 188:4-198:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.enqueue_command_analysis_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -4440,7 +7793,7 @@ def schedule.pipeline.requests.enqueue_command_analysis_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_command_analysis_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 182:0-197:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 183:0-198:1 -/
 def schedule.pipeline.requests.enqueue_command_analysis_requests
   (runtime1 : runtime.state.PlanningRuntime)
   (pairs : alloc.vec.Vec (schedule.steps.checks.PendingCommandAnalysisItem ×
@@ -4461,7 +7814,7 @@ def schedule.pipeline.requests.enqueue_command_analysis_requests
     runtime1 waits
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_command_analysis]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 424:4-440:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 468:4-484:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_command_analysis
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.AnalyzedMarker) :
@@ -4505,7 +7858,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_command_analysis
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::requests::collect_order_by_fields]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 608:4-621:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 788:4-801:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.collect_order_by_fields_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4558,7 +7911,7 @@ def schedule.steps.requests.collect_order_by_fields_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_engine::schedule::steps::requests::collect_order_by_fields]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 608:4-621:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 788:4-801:1 -/
 @[rust_loop]
 def schedule.steps.requests.collect_order_by_fields_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4577,7 +7930,7 @@ def schedule.steps.requests.collect_order_by_fields_loop
     (tables, out, i)
 
 /-- [sail_plan_engine::schedule::steps::requests::collect_order_by_fields]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 600:0-621:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 780:0-801:1 -/
 def schedule.steps.requests.collect_order_by_fields
   (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
@@ -4594,7 +7947,7 @@ def schedule.steps.requests.collect_order_by_fields
     origin out 0#usize
 
 /-- [sail_plan_engine::schedule::steps::requests::collect_lambda_param_names]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 589:4-598:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 769:4-778:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.collect_lambda_param_names_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4637,7 +7990,7 @@ def schedule.steps.requests.collect_lambda_param_names_loop.body
   else ok (done (core.result.Result.Ok names))
 
 /-- [sail_plan_engine::schedule::steps::requests::collect_lambda_param_names]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 589:4-598:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 769:4-778:1 -/
 @[rust_loop]
 def schedule.steps.requests.collect_lambda_param_names_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4654,7 +8007,7 @@ def schedule.steps.requests.collect_lambda_param_names_loop
     (names, i)
 
 /-- [sail_plan_engine::schedule::steps::requests::collect_lambda_param_names]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 582:0-598:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 762:0-778:1 -/
 def schedule.steps.requests.collect_lambda_param_names
   (graph1 : sail_plan_core.graph.PlanGraph)
   (parameters : Slice sail_plan_core.graph.expression.LambdaParameter)
@@ -4668,7 +8021,7 @@ def schedule.steps.requests.collect_lambda_param_names
     origin names 0#usize
 
 /-- [sail_plan_engine::schedule::steps::requests::extract_lambda_param_names]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 568:0-580:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 748:0-760:1 -/
 def schedule.steps.requests.extract_lambda_param_names
   (graph1 : sail_plan_core.graph.PlanGraph)
   (argument_node : sail_plan_core.graph.expression.Expression) :
@@ -4727,7 +8080,7 @@ def schedule.steps.requests.extract_lambda_param_names
     ok (core.result.Result.Ok core.option.Option.None)
   | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
     ok (core.result.Result.Ok core.option.Option.None)
-  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
     ok (core.result.Result.Ok core.option.Option.None)
   | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
     ok (core.result.Result.Ok core.option.Option.None)
@@ -4820,7 +8173,7 @@ def schedule.steps.checks.literal_bool_state
             ok core.option.Option.None
           | sail_plan_core.graph.value.Value.Time64 _ =>
             ok core.option.Option.None
-          | sail_plan_core.graph.value.Value.Timestamp _ =>
+          | sail_plan_core.graph.value.Value.Timestamp _ _ =>
             ok core.option.Option.None
           | sail_plan_core.graph.value.Value.Duration _ =>
             ok core.option.Option.None
@@ -5090,7 +8443,7 @@ def schedule.steps.checks.push_live_foldable_children
   | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
     sail_plan_core.graph.expression.ops.Expression.push_children expression
       stack
-  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
     sail_plan_core.graph.expression.ops.Expression.push_children expression
       stack
   | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
@@ -5271,7 +8624,7 @@ def schedule.steps.checks.is_node_foldable_constant
   | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ => ok false
   | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ => ok false
   | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
-  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ => ok false
   | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ => ok false
   | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
   | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
@@ -5435,7 +8788,7 @@ def schedule.steps.checks.is_foldable_constant_candidate
   schedule.steps.checks.is_foldable_constant_candidate_loop ret graph1 visited
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_arg_value_parts]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 544:0-566:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 724:0-746:1 -/
 def schedule.steps.requests.build_function_arg_value_parts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
@@ -5488,8 +8841,430 @@ def schedule.steps.requests.build_function_arg_value_parts
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (r1, tables1)
 
+/-- [sail_plan_engine::schedule::steps::requests::extract_struct_field_symbol]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 647:0-665:1 -/
+def schedule.steps.requests.extract_struct_field_symbol
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (child : sail_plan_core.graph.id.ExpressionId)
+  (extraction : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.option.Option sail_plan_core.graph.id.SymbolId)
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.expression_field graph1 child
+  let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let o1 ←
+      sail_plan_core.graph.access.PlanGraph.data_type graph1 val.data_type
+    match o1 with
+    | core.option.Option.None => ok core.option.Option.None
+    | core.option.Option.Some dt =>
+      match dt with
+      | sail_plan_core.graph.data_type.DataType.Null =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Boolean =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Int8 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Int16 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Int32 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Int64 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.UInt8 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.UInt16 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.UInt32 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.UInt64 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Float16 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Float32 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Float64 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Utf8 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Utf8View =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Binary =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.BinaryView =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Date32 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Date64 =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Duration _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Interval _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.List _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Struct _ =>
+        let o2 ←
+          sail_plan_core.graph.access.PlanGraph.expression graph1 extraction
+        let cf1 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o2
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          match val1.kind with
+          | sail_plan_core.graph.expression.ExpressionKind.Literal typed_value
+            =>
+            let cf2 ←
+              core.option.Option.Insts.CoreOpsTry_traitTry.branch
+                typed_value.value
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let o3 ←
+                sail_plan_core.graph.access.PlanGraph.value graph1 val2
+              match o3 with
+              | core.option.Option.None => ok core.option.Option.None
+              | core.option.Option.Some v =>
+                match v with
+                | sail_plan_core.graph.value.Value.Boolean _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Int8 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Int16 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Int32 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Int64 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.UInt8 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.UInt16 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.UInt32 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.UInt64 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Float16Bits _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Float32Bits _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Float64Bits _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Decimal128 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Decimal256 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Utf8 symbol =>
+                  ok (core.option.Option.Some symbol)
+                | sail_plan_core.graph.value.Value.Binary _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Date32 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Date64 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Time32 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Time64 _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Timestamp _ _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Duration _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.IntervalYearMonth _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.IntervalDayTime _ _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.IntervalMonthDayNano _ _ _
+                  =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.List _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Struct _ =>
+                  ok core.option.Option.None
+                | sail_plan_core.graph.value.Value.Map _ _ =>
+                  ok core.option.Option.None
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                sail_plan_core.graph.id.SymbolId residual
+          | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
+            =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _
+            =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _
+            =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
+            =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
+            =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _
+            _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+            ok core.option.Option.None
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+            sail_plan_core.graph.id.SymbolId residual
+      | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.data_type.DataType.RunEndEncoded _ _ =>
+        ok core.option.Option.None
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+      sail_plan_core.graph.id.SymbolId residual
+
+/-- [sail_plan_engine::schedule::steps::requests::classify_function_arg_column]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 667:0-683:1 -/
+def schedule.steps.requests.classify_function_arg_column
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expression_id : sail_plan_core.graph.id.ExpressionId) :
+  RustM (Bool × (core.option.Option sail_plan_core.graph.id.SymbolId))
+  := do
+  let o ←
+    sail_plan_core.graph.access.PlanGraph.expression graph1 expression_id
+  match o with
+  | core.option.Option.None => ok (false, core.option.Option.None)
+  | core.option.Option.Some argument_node =>
+    match argument_node.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+      ok (true, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField get =>
+      ok (true, core.option.Option.Some get.field_name)
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue child
+      extraction =>
+      let extracted_symbol ←
+        schedule.steps.requests.extract_struct_field_symbol graph1 child
+          extraction
+      let b ← core.option.Option.is_some extracted_symbol
+      ok (b, extracted_symbol)
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok (true, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok (false, core.option.Option.None)
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+      ok (false, core.option.Option.None)
+
+/-- [sail_plan_engine::schedule::steps::requests::copy_extra_metadata]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 638:4-645:1 -/
+@[rust_loop_body]
+def schedule.steps.requests.copy_extra_metadata_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (v : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry)
+  (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
+  (entries : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry)
+  (i : Std.Usize) :
+  RustM (ControlFlow
+    (sail_plan_core.graph.expression.fragment.CompactTableBuilder ×
+    (alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry) × Std.Usize)
+    ((core.result.Result sail_plan_core.graph.metadata.Metadata
+    sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expression.fragment.CompactTableBuilder))
+  := do
+  let i1 ← alloc.vec.Vec.len v
+  if i < i1
+  then
+    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
+    let me ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.metadata.MetadataEntry) v i
+    let (r, tables1) ←
+      sail_plan_core.graph.expression.fragment.CompactTableBuilder.copy_symbol
+        tables st me.key
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, tables2) ←
+        sail_plan_core.graph.expression.fragment.CompactTableBuilder.copy_symbol
+          tables1 st me.value
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let entries1 ←
+          alloc.vec.Vec.push entries ({ key := val, value := val1 } :
+            sail_plan_core.graph.metadata.MetadataEntry)
+        let i2 ← i + 1#usize
+        ok (cont (tables2, entries1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.metadata.Metadata (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done (r2, tables2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.metadata.Metadata (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (done (r1, tables1))
+  else ok (done (core.result.Result.Ok { entries }, tables))
+
+/-- [sail_plan_engine::schedule::steps::requests::copy_extra_metadata]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 638:4-645:1 -/
+@[rust_loop]
+def schedule.steps.requests.copy_extra_metadata_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
+  (v : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry)
+  (entries : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry)
+  (i : Std.Usize) :
+  RustM ((core.result.Result sail_plan_core.graph.metadata.Metadata
+    sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expression.fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (tables1, entries1, i1) =>
+      schedule.steps.requests.copy_extra_metadata_loop.body graph1 v tables1
+      entries1 i1)
+    (tables, entries, i)
+
+/-- [sail_plan_engine::schedule::steps::requests::copy_extra_metadata]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 631:0-645:1 -/
+def schedule.steps.requests.copy_extra_metadata
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
+  (metadata : sail_plan_core.graph.metadata.Metadata) :
+  RustM ((core.result.Result sail_plan_core.graph.metadata.Metadata
+    sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expression.fragment.CompactTableBuilder)
+  := do
+  let i ← alloc.vec.Vec.len metadata.entries
+  let entries ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.metadata.MetadataEntry i
+  schedule.steps.requests.copy_extra_metadata_loop graph1 tables
+    metadata.entries entries 0#usize
+
 /-- [sail_plan_engine::schedule::steps::metadata::resolve_optional_symbol]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 68:0-77:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 461:0-470:1 -/
 def schedule.steps.metadata.resolve_optional_symbol
   (graph1 : sail_plan_core.graph.PlanGraph)
   (symbol : core.option.Option sail_plan_core.graph.id.SymbolId)
@@ -5514,11 +9289,12 @@ def schedule.steps.metadata.resolve_optional_symbol
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_arg_descriptor]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 516:0-542:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 685:0-722:1 -/
 def schedule.steps.requests.build_function_arg_descriptor
   (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (argument : sail_plan_core.graph.expression.CallArgument)
+  (extra_metadata : core.option.Option sail_plan_core.graph.metadata.Metadata)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result runtime.messages.FunctionBindArgumentDescriptor
     sail_plan_core.error.PlanError) ×
@@ -5544,54 +9320,324 @@ def schedule.steps.requests.build_function_arg_descriptor
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        let r1 ←
-          schedule.steps.metadata.resolve_optional_symbol graph1 argument.name
-            origin
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let r2 ←
-            schedule.steps.requests.extract_lambda_param_names graph1
-              argument_node
-          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let (r3, tables2) ←
-              schedule.steps.requests.build_function_arg_value_parts graph1
-                tables1 argument.expression argument_node.kind
-            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-            match cf3 with
-            | core.ops.control_flow.ControlFlow.Continue val3 =>
-              let (literal_value, constant_fragment) := val3
-              ok (core.result.Result.Ok
-                {
-                  field := val,
-                  «alias» := val1,
-                  lambda_parameters := val2,
-                  literal_value,
-                  constant_fragment
-                }, tables2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r4 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  runtime.messages.FunctionBindArgumentDescriptor
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r4, tables2)
+        match extra_metadata with
+        | core.option.Option.None =>
+          let r1 ←
+            schedule.steps.metadata.resolve_optional_symbol graph1
+              argument.name origin
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let (is_column, extracted_name) ←
+              schedule.steps.requests.classify_function_arg_column graph1
+                argument.expression
+            let b ← core.option.Option.is_none val1
+            if b
+            then
+              match extracted_name with
+              | core.option.Option.None =>
+                let r2 ←
+                  schedule.steps.requests.extract_lambda_param_names graph1
+                    argument_node
+                let cf2 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+                match cf2 with
+                | core.ops.control_flow.ControlFlow.Continue val2 =>
+                  let (r3, tables2) ←
+                    schedule.steps.requests.build_function_arg_value_parts
+                      graph1 tables1 argument.expression argument_node.kind
+                  let cf3 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                  match cf3 with
+                  | core.ops.control_flow.ControlFlow.Continue val3 =>
+                    let (literal_value, constant_fragment) := val3
+                    ok (core.result.Result.Ok
+                      {
+                        field := val,
+                        «alias» := val1,
+                        is_column,
+                        lambda_parameters := val2,
+                        literal_value,
+                        constant_fragment
+                      }, tables2)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        runtime.messages.FunctionBindArgumentDescriptor
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r4, tables2)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r3 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      runtime.messages.FunctionBindArgumentDescriptor
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r3, tables1)
+              | core.option.Option.Some symbol =>
+                let (r2, tables2) ←
+                  sail_plan_core.graph.expression.fragment.CompactTableBuilder.copy_symbol
+                    tables1 st symbol
+                let cf2 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+                match cf2 with
+                | core.ops.control_flow.ControlFlow.Continue val2 =>
+                  let r3 ←
+                    schedule.steps.requests.extract_lambda_param_names graph1
+                      argument_node
+                  let cf3 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                  match cf3 with
+                  | core.ops.control_flow.ControlFlow.Continue val3 =>
+                    let (r4, tables3) ←
+                      schedule.steps.requests.build_function_arg_value_parts
+                        graph1 tables2 argument.expression argument_node.kind
+                    let cf4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+                    match cf4 with
+                    | core.ops.control_flow.ControlFlow.Continue val4 =>
+                      let (literal_value, constant_fragment) := val4
+                      ok (core.result.Result.Ok
+                        {
+                          field := { val with «name» := val2 },
+                          «alias» := val1,
+                          is_column,
+                          lambda_parameters := val3,
+                          literal_value,
+                          constant_fragment
+                        }, tables3)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r5 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          runtime.messages.FunctionBindArgumentDescriptor
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r5, tables3)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        runtime.messages.FunctionBindArgumentDescriptor
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r4, tables2)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r3 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      runtime.messages.FunctionBindArgumentDescriptor
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r3, tables2)
+            else
+              let r2 ←
+                schedule.steps.requests.extract_lambda_param_names graph1
+                  argument_node
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                let (r3, tables2) ←
+                  schedule.steps.requests.build_function_arg_value_parts graph1
+                    tables1 argument.expression argument_node.kind
+                let cf3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                match cf3 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (literal_value, constant_fragment) := val3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := val1,
+                      is_column,
+                      lambda_parameters := val2,
+                      literal_value,
+                      constant_fragment
+                    }, tables2)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r4 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      runtime.messages.FunctionBindArgumentDescriptor
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r4, tables2)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    runtime.messages.FunctionBindArgumentDescriptor
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r3, tables1)
           | core.ops.control_flow.ControlFlow.Break residual =>
-            let r3 ←
+            let r2 ←
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                 runtime.messages.FunctionBindArgumentDescriptor
                 (core.convert.From.Blanket sail_plan_core.error.PlanError)
                 residual
-            ok (r3, tables1)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              runtime.messages.FunctionBindArgumentDescriptor
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (r2, tables1)
+            ok (r2, tables1)
+        | core.option.Option.Some metadata =>
+          let (r1, tables2) ←
+            schedule.steps.requests.copy_extra_metadata graph1 tables1 metadata
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let r2 ←
+              schedule.steps.metadata.resolve_optional_symbol graph1
+                argument.name origin
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let (is_column, extracted_name) ←
+                schedule.steps.requests.classify_function_arg_column graph1
+                  argument.expression
+              let b ← core.option.Option.is_none val2
+              if b
+              then
+                match extracted_name with
+                | core.option.Option.None =>
+                  let r3 ←
+                    schedule.steps.requests.extract_lambda_param_names graph1
+                      argument_node
+                  let cf3 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                  match cf3 with
+                  | core.ops.control_flow.ControlFlow.Continue val3 =>
+                    let (r4, tables3) ←
+                      schedule.steps.requests.build_function_arg_value_parts
+                        graph1 tables2 argument.expression argument_node.kind
+                    let cf4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+                    match cf4 with
+                    | core.ops.control_flow.ControlFlow.Continue val4 =>
+                      let (literal_value, constant_fragment) := val4
+                      ok (core.result.Result.Ok
+                        {
+                          field := { val with metadata := val1 },
+                          «alias» := val2,
+                          is_column,
+                          lambda_parameters := val3,
+                          literal_value,
+                          constant_fragment
+                        }, tables3)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r5 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          runtime.messages.FunctionBindArgumentDescriptor
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r5, tables3)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        runtime.messages.FunctionBindArgumentDescriptor
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r4, tables2)
+                | core.option.Option.Some symbol =>
+                  let (r3, tables3) ←
+                    sail_plan_core.graph.expression.fragment.CompactTableBuilder.copy_symbol
+                      tables2 st symbol
+                  let cf3 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                  match cf3 with
+                  | core.ops.control_flow.ControlFlow.Continue val3 =>
+                    let r4 ←
+                      schedule.steps.requests.extract_lambda_param_names graph1
+                        argument_node
+                    let cf4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+                    match cf4 with
+                    | core.ops.control_flow.ControlFlow.Continue val4 =>
+                      let (r5, tables4) ←
+                        schedule.steps.requests.build_function_arg_value_parts
+                          graph1 tables3 argument.expression argument_node.kind
+                      let cf5 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                      match cf5 with
+                      | core.ops.control_flow.ControlFlow.Continue val5 =>
+                        let (literal_value, constant_fragment) := val5
+                        ok (core.result.Result.Ok
+                          {
+                            field :=
+                              { val with «name» := val3, metadata := val1 },
+                            «alias» := val2,
+                            is_column,
+                            lambda_parameters := val4,
+                            literal_value,
+                            constant_fragment
+                          }, tables4)
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r6 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            runtime.messages.FunctionBindArgumentDescriptor
+                            (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        ok (r6, tables4)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r5 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          runtime.messages.FunctionBindArgumentDescriptor
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r5, tables3)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        runtime.messages.FunctionBindArgumentDescriptor
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r4, tables3)
+              else
+                let r3 ←
+                  schedule.steps.requests.extract_lambda_param_names graph1
+                    argument_node
+                let cf3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                match cf3 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (r4, tables3) ←
+                    schedule.steps.requests.build_function_arg_value_parts
+                      graph1 tables2 argument.expression argument_node.kind
+                  let cf4 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+                  match cf4 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let (literal_value, constant_fragment) := val4
+                    ok (core.result.Result.Ok
+                      {
+                        field := { val with metadata := val1 },
+                        «alias» := val2,
+                        is_column,
+                        lambda_parameters := val3,
+                        literal_value,
+                        constant_fragment
+                      }, tables3)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r5 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        runtime.messages.FunctionBindArgumentDescriptor
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r5, tables3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r4 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      runtime.messages.FunctionBindArgumentDescriptor
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r4, tables2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r3 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  runtime.messages.FunctionBindArgumentDescriptor
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r3, tables2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                runtime.messages.FunctionBindArgumentDescriptor
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, tables2)
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r1 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -5600,11 +9646,13 @@ def schedule.steps.requests.build_function_arg_descriptor
         ok (r1, tables1)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_arg_descriptors]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 504:4-514:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 613:4-629:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_function_arg_descriptors_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (argument_metadata : Slice (core.option.Option
+  sail_plan_core.graph.metadata.Metadata))
   (origin : sail_plan_core.graph.origin.Origin)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (out : alloc.vec.Vec runtime.messages.FunctionBindArgumentDescriptor)
@@ -5620,16 +9668,24 @@ def schedule.steps.requests.build_function_arg_descriptors_loop.body
   let i1 ← core.slice.Slice.len arguments
   if i < i1
   then
+    let i2 ← core.slice.Slice.len argument_metadata
+    let extra_metadata ←
+      if i < i2
+      then
+        do
+        let o ← Slice.index_usize argument_metadata i
+        core.option.Option.as_ref o
+      else ok core.option.Option.None
     let ca ← Slice.index_usize arguments i
     let (r, tables1) ←
       schedule.steps.requests.build_function_arg_descriptor graph1 tables ca
-        origin
+        extra_metadata origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let out1 ← alloc.vec.Vec.push out val
-      let i2 ← i + 1#usize
-      ok (cont (tables1, out1, i2))
+      let i3 ← i + 1#usize
+      ok (cont (tables1, out1, i3))
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -5639,12 +9695,14 @@ def schedule.steps.requests.build_function_arg_descriptors_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_arg_descriptors]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 504:4-514:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 613:4-629:1 -/
 @[rust_loop]
 def schedule.steps.requests.build_function_arg_descriptors_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (argument_metadata : Slice (core.option.Option
+  sail_plan_core.graph.metadata.Metadata))
   (origin : sail_plan_core.graph.origin.Origin)
   (out : alloc.vec.Vec runtime.messages.FunctionBindArgumentDescriptor)
   (i : Std.Usize) :
@@ -5656,15 +9714,17 @@ def schedule.steps.requests.build_function_arg_descriptors_loop
   loop
     (fun (tables1, out1, i1) =>
       schedule.steps.requests.build_function_arg_descriptors_loop.body graph1
-      arguments origin tables1 out1 i1)
+      arguments argument_metadata origin tables1 out1 i1)
     (tables, out, i)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_arg_descriptors]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 496:0-514:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 604:0-629:1 -/
 def schedule.steps.requests.build_function_arg_descriptors
   (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (argument_metadata : Slice (core.option.Option
+  sail_plan_core.graph.metadata.Metadata))
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (alloc.vec.Vec
     runtime.messages.FunctionBindArgumentDescriptor)
@@ -5676,10 +9736,10 @@ def schedule.steps.requests.build_function_arg_descriptors
     alloc.vec.Vec.with_capacity runtime.messages.FunctionBindArgumentDescriptor
       i
   schedule.steps.requests.build_function_arg_descriptors_loop graph1 tables
-    arguments origin out 0#usize
+    arguments argument_metadata origin out 0#usize
 
 /-- [sail_plan_engine::schedule::steps::requests::extract_call_bind_tables]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 470:0-494:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 573:0-602:1 -/
 def schedule.steps.requests.extract_call_bind_tables
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expression : sail_plan_core.graph.id.ExpressionId) :
@@ -5741,15 +9801,16 @@ def schedule.steps.requests.extract_call_bind_tables
       let tables ←
         sail_plan_core.graph.expression.fragment.CompactTableBuilder.new i i1
       let s1 ← alloc.vec.Vec.as_slice call.arguments
+      let s2 ← alloc.vec.Vec.as_slice call.argument_metadata
       let (r, tables1) ←
         schedule.steps.requests.build_function_arg_descriptors graph1 tables s1
-          expression_node.origin
+          s2 expression_node.origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        let s2 ← alloc.vec.Vec.as_slice call.order_by
+        let s3 ← alloc.vec.Vec.as_slice call.order_by
         let (r1, tables2) ←
-          schedule.steps.requests.collect_order_by_fields graph1 tables1 s2
+          schedule.steps.requests.collect_order_by_fields graph1 tables1 s3
             expression_node.origin
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
@@ -5791,7 +9852,7 @@ def schedule.steps.requests.extract_call_bind_tables
     | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         expression_node.origin))
-    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         expression_node.origin))
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
@@ -5832,7 +9893,7 @@ def schedule.steps.requests.extract_call_bind_tables
         expression_node.origin))
 
 /-- [sail_plan_engine::schedule::steps::metadata::build_symbol_list]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 49:4-53:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 442:4-446:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.build_symbol_list_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5864,7 +9925,7 @@ def schedule.steps.metadata.build_symbol_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::metadata::build_symbol_list]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 49:4-53:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 442:4-446:1 -/
 @[rust_loop]
 def schedule.steps.metadata.build_symbol_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -5879,7 +9940,7 @@ def schedule.steps.metadata.build_symbol_list_loop
     (iter, list)
 
 /-- [sail_plan_engine::schedule::steps::metadata::build_symbol_list]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 44:0-53:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 437:0-446:1 -/
 def schedule.steps.metadata.build_symbol_list
   (graph1 : sail_plan_core.graph.PlanGraph)
   (symbols : Slice sail_plan_core.graph.id.SymbolId) :
@@ -5894,7 +9955,7 @@ def schedule.steps.metadata.build_symbol_list
   schedule.steps.metadata.build_symbol_list_loop iter graph1 list
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 428:0-468:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 531:0-571:1 -/
 def schedule.steps.requests.build_function_request
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item :
@@ -6091,7 +10152,7 @@ def schedule.steps.requests.build_function_requests_with_queue
     queue requests
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_function_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 149:4-159:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 150:4-160:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.enqueue_function_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -6140,7 +10201,7 @@ def schedule.pipeline.requests.enqueue_function_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_function_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 149:4-159:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 150:4-160:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.enqueue_function_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -6162,7 +10223,7 @@ def schedule.pipeline.requests.enqueue_function_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_function_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 144:0-159:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 145:0-160:1 -/
 def schedule.pipeline.requests.enqueue_function_requests
   (runtime1 : runtime.state.PlanningRuntime)
   (pairs : alloc.vec.Vec
@@ -6184,7 +10245,7 @@ def schedule.pipeline.requests.enqueue_function_requests
   schedule.pipeline.requests.enqueue_function_requests_loop iter runtime1 waits
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_ready_functions]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 402:4-422:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 446:4-466:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_ready_functions
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.ColumnsResolvedMarker)
@@ -6244,7 +10305,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_ready_functions
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_discovery_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 356:0-370:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 458:0-472:1 -/
 def schedule.steps.requests.build_function_discovery_request
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item :
@@ -6454,7 +10515,7 @@ def schedule.pipeline.requests.enqueue_discovery_requests
     waits
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_desugared_discoveries]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 384:4-400:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 428:4-444:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_desugared_discoveries
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.DesugaredMarker) :
@@ -6593,7 +10654,7 @@ def schedule.steps.requests.build_pivot_requests
     0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_pivot_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 110:4-121:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 111:4-122:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.enqueue_pivot_requests_loop.body
   (scope : runtime.messages.ScopeId)
@@ -6641,7 +10702,7 @@ def schedule.pipeline.requests.enqueue_pivot_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_pivot_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 110:4-121:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 111:4-122:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.enqueue_pivot_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -6662,7 +10723,7 @@ def schedule.pipeline.requests.enqueue_pivot_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_pivot_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 104:0-121:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 105:0-122:1 -/
 def schedule.pipeline.requests.enqueue_pivot_requests
   (runtime1 : runtime.state.PlanningRuntime) (scope : runtime.messages.ScopeId)
   (pairs : alloc.vec.Vec (sail_plan_analyzer.analysis.pivot.PendingPivotItem ×
@@ -6683,7 +10744,7 @@ def schedule.pipeline.requests.enqueue_pivot_requests
     waits
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_pivots]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 363:4-382:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 407:4-426:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_pivots
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.InputValidatedMarker) :
@@ -6746,7 +10807,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_pivots
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_discoveries]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 345:4-361:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 389:4-405:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_discoveries
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.InputValidatedMarker) :
@@ -6800,7 +10861,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_discoveries
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::requests::build_snapshot_lookup_selector]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 325:0-354:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 409:0-456:1 -/
 def schedule.steps.requests.build_snapshot_lookup_selector
   (graph1 : sail_plan_core.graph.PlanGraph)
   (selector : sail_plan_core.graph.relation.scan.SnapshotSelector)
@@ -6821,16 +10882,65 @@ def schedule.steps.requests.build_snapshot_lookup_selector
     let r ←
       sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
         graph1 s core.option.Option.None v
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
+    match r with
+    | core.result.Result.Ok fragment =>
       ok (core.result.Result.Ok
         (runtime.messages.SnapshotLookupSelector.VersionExpression expression
-        val))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        runtime.messages.SnapshotLookupSelector (core.convert.From.Blanket
-        sail_plan_core.error.PlanError) residual
+        fragment))
+    | core.result.Result.Err pe =>
+      match pe with
+      | sail_plan_core.error.PlanError.InvalidStorage _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidIndex _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.CycleDetected _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.ResourceLimit _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidGraph _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnsupportedSyntax _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnresolvedColumn _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.AmbiguousColumn _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnresolvedSource _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnresolvedSnapshot _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnresolvedFunction _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidArity _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.TypeMismatch _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidPredicate _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidProjection _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.MultiSourcesUnsupported _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidResponse _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.ConstraintViolation _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidFragment _ =>
+        let r1 ←
+          sail_plan_core.graph.builder.PlanGraph.extract_expression_eval_graph
+            graph1 expression origin
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          ok (core.result.Result.Ok
+            (runtime.messages.SnapshotLookupSelector.VersionGraph expression
+            val))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            runtime.messages.SnapshotLookupSelector (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+      | sail_plan_core.error.PlanError.NotImplemented _ =>
+        ok (core.result.Result.Err pe)
   | sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampMicroseconds
     timestamp =>
     ok (core.result.Result.Ok
@@ -6843,16 +10953,65 @@ def schedule.steps.requests.build_snapshot_lookup_selector
     let r ←
       sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
         graph1 s core.option.Option.None v
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
+    match r with
+    | core.result.Result.Ok fragment =>
       ok (core.result.Result.Ok
         (runtime.messages.SnapshotLookupSelector.TimestampExpression expression
-        val))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        runtime.messages.SnapshotLookupSelector (core.convert.From.Blanket
-        sail_plan_core.error.PlanError) residual
+        fragment))
+    | core.result.Result.Err pe =>
+      match pe with
+      | sail_plan_core.error.PlanError.InvalidStorage _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidIndex _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.CycleDetected _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.ResourceLimit _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidGraph _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnsupportedSyntax _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnresolvedColumn _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.AmbiguousColumn _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnresolvedSource _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnresolvedSnapshot _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.UnresolvedFunction _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidArity _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.TypeMismatch _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidPredicate _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidProjection _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.MultiSourcesUnsupported _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidResponse _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.ConstraintViolation _ =>
+        ok (core.result.Result.Err pe)
+      | sail_plan_core.error.PlanError.InvalidFragment _ =>
+        let r1 ←
+          sail_plan_core.graph.builder.PlanGraph.extract_expression_eval_graph
+            graph1 expression origin
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          ok (core.result.Result.Ok
+            (runtime.messages.SnapshotLookupSelector.TimestampGraph expression
+            val))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            runtime.messages.SnapshotLookupSelector (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+      | sail_plan_core.error.PlanError.NotImplemented _ =>
+        ok (core.result.Result.Err pe)
   | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag symbol =>
     let r ←
       sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1 symbol
@@ -6868,7 +11027,7 @@ def schedule.steps.requests.build_snapshot_lookup_selector
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::metadata::copy_schema_metadata]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 111:4-118:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 504:4-511:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.copy_schema_metadata_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6920,7 +11079,7 @@ def schedule.steps.metadata.copy_schema_metadata_loop.body
       ok (done (r1, builder1))
 
 /-- [sail_plan_engine::schedule::steps::metadata::copy_schema_metadata]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 111:4-118:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 504:4-511:1 -/
 @[rust_loop]
 def schedule.steps.metadata.copy_schema_metadata_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.metadata.MetadataEntry)
@@ -6939,7 +11098,7 @@ def schedule.steps.metadata.copy_schema_metadata_loop
     (iter, builder, out)
 
 /-- [sail_plan_engine::schedule::steps::metadata::copy_schema_metadata]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 105:0-118:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 498:0-511:1 -/
 def schedule.steps.metadata.copy_schema_metadata
   (builder : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6958,7 +11117,7 @@ def schedule.steps.metadata.copy_schema_metadata
   schedule.steps.metadata.copy_schema_metadata_loop iter builder graph1 out
 
 /-- [sail_plan_engine::schedule::steps::metadata::copy_schema_fields]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 99:4-103:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 492:4-496:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.copy_schema_fields_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6996,7 +11155,7 @@ def schedule.steps.metadata.copy_schema_fields_loop.body
       ok (done (r1, builder1))
 
 /-- [sail_plan_engine::schedule::steps::metadata::copy_schema_fields]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 99:4-103:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 492:4-496:1 -/
 @[rust_loop]
 def schedule.steps.metadata.copy_schema_fields_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -7014,7 +11173,7 @@ def schedule.steps.metadata.copy_schema_fields_loop
     (iter, builder, out)
 
 /-- [sail_plan_engine::schedule::steps::metadata::copy_schema_fields]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 93:0-103:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 486:0-496:1 -/
 def schedule.steps.metadata.copy_schema_fields
   (builder : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7032,7 +11191,7 @@ def schedule.steps.metadata.copy_schema_fields
   schedule.steps.metadata.copy_schema_fields_loop iter builder graph1 out
 
 /-- [sail_plan_engine::schedule::steps::metadata::build_source_schema_descriptor]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 14:0-30:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 17:0-33:1 -/
 def schedule.steps.metadata.build_source_schema_descriptor
   (graph1 : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.Schema) :
@@ -7076,7 +11235,7 @@ def schedule.steps.metadata.build_source_schema_descriptor
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::requests::build_optional_source_schema_descriptor]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 315:0-323:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 399:0-407:1 -/
 def schedule.steps.requests.build_optional_source_schema_descriptor
   (graph1 : sail_plan_core.graph.PlanGraph)
   (schema : core.option.Option sail_plan_core.graph.data_type.Schema) :
@@ -7098,8 +11257,406 @@ def schedule.steps.requests.build_optional_source_schema_descriptor
         (core.option.Option runtime.messages.SourceSchemaDescriptor)
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
+/-- [sail_plan_engine::schedule::steps::requests::collect_table_function_scalar_roots]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 360:4-371:5 -/
+@[rust_loop_body]
+def schedule.steps.requests.collect_table_function_scalar_roots_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (root_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
+    Std.Usize) (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+  := do
+  let i1 ← core.slice.Slice.len arguments
+  if i < i1
+  then
+    let ca ← Slice.index_usize arguments i
+    let o ←
+      sail_plan_core.graph.access.PlanGraph.expression graph1 ca.expression
+    let is_table ←
+      match o with
+      | core.option.Option.None => ok false
+      | core.option.Option.Some expression =>
+        do
+        let b ←
+          match expression.kind with
+          | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Column _ => ok false
+          | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok false
+          | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok false
+          | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
+          | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
+            =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+            ok true
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
+          | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _
+            =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _
+            =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
+            =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
+            =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _
+            _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+            ok false
+        if b
+        then ok true
+        else ok false
+    let root_ids1 ←
+      if is_table
+      then ok root_ids
+      else alloc.vec.Vec.push root_ids ca.expression
+    let i2 ← i + 1#usize
+    ok (cont (root_ids1, i2))
+  else ok (done root_ids)
+
+/-- [sail_plan_engine::schedule::steps::requests::collect_table_function_scalar_roots]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 360:4-371:5 -/
+@[rust_loop]
+def schedule.steps.requests.collect_table_function_scalar_roots_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (root_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  := do
+  loop
+    (fun (root_ids1, i1) =>
+      schedule.steps.requests.collect_table_function_scalar_roots_loop.body
+      graph1 arguments root_ids1 i1)
+    (root_ids, i)
+
+/-- [sail_plan_engine::schedule::steps::requests::collect_table_function_scalar_roots]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 354:0-373:1 -/
+def schedule.steps.requests.collect_table_function_scalar_roots
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  := do
+  let root_ids ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+  schedule.steps.requests.collect_table_function_scalar_roots_loop graph1
+    arguments root_ids 0#usize
+
+/-- [sail_plan_engine::schedule::steps::requests::extract_table_function_table_args]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 333:4-352:1 -/
+@[rust_loop_body]
+def schedule.steps.requests.extract_table_function_table_args_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (table_arguments : alloc.vec.Vec (core.option.Option
+  sail_plan_core.graph.PlanGraph)) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (core.option.Option
+    sail_plan_core.graph.PlanGraph)) × Std.Usize) (core.result.Result
+    (alloc.vec.Vec (core.option.Option sail_plan_core.graph.PlanGraph))
+    sail_plan_core.error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len arguments
+  if i < i1
+  then
+    let ca ← Slice.index_usize arguments i
+    let o ←
+      sail_plan_core.graph.access.PlanGraph.expression graph1 ca.expression
+    let table_relation ←
+      match o with
+      | core.option.Option.None => ok core.option.Option.None
+      | core.option.Option.Some expression =>
+        match expression.kind with
+        | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.TableArgument relation
+          =>
+          ok (core.option.Option.Some relation)
+        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
+          =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+          ok core.option.Option.None
+    match table_relation with
+    | core.option.Option.None =>
+      let table_arguments1 ←
+        alloc.vec.Vec.push table_arguments core.option.Option.None
+      let i2 ← i + 1#usize
+      ok (cont (table_arguments1, i2))
+    | core.option.Option.Some relation_id =>
+      let r ←
+        sail_plan_core.graph.builder.PlanGraph.extract_relation_subgraph graph1
+          relation_id
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let table_arguments1 ←
+          alloc.vec.Vec.push table_arguments (core.option.Option.Some val)
+        let i2 ← i + 1#usize
+        ok (cont (table_arguments1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec (core.option.Option sail_plan_core.graph.PlanGraph))
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (done r1)
+  else ok (done (core.result.Result.Ok table_arguments))
+
+/-- [sail_plan_engine::schedule::steps::requests::extract_table_function_table_args]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 333:4-352:1 -/
+@[rust_loop]
+def schedule.steps.requests.extract_table_function_table_args_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (table_arguments : alloc.vec.Vec (core.option.Option
+  sail_plan_core.graph.PlanGraph)) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec (core.option.Option
+    sail_plan_core.graph.PlanGraph)) sail_plan_core.error.PlanError)
+  := do
+  loop
+    (fun (table_arguments1, i1) =>
+      schedule.steps.requests.extract_table_function_table_args_loop.body
+      graph1 arguments table_arguments1 i1)
+    (table_arguments, i)
+
+/-- [sail_plan_engine::schedule::steps::requests::extract_table_function_table_args]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 327:0-352:1 -/
+def schedule.steps.requests.extract_table_function_table_args
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument) :
+  RustM (core.result.Result (alloc.vec.Vec (core.option.Option
+    sail_plan_core.graph.PlanGraph)) sail_plan_core.error.PlanError)
+  := do
+  let i ← core.slice.Slice.len arguments
+  let table_arguments ←
+    alloc.vec.Vec.with_capacity (core.option.Option
+      sail_plan_core.graph.PlanGraph) i
+  schedule.steps.requests.extract_table_function_table_args_loop graph1
+    arguments table_arguments 0#usize
+
+/-- [sail_plan_engine::schedule::steps::requests::extract_table_function_arg_names]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 320:4-325:1 -/
+@[rust_loop_body]
+def schedule.steps.requests.extract_table_function_arg_names_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (argument_names : alloc.vec.Vec (core.option.Option alloc.string.String))
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (core.option.Option alloc.string.String))
+    × Std.Usize) (core.result.Result (alloc.vec.Vec (core.option.Option
+    alloc.string.String)) sail_plan_core.error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len arguments
+  if i < i1
+  then
+    let ca ← Slice.index_usize arguments i
+    let r ←
+      schedule.steps.metadata.resolve_optional_symbol graph1 ca.name origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let argument_names1 ← alloc.vec.Vec.push argument_names val
+      let i2 ← i + 1#usize
+      ok (cont (argument_names1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec (core.option.Option alloc.string.String))
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok argument_names))
+
+/-- [sail_plan_engine::schedule::steps::requests::extract_table_function_arg_names]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 320:4-325:1 -/
+@[rust_loop]
+def schedule.steps.requests.extract_table_function_arg_names_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (argument_names : alloc.vec.Vec (core.option.Option alloc.string.String))
+  (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec (core.option.Option
+    alloc.string.String)) sail_plan_core.error.PlanError)
+  := do
+  loop
+    (fun (argument_names1, i1) =>
+      schedule.steps.requests.extract_table_function_arg_names_loop.body graph1
+      arguments origin argument_names1 i1)
+    (argument_names, i)
+
+/-- [sail_plan_engine::schedule::steps::requests::extract_table_function_arg_names]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 313:0-325:1 -/
+def schedule.steps.requests.extract_table_function_arg_names
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM (core.result.Result (alloc.vec.Vec (core.option.Option
+    alloc.string.String)) sail_plan_core.error.PlanError)
+  := do
+  let i ← core.slice.Slice.len arguments
+  let argument_names ←
+    alloc.vec.Vec.with_capacity (core.option.Option alloc.string.String) i
+  schedule.steps.requests.extract_table_function_arg_names_loop graph1
+    arguments origin argument_names 0#usize
+
+/-- [sail_plan_engine::schedule::steps::requests::extract_table_function_arguments]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 376:0-397:1 -/
+def schedule.steps.requests.extract_table_function_arguments
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM (core.result.Result ((alloc.vec.Vec (core.option.Option
+    alloc.string.String)) × (core.option.Option
+    sail_plan_core.graph.expression.fragment.ExpressionFragment) ×
+    (alloc.vec.Vec (core.option.Option sail_plan_core.graph.PlanGraph)))
+    sail_plan_core.error.PlanError)
+  := do
+  let r ←
+    schedule.steps.requests.extract_table_function_arg_names graph1 arguments
+      origin
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ←
+      schedule.steps.requests.extract_table_function_table_args graph1
+        arguments
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let root_ids ←
+        schedule.steps.requests.collect_table_function_scalar_roots graph1
+          arguments
+      let b ← alloc.vec.Vec.is_empty root_ids
+      if b
+      then ok (core.result.Result.Ok (val, core.option.Option.None, val1))
+      else
+        let s ← alloc.vec.Vec.as_slice root_ids
+        let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+        let r2 ←
+          sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
+            graph1 s core.option.Option.None v
+        match r2 with
+        | core.result.Result.Ok fragment =>
+          ok (core.result.Result.Ok (val, core.option.Option.Some fragment,
+            val1))
+        | core.result.Result.Err _ =>
+          ok (core.result.Result.Ok (val, core.option.Option.None, val1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        ((alloc.vec.Vec (core.option.Option alloc.string.String)) ×
+        (core.option.Option
+        sail_plan_core.graph.expression.fragment.ExpressionFragment) ×
+        (alloc.vec.Vec (core.option.Option sail_plan_core.graph.PlanGraph)))
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+      ((alloc.vec.Vec (core.option.Option alloc.string.String)) ×
+      (core.option.Option
+      sail_plan_core.graph.expression.fragment.ExpressionFragment) ×
+      (alloc.vec.Vec (core.option.Option sail_plan_core.graph.PlanGraph)))
+      (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+
 /-- [sail_plan_engine::schedule::steps::metadata::build_options]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 60:4-66:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 453:4-459:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.build_options_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7146,7 +11703,7 @@ def schedule.steps.metadata.build_options_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::metadata::build_options]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 60:4-66:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 453:4-459:1 -/
 @[rust_loop]
 def schedule.steps.metadata.build_options_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.scan.SourceOption)
@@ -7161,7 +11718,7 @@ def schedule.steps.metadata.build_options_loop
     (iter, built)
 
 /-- [sail_plan_engine::schedule::steps::metadata::build_options]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 55:0-66:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 448:0-459:1 -/
 def schedule.steps.metadata.build_options
   (graph1 : sail_plan_core.graph.PlanGraph)
   (options : Slice sail_plan_core.graph.relation.scan.SourceOption) :
@@ -7176,112 +11733,8 @@ def schedule.steps.metadata.build_options
       options
   schedule.steps.metadata.build_options_loop iter graph1 built
 
-/-- [sail_plan_engine::schedule::steps::requests::build_source_lookup_syntax]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 287:12-313:1 -/
-@[rust_loop_body]
-def schedule.steps.requests.build_source_lookup_syntax_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (relation : sail_plan_core.graph.id.RelationId)
-  («name» : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
-  (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
-  (options : alloc.vec.Vec sail_plan_core.graph.relation.scan.SourceOption)
-  (origin : sail_plan_core.graph.origin.Origin)
-  (argument_names : alloc.vec.Vec (core.option.Option alloc.string.String))
-  (root_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (i : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec (core.option.Option alloc.string.String))
-    × (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × Std.Usize)
-    (core.result.Result runtime.messages.SourceLookupSyntax
-    sail_plan_core.error.PlanError))
-  := do
-  let i1 ← alloc.vec.Vec.len arguments
-  if i < i1
-  then
-    let ca ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        sail_plan_core.graph.expression.CallArgument) arguments i
-    let root_ids1 ← alloc.vec.Vec.push root_ids ca.expression
-    let r ←
-      schedule.steps.metadata.resolve_optional_symbol graph1 ca.name origin
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let argument_names1 ← alloc.vec.Vec.push argument_names val
-      let i2 ← i + 1#usize
-      ok (cont (argument_names1, root_ids1, i2))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          runtime.messages.SourceLookupSyntax (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (done r1)
-  else
-    let b ← alloc.vec.Vec.is_empty root_ids
-    let arguments_fragment ←
-      if b
-      then ok core.option.Option.None
-      else
-        do
-        let s ← alloc.vec.Vec.as_slice root_ids
-        let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
-        let r ←
-          sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
-            graph1 s core.option.Option.None v
-        match r with
-        | core.result.Result.Ok fragment =>
-          ok (core.option.Option.Some fragment)
-        | core.result.Result.Err _ => ok core.option.Option.None
-    let s ← alloc.vec.Vec.as_slice «name»
-    let r ← schedule.steps.metadata.build_symbol_list graph1 s
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let s1 ← alloc.vec.Vec.as_slice options
-      let r1 ← schedule.steps.metadata.build_options graph1 s1
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        ok (done (core.result.Result.Ok
-          (runtime.messages.SourceLookupSyntax.TableFunction val
-          arguments_fragment argument_names val1 relation)))
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            runtime.messages.SourceLookupSyntax (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (done r2)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          runtime.messages.SourceLookupSyntax (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (done r1)
-
-/-- [sail_plan_engine::schedule::steps::requests::build_source_lookup_syntax]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 287:12-313:1 -/
-@[rust_loop]
-def schedule.steps.requests.build_source_lookup_syntax_loop
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (relation : sail_plan_core.graph.id.RelationId)
-  («name» : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
-  (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
-  (options : alloc.vec.Vec sail_plan_core.graph.relation.scan.SourceOption)
-  (origin : sail_plan_core.graph.origin.Origin)
-  (argument_names : alloc.vec.Vec (core.option.Option alloc.string.String))
-  (root_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (i : Std.Usize) :
-  RustM (core.result.Result runtime.messages.SourceLookupSyntax
-    sail_plan_core.error.PlanError)
-  := do
-  loop
-    (fun (argument_names1, root_ids1, i1) =>
-      schedule.steps.requests.build_source_lookup_syntax_loop.body graph1
-      relation «name» arguments options origin argument_names1 root_ids1 i1)
-    (argument_names, root_ids, i)
-
 /-- [sail_plan_engine::schedule::steps::requests::build_source_lookup_syntax]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 250:0-313:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 250:0-311:1 -/
 def schedule.steps.requests.build_source_lookup_syntax
   (graph1 : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.id.RelationId)
@@ -7357,28 +11810,65 @@ def schedule.steps.requests.build_source_lookup_syntax
         sail_plan_core.error.PlanError) residual
   | sail_plan_core.graph.relation.scan.SourceSyntax.TableFunction «name»
     arguments options =>
-    let i ← alloc.vec.Vec.len arguments
-    let argument_names ←
-      alloc.vec.Vec.with_capacity (core.option.Option alloc.string.String) i
-    let root_ids ←
-      alloc.vec.Vec.with_capacity sail_plan_core.graph.id.ExpressionId i
-    schedule.steps.requests.build_source_lookup_syntax_loop graph1 relation
-      «name» arguments options origin argument_names root_ids 0#usize
-  | sail_plan_core.graph.relation.scan.SourceSyntax.DynamicTable _ options =>
-    let s ← alloc.vec.Vec.as_slice options
-    let r ← schedule.steps.metadata.build_options graph1 s
+    let s ← alloc.vec.Vec.as_slice arguments
+    let r ←
+      schedule.steps.requests.extract_table_function_arguments graph1 s origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
+      let (argument_names, arguments_fragment, table_arguments) := val
+      let s1 ← alloc.vec.Vec.as_slice «name»
+      let r1 ← schedule.steps.metadata.build_symbol_list graph1 s1
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let s2 ← alloc.vec.Vec.as_slice options
+        let r2 ← schedule.steps.metadata.build_options graph1 s2
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok
+            (runtime.messages.SourceLookupSyntax.TableFunction val1
+            arguments_fragment argument_names table_arguments val2 relation))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            runtime.messages.SourceLookupSyntax (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          runtime.messages.SourceLookupSyntax (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        runtime.messages.SourceLookupSyntax (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | sail_plan_core.graph.relation.scan.SourceSyntax.DynamicTable
+    name_expression options =>
+    let s ←
+      core.array.Array.as_slice (Array.make 1#usize [ name_expression ])
+    let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+    let r ←
+      sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
+        graph1 s core.option.Option.None v
+    let name_fragment ←
+      match r with
+      | core.result.Result.Ok fragment => ok (core.option.Option.Some fragment)
+      | core.result.Result.Err _ => ok core.option.Option.None
+    let s1 ← alloc.vec.Vec.as_slice options
+    let r1 ← schedule.steps.metadata.build_options graph1 s1
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
       ok (core.result.Result.Ok
-        (runtime.messages.SourceLookupSyntax.DynamicTable val relation))
+        (runtime.messages.SourceLookupSyntax.DynamicTable name_fragment val
+        relation))
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         runtime.messages.SourceLookupSyntax (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::metadata::command_origin]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 86:0-91:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 479:0-484:1 -/
 def schedule.steps.metadata.command_origin
   (graph1 : sail_plan_core.graph.PlanGraph)
   (command_id : sail_plan_core.graph.id.CommandId) :
@@ -7390,7 +11880,7 @@ def schedule.steps.metadata.command_origin
   | core.option.Option.Some command => ok command.origin
 
 /-- [sail_plan_engine::schedule::steps::metadata::relation_origin]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 79:0-84:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 472:0-477:1 -/
 def schedule.steps.metadata.relation_origin
   (graph1 : sail_plan_core.graph.PlanGraph)
   (relation_id : sail_plan_core.graph.id.RelationId) :
@@ -7402,7 +11892,7 @@ def schedule.steps.metadata.relation_origin
   | core.option.Option.Some relation => ok relation.origin
 
 /-- [sail_plan_engine::schedule::steps::metadata::starts_with_underscore]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 152:0-159:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 545:0-552:1 -/
 def schedule.steps.metadata.starts_with_underscore
   (text : Str) : RustM Bool := do
   let bytes ← core.str.Str.as_bytes text
@@ -7413,7 +11903,7 @@ def schedule.steps.metadata.starts_with_underscore
        ok (i = 95#u8)
 
 /-- [sail_plan_engine::schedule::steps::metadata::collect_qualifier_metadata_parts]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 142:4-150:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 535:4-543:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.collect_qualifier_metadata_parts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7448,7 +11938,7 @@ def schedule.steps.metadata.collect_qualifier_metadata_parts_loop.body
       ok (done o2)
 
 /-- [sail_plan_engine::schedule::steps::metadata::collect_qualifier_metadata_parts]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 142:4-150:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 535:4-543:1 -/
 @[rust_loop]
 def schedule.steps.metadata.collect_qualifier_metadata_parts_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -7463,7 +11953,7 @@ def schedule.steps.metadata.collect_qualifier_metadata_parts_loop
     (iter, parts, has_underscore)
 
 /-- [sail_plan_engine::schedule::steps::metadata::collect_qualifier_metadata_parts]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 136:0-150:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 529:0-543:1 -/
 def schedule.steps.metadata.collect_qualifier_metadata_parts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId) :
@@ -7479,7 +11969,7 @@ def schedule.steps.metadata.collect_qualifier_metadata_parts
     parts false
 
 /-- [sail_plan_engine::schedule::steps::metadata::extract_metadata_column_parts]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 120:0-134:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 513:0-527:1 -/
 def schedule.steps.metadata.extract_metadata_column_parts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (column : sail_plan_core.graph.expression.UnresolvedColumn) :
@@ -7518,131 +12008,1237 @@ def schedule.steps.metadata.extract_metadata_column_parts
     core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
       (alloc.vec.Vec alloc.string.String) residual
 
-/-- [sail_plan_engine::schedule::steps::metadata::collect_metadata_column_references]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 34:4-40:5 -/
+/-- [sail_plan_engine::schedule::steps::metadata::ascii_printable_str_for_metadata]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 279:0-377:1 -/
+def schedule.steps.metadata.ascii_printable_str_for_metadata
+  (byte : Std.U8) : RustM Str := do
+  match byte with
+  | 32#uscalar => ok (toStr " ")
+  | 33#uscalar => ok (toStr "!")
+  | 35#uscalar => ok (toStr "#")
+  | 36#uscalar => ok (toStr "$")
+  | 37#uscalar => ok (toStr "%")
+  | 38#uscalar => ok (toStr "&")
+  | 39#uscalar => ok (toStr "\'")
+  | 40#uscalar => ok (toStr "(")
+  | 41#uscalar => ok (toStr ")")
+  | 42#uscalar => ok (toStr "*")
+  | 43#uscalar => ok (toStr "+")
+  | 44#uscalar => ok (toStr ",")
+  | 45#uscalar => ok (toStr "-")
+  | 46#uscalar => ok (toStr ".")
+  | 47#uscalar => ok (toStr "/")
+  | 48#uscalar => ok (toStr "0")
+  | 49#uscalar => ok (toStr "1")
+  | 50#uscalar => ok (toStr "2")
+  | 51#uscalar => ok (toStr "3")
+  | 52#uscalar => ok (toStr "4")
+  | 53#uscalar => ok (toStr "5")
+  | 54#uscalar => ok (toStr "6")
+  | 55#uscalar => ok (toStr "7")
+  | 56#uscalar => ok (toStr "8")
+  | 57#uscalar => ok (toStr "9")
+  | 58#uscalar => ok (toStr ":")
+  | 59#uscalar => ok (toStr ";")
+  | 60#uscalar => ok (toStr "<")
+  | 61#uscalar => ok (toStr "=")
+  | 62#uscalar => ok (toStr ">")
+  | 63#uscalar => ok (toStr "?")
+  | 64#uscalar => ok (toStr "@")
+  | 65#uscalar => ok (toStr "A")
+  | 66#uscalar => ok (toStr "B")
+  | 67#uscalar => ok (toStr "C")
+  | 68#uscalar => ok (toStr "D")
+  | 69#uscalar => ok (toStr "E")
+  | 70#uscalar => ok (toStr "F")
+  | 71#uscalar => ok (toStr "G")
+  | 72#uscalar => ok (toStr "H")
+  | 73#uscalar => ok (toStr "I")
+  | 74#uscalar => ok (toStr "J")
+  | 75#uscalar => ok (toStr "K")
+  | 76#uscalar => ok (toStr "L")
+  | 77#uscalar => ok (toStr "M")
+  | 78#uscalar => ok (toStr "N")
+  | 79#uscalar => ok (toStr "O")
+  | 80#uscalar => ok (toStr "P")
+  | 81#uscalar => ok (toStr "Q")
+  | 82#uscalar => ok (toStr "R")
+  | 83#uscalar => ok (toStr "S")
+  | 84#uscalar => ok (toStr "T")
+  | 85#uscalar => ok (toStr "U")
+  | 86#uscalar => ok (toStr "V")
+  | 87#uscalar => ok (toStr "W")
+  | 88#uscalar => ok (toStr "X")
+  | 89#uscalar => ok (toStr "Y")
+  | 90#uscalar => ok (toStr "Z")
+  | 91#uscalar => ok (toStr "[")
+  | 92#uscalar => ok (toStr "\\")
+  | 93#uscalar => ok (toStr "]")
+  | 94#uscalar => ok (toStr "^")
+  | 95#uscalar => ok (toStr "_")
+  | 96#uscalar => ok (toStr "`")
+  | 97#uscalar => ok (toStr "a")
+  | 98#uscalar => ok (toStr "b")
+  | 99#uscalar => ok (toStr "c")
+  | 100#uscalar => ok (toStr "d")
+  | 101#uscalar => ok (toStr "e")
+  | 102#uscalar => ok (toStr "f")
+  | 103#uscalar => ok (toStr "g")
+  | 104#uscalar => ok (toStr "h")
+  | 105#uscalar => ok (toStr "i")
+  | 106#uscalar => ok (toStr "j")
+  | 107#uscalar => ok (toStr "k")
+  | 108#uscalar => ok (toStr "l")
+  | 109#uscalar => ok (toStr "m")
+  | 110#uscalar => ok (toStr "n")
+  | 111#uscalar => ok (toStr "o")
+  | 112#uscalar => ok (toStr "p")
+  | 113#uscalar => ok (toStr "q")
+  | 114#uscalar => ok (toStr "r")
+  | 115#uscalar => ok (toStr "s")
+  | 116#uscalar => ok (toStr "t")
+  | 117#uscalar => ok (toStr "u")
+  | 118#uscalar => ok (toStr "v")
+  | 119#uscalar => ok (toStr "w")
+  | 120#uscalar => ok (toStr "x")
+  | 121#uscalar => ok (toStr "y")
+  | 122#uscalar => ok (toStr "z")
+  | 123#uscalar => ok (toStr "{")
+  | 124#uscalar => ok (toStr "|")
+  | 125#uscalar => ok (toStr "}")
+  | 126#uscalar => ok (toStr "~")
+  | _ => ok (toStr "")
+
+/-- [sail_plan_engine::schedule::steps::metadata::split_identifier_parts_for_metadata]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 388:4-393:5 -/
 @[rust_loop_body]
-def schedule.steps.metadata.collect_metadata_column_references_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.Expression)
-  (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.expression.Expression) × (alloc.vec.Vec
-    (alloc.vec.Vec alloc.string.String))) (alloc.vec.Vec (alloc.vec.Vec
-    alloc.string.String)))
+def schedule.steps.metadata.split_identifier_parts_for_metadata_loop0.body
+  (bytes : Slice Std.U8) (has_special : Bool) (k : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
   := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  let i ← core.slice.Slice.len bytes
+  if k < i
+  then
+    let i1 ← Slice.index_usize bytes k
+    let has_special1 ←
+      if i1 = 46#u8
+      then ok true
+      else if i1 = 96#u8
+           then ok true
+           else ok has_special
+    let k1 ← k + 1#usize
+    ok (cont (has_special1, k1))
+  else ok (done has_special)
+
+/-- [sail_plan_engine::schedule::steps::metadata::split_identifier_parts_for_metadata]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 388:4-393:5 -/
+@[rust_loop]
+def schedule.steps.metadata.split_identifier_parts_for_metadata_loop0
+  (bytes : Slice Std.U8) (has_special : Bool) (k : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (has_special1, k1) =>
+      schedule.steps.metadata.split_identifier_parts_for_metadata_loop0.body
+      bytes has_special1 k1)
+    (has_special, k)
+
+/-- [sail_plan_engine::schedule::steps::metadata::split_identifier_parts_for_metadata]: loop body 1:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 404:4-430:5 -/
+@[rust_loop_body]
+def schedule.steps.metadata.split_identifier_parts_for_metadata_loop1.body
+  (current : alloc.string.String) (bytes : Slice Std.U8)
+  (parts : alloc.vec.Vec alloc.string.String) (current1 : alloc.string.String)
+  (in_backticks : Bool) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec alloc.string.String) ×
+    alloc.string.String × Bool × Std.Usize) ((alloc.vec.Vec
+    alloc.string.String) × alloc.string.String))
+  := do
+  let i1 ← core.slice.Slice.len bytes
+  if i < i1
+  then
+    let byte ← Slice.index_usize bytes i
+    if byte = 96#u8
+    then
+      if in_backticks
+      then
+        let i2 ← i + 1#usize
+        if i2 < i1
+        then
+          let i3 ← Slice.index_usize bytes i2
+          if i3 = 96#u8
+          then
+            let current2 ← alloc.string.String.push current1 '`'
+            let i4 ← i + 2#usize
+            ok (cont (parts, current2, in_backticks, i4))
+          else ok (cont (parts, current1, ¬ in_backticks, i2))
+        else ok (cont (parts, current1, ¬ in_backticks, i2))
+      else
+        let i2 ← i + 1#usize
+        ok (cont (parts, current1, ¬ in_backticks, i2))
+    else
+      if byte = 46#u8
+      then
+        if in_backticks
+        then
+          let current2 ←
+            if byte = 34#u8
+            then alloc.string.String.push current1 '"'
+            else
+              if byte >= 32#u8
+              then
+                if byte <= 126#u8
+                then
+                  do
+                  let s ←
+                    schedule.steps.metadata.ascii_printable_str_for_metadata
+                      byte
+                  alloc.string.String.push_str current1 s
+                else ok current1
+              else ok current1
+          let i2 ← i + 1#usize
+          ok (cont (parts, current2, in_backticks, i2))
+        else
+          let s ← alloc.string.String.as_str current1
+          let s1 ← core.str.Str.as_bytes s
+          let b ← core.slice.Slice.is_empty s1
+          let (parts1, current2) ←
+            if b
+            then ok (parts, current1)
+            else
+              do
+              let parts2 ← alloc.vec.Vec.push parts current1
+              ok (parts2, current)
+          let i2 ← i + 1#usize
+          ok (cont (parts1, current2, in_backticks, i2))
+      else
+        let current2 ←
+          if byte = 34#u8
+          then alloc.string.String.push current1 '"'
+          else
+            if byte >= 32#u8
+            then
+              if byte <= 126#u8
+              then
+                do
+                let s ←
+                  schedule.steps.metadata.ascii_printable_str_for_metadata byte
+                alloc.string.String.push_str current1 s
+              else ok current1
+            else ok current1
+        let i2 ← i + 1#usize
+        ok (cont (parts, current2, in_backticks, i2))
+  else ok (done (parts, current1))
+
+/-- [sail_plan_engine::schedule::steps::metadata::split_identifier_parts_for_metadata]: loop 1:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 404:4-430:5 -/
+@[rust_loop]
+def schedule.steps.metadata.split_identifier_parts_for_metadata_loop1
+  (current : alloc.string.String) (bytes : Slice Std.U8)
+  (parts : alloc.vec.Vec alloc.string.String) (current1 : alloc.string.String)
+  (in_backticks : Bool) (i : Std.Usize) :
+  RustM ((alloc.vec.Vec alloc.string.String) × alloc.string.String)
+  := do
+  loop
+    (fun (parts1, current2, in_backticks1, i1) =>
+      schedule.steps.metadata.split_identifier_parts_for_metadata_loop1.body
+      current bytes parts1 current2 in_backticks1 i1)
+    (parts, current1, in_backticks, i)
+
+/-- [sail_plan_engine::schedule::steps::metadata::split_identifier_parts_for_metadata]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 384:0-435:1 -/
+def schedule.steps.metadata.split_identifier_parts_for_metadata
+  (text : Str) : RustM (alloc.vec.Vec alloc.string.String) := do
+  let bytes ← core.str.Str.as_bytes text
+  let has_special ←
+    schedule.steps.metadata.split_identifier_parts_for_metadata_loop0 bytes
+      false 0#usize
+  if has_special
+  then
+    let parts ← alloc.vec.Vec.new alloc.string.String
+    let current ← alloc.string.String.new
+    let (parts1, current1) ←
+      schedule.steps.metadata.split_identifier_parts_for_metadata_loop1 current
+        bytes parts current false 0#usize
+    let s ← alloc.string.String.as_str current1
+    let s1 ← core.str.Str.as_bytes s
+    let b ← core.slice.Slice.is_empty s1
+    if b
+    then ok parts1
+    else alloc.vec.Vec.push parts1 current1
+  else
+    let b ← core.slice.Slice.is_empty bytes
+    if b
+    then alloc.vec.Vec.new alloc.string.String
+    else
+      let s ← alloc.string.String.Insts.CoreConvertFromShared0Str.from text
+      let y ←
+        lift (Std.Array.to_slice (Array.make 1#usize [ s ] : Array
+          alloc.string.String 1#usize))
+      alloc.slice.Slice.into_vec y
+
+/-- [sail_plan_engine::schedule::steps::metadata::push_metadata_concat_args_rev]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 191:4-199:1 -/
+@[rust_loop_body]
+def schedule.steps.metadata.push_metadata_concat_args_rev_loop.body
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (next_fuel : Std.Usize)
+  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize))
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Std.Usize)) × Std.Usize) (Bool × (alloc.vec.Vec
+    (sail_plan_core.graph.id.ExpressionId × Std.Usize))))
+  := do
+  if i > 0#usize
+  then
+    let i1 ← i - 1#usize
+    let ca ← Slice.index_usize arguments i1
+    let b ← core.option.Option.is_some ca.name
+    if b
+    then ok (done (false, stack))
+    else
+      let stack1 ← alloc.vec.Vec.push stack (ca.expression, next_fuel)
+      ok (cont (stack1, i1))
+  else ok (done (true, stack))
+
+/-- [sail_plan_engine::schedule::steps::metadata::push_metadata_concat_args_rev]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 191:4-199:1 -/
+@[rust_loop]
+def schedule.steps.metadata.push_metadata_concat_args_rev_loop
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (next_fuel : Std.Usize)
+  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize))
+  (i : Std.Usize) :
+  RustM (Bool × (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Std.Usize)))
+  := do
+  loop
+    (fun (stack1, i1) =>
+      schedule.steps.metadata.push_metadata_concat_args_rev_loop.body arguments
+      next_fuel stack1 i1)
+    (stack, i)
+
+/-- [sail_plan_engine::schedule::steps::metadata::push_metadata_concat_args_rev]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 185:0-199:1 -/
+def schedule.steps.metadata.push_metadata_concat_args_rev
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (next_fuel : Std.Usize)
+  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize)) :
+  RustM (Bool × (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Std.Usize)))
+  := do
+  let i ← core.slice.Slice.len arguments
+  schedule.steps.metadata.push_metadata_concat_args_rev_loop arguments
+    next_fuel stack i
+
+/-- [sail_plan_engine::schedule::steps::metadata::find_named_param_expression]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 159:4-166:1 -/
+@[rust_loop_body]
+def schedule.steps.metadata.find_named_param_expression_loop.body
+  (named : Slice (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.id.ExpressionId))
+  («name» : sail_plan_core.graph.id.SymbolId) (index : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.option.Option
+    sail_plan_core.graph.id.ExpressionId))
+  := do
+  let i ← core.slice.Slice.len named
+  if index < i
+  then
+    let (si, ei) ← Slice.index_usize named index
+    let b ←
+      sail_plan_core.graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq si
+        «name»
+    if b
+    then ok (done (core.option.Option.Some ei))
+    else let index1 ← index + 1#usize
+         ok (cont index1)
+  else ok (done core.option.Option.None)
+
+/-- [sail_plan_engine::schedule::steps::metadata::find_named_param_expression]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 159:4-166:1 -/
+@[rust_loop]
+def schedule.steps.metadata.find_named_param_expression_loop
+  (named : Slice (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.id.ExpressionId))
+  («name» : sail_plan_core.graph.id.SymbolId) (index : Std.Usize) :
+  RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
+  := do
+  loop
+    (fun index1 =>
+      schedule.steps.metadata.find_named_param_expression_loop.body named
+      «name» index1)
+    index
+
+/-- [sail_plan_engine::schedule::steps::metadata::find_named_param_expression]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 154:0-166:1 -/
+@[reducible]
+def schedule.steps.metadata.find_named_param_expression
+  (named : Slice (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.id.ExpressionId))
+  («name» : sail_plan_core.graph.id.SymbolId) :
+  RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
+  := do
+  schedule.steps.metadata.find_named_param_expression_loop named «name»
+    0#usize
+
+/-- [sail_plan_engine::schedule::steps::metadata::find_named_param_in_graph]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 172:4-183:1 -/
+@[rust_loop_body]
+def schedule.steps.metadata.find_named_param_in_graph_loop.body
+  («name» : sail_plan_core.graph.id.SymbolId)
+  (relations : Slice sail_plan_core.graph.relation.Relation)
+  (index : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.option.Option
+    sail_plan_core.graph.id.ExpressionId))
+  := do
+  let i ← core.slice.Slice.len relations
+  if index < i
+  then
+    let r ← Slice.index_usize relations index
+    match r.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Join _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters parameters =>
+      let s ← alloc.vec.Vec.as_slice parameters.named
+      let o ← schedule.steps.metadata.find_named_param_expression s «name»
+      match o with
+      | core.option.Option.None =>
+        let index1 ← index + 1#usize
+        ok (cont index1)
+      | core.option.Option.Some _ => ok (done o)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      let index1 ← index + 1#usize
+      ok (cont index1)
+  else ok (done core.option.Option.None)
+
+/-- [sail_plan_engine::schedule::steps::metadata::find_named_param_in_graph]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 172:4-183:1 -/
+@[rust_loop]
+def schedule.steps.metadata.find_named_param_in_graph_loop
+  («name» : sail_plan_core.graph.id.SymbolId)
+  (relations : Slice sail_plan_core.graph.relation.Relation)
+  (index : Std.Usize) :
+  RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
+  := do
+  loop
+    (fun index1 => schedule.steps.metadata.find_named_param_in_graph_loop.body
+      «name» relations index1)
+    index
+
+/-- [sail_plan_engine::schedule::steps::metadata::find_named_param_in_graph]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 169:0-183:1 -/
+def schedule.steps.metadata.find_named_param_in_graph
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  («name» : sail_plan_core.graph.id.SymbolId) :
+  RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
+  := do
+  let relations ← sail_plan_core.graph.access.PlanGraph.relations graph1
+  schedule.steps.metadata.find_named_param_in_graph_loop «name» relations
+    0#usize
+
+/-- [sail_plan_engine::schedule::steps::metadata::is_concat_call_for_metadata]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 131:0-152:1 -/
+def schedule.steps.metadata.is_concat_call_for_metadata
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (call : sail_plan_core.graph.expression.FunctionCall) :
+  RustM Bool
+  := do
+  match call.function with
+  | sail_plan_core.graph.deferred.Deferred.Pending «syntax» =>
+    let i ← alloc.vec.Vec.len «syntax».name
+    if i != 1#usize
+    then ok false
+    else
+      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
+      let si ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.SymbolId) «syntax».name 0#usize
+      let o ← sail_plan_core.graph.symbol.SymbolTable.get st si
+      match o with
+      | core.option.Option.None => ok false
+      | core.option.Option.Some «name» =>
+        core.str.Str.eq_ignore_ascii_case «name» (toStr "concat")
+  | sail_plan_core.graph.deferred.Deferred.Ready function_id =>
+    let pr ← sail_plan_core.graph.access.PlanGraph.resources graph1
+    let o ←
+      sail_plan_core.graph.resources.store.PlanResources.function pr
+        function_id
+    match o with
+    | core.option.Option.None => ok false
+    | core.option.Option.Some function =>
+      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
+      let o1 ←
+        sail_plan_core.graph.symbol.SymbolTable.get st function.key.name
+      match o1 with
+      | core.option.Option.None => ok false
+      | core.option.Option.Some «name» =>
+        core.str.Str.eq_ignore_ascii_case «name» (toStr "concat")
+
+/-- [sail_plan_engine::schedule::steps::metadata::step_eval_utf8_const_for_metadata]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 201:0-261:1 -/
+def schedule.steps.metadata.step_eval_utf8_const_for_metadata
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expression_id : sail_plan_core.graph.id.ExpressionId) (fuel : Std.Usize)
+  (out : alloc.string.String)
+  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize)) :
+  RustM (Bool × alloc.string.String × (alloc.vec.Vec
+    (sail_plan_core.graph.id.ExpressionId × Std.Usize)))
+  := do
+  if fuel = 0#usize
+  then ok (false, out, stack)
+  else
+    let o ←
+      sail_plan_core.graph.access.PlanGraph.expression graph1 expression_id
+    match o with
+    | core.option.Option.None => ok (false, out, stack)
+    | core.option.Option.Some expression =>
+      match expression.kind with
+      | sail_plan_core.graph.expression.ExpressionKind.Literal typed_value =>
+        match typed_value.value with
+        | core.option.Option.None => ok (false, out, stack)
+        | core.option.Option.Some value_id =>
+          let o1 ←
+            sail_plan_core.graph.access.PlanGraph.value graph1 value_id
+          match o1 with
+          | core.option.Option.None => ok (false, out, stack)
+          | core.option.Option.Some value =>
+            match value with
+            | sail_plan_core.graph.value.Value.Boolean _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Int8 _ => ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Int16 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Int32 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Int64 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.UInt8 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.UInt16 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.UInt32 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.UInt64 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Float16Bits _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Float32Bits _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Float64Bits _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Decimal128 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Decimal256 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Utf8 symbol =>
+              let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
+              let o2 ← sail_plan_core.graph.symbol.SymbolTable.get st symbol
+              match o2 with
+              | core.option.Option.None => ok (false, out, stack)
+              | core.option.Option.Some text =>
+                let out1 ← alloc.string.String.push_str out text
+                ok (true, out1, stack)
+            | sail_plan_core.graph.value.Value.Binary _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Date32 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Date64 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Time32 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Time64 _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Timestamp _ _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Duration _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.IntervalYearMonth _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.IntervalDayTime _ _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.IntervalMonthDayNano _ _ _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.List _ => ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Struct _ =>
+              ok (false, out, stack)
+            | sail_plan_core.graph.value.Value.Map _ _ =>
+              ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Binary bo left right =>
+        match bo with
+        | sail_plan_core.graph.expression.BinaryOperator.Equal =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.NotEqual =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.LessThan =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.GreaterThan =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.Add =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.Subtract =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.Multiply =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.Divide =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.Modulo =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.And =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.Or =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.BitwiseAnd =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.BitwiseOr =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.BitwiseXor =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftLeft =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftRight =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.StringConcat =>
+          let i ← fuel - 1#usize
+          let stack1 ← alloc.vec.Vec.push stack (right, i)
+          let stack2 ← alloc.vec.Vec.push stack1 (left, i)
+          ok (true, out, stack2)
+        | sail_plan_core.graph.expression.BinaryOperator.RegexMatch =>
+          ok (false, out, stack)
+        | sail_plan_core.graph.expression.BinaryOperator.RegexNotMatch =>
+          ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
+        let b ←
+          schedule.steps.metadata.is_concat_call_for_metadata graph1 call
+        if b
+        then
+          let s ← alloc.vec.Vec.as_slice call.arguments
+          let i ← fuel - 1#usize
+          let (b1, stack1) ←
+            schedule.steps.metadata.push_metadata_concat_args_rev s i stack
+          ok (b1, out, stack1)
+        else ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Alias «alias» =>
+        let i ← fuel - 1#usize
+        let stack1 ← alloc.vec.Vec.push stack («alias».expression, i)
+        ok (true, out, stack1)
+      | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.Placeholder «name» =>
+        let o1 ←
+          schedule.steps.metadata.find_named_param_in_graph graph1 «name»
+        match o1 with
+        | core.option.Option.None => ok (false, out, stack)
+        | core.option.Option.Some parameter_expression =>
+          let i ← fuel - 1#usize
+          let stack1 ← alloc.vec.Vec.push stack (parameter_expression, i)
+          ok (true, out, stack1)
+      | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
+        =>
+        ok (false, out, stack)
+      | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+        ok (false, out, stack)
+
+/-- [sail_plan_engine::schedule::steps::metadata::try_eval_utf8_const_for_metadata]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 270:4-277:1 -/
+@[rust_loop_body]
+def schedule.steps.metadata.try_eval_utf8_const_for_metadata_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize))
+  (out : alloc.string.String) :
+  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Std.Usize)) × alloc.string.String) (core.option.Option
+    alloc.string.String))
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
   match o with
-  | core.option.Option.None => ok (done out)
+  | core.option.Option.None => ok (done (core.option.Option.Some out))
+  | core.option.Option.Some p =>
+    let (current_id, current_fuel) := p
+    let (b, out1, stack2) ←
+      schedule.steps.metadata.step_eval_utf8_const_for_metadata graph1
+        current_id current_fuel out stack1
+    if b
+    then ok (cont (stack2, out1))
+    else ok (done core.option.Option.None)
+
+/-- [sail_plan_engine::schedule::steps::metadata::try_eval_utf8_const_for_metadata]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 270:4-277:1 -/
+@[rust_loop]
+def schedule.steps.metadata.try_eval_utf8_const_for_metadata_loop
+  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize))
+  (graph1 : sail_plan_core.graph.PlanGraph) (out : alloc.string.String) :
+  RustM (core.option.Option alloc.string.String)
+  := do
+  loop
+    (fun (stack1, out1) =>
+      schedule.steps.metadata.try_eval_utf8_const_for_metadata_loop.body graph1
+      stack1 out1)
+    (stack, out)
+
+/-- [sail_plan_engine::schedule::steps::metadata::try_eval_utf8_const_for_metadata]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 263:0-277:1 -/
+def schedule.steps.metadata.try_eval_utf8_const_for_metadata
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expression_id : sail_plan_core.graph.id.ExpressionId) (fuel : Std.Usize) :
+  RustM (core.option.Option alloc.string.String)
+  := do
+  let out ← alloc.string.String.new
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ (expression_id, fuel) ] :
+      Array (sail_plan_core.graph.id.ExpressionId × Std.Usize) 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  schedule.steps.metadata.try_eval_utf8_const_for_metadata_loop ret graph1 out
+
+/-- [sail_plan_engine::schedule::steps::metadata::parts_contain_underscore]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 122:4-129:1 -/
+@[rust_loop_body]
+def schedule.steps.metadata.parts_contain_underscore_loop.body
+  (parts : Slice alloc.string.String) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len parts
+  if i < i1
+  then
+    let s ← Slice.index_usize parts i
+    let s1 ← alloc.string.String.as_str s
+    let b ← schedule.steps.metadata.starts_with_underscore s1
+    if b
+    then ok (done true)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done false)
+
+/-- [sail_plan_engine::schedule::steps::metadata::parts_contain_underscore]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 122:4-129:1 -/
+@[rust_loop]
+def schedule.steps.metadata.parts_contain_underscore_loop
+  (parts : Slice alloc.string.String) (i : Std.Usize) : RustM Bool := do
+  loop
+    (fun i1 => schedule.steps.metadata.parts_contain_underscore_loop.body parts
+      i1)
+    i
+
+/-- [sail_plan_engine::schedule::steps::metadata::parts_contain_underscore]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 120:0-129:1 -/
+@[reducible]
+def schedule.steps.metadata.parts_contain_underscore
+  (parts : Slice alloc.string.String) : RustM Bool := do
+  schedule.steps.metadata.parts_contain_underscore_loop parts 0#usize
+
+/-- [sail_plan_engine::schedule::steps::metadata::push_distinct_metadata_prefixes]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 112:4-117:5 -/
+@[rust_loop_body]
+def schedule.steps.metadata.push_distinct_metadata_prefixes_loop.body
+  (parts : Slice alloc.string.String)
+  (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) (index : Std.Usize)
+  :
+  RustM (ControlFlow ((alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) ×
+    Std.Usize) (alloc.vec.Vec (alloc.vec.Vec alloc.string.String)))
+  := do
+  let i ← index + 1#usize
+  let i1 ← core.slice.Slice.len parts
+  if i < i1
+  then
+    let s ← Slice.index_usize parts index
+    let s1 ← alloc.string.String.as_str s
+    let b ← schedule.steps.metadata.starts_with_underscore s1
+    let out1 ←
+      if b
+      then
+        do
+        let s2 ←
+          core.Slice.Insts.CoreOpsIndexIndex.index
+            (core.ops.range.RangeToUsize.Insts.CoreSliceIndexSliceIndexSliceSlice
+            alloc.string.String) parts { «end» := i }
+        let v ←
+          alloc.slice.Slice.to_vec alloc.string.String.Insts.CoreCloneClone s2
+        alloc.vec.Vec.push out v
+      else ok out
+    ok (cont (out1, i))
+  else ok (done out)
+
+/-- [sail_plan_engine::schedule::steps::metadata::push_distinct_metadata_prefixes]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 112:4-117:5 -/
+@[rust_loop]
+def schedule.steps.metadata.push_distinct_metadata_prefixes_loop
+  (parts : Slice alloc.string.String)
+  (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) (index : Std.Usize)
+  :
+  RustM (alloc.vec.Vec (alloc.vec.Vec alloc.string.String))
+  := do
+  loop
+    (fun (out1, index1) =>
+      schedule.steps.metadata.push_distinct_metadata_prefixes_loop.body parts
+      out1 index1)
+    (out, index)
+
+/-- [sail_plan_engine::schedule::steps::metadata::push_distinct_metadata_prefixes]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 110:0-118:1 -/
+@[reducible]
+def schedule.steps.metadata.push_distinct_metadata_prefixes
+  (parts : Slice alloc.string.String)
+  (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) :
+  RustM (alloc.vec.Vec (alloc.vec.Vec alloc.string.String))
+  := do
+  schedule.steps.metadata.push_distinct_metadata_prefixes_loop parts out
+    0#usize
+
+/-- [sail_plan_engine::schedule::steps::metadata::collect_one_expression_metadata_refs]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 76:0-108:1 -/
+def schedule.steps.metadata.collect_one_expression_metadata_refs
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expression_id : sail_plan_core.graph.id.ExpressionId)
+  (has_sql_distinct : Bool)
+  (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) :
+  RustM (alloc.vec.Vec (alloc.vec.Vec alloc.string.String))
+  := do
+  let o ←
+    sail_plan_core.graph.access.PlanGraph.expression graph1 expression_id
+  match o with
+  | core.option.Option.None => ok out
   | core.option.Option.Some expression =>
     match expression.kind with
-    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-      ok (cont (iter1, out))
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ => ok out
     | sail_plan_core.graph.expression.ExpressionKind.Column cr =>
       match cr with
       | sail_plan_core.graph.expression.ColumnReference.Unresolved column =>
         let o1 ←
           schedule.steps.metadata.extract_metadata_column_parts graph1 column
         match o1 with
-        | core.option.Option.None => ok (cont (iter1, out))
+        | core.option.Option.None => ok out
         | core.option.Option.Some parts =>
-          let out1 ← alloc.vec.Vec.push out parts
-          ok (cont (iter1, out1))
-      | sail_plan_core.graph.expression.ColumnReference.Resolved _ =>
-        ok (cont (iter1, out))
-      | sail_plan_core.graph.expression.ColumnReference.Bound _ _ =>
-        ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-      ok (cont (iter1, out))
+          let out1 ←
+            if has_sql_distinct
+            then
+              do
+              let s ← alloc.vec.Vec.as_slice parts
+              schedule.steps.metadata.push_distinct_metadata_prefixes s out
+            else ok out
+          alloc.vec.Vec.push out1 parts
+      | sail_plan_core.graph.expression.ColumnReference.Resolved _ => ok out
+      | sail_plan_core.graph.expression.ColumnReference.Bound _ _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok out
     | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-      ok (cont (iter1, out))
+      ok out
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok out
     | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
-      ok (cont (iter1, out))
+      ok out
     | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-      ok (cont (iter1, out))
+      ok out
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ => ok out
     | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
-      ok (cont (iter1, out))
+      ok out
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
+      expression1 =>
+      let o1 ←
+        schedule.steps.metadata.try_eval_utf8_const_for_metadata graph1
+          expression1 32#usize
+      match o1 with
+      | core.option.Option.None => ok out
+      | core.option.Option.Some text =>
+        let s ← alloc.string.String.as_str text
+        let parts ←
+          schedule.steps.metadata.split_identifier_parts_for_metadata s
+        let s1 ← alloc.vec.Vec.as_slice parts
+        let b ← schedule.steps.metadata.parts_contain_underscore s1
+        if b
+        then
+          let out1 ←
+            if has_sql_distinct
+            then schedule.steps.metadata.push_distinct_metadata_prefixes s1 out
+            else ok out
+          alloc.vec.Vec.push out1 parts
+        else ok out
     | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
-      ok (cont (iter1, out))
-    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-      ok (cont (iter1, out))
+      ok out
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok out
+
+/-- [sail_plan_engine::schedule::steps::metadata::relation_is_sql_distinct]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 52:0-62:1 -/
+def schedule.steps.metadata.relation_is_sql_distinct
+  (kind : sail_plan_core.graph.relation.RelationKind) : RustM Bool := do
+  match kind with
+  | sail_plan_core.graph.relation.RelationKind.Scan _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Project _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Filter _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Join _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Aggregate _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Window _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Sort _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Limit _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.LocalLimit _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Distinct distinct =>
+    core.option.Option.is_none distinct.on_expressions
+  | sail_plan_core.graph.relation.RelationKind.SetOperation _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Values _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Range _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.LocalRelation _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Empty _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Generate _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.LateralJoin _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Repartition _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Buffer _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Cooperative _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Sample _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Tail _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.MonotonicId _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.SeededRandom _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Extension _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.FragmentInput _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.WithCtes _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.WithRelations _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.WithParameters _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.NamedWindows _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.Hint _ => ok false
+  | sail_plan_core.graph.relation.RelationKind.SurfaceOp sro =>
+    match sro with
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToDf _ _ =>
+      ok false
+    |
+      sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumnsRenamed
+      _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Drop _ _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumns _ _
+      =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToSchema _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.FillNa _ _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.DropNa _ _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Replace _ _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Pivot _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.TableSample _ _ _
+      =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSummary _ _ _
+      _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatDescribe _ _
+      _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCrosstab _ _
+      _ _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCov _ _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCorr _ _ _ _
+      =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSampleBy _ _
+      _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.LateralView _ _ _
+      _ _ =>
+      ok false
+    | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Deduplicate _
+      column_names all_columns_as_keys _ =>
+      if all_columns_as_keys
+      then alloc.vec.Vec.is_empty column_names
+      else ok false
+    |
+      sail_plan_core.graph.relation.surface.SurfaceRelationOp.MissingInputBoundary
+      _ =>
+      ok false
+
+/-- [sail_plan_engine::schedule::steps::metadata::graph_has_sql_distinct]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 67:4-74:1 -/
+@[rust_loop_body]
+def schedule.steps.metadata.graph_has_sql_distinct_loop.body
+  (relations : Slice sail_plan_core.graph.relation.Relation) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len relations
+  if i < i1
+  then
+    let r ← Slice.index_usize relations i
+    let b ← schedule.steps.metadata.relation_is_sql_distinct r.kind
+    if b
+    then ok (done true)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done false)
+
+/-- [sail_plan_engine::schedule::steps::metadata::graph_has_sql_distinct]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 67:4-74:1 -/
+@[rust_loop]
+def schedule.steps.metadata.graph_has_sql_distinct_loop
+  (relations : Slice sail_plan_core.graph.relation.Relation) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => schedule.steps.metadata.graph_has_sql_distinct_loop.body
+      relations i1)
+    i
+
+/-- [sail_plan_engine::schedule::steps::metadata::graph_has_sql_distinct]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 64:0-74:1 -/
+def schedule.steps.metadata.graph_has_sql_distinct
+  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  let relations ← sail_plan_core.graph.access.PlanGraph.relations graph1
+  schedule.steps.metadata.graph_has_sql_distinct_loop relations 0#usize
+
+/-- [sail_plan_engine::schedule::steps::metadata::collect_metadata_column_references]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 40:4-48:5 -/
+@[rust_loop_body]
+def schedule.steps.metadata.collect_metadata_column_references_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph) (has_sql_distinct : Bool)
+  (expression_count : Std.Usize)
+  (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) (index : Std.Usize)
+  :
+  RustM (ControlFlow ((alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) ×
+    Std.Usize) (alloc.vec.Vec (alloc.vec.Vec alloc.string.String)))
+  := do
+  if index < expression_count
+  then
+    let i ← lift (UScalar.cast .U32 index)
+    let out1 ←
+      schedule.steps.metadata.collect_one_expression_metadata_refs graph1 i
+        has_sql_distinct out
+    let index1 ← index + 1#usize
+    ok (cont (out1, index1))
+  else ok (done out)
 
 /-- [sail_plan_engine::schedule::steps::metadata::collect_metadata_column_references]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 34:4-40:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 40:4-48:5 -/
 @[rust_loop]
 def schedule.steps.metadata.collect_metadata_column_references_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.Expression)
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) :
+  (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String))
+  (has_sql_distinct : Bool) (expression_count : Std.Usize) (index : Std.Usize)
+  :
   RustM (alloc.vec.Vec (alloc.vec.Vec alloc.string.String))
   := do
   loop
-    (fun (iter1, out1) =>
+    (fun (out1, index1) =>
       schedule.steps.metadata.collect_metadata_column_references_loop.body
-      graph1 iter1 out1)
-    (iter, out)
+      graph1 has_sql_distinct expression_count out1 index1)
+    (out, index)
 
 /-- [sail_plan_engine::schedule::steps::metadata::collect_metadata_column_references]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 32:0-42:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 35:0-50:1 -/
 def schedule.steps.metadata.collect_metadata_column_references
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec (alloc.vec.Vec alloc.string.String))
   := do
   let out ← alloc.vec.Vec.new (alloc.vec.Vec alloc.string.String)
+  let has_sql_distinct ←
+    schedule.steps.metadata.graph_has_sql_distinct graph1
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      s
-  schedule.steps.metadata.collect_metadata_column_references_loop iter graph1
-    out
+  let expression_count ← core.slice.Slice.len s
+  schedule.steps.metadata.collect_metadata_column_references_loop graph1 out
+    has_sql_distinct expression_count 0#usize
 
 /-- [sail_plan_engine::schedule::steps::requests::build_source_request]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 173:0-248:1 -/
@@ -7928,7 +13524,7 @@ def schedule.pipeline.requests.enqueue_source_requests
   schedule.pipeline.requests.enqueue_source_requests_loop iter runtime1 waits
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_sources]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 330:4-343:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 374:4-387:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_sources
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.InputValidatedMarker) :
@@ -7995,7 +13591,7 @@ def schedule.pipeline.state.PlanningState.into_parts
      }, self.stage)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::step_once]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 54:0-187:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 71:0-231:1 -/
 def schedule.pipeline.transitions.step_once
   (state : schedule.pipeline.state.PlanningState) :
   RustM (core.result.Result schedule.pipeline.state.StepOutcome
@@ -8260,22 +13856,170 @@ def schedule.pipeline.transitions.step_once
       o))
   | schedule.pipeline.state.EngineStage.FinishOrOptimize plan =>
     schedule.pipeline.transitions.StateHead.step_finish_or_optimize head plan
+  | schedule.pipeline.state.EngineStage.PreSubqueryPullUp plan =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_analyzed
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.AnalyzedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.AnalyzedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.AnalyzedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.stage_seeded_random.StageSeededRandom.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.AnalyzedMarker)) val
+      let r1 ←
+        schedule.markers.Plan.apply
+          (sail_plan_optimizer.logical.partition_sensitive_subquery.PullUpCorrelatedFiltersAbovePartitionSensitiveNodes.Insts.Sail_plan_coreRuleApplicable
+          schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+          schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+          schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+          schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+          plan1 ()
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let plan2 ←
+          schedule.markers.summarize_analyzed
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.partition_sensitive_subquery.PullUpCorrelatedFiltersAbovePartitionSensitiveNodes.Insts.Sail_plan_coreRuleProvidesMDesugared
+            schedule.markers.AnalyzedMarker))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.partition_sensitive_subquery.PullUpCorrelatedFiltersAbovePartitionSensitiveNodes.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+            schedule.markers.AnalyzedMarker))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.partition_sensitive_subquery.PullUpCorrelatedFiltersAbovePartitionSensitiveNodes.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+            schedule.markers.AnalyzedMarker))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.partition_sensitive_subquery.PullUpCorrelatedFiltersAbovePartitionSensitiveNodes.Insts.Sail_plan_coreRuleProvidesMWellTyped
+            schedule.markers.AnalyzedMarker)) val1
+        let ps ←
+          schedule.pipeline.state.StateHead.into_state head
+            (schedule.pipeline.state.EngineStage.PreSubqueryEliminateSorts
+            plan2)
+        let s ←
+          alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+            "PullUpCorrelatedFiltersAbovePartitionSensitiveNodes")
+        ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+          ps s))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.EngineStage.PreSubqueryEliminateSorts plan =>
+    let r ←
+      schedule.markers.Plan.apply
+        (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleApplicable
+        schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+        schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+        schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+        schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+        plan ()
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let plan1 ←
+        schedule.markers.summarize_analyzed
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleProvidesMDesugared
+          schedule.markers.AnalyzedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          schedule.markers.AnalyzedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          schedule.markers.AnalyzedMarker))
+          (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+          (sail_plan_optimizer.logical.eliminate_limit.EliminateLimit.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          schedule.markers.AnalyzedMarker)) val
+      let r1 ←
+        schedule.markers.Plan.apply
+          (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleApplicable
+          schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
+          schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+          schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+          schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+          plan1 ()
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let plan2 ←
+          schedule.markers.summarize_analyzed
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleProvidesMDesugared
+            schedule.markers.AnalyzedMarker))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+            schedule.markers.AnalyzedMarker))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+            schedule.markers.AnalyzedMarker))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.eliminate_sorts.EliminateSorts.Insts.Sail_plan_coreRuleProvidesMWellTyped
+            schedule.markers.AnalyzedMarker)) val1
+        let ps ←
+          schedule.pipeline.state.StateHead.into_state head
+            (schedule.pipeline.state.EngineStage.PrepareSubqueryRewrite plan2)
+        let s ←
+          alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+            "EliminateSorts")
+        ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+          ps s))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.EngineStage.PrepareSubqueryRewrite plan =>
+    schedule.pipeline.transitions.StateHead.step_prepare_subquery_rewrite head
+      plan
   | schedule.pipeline.state.EngineStage.WaitPreparedSubqueryFunctions _ _ =>
     let o ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
       o))
-  | schedule.pipeline.state.EngineStage.LogicalSimplify plan round_changed
+  | schedule.pipeline.state.EngineStage.LogicalLoop plan pass round_changed
     rounds_remaining =>
-    schedule.pipeline.transitions.StateHead.step_logical_simplify head plan
+    schedule.pipeline.transitions.StateHead.step_logical_loop head plan pass
       round_changed rounds_remaining
-  | schedule.pipeline.state.EngineStage.LogicalPushDown plan round_changed
-    rounds_remaining =>
-    schedule.pipeline.transitions.StateHead.step_logical_push_down head plan
-      round_changed rounds_remaining
-  | schedule.pipeline.state.EngineStage.LogicalOptimizeProjections plan
-    round_changed rounds_remaining =>
-    schedule.pipeline.transitions.StateHead.step_logical_optimize_projections
-      head plan round_changed rounds_remaining
+  | schedule.pipeline.state.EngineStage.LogicalPost plan pass =>
+    schedule.pipeline.transitions.StateHead.step_logical_post head plan pass
   | schedule.pipeline.state.EngineStage.CollectScanReads plan =>
     schedule.pipeline.transitions.StateHead.step_collect_scan_reads head plan
   | schedule.pipeline.state.EngineStage.WaitScanReads _ _ =>
@@ -8396,7 +14140,8 @@ def schedule.pipeline.transitions.step_once
           schedule.markers.EffectsPlannedMarker)) val
       let ps ←
         schedule.pipeline.state.StateHead.into_state head
-          (schedule.pipeline.state.EngineStage.SelectPhysicalStrategies plan1)
+          (schedule.pipeline.state.EngineStage.PhysicalPreStrategy plan1
+          schedule.pipeline.state.PhysicalPreStrategyPass.AddOutputRequirements)
       let s ←
         alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
           "CheckDomains")
@@ -8406,6 +14151,9 @@ def schedule.pipeline.transitions.step_once
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.EngineStage.PhysicalPreStrategy plan pass =>
+    schedule.pipeline.transitions.StateHead.step_physical_pre_strategy head
+      plan pass
   | schedule.pipeline.state.EngineStage.SelectPhysicalStrategies plan =>
     let r ←
       schedule.markers.Plan.apply
@@ -8462,8 +14210,8 @@ def schedule.pipeline.transitions.step_once
           schedule.markers.DomainsConsistentMarker)) val
       let ps ←
         schedule.pipeline.state.StateHead.into_state head
-          (schedule.pipeline.state.EngineStage.EnforcePhysicalRequirements
-          plan1)
+          (schedule.pipeline.state.EngineStage.PhysicalPostStrategy plan1
+          schedule.pipeline.state.PhysicalStrategyPass.SelectSemiJoinBuildSide)
       let s ←
         alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
           "SelectPhysicalStrategies")
@@ -8473,6 +14221,9 @@ def schedule.pipeline.transitions.step_once
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.EngineStage.PhysicalPostStrategy plan pass =>
+    schedule.pipeline.transitions.StateHead.step_physical_post_strategy head
+      plan pass
   | schedule.pipeline.state.EngineStage.EnforcePhysicalRequirements plan =>
     let r ←
       schedule.markers.Plan.apply
@@ -8534,7 +14285,8 @@ def schedule.pipeline.transitions.step_once
           schedule.markers.StrategiesSelectedMarker)) val
       let ps ←
         schedule.pipeline.state.StateHead.into_state head
-          (schedule.pipeline.state.EngineStage.ValidateExchanges plan1)
+          (schedule.pipeline.state.EngineStage.PhysicalPostReq plan1
+          schedule.pipeline.state.PhysicalPostReqPass.OptimizeScanPartitions)
       let s ←
         alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
           "EnforcePhysicalRequirements")
@@ -8544,6 +14296,9 @@ def schedule.pipeline.transitions.step_once
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
+  | schedule.pipeline.state.EngineStage.PhysicalPostReq plan pass =>
+    schedule.pipeline.transitions.StateHead.step_physical_post_req head plan
+      pass
   | schedule.pipeline.state.EngineStage.ValidateExchanges plan =>
     let r ←
       schedule.markers.Plan.apply
@@ -8811,7 +14566,7 @@ def schedule.pipeline.cancel
   ok v
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_round_overflow]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 725:4-734:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1350:4-1359:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8836,7 +14591,7 @@ def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_round_overflow]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 725:4-734:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1350:4-1359:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8852,7 +14607,7 @@ def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_round_overflow]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 720:0-734:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1345:0-1359:1 -/
 @[reducible]
 def schedule.pipeline.transitions.has_command_analysis_round_overflow
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8864,7 +14619,7 @@ def schedule.pipeline.transitions.has_command_analysis_round_overflow
     entries 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_single_command_analysis_make_progress]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 697:0-718:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1322:0-1343:1 -/
 def schedule.pipeline.transitions.did_single_command_analysis_make_progress
   (graph1 : sail_plan_core.graph.PlanGraph)
   (entry : sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry) :
@@ -8915,7 +14670,7 @@ def schedule.pipeline.transitions.did_single_command_analysis_make_progress
   else ok true
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_command_analysis_make_progress]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 688:4-695:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1313:4-1320:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.did_command_analysis_make_progress_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8938,7 +14693,7 @@ def schedule.pipeline.transitions.did_command_analysis_make_progress_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_command_analysis_make_progress]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 688:4-695:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1313:4-1320:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.did_command_analysis_make_progress_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8954,7 +14709,7 @@ def schedule.pipeline.transitions.did_command_analysis_make_progress_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_command_analysis_make_progress]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 686:0-695:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1311:0-1320:1 -/
 @[reducible]
 def schedule.pipeline.transitions.did_command_analysis_make_progress
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8966,7 +14721,7 @@ def schedule.pipeline.transitions.did_command_analysis_make_progress
     entries 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_extra_inputs]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 677:4-684:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1302:4-1309:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.has_command_analysis_extra_inputs_loop.body
   (entries : Slice
@@ -8986,7 +14741,7 @@ def schedule.pipeline.transitions.has_command_analysis_extra_inputs_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_extra_inputs]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 677:4-684:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1302:4-1309:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.has_command_analysis_extra_inputs_loop
   (entries : Slice
@@ -9001,7 +14756,7 @@ def schedule.pipeline.transitions.has_command_analysis_extra_inputs_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_extra_inputs]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 675:0-684:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1300:0-1309:1 -/
 @[reducible]
 def schedule.pipeline.transitions.has_command_analysis_extra_inputs
   (entries : Slice
@@ -9012,7 +14767,7 @@ def schedule.pipeline.transitions.has_command_analysis_extra_inputs
     0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_pending_command_reanalysis]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 666:4-673:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1291:4-1298:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.has_pending_command_reanalysis_loop.body
   (entries : Slice
@@ -9031,7 +14786,7 @@ def schedule.pipeline.transitions.has_pending_command_reanalysis_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_pending_command_reanalysis]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 666:4-673:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1291:4-1298:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.has_pending_command_reanalysis_loop
   (entries : Slice
@@ -9046,7 +14801,7 @@ def schedule.pipeline.transitions.has_pending_command_reanalysis_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_pending_command_reanalysis]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 664:0-673:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1289:0-1298:1 -/
 @[reducible]
 def schedule.pipeline.transitions.has_pending_command_reanalysis
   (entries : Slice
@@ -9057,7 +14812,7 @@ def schedule.pipeline.transitions.has_pending_command_reanalysis
     0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_any_coercion]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 655:4-662:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1280:4-1287:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.has_any_coercion_loop.body
   (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId))
@@ -9076,7 +14831,7 @@ def schedule.pipeline.transitions.has_any_coercion_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_any_coercion]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 655:4-662:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1280:4-1287:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.has_any_coercion_loop
   (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId))
@@ -9089,7 +14844,7 @@ def schedule.pipeline.transitions.has_any_coercion_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_any_coercion]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 653:0-662:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1278:0-1287:1 -/
 @[reducible]
 def schedule.pipeline.transitions.has_any_coercion
   (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId)) :
@@ -9098,7 +14853,7 @@ def schedule.pipeline.transitions.has_any_coercion
   schedule.pipeline.transitions.has_any_coercion_loop coercions 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::bound_batch_may_compact]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 642:4-651:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1267:4-1276:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.bound_batch_may_compact_loop.body
   (bound : Slice
@@ -9123,7 +14878,7 @@ def schedule.pipeline.transitions.bound_batch_may_compact_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::bound_batch_may_compact]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 642:4-651:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1267:4-1276:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.bound_batch_may_compact_loop
   (bound : Slice
@@ -9137,7 +14892,7 @@ def schedule.pipeline.transitions.bound_batch_may_compact_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::bound_batch_may_compact]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 640:0-651:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1265:0-1276:1 -/
 @[reducible]
 def schedule.pipeline.transitions.bound_batch_may_compact
   (bound : Slice
@@ -9147,7 +14902,7 @@ def schedule.pipeline.transitions.bound_batch_may_compact
   schedule.pipeline.transitions.bound_batch_may_compact_loop bound 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_command_prepare_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 331:4-346:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 335:4-350:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.decode_command_prepare_responses_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -9214,7 +14969,7 @@ def schedule.pipeline.requests.decode_command_prepare_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_command_prepare_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 331:4-346:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 335:4-350:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.decode_command_prepare_responses_loop
   (iter : alloc.vec.into_iter.IntoIter (schedule.pipeline.state.PendingWait
@@ -9234,7 +14989,7 @@ def schedule.pipeline.requests.decode_command_prepare_responses_loop
     (iter, updates)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_command_prepare_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 325:0-346:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 329:0-350:1 -/
 def schedule.pipeline.requests.decode_command_prepare_responses
   (graph1 : sail_plan_core.graph.PlanGraph)
   (waits : alloc.vec.Vec (schedule.pipeline.state.PendingWait
@@ -9255,7 +15010,7 @@ def schedule.pipeline.requests.decode_command_prepare_responses
     batch updates
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_scan_read_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 280:4-306:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 281:4-310:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.decode_scan_read_responses_loop.body
   (batch : runtime.state.ResponseBatch)
@@ -9314,6 +15069,9 @@ def schedule.pipeline.requests.decode_scan_read_responses_loop.body
               alloc.vec.Vec.Insts.CoreCloneClone.clone
                 sail_plan_optimizer.physical.import_scan_reads.FilterPushdownStatus.Insts.CoreCloneClone
                 planned.filter_statuses
+            let ss ←
+              sail_plan_core.graph.relation.scan.ScanStatistics.Insts.CoreCloneClone.clone
+                planned.statistics
             let decisions1 ←
               alloc.vec.Vec.push decisions
                 ({
@@ -9324,7 +15082,10 @@ def schedule.pipeline.requests.decode_scan_read_responses_loop.body
                    non_pushable_filters := wait.item.non_pushable_filters,
                    filter_statuses := v,
                    required_from_above := wait.item.required_from_above,
-                   partition_count := planned.partition_count
+                   partition_count := planned.partition_count,
+                   statistics := ss,
+                   is_file_scan := planned.is_file_scan,
+                   supports_limit_pushdown := planned.supports_limit_pushdown
                  } :
                 sail_plan_optimizer.physical.import_scan_reads.ScanReadDecision)
             ok (cont (iter1, decisions1))
@@ -9340,7 +15101,7 @@ def schedule.pipeline.requests.decode_scan_read_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_scan_read_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 280:4-306:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 281:4-310:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.decode_scan_read_responses_loop
   (iter : alloc.vec.into_iter.IntoIter (schedule.pipeline.state.PendingWait
@@ -9359,7 +15120,7 @@ def schedule.pipeline.requests.decode_scan_read_responses_loop
     (iter, decisions)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_scan_read_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 275:0-306:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 276:0-310:1 -/
 def schedule.pipeline.requests.decode_scan_read_responses
   (waits : alloc.vec.Vec (schedule.pipeline.state.PendingWait
   sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate))
@@ -9379,7 +15140,7 @@ def schedule.pipeline.requests.decode_scan_read_responses
     decisions
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_prepared_subquery_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 242:4-256:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 243:4-257:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.decode_prepared_subquery_responses_loop.body
   (batch : runtime.state.ResponseBatch)
@@ -9443,7 +15204,7 @@ def schedule.pipeline.requests.decode_prepared_subquery_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_prepared_subquery_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 242:4-256:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 243:4-257:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.decode_prepared_subquery_responses_loop
   (iter : alloc.vec.into_iter.IntoIter (schedule.pipeline.state.PendingWait
@@ -9462,7 +15223,7 @@ def schedule.pipeline.requests.decode_prepared_subquery_responses_loop
     (iter, bindings)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_prepared_subquery_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 237:0-256:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 238:0-257:1 -/
 def schedule.pipeline.requests.decode_prepared_subquery_responses
   (waits : alloc.vec.Vec (schedule.pipeline.state.PendingWait
   sail_plan_optimizer.logical.rewrite_subqueries.PreparedSystemCallSpec))
@@ -9482,7 +15243,7 @@ def schedule.pipeline.requests.decode_prepared_subquery_responses
     bindings
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_command_analysis_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 204:4-218:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 205:4-219:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.decode_command_analysis_responses_loop.body
   (batch : runtime.state.ResponseBatch)
@@ -9547,7 +15308,7 @@ def schedule.pipeline.requests.decode_command_analysis_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_command_analysis_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 204:4-218:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 205:4-219:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.decode_command_analysis_responses_loop
   (iter : alloc.vec.into_iter.IntoIter (schedule.pipeline.state.PendingWait
@@ -9566,7 +15327,7 @@ def schedule.pipeline.requests.decode_command_analysis_responses_loop
     (iter, entries)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_command_analysis_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 199:0-218:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 200:0-219:1 -/
 def schedule.pipeline.requests.decode_command_analysis_responses
   (waits : alloc.vec.Vec (schedule.pipeline.state.PendingWait
   schedule.steps.checks.PendingCommandAnalysisItem))
@@ -9586,7 +15347,7 @@ def schedule.pipeline.requests.decode_command_analysis_responses
     entries
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_function_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 166:4-180:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 167:4-181:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.decode_function_responses_loop.body
   (batch : runtime.state.ResponseBatch)
@@ -9653,7 +15414,7 @@ def schedule.pipeline.requests.decode_function_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_function_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 166:4-180:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 167:4-181:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.decode_function_responses_loop
   (iter : alloc.vec.into_iter.IntoIter (schedule.pipeline.state.PendingWait
@@ -9672,7 +15433,7 @@ def schedule.pipeline.requests.decode_function_responses_loop
     (iter, bound)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_function_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 161:0-180:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 162:0-181:1 -/
 def schedule.pipeline.requests.decode_function_responses
   (waits : alloc.vec.Vec (schedule.pipeline.state.PendingWait
   sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionItem))
@@ -9691,7 +15452,7 @@ def schedule.pipeline.requests.decode_function_responses
   schedule.pipeline.requests.decode_function_responses_loop iter batch bound
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_pivot_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 128:4-142:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 129:4-143:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.decode_pivot_responses_loop.body
   (batch : runtime.state.ResponseBatch)
@@ -9754,7 +15515,7 @@ def schedule.pipeline.requests.decode_pivot_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_pivot_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 128:4-142:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 129:4-143:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.decode_pivot_responses_loop
   (iter : alloc.vec.into_iter.IntoIter (schedule.pipeline.state.PendingWait
@@ -9773,7 +15534,7 @@ def schedule.pipeline.requests.decode_pivot_responses_loop
     (iter, resolved)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_pivot_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 123:0-142:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 124:0-143:1 -/
 def schedule.pipeline.requests.decode_pivot_responses
   (waits : alloc.vec.Vec (schedule.pipeline.state.PendingWait
   sail_plan_analyzer.analysis.pivot.PendingPivotItem))
@@ -9792,7 +15553,7 @@ def schedule.pipeline.requests.decode_pivot_responses
   schedule.pipeline.requests.decode_pivot_responses_loop iter batch resolved
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_discovery_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 88:4-102:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 88:4-103:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.decode_discovery_responses_loop.body
   (batch : runtime.state.ResponseBatch)
@@ -9823,13 +15584,19 @@ def schedule.pipeline.requests.decode_discovery_responses_loop.body
       | runtime.messages.ResponsePayload.SourceResolved _ =>
         ok (done (core.result.Result.Err
           (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
-      | runtime.messages.ResponsePayload.FunctionDiscovered capabilities =>
+      | runtime.messages.ResponsePayload.FunctionDiscovered discovered_response
+        =>
+        let v ←
+          alloc.vec.Vec.Insts.CoreCloneClone.clone
+            alloc.string.String.Insts.CoreCloneClone
+            discovered_response.output_field_names
         let discovered1 ←
           alloc.vec.Vec.push discovered
             ({
                expression := wait.item.expression,
                site := wait.item.site,
-               capabilities
+               capabilities := discovered_response.capabilities,
+               output_field_names := v
              } :
             sail_plan_analyzer.analysis.resolve_functions.discover.DiscoveredFunctionEntry)
         ok (cont (iter1, discovered1))
@@ -9857,7 +15624,7 @@ def schedule.pipeline.requests.decode_discovery_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_discovery_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 88:4-102:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 88:4-103:1 -/
 @[rust_loop]
 def schedule.pipeline.requests.decode_discovery_responses_loop
   (iter : alloc.vec.into_iter.IntoIter (schedule.pipeline.state.PendingWait
@@ -9877,7 +15644,7 @@ def schedule.pipeline.requests.decode_discovery_responses_loop
     (iter, discovered)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_discovery_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 83:0-102:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 83:0-103:1 -/
 def schedule.pipeline.requests.decode_discovery_responses
   (waits : alloc.vec.Vec (schedule.pipeline.state.PendingWait
   sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionDiscoveryItem))
@@ -10023,7 +15790,7 @@ def schedule.pipeline.requests.decode_source_responses
   schedule.pipeline.requests.decode_source_responses_loop iter batch resolved
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::apply_resume_batch]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 253:12-256:13 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 297:12-300:13 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.apply_resume_batch_loop.body
   (bound : alloc.vec.Vec
@@ -10047,7 +15814,7 @@ def schedule.pipeline.transitions.apply_resume_batch_loop.body
   else ok (done bound_ids)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::apply_resume_batch]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 253:12-256:13 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 297:12-300:13 -/
 @[rust_loop]
 def schedule.pipeline.transitions.apply_resume_batch_loop
   (bound : alloc.vec.Vec
@@ -10063,7 +15830,7 @@ def schedule.pipeline.transitions.apply_resume_batch_loop
     (bound_ids, i)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::apply_resume_batch]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 189:0-327:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 233:0-371:1 -/
 def schedule.pipeline.transitions.apply_resume_batch
   (state : schedule.pipeline.state.PlanningState)
   (batch : runtime.state.ResponseBatch) :
@@ -10469,6 +16236,18 @@ def schedule.pipeline.transitions.apply_resume_batch
     let o ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
       o))
+  | schedule.pipeline.state.EngineStage.PreSubqueryPullUp _ =>
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
+      o))
+  | schedule.pipeline.state.EngineStage.PreSubqueryEliminateSorts _ =>
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
+      o))
+  | schedule.pipeline.state.EngineStage.PrepareSubqueryRewrite _ =>
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
+      o))
   | schedule.pipeline.state.EngineStage.WaitPreparedSubqueryFunctions plan
     waits =>
     let r ←
@@ -10482,15 +16261,11 @@ def schedule.pipeline.transitions.apply_resume_batch
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
-  | schedule.pipeline.state.EngineStage.LogicalSimplify _ _ _ =>
+  | schedule.pipeline.state.EngineStage.LogicalLoop _ _ _ _ =>
     let o ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
       o))
-  | schedule.pipeline.state.EngineStage.LogicalPushDown _ _ _ =>
-    let o ← sail_plan_core.graph.origin.Origin.none
-    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
-      o))
-  | schedule.pipeline.state.EngineStage.LogicalOptimizeProjections _ _ _ =>
+  | schedule.pipeline.state.EngineStage.LogicalPost _ _ =>
     let o ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
       o))
@@ -10599,11 +16374,23 @@ def schedule.pipeline.transitions.apply_resume_batch
     let o ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
       o))
+  | schedule.pipeline.state.EngineStage.PhysicalPreStrategy _ _ =>
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
+      o))
   | schedule.pipeline.state.EngineStage.SelectPhysicalStrategies _ =>
     let o ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
       o))
+  | schedule.pipeline.state.EngineStage.PhysicalPostStrategy _ _ =>
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
+      o))
   | schedule.pipeline.state.EngineStage.EnforcePhysicalRequirements _ =>
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
+      o))
+  | schedule.pipeline.state.EngineStage.PhysicalPostReq _ _ =>
     let o ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
       o))
@@ -10689,7 +16476,7 @@ impl_def schedule.pipeline.state.ScheduleMode.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_engine::schedule::pipeline::state::{sail_plan_engine::schedule::pipeline::state::EngineStage}::graph]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 224:4-262:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 306:4-350:5 -/
 def schedule.pipeline.state.EngineStage.graph
   (self : schedule.pipeline.state.EngineStage) :
   RustM sail_plan_core.graph.PlanGraph
@@ -10735,13 +16522,17 @@ def schedule.pipeline.state.EngineStage.graph
     schedule.markers.Plan.impl.graph p
   | schedule.pipeline.state.EngineStage.FinishOrOptimize p =>
     schedule.markers.Plan.impl.graph p
+  | schedule.pipeline.state.EngineStage.PreSubqueryPullUp p =>
+    schedule.markers.Plan.impl.graph p
+  | schedule.pipeline.state.EngineStage.PreSubqueryEliminateSorts p =>
+    schedule.markers.Plan.impl.graph p
+  | schedule.pipeline.state.EngineStage.PrepareSubqueryRewrite p =>
+    schedule.markers.Plan.impl.graph p
   | schedule.pipeline.state.EngineStage.WaitPreparedSubqueryFunctions p _ =>
     schedule.markers.Plan.impl.graph p
-  | schedule.pipeline.state.EngineStage.LogicalSimplify p _ _ =>
+  | schedule.pipeline.state.EngineStage.LogicalLoop p _ _ _ =>
     schedule.markers.Plan.impl.graph p
-  | schedule.pipeline.state.EngineStage.LogicalPushDown p _ _ =>
-    schedule.markers.Plan.impl.graph p
-  | schedule.pipeline.state.EngineStage.LogicalOptimizeProjections p _ _ =>
+  | schedule.pipeline.state.EngineStage.LogicalPost p _ =>
     schedule.markers.Plan.impl.graph p
   | schedule.pipeline.state.EngineStage.CollectScanReads p =>
     schedule.markers.Plan.impl.graph p
@@ -10755,9 +16546,15 @@ def schedule.pipeline.state.EngineStage.graph
     schedule.markers.Plan.impl.graph p
   | schedule.pipeline.state.EngineStage.CheckDomains p =>
     schedule.markers.Plan.impl.graph p
+  | schedule.pipeline.state.EngineStage.PhysicalPreStrategy p _ =>
+    schedule.markers.Plan.impl.graph p
   | schedule.pipeline.state.EngineStage.SelectPhysicalStrategies p =>
     schedule.markers.Plan.impl.graph p
+  | schedule.pipeline.state.EngineStage.PhysicalPostStrategy p _ =>
+    schedule.markers.Plan.impl.graph p
   | schedule.pipeline.state.EngineStage.EnforcePhysicalRequirements p =>
+    schedule.markers.Plan.impl.graph p
+  | schedule.pipeline.state.EngineStage.PhysicalPostReq p _ =>
     schedule.markers.Plan.impl.graph p
   | schedule.pipeline.state.EngineStage.ValidateExchanges p =>
     schedule.markers.Plan.impl.graph p
@@ -10792,5 +16589,103 @@ def schedule.pipeline.state.PlanningState.impl.mode
   RustM schedule.pipeline.state.ScheduleMode
   := do
   ok self.mode
+
+/-- [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::LogicalLoopPass}::clone]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 136:9-136:14
+    Visibility: public -/
+def schedule.pipeline.state.LogicalLoopPass.Insts.CoreCloneClone.clone
+  (self : schedule.pipeline.state.LogicalLoopPass) :
+  RustM schedule.pipeline.state.LogicalLoopPass
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::LogicalLoopPass}]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 136:9-136:14 -/
+@[reducible]
+impl_def schedule.pipeline.state.LogicalLoopPass.Insts.CoreCloneClone :
+  core.clone.Clone schedule.pipeline.state.LogicalLoopPass := {
+  clone := schedule.pipeline.state.LogicalLoopPass.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    schedule.pipeline.state.LogicalLoopPass.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::LogicalPostPass}::clone]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 159:9-159:14
+    Visibility: public -/
+def schedule.pipeline.state.LogicalPostPass.Insts.CoreCloneClone.clone
+  (self : schedule.pipeline.state.LogicalPostPass) :
+  RustM schedule.pipeline.state.LogicalPostPass
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::LogicalPostPass}]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 159:9-159:14 -/
+@[reducible]
+impl_def schedule.pipeline.state.LogicalPostPass.Insts.CoreCloneClone :
+  core.clone.Clone schedule.pipeline.state.LogicalPostPass := {
+  clone := schedule.pipeline.state.LogicalPostPass.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    schedule.pipeline.state.LogicalPostPass.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::PhysicalPreStrategyPass}::clone]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 165:9-165:14
+    Visibility: public -/
+def schedule.pipeline.state.PhysicalPreStrategyPass.Insts.CoreCloneClone.clone
+  (self : schedule.pipeline.state.PhysicalPreStrategyPass) :
+  RustM schedule.pipeline.state.PhysicalPreStrategyPass
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::PhysicalPreStrategyPass}]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 165:9-165:14 -/
+@[reducible]
+impl_def schedule.pipeline.state.PhysicalPreStrategyPass.Insts.CoreCloneClone :
+  core.clone.Clone schedule.pipeline.state.PhysicalPreStrategyPass := {
+  clone :=
+    schedule.pipeline.state.PhysicalPreStrategyPass.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    schedule.pipeline.state.PhysicalPreStrategyPass.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::PhysicalStrategyPass}::clone]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 173:9-173:14
+    Visibility: public -/
+def schedule.pipeline.state.PhysicalStrategyPass.Insts.CoreCloneClone.clone
+  (self : schedule.pipeline.state.PhysicalStrategyPass) :
+  RustM schedule.pipeline.state.PhysicalStrategyPass
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::PhysicalStrategyPass}]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 173:9-173:14 -/
+@[reducible]
+impl_def schedule.pipeline.state.PhysicalStrategyPass.Insts.CoreCloneClone :
+  core.clone.Clone schedule.pipeline.state.PhysicalStrategyPass := {
+  clone :=
+    schedule.pipeline.state.PhysicalStrategyPass.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    schedule.pipeline.state.PhysicalStrategyPass.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::PhysicalPostReqPass}::clone]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 184:9-184:14
+    Visibility: public -/
+def schedule.pipeline.state.PhysicalPostReqPass.Insts.CoreCloneClone.clone
+  (self : schedule.pipeline.state.PhysicalPostReqPass) :
+  RustM schedule.pipeline.state.PhysicalPostReqPass
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_engine::schedule::pipeline::state::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::state::PhysicalPostReqPass}]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 184:9-184:14 -/
+@[reducible]
+impl_def schedule.pipeline.state.PhysicalPostReqPass.Insts.CoreCloneClone :
+  core.clone.Clone schedule.pipeline.state.PhysicalPostReqPass := {
+  clone :=
+    schedule.pipeline.state.PhysicalPostReqPass.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    schedule.pipeline.state.PhysicalPostReqPass.Insts.CoreCloneClone
+}
 
 end sail_plan_engine

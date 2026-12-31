@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use educe::Educe;
 use sail_catalog::lakehouse::LakehouseResolvedTable;
 use sail_catalog::provider::CatalogProvider;
 use sail_common_datafusion::catalog::TableStatus;
+use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::graph::{
-    Deferred, ExpressionId, ExpressionKind, PlanGraph, RelationId, RelationKind, SiteId,
+    CommandId, Deferred, ExpressionId, ExpressionKind, PlanGraph, RelationId, RelationKind, SiteId,
 };
 
 use crate::error::{PlanServiceError, PlanServiceResult};
@@ -48,11 +49,40 @@ pub struct CatalogLookupState {
     pending_temp_views: HashMap<SiteId, PendingTempViewCapture>,
     command_source_aliases: HashMap<SiteId, Option<String>>,
     pre_analyzed_writes: HashMap<SiteId, Arc<PreAnalyzedWriteMetadata>>,
+    save_as_table_append_sites: HashSet<SiteId>,
+    save_as_table_v1_sites: HashSet<SiteId>,
+    cached_show_partitions: HashMap<CommandId, Vec<String>>,
+    #[educe(Debug(ignore))]
+    cached_insert_targets:
+        HashMap<SiteId, crate::services::command::write::insert::CachedWriteTableTarget>,
+    creating_persistent_view: Option<String>,
+    resolved_persistent_views: HashSet<Vec<String>>,
+    #[educe(Debug(ignore))]
+    lake_snapshot_pins: Arc<Mutex<Option<Arc<LakeSnapshotPins>>>>,
 }
 
 impl CatalogLookupState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns (initializing if needed) the statement-scoped `LakeSnapshotPins` shared across all
+    /// reads and writes in this planning operation and its child operations.
+    pub fn lake_snapshot_pins(&self) -> Arc<LakeSnapshotPins> {
+        let mut guard = self
+            .lake_snapshot_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(guard.get_or_insert_with(Arc::default))
+    }
+
+    /// Returns the statement-scoped `LakeSnapshotPins` if any pinning lake read has already
+    /// occurred in this planning operation.
+    pub fn existing_lake_snapshot_pins(&self) -> Option<Arc<LakeSnapshotPins>> {
+        self.lake_snapshot_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn get_cached(
@@ -257,6 +287,63 @@ impl CatalogLookupState {
         site_id: SiteId,
     ) -> Option<Arc<PreAnalyzedWriteMetadata>> {
         self.pre_analyzed_writes.get(&site_id).cloned()
+    }
+
+    pub(crate) fn mark_save_as_table_append(&mut self, site_id: SiteId) {
+        self.save_as_table_append_sites.insert(site_id);
+    }
+
+    pub(crate) fn is_save_as_table_append(&self, site_id: SiteId) -> bool {
+        self.save_as_table_append_sites.contains(&site_id)
+    }
+
+    pub(crate) fn mark_save_as_table_v1(&mut self, site_id: SiteId) {
+        self.save_as_table_v1_sites.insert(site_id);
+    }
+
+    pub(crate) fn is_save_as_table_v1(&self, site_id: SiteId) -> bool {
+        self.save_as_table_v1_sites.contains(&site_id)
+    }
+
+    pub(crate) fn set_creating_persistent_view(&mut self, view_name: Option<String>) {
+        self.creating_persistent_view = view_name;
+    }
+
+    pub(crate) fn creating_persistent_view(&self) -> Option<&str> {
+        self.creating_persistent_view.as_deref()
+    }
+
+    pub(crate) fn record_resolved_view(&mut self, fqn: &[String]) {
+        self.resolved_persistent_views
+            .insert(fqn.iter().map(|p| p.to_ascii_lowercase()).collect());
+    }
+
+    pub(crate) fn has_resolved_view(&self, fqn: &[String]) -> bool {
+        let key: Vec<String> = fqn.iter().map(|p| p.to_ascii_lowercase()).collect();
+        self.resolved_persistent_views.contains(&key)
+    }
+
+    pub(crate) fn pin_show_partitions(&mut self, command_id: CommandId, rows: Vec<String>) {
+        self.cached_show_partitions.insert(command_id, rows);
+    }
+
+    pub(crate) fn take_show_partitions(&mut self, command_id: CommandId) -> Option<Vec<String>> {
+        self.cached_show_partitions.remove(&command_id)
+    }
+
+    pub(crate) fn pin_insert_target(
+        &mut self,
+        site_id: SiteId,
+        target: crate::services::command::write::insert::CachedWriteTableTarget,
+    ) {
+        self.cached_insert_targets.insert(site_id, target);
+    }
+
+    pub(crate) fn insert_target(
+        &self,
+        site_id: SiteId,
+    ) -> Option<crate::services::command::write::insert::CachedWriteTableTarget> {
+        self.cached_insert_targets.get(&site_id).cloned()
     }
 
     /// Pins resolved write target metadata for a command site within this operation.

@@ -20,7 +20,6 @@ use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn
 use sail_python_udf::udf::pyspark_udf::PySparkUDF;
 
 use crate::error::PlanBackendResult;
-use crate::kernel::sort::pin_input_sort;
 
 type StagedPlanExprs = (Arc<dyn ExecutionPlan>, Vec<Arc<dyn PhysicalExpr>>);
 
@@ -159,7 +158,7 @@ pub(crate) fn stage_seeded_random_expressions(
         .into_iter()
         .map(|e| shift_lambda_variables(e, shift))
         .collect::<PlanBackendResult<Vec<_>>>()?;
-    let pinned = pin_input_sort(input)?;
+    let pinned = input;
     let mut all_fields: Vec<Arc<Field>> = input_schema.fields().iter().cloned().collect();
     all_fields.extend(extra_fields);
     let out_schema = Arc::new(Schema::new_with_metadata(
@@ -208,7 +207,7 @@ pub(crate) fn stage_seeded_random_calls(
         .into_iter()
         .map(|e| shift_lambda_variables(e, shift))
         .collect::<PlanBackendResult<Vec<_>>>()?;
-    let pinned = pin_input_sort(input)?;
+    let pinned = input;
     let mut all_fields: Vec<Arc<Field>> = input_schema.fields().iter().cloned().collect();
     all_fields.extend(extra_fields);
     let out_schema = Arc::new(Schema::new_with_metadata(
@@ -242,7 +241,7 @@ fn shift_lambda_variables(
 /// Rewrites `coalesce(a0, a1, ..., an)` containing seeded random calls into a lazy `CaseExpr`
 /// when earlier arguments are non-volatile so `SeededRandomExec` advances generators only for rows
 /// that actually evaluate them.
-fn rewrite_coalesce_to_case(
+pub(crate) fn rewrite_coalesce_to_case(
     expr: Arc<dyn PhysicalExpr>,
     schema: &Schema,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {

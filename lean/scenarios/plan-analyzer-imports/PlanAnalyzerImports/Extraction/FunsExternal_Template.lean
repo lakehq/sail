@@ -47,7 +47,7 @@ axiom
     analysis.source.types.ExternalSourceDescription
 
 /-- [sail_plan_analyzer::analysis::source::types::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::types::CommandResolutionAction}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 75:9-75:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 76:9-76:14
     Visibility: public -/
 axiom analysis.source.types.CommandResolutionAction.Insts.CoreCloneClone.clone
   :
@@ -55,7 +55,7 @@ axiom analysis.source.types.CommandResolutionAction.Insts.CoreCloneClone.clone
     analysis.source.types.CommandResolutionAction
 
 /-- [sail_plan_analyzer::analysis::source::types::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::types::ExternalInsertMode}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 112:9-112:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 113:9-113:14
     Visibility: public -/
 axiom analysis.source.types.ExternalInsertMode.Insts.CoreCloneClone.clone
   :
@@ -63,7 +63,7 @@ axiom analysis.source.types.ExternalInsertMode.Insts.CoreCloneClone.clone
     analysis.source.types.ExternalInsertMode
 
 /-- [sail_plan_analyzer::analysis::source::types::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::types::ExternalCommandAnalysis}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 134:9-134:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 135:9-135:14
     Visibility: public -/
 axiom analysis.source.types.ExternalCommandAnalysis.Insts.CoreCloneClone.clone
   :
@@ -71,7 +71,7 @@ axiom analysis.source.types.ExternalCommandAnalysis.Insts.CoreCloneClone.clone
     analysis.source.types.ExternalCommandAnalysis
 
 /-- [sail_plan_analyzer::analysis::source::types::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::types::ExternalSchemaDescription}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 184:9-184:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 185:9-185:14
     Visibility: public -/
 axiom
   analysis.source.types.ExternalSchemaDescription.Insts.CoreCloneClone.clone

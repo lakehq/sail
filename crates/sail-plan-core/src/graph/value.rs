@@ -30,7 +30,10 @@ pub enum Value {
     Date64(i64),
     Time32(i32),
     Time64(i64),
-    Timestamp(i64),
+    Timestamp {
+        value: i64,
+        display: Option<SymbolId>,
+    },
     Duration(i64),
     IntervalYearMonth(i32),
     IntervalDayTime {

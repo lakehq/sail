@@ -83,6 +83,8 @@ pub struct HostTableUdf {
     pub arguments: Option<Box<ExpressionFragment>>,
     /// Optional named-argument keys aligned positionally with `arguments.roots`.
     pub argument_names: Vec<Option<String>>,
+    /// Optional `TABLE(...)` relation arguments aligned positionally with `argument_names`.
+    pub table_arguments: Vec<Option<Box<PlanGraph>>>,
 }
 
 /// Minimal host-owned payload for `CatalogCommand::RegisterFunction` and
@@ -96,10 +98,24 @@ pub enum HostFunctionRegistration {
 /// Minimal host-owned payload for opaque relation extensions.
 #[derive(Debug, Clone)]
 pub enum HostExtension {
-    CachedRemoteRelation { relation_id: String },
+    CachedRemoteRelation {
+        relation_id: String,
+    },
     InlineUdtf(HostTableUdf),
-    MapPartitions { udf: HostInlineUdf },
-    Unsupported { kind: String },
+    MapPartitions {
+        udf: HostInlineUdf,
+    },
+    GroupMap {
+        udf: HostInlineUdf,
+        num_groups: usize,
+    },
+    CoGroupMap {
+        udf: HostInlineUdf,
+        num_groups: usize,
+    },
+    Unsupported {
+        kind: String,
+    },
 }
 
 /// Stable function definition or overload set selected during discovery so a registration change

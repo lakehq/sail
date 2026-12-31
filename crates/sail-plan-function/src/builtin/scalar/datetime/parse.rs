@@ -107,7 +107,18 @@ pub(super) fn to_date(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExp
                 vec![expr],
             ))
         } else if let DataType::Timestamp(unit, Some(_)) = data_type {
+            let session_tz = &input.function_context.plan_config.session_timezone;
             let tz_label = input.function_context.plan_config.session_timezone_label();
+            if tz_label.as_ref() == "UTC"
+                && !sail_common::utils::datetime::is_fixed_zero_offset_timezone(session_tz)
+                && let Ok(sail_common_datafusion::utils::datetime::SparkZone::Fixed(offset)) =
+                    sail_common_datafusion::utils::datetime::SparkZone::parse(session_tz)
+            {
+                return Ok(call_udf(
+                    ScalarUDF::from(Date::new(false)),
+                    vec![expr, lit(offset.local_minus_utc())],
+                ));
+            }
             Ok(private_cast(
                 private_cast(expr, DataType::Timestamp(unit, Some(tz_label))),
                 DataType::Date32,

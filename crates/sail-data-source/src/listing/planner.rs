@@ -213,7 +213,7 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
 
 /// Plans a physical scan for a [`ListingTableSource`] or [`RegisteredTableSource`] directly,
 /// without requiring a DataFusion `TableScan` logical node.
-pub(crate) async fn plan_listing_table_scan(
+pub async fn plan_listing_table_scan(
     session: &dyn Session,
     table_source: &Arc<dyn TableSource>,
     projection: Option<&[usize]>,

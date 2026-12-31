@@ -213,6 +213,7 @@ pub(super) fn convert_timezone(input: ScalarFunctionInput) -> PlanFunctionResult
     }?;
     validate_convert_timezone_zone(&from_tz)?;
     validate_convert_timezone_zone(&to_tz)?;
+    ts.validate_cast_chain()?;
     let (ts, _unit) = ntz_timestamp_and_unit(
         ts,
         &session_tz,

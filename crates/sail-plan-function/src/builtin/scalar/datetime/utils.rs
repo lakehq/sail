@@ -145,7 +145,8 @@ pub(crate) fn add_interval_in_session_timezone(
     )
 }
 
-/// Spark TIMESTAMP - TIMESTAMP, which subtracts the wall-clock times in the session time zone.
+/// Spark TIMESTAMP - TIMESTAMP and TIMESTAMP - TIMESTAMP_NTZ, which subtract wall-clock times
+/// in the session time zone.
 pub(crate) fn session_timestamp_subtraction(
     left: &BoundExpr,
     left_type: &DataType,
@@ -153,16 +154,30 @@ pub(crate) fn session_timestamp_subtraction(
     right_type: &DataType,
     session_timezone: &Arc<str>,
 ) -> Option<BoundExpr> {
+    let timestamp_ntz = DataType::Timestamp(TimeUnit::Microsecond, None);
     match (left_type, right_type) {
         (
             DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
             DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-        ) if !has_constant_offset(session_timezone) => {
-            let timestamp_ntz = DataType::Timestamp(TimeUnit::Microsecond, None);
-            Some(
-                session_wall_clock(left.clone(), &timestamp_ntz, session_timezone)
-                    - session_wall_clock(right.clone(), &timestamp_ntz, session_timezone),
-            )
+        ) if !has_constant_offset(session_timezone) => Some(
+            session_wall_clock(left.clone(), &timestamp_ntz, session_timezone)
+                - session_wall_clock(right.clone(), &timestamp_ntz, session_timezone),
+        ),
+        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(right_unit, None)) => {
+            let right = if *right_unit == TimeUnit::Microsecond {
+                right.clone()
+            } else {
+                private_cast(right.clone(), timestamp_ntz.clone())
+            };
+            Some(session_wall_clock(left.clone(), &timestamp_ntz, session_timezone) - right)
+        }
+        (DataType::Timestamp(left_unit, None), DataType::Timestamp(_, Some(_))) => {
+            let left = if *left_unit == TimeUnit::Microsecond {
+                left.clone()
+            } else {
+                private_cast(left.clone(), timestamp_ntz.clone())
+            };
+            Some(left - session_wall_clock(right.clone(), &timestamp_ntz, session_timezone))
         }
         _ => None,
     }
@@ -391,7 +406,7 @@ fn cast_session_timestamps(
             if &target == data_type {
                 value
             } else {
-                private_cast(value, target)
+                cast_nested_session_timestamp(value, data_type, &target, session_timezone)
             }
         })
         .collect()
@@ -481,6 +496,126 @@ fn with_session_timestamps(
     }
 }
 
+struct NestedSessionCastTypes {
+    timestamp_ntz: DataType,
+    converted: bool,
+    timestamp_is_target: bool,
+}
+
+fn nested_session_cast_types(
+    from: &DataType,
+    to: &DataType,
+    target_label: &str,
+) -> Option<NestedSessionCastTypes> {
+    let with_type = |field: &FieldRef, data_type: DataType| {
+        Arc::new(field.as_ref().clone().with_data_type(data_type))
+    };
+    let nested = |from: &FieldRef, to: &FieldRef, f: &dyn Fn(FieldRef) -> DataType| {
+        let types = nested_session_cast_types(from.data_type(), to.data_type(), target_label)?;
+        Some(NestedSessionCastTypes {
+            timestamp_ntz: f(with_type(to, types.timestamp_ntz)),
+            converted: types.converted,
+            timestamp_is_target: types.timestamp_is_target,
+        })
+    };
+    match (from, to) {
+        (DataType::Timestamp(_, None), DataType::Timestamp(unit, Some(label)))
+            if label.as_ref() == target_label =>
+        {
+            Some(NestedSessionCastTypes {
+                timestamp_ntz: DataType::Timestamp(TimeUnit::Microsecond, None),
+                converted: true,
+                timestamp_is_target: *unit == TimeUnit::Microsecond,
+            })
+        }
+        (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, None))
+            if from_unit == to_unit =>
+        {
+            Some(NestedSessionCastTypes {
+                timestamp_ntz: DataType::Int64,
+                converted: false,
+                timestamp_is_target: false,
+            })
+        }
+        (DataType::List(from), DataType::List(to)) => nested(from, to, &DataType::List),
+        (DataType::LargeList(from), DataType::LargeList(to)) => {
+            nested(from, to, &DataType::LargeList)
+        }
+        (DataType::FixedSizeList(from, size), DataType::FixedSizeList(to, to_size))
+            if size == to_size =>
+        {
+            nested(from, to, &|field| DataType::FixedSizeList(field, *size))
+        }
+        (DataType::Map(from, _), DataType::Map(to, sorted)) => {
+            nested(from, to, &|field| DataType::Map(field, *sorted))
+        }
+        (DataType::Struct(from), DataType::Struct(to)) if from.len() == to.len() => {
+            let fields = from
+                .iter()
+                .zip(to.iter())
+                .map(|(from, to)| {
+                    nested_session_cast_types(from.data_type(), to.data_type(), target_label)
+                        .map(|types| (to, types))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let struct_type = DataType::Struct(
+                fields
+                    .iter()
+                    .map(|(to, types)| with_type(to, types.timestamp_ntz.clone()))
+                    .collect(),
+            );
+            Some(NestedSessionCastTypes {
+                timestamp_ntz: struct_type,
+                converted: fields.iter().any(|(_, types)| types.converted),
+                timestamp_is_target: fields.iter().all(|(_, types)| types.timestamp_is_target),
+            })
+        }
+        (_, to) if sail_function::scalar::datetime::convert_tz::has_timestamp_ntz(to) => None,
+        (_, to) => Some(NestedSessionCastTypes {
+            timestamp_ntz: to.clone(),
+            converted: false,
+            timestamp_is_target: true,
+        }),
+    }
+}
+
+pub(crate) fn cast_nested_session_timestamp(
+    value: BoundExpr,
+    from: &DataType,
+    to: &DataType,
+    session_timezone: &Arc<str>,
+) -> BoundExpr {
+    if from == to {
+        return value;
+    }
+    if is_fixed_zero_offset_timezone(session_timezone) {
+        return private_cast(value, to.clone());
+    }
+    let label: Arc<str> = Arc::from(
+        sail_common_datafusion::utils::datetime::arrow_timezone_label(session_timezone).as_ref(),
+    );
+    if let Some(types) = nested_session_cast_types(from, to, label.as_ref())
+        && types.converted
+    {
+        let prepared = if from == &types.timestamp_ntz {
+            value
+        } else {
+            private_cast(value, types.timestamp_ntz)
+        };
+        let instant = call_udf(
+            ScalarUDF::from(ConvertTz::cast(false).with_output_timezone(Some(label))),
+            vec![lit(session_timezone.to_string()), lit("UTC"), prepared],
+        );
+        if types.timestamp_is_target {
+            instant
+        } else {
+            private_cast(instant, to.clone())
+        }
+    } else {
+        private_cast(value, to.clone())
+    }
+}
+
 pub(crate) fn cast_to_common_timestamp_type(
     value: BoundExpr,
     data_type: &DataType,
@@ -490,7 +625,7 @@ pub(crate) fn cast_to_common_timestamp_type(
     match data_type {
         DataType::Timestamp(_, _) => cast_to_session_timestamp(value, data_type, session_timezone),
         _ if data_type == target => value,
-        _ => private_cast(value, target.clone()),
+        _ => cast_nested_session_timestamp(value, data_type, target, session_timezone),
     }
 }
 
@@ -532,7 +667,7 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
         _ => DataType::List(field),
     };
     Ok((
-        cast(array, array_target),
+        cast_nested_session_timestamp(array, &array_type, &array_target, session_timezone),
         cast_to_common_timestamp_type(element, &element_type, &element_target, session_timezone),
     ))
 }

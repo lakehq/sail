@@ -12,7 +12,7 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::translate::data_type::{
     data_type_resolver_for_context, spec_data_type_to_arrow,
 };
-use crate::migration::translate::translate_expression_into_graph;
+use crate::migration::translate::{SpecTranslator, translate_expression_into_graph};
 use crate::operation::{
     CatalogLookupState, HostExtension, HostInlineUdf, HostLocalRelation, HostTableUdf, HostUdfKind,
 };
@@ -67,27 +67,68 @@ pub(crate) fn convert_host_table_udf(
         })
         .transpose()?;
     let mut argument_names = Vec::with_capacity(udtf.arguments.len());
-    let arguments = if udtf.arguments.is_empty() {
+    let mut table_arguments: Vec<Option<Box<PlanGraph>>> = Vec::with_capacity(udtf.arguments.len());
+    let mut scalar_graph = PlanGraph::from_empty(plan_context.clone(), true, Origin::none());
+    let mut scalar_origins = OriginMap::new();
+    let mut scalar_roots = Vec::new();
+    for arg in &udtf.arguments {
+        let (key, expr) = match arg {
+            spec::Expr::NamedArgument { key, value } => (Some(key.clone()), value.as_ref()),
+            other => (None, other),
+        };
+        argument_names.push(key);
+        if let spec::Expr::Table { expr: inner } = expr {
+            let sub_query = match inner.as_ref() {
+                spec::Expr::ScalarSubquery { subquery } => subquery.as_ref().clone(),
+                spec::Expr::UnresolvedAttribute { name, .. } => {
+                    spec::QueryPlan::new(spec::QueryNode::Read {
+                        read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                            name: name.clone(),
+                            temporal: None,
+                            sample: None,
+                            options: vec![],
+                        })),
+                        is_streaming: false,
+                    })
+                }
+                _ => {
+                    return Err(PlanServiceError::InvalidInput(
+                        "expected a query or a table reference for table input".to_string(),
+                    ));
+                }
+            };
+            let mut translator = SpecTranslator {
+                graph: PlanGraph::from_empty(plan_context.clone(), true, Origin::none()),
+                origins: OriginMap::new(),
+                catalog_state,
+                next_lambda_id: 0,
+            };
+            let root = translator.translate_query(&sub_query)?;
+            translator
+                .graph
+                .set_relation_root(root)
+                .map_err(|e| PlanServiceError::from_plan_error(e, &translator.origins))?;
+            table_arguments.push(Some(Box::new(translator.graph)));
+        } else {
+            let (next_graph, next_origins, expr_id) = translate_expression_into_graph(
+                scalar_graph,
+                scalar_origins,
+                catalog_state,
+                expr,
+                None,
+            )?;
+            scalar_graph = next_graph;
+            scalar_origins = next_origins;
+            scalar_roots.push(expr_id);
+            table_arguments.push(None);
+        }
+    }
+    let arguments = if scalar_roots.is_empty() {
         None
     } else {
-        let mut graph = PlanGraph::from_empty(plan_context.clone(), true, Origin::none());
-        let mut origins = OriginMap::new();
-        let mut roots = Vec::with_capacity(udtf.arguments.len());
-        for arg in &udtf.arguments {
-            let (key, expr) = match arg {
-                spec::Expr::NamedArgument { key, value } => (Some(key.clone()), value.as_ref()),
-                other => (None, other),
-            };
-            let (next_graph, next_origins, expr_id) =
-                translate_expression_into_graph(graph, origins, catalog_state, expr, None)?;
-            graph = next_graph;
-            origins = next_origins;
-            roots.push(expr_id);
-            argument_names.push(key);
-        }
         Some(Box::new(
-            graph
-                .extract_expression_fragment(&roots, None, Vec::new())
+            scalar_graph
+                .extract_expression_fragment(&scalar_roots, None, Vec::new())
                 .map_err(|e| PlanServiceError::Backend(e.into()))?,
         ))
     };
@@ -100,6 +141,7 @@ pub(crate) fn convert_host_table_udf(
         python_version: python_version.clone(),
         arguments,
         argument_names,
+        table_arguments,
     })
 }
 
@@ -129,6 +171,42 @@ pub(crate) fn convert_host_local_relation(
     })
 }
 
+pub(crate) fn convert_inline_python_udf(
+    function: &spec::CommonInlineUserDefinedFunction,
+    plan_context: &PlanContext,
+) -> PlanServiceResult<HostInlineUdf> {
+    match &function.function {
+        spec::FunctionDefinition::PythonUdf {
+            output_type,
+            eval_type,
+            command,
+            python_version,
+            ..
+        } => {
+            let resolver = data_type_resolver_for_context(plan_context, true);
+            Ok(HostInlineUdf {
+                function_name: function.function_name.as_ref().to_string(),
+                deterministic: function.deterministic,
+                is_distinct: function.is_distinct,
+                kind: HostUdfKind::Python {
+                    output_type: resolver.resolve_data_type(output_type)?,
+                    eval_type: *eval_type,
+                    command: command.clone(),
+                    python_version: python_version.clone(),
+                },
+            })
+        }
+        other => Ok(HostInlineUdf {
+            function_name: function.function_name.as_ref().to_string(),
+            deterministic: function.deterministic,
+            is_distinct: function.is_distinct,
+            kind: HostUdfKind::Unsupported {
+                description: format!("{other:?}"),
+            },
+        }),
+    }
+}
+
 pub(crate) fn convert_host_extension(
     node: &spec::QueryNode,
     kind_label: &str,
@@ -144,39 +222,9 @@ pub(crate) fn convert_host_extension(
         spec::QueryNode::CommonInlineUserDefinedTableFunction(udtf) => Ok(
             HostExtension::InlineUdtf(convert_host_table_udf(udtf, plan_context, catalog_state)?),
         ),
-        spec::QueryNode::MapPartitions { function, .. } => {
-            let udf = match &function.function {
-                spec::FunctionDefinition::PythonUdf {
-                    output_type,
-                    eval_type,
-                    command,
-                    python_version,
-                    ..
-                } => {
-                    let resolver = data_type_resolver_for_context(&plan_context, true);
-                    HostInlineUdf {
-                        function_name: function.function_name.as_ref().to_string(),
-                        deterministic: function.deterministic,
-                        is_distinct: function.is_distinct,
-                        kind: HostUdfKind::Python {
-                            output_type: resolver.resolve_data_type(output_type)?,
-                            eval_type: *eval_type,
-                            command: command.clone(),
-                            python_version: python_version.clone(),
-                        },
-                    }
-                }
-                other => HostInlineUdf {
-                    function_name: function.function_name.as_ref().to_string(),
-                    deterministic: function.deterministic,
-                    is_distinct: function.is_distinct,
-                    kind: HostUdfKind::Unsupported {
-                        description: format!("{other:?}"),
-                    },
-                },
-            };
-            Ok(HostExtension::MapPartitions { udf })
-        }
+        spec::QueryNode::MapPartitions { function, .. } => Ok(HostExtension::MapPartitions {
+            udf: convert_inline_python_udf(function, &plan_context)?,
+        }),
         _ => Ok(HostExtension::Unsupported {
             kind: kind_label.to_string(),
         }),

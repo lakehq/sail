@@ -11,7 +11,6 @@ use sail_plan_backend::registry::FunctionPolicyOptions;
 pub(crate) enum DefaultTimestampType {
     #[default]
     TimestampLtz,
-    #[expect(dead_code)]
     TimestampNtz,
 }
 
@@ -55,6 +54,11 @@ impl FunctionContext {
     ) -> Self {
         let mut ctx = Self {
             case_sensitive: policy_options.case_sensitive,
+            default_timestamp_type: if policy_options.default_timestamp_type_ntz {
+                DefaultTimestampType::TimestampNtz
+            } else {
+                DefaultTimestampType::TimestampLtz
+            },
             ansi_mode,
             session_user_id: session_user_id.to_string(),
             operation_timestamp_microseconds,

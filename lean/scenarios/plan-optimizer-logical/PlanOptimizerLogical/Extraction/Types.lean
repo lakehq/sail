@@ -26,26 +26,71 @@ set_option maxRecDepth 2048
 
 namespace sail_plan_optimizer
 
+/-- [sail_plan_optimizer::logical::helpers::InputFileMetadataVisitor]
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 278:0-280:1 -/
+structure logical.helpers.InputFileMetadataVisitor where
+  found : Bool
+
+/-- [sail_plan_optimizer::logical::helpers::LambdaVisitor]
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 322:0-324:1 -/
+structure logical.helpers.LambdaVisitor where
+  found : Bool
+
+/-- [sail_plan_optimizer::logical::helpers::SubqueryOrOuterVisitor]
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 351:0-353:1 -/
+structure logical.helpers.SubqueryOrOuterVisitor where
+  found : Bool
+
+/-- [sail_plan_optimizer::logical::helpers::AttributeSubstitutionRewriter]
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:0-614:1 -/
+structure logical.helpers.AttributeSubstitutionRewriter where
+  substitution : Slice (sail_plan_core.graph.id.AttributeId ×
+    sail_plan_core.graph.id.AttributeId)
+
+/-- [sail_plan_optimizer::logical::helpers::AttributeExprSubstitutionRewriter]
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 658:0-660:1 -/
+structure logical.helpers.AttributeExprSubstitutionRewriter where
+  substitution : Slice (sail_plan_core.graph.id.AttributeId ×
+    sail_plan_core.graph.id.ExpressionId)
+
+/-- [sail_plan_optimizer::logical::helpers::ColumnNullabilityAligner]
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 743:0-745:1 -/
+structure logical.helpers.ColumnNullabilityAligner where
+  entries : alloc.vec.Vec (sail_plan_core.graph.id.AttributeId × Bool)
+
 /-- [sail_plan_optimizer::logical::optimize_projections::OptimizeProjections]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 21:0-21:31
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 38:0-38:31
     Visibility: public -/
 @[reducible]
 def logical.optimize_projections.OptimizeProjections := Unit
 
 /-- [sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 42:0-44:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 63:0-66:1 -/
 structure logical.optimize_projections.OptimizeProjectionsRelationRewriter
   where
+  demanded : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
   changed : Bool
 
 /-- [sail_plan_optimizer::logical::push_down_filter::PushDownFilter]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 29:0-29:26
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 37:0-37:26
     Visibility: public -/
 @[reducible]
 def logical.push_down_filter.PushDownFilter := Unit
 
+/-- [sail_plan_optimizer::logical::push_down_filter::JoinConjunctDest]
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1711:0-1717:1 -/
+@[discriminant isize]
+inductive logical.push_down_filter.JoinConjunctDest where
+| Left : logical.push_down_filter.JoinConjunctDest
+| Right : logical.push_down_filter.JoinConjunctDest
+| Equi :
+  sail_plan_core.graph.relation.join.JoinKeyPair →
+  logical.push_down_filter.JoinConjunctDest
+| JoinResidual : logical.push_down_filter.JoinConjunctDest
+| TopResidual : logical.push_down_filter.JoinConjunctDest
+
 /-- [sail_plan_optimizer::logical::push_down_filter::ClassifiedJoinConjuncts]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 492:0-498:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1703:0-1709:1 -/
 structure logical.push_down_filter.ClassifiedJoinConjuncts where
   left_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
   right_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
@@ -54,26 +99,20 @@ structure logical.push_down_filter.ClassifiedJoinConjuncts where
   top_residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
 
 /-- [sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 65:0-69:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 73:0-77:1 -/
 structure logical.push_down_filter.PushDownFilterRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   default_name : sail_plan_core.graph.id.SymbolId
   changed : Bool
 
-/-- [sail_plan_optimizer::logical::push_down_filter::PushDownFilterExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 193:0-195:1 -/
-structure logical.push_down_filter.PushDownFilterExpressionRewriter where
-  substitution : Slice (sail_plan_core.graph.id.AttributeId ×
-    sail_plan_core.graph.id.AttributeId)
-
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 37:0-37:30
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 48:0-48:30
     Visibility: public -/
 @[reducible]
 def logical.simplify_predicates.SimplifyPredicates := Unit
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 202:0-207:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 350:0-355:1 -/
 structure logical.simplify_predicates.SimplifyPredicatesExpressionRewriter
   where
   boolean_type : sail_plan_core.graph.id.DataTypeId
@@ -82,7 +121,7 @@ structure logical.simplify_predicates.SimplifyPredicatesExpressionRewriter
   changed : Bool
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 66:0-71:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 77:0-82:1 -/
 structure logical.simplify_predicates.SimplifyPredicatesRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   and_name : sail_plan_core.graph.id.SymbolId

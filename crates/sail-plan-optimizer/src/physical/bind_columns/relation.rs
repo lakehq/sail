@@ -6,8 +6,9 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, Command, CommandId, Deferred, Distinct, ExchangeDistribution, ExchangeRead,
     ExchangeWrite, ExpressionId, ExpressionScope, Filter, Generate, Join, JoinCondition, Origin,
-    PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema, Repartition,
-    RepartitionKind, Scan, ScanRead, ScopeInput, ScopedExpression, Sort, Values, WindowRelation,
+    PartitionedTopK, PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema,
+    Repartition, RepartitionKind, Scan, ScanRead, ScopeInput, ScopedExpression, SeededRandom,
+    SeededRandomColumn, Sort, Values, WindowRelation,
 };
 use sail_plan_core::rewrite::{
     RelationRewriter, require_mapped_relation, rewrite_relations,
@@ -103,6 +104,13 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                             projection: read.projection,
                             pushed_filters,
                             partition_count: read.partition_count,
+                            limit: read.limit,
+                            statistics: read.statistics,
+                            is_file_scan: read.is_file_scan,
+                            wrap_input_file_metadata: read.wrap_input_file_metadata,
+                            optimize_row_group_partitions: read.optimize_row_group_partitions,
+                            supports_limit_pushdown: read.supports_limit_pushdown,
+                            output_ordering: read.output_ordering,
                         }),
                     }),
                     schema: relation.schema,
@@ -132,6 +140,26 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                     kind: RelationKind::Project(Project {
                         input: mapped_input,
                         items,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::SeededRandom(node) => {
+                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let mut columns = Vec::with_capacity(node.columns.len());
+                for col in &node.columns {
+                    let expr = bind_expression_to_relation(graph, col.expression, &child_schema)?;
+                    columns.push(SeededRandomColumn {
+                        name: col.name,
+                        expression: expr,
+                    });
+                }
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::SeededRandom(SeededRandom {
+                        input: mapped_input,
+                        columns,
                     }),
                     schema: relation.schema,
                     origin,
@@ -206,6 +234,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                         having: None,
                         with_grouping_expressions: agg.with_grouping_expressions,
                         mode: agg.mode,
+                        limit: agg.limit,
                         slot_mapping: Some(slot_mapping),
                     }),
                     schema: relation.schema,
@@ -220,6 +249,25 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                     kind: RelationKind::Window(WindowRelation {
                         input: mapped_input,
                         items,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::PartitionedTopK(top_k) => {
+                let mapped_input = require_mapped_relation(mapped, top_k.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let partition_by =
+                    bind_key_expressions(graph, top_k.partition_by.as_slice(), &child_schema)?;
+                let order_by = bind_sort_orders(graph, top_k.order_by.as_slice(), &child_schema)?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::PartitionedTopK(PartitionedTopK {
+                        input: mapped_input,
+                        function: top_k.function,
+                        partition_by,
+                        order_by,
+                        fetch: top_k.fetch,
+                        emit_rank_column: top_k.emit_rank_column,
                     }),
                     schema: relation.schema,
                     origin,
@@ -291,6 +339,41 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                             exprs.as_slice(),
                             &child_schema,
                         )?)
+                    }
+                    RepartitionKind::OptimizerHash {
+                        keys,
+                        preserve_order,
+                    } => {
+                        let child_schema =
+                            graph.require_relation_schema(mapped_input, origin)?.clone();
+                        RepartitionKind::OptimizerHash {
+                            keys: bind_key_expressions(graph, keys.as_slice(), &child_schema)?,
+                            preserve_order,
+                        }
+                    }
+                    RepartitionKind::KeyDistribution(exprs) => {
+                        let child_schema =
+                            graph.require_relation_schema(mapped_input, origin)?.clone();
+                        RepartitionKind::KeyDistribution(bind_key_expressions(
+                            graph,
+                            exprs.as_slice(),
+                            &child_schema,
+                        )?)
+                    }
+                    RepartitionKind::Range { order } => {
+                        let child_schema =
+                            graph.require_relation_schema(mapped_input, origin)?.clone();
+                        RepartitionKind::Range {
+                            order: bind_sort_orders(graph, order.as_slice(), &child_schema)?,
+                        }
+                    }
+                    RepartitionKind::SortPreservingMerge { order, fetch } => {
+                        let child_schema =
+                            graph.require_relation_schema(mapped_input, origin)?.clone();
+                        RepartitionKind::SortPreservingMerge {
+                            order: bind_sort_orders(graph, order.as_slice(), &child_schema)?,
+                            fetch,
+                        }
                     }
                     other => other,
                 };

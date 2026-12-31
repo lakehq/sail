@@ -217,6 +217,9 @@ pub(crate) async fn execute_format_path_table_write(
             overwrite_static_partition: Vec::new(),
             cluster_by: None,
             metadata_only: false,
+            catalog_commit: None,
+            snapshot_pins: pre_analyzed.snapshot_pins.clone(),
+            delta_retry_validation_error: None,
         },
     )
     .await

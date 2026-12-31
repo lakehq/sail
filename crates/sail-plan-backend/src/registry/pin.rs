@@ -28,12 +28,66 @@ pub trait PinnedScanProvider: Send + Sync {
         filters: &[&Expr],
     ) -> PlanBackendResult<Vec<TableProviderFilterPushDown>>;
 
+    fn statistics(&self) -> Option<datafusion_common::Statistics> {
+        None
+    }
+
+    fn is_file_scan(&self) -> bool {
+        false
+    }
+
+    fn primary_key(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    fn metadata_scan_source(
+        &self,
+    ) -> Option<(
+        Arc<dyn sail_common_datafusion::datasource::DataSource>,
+        Arc<dyn datafusion_expr::TableSource>,
+    )> {
+        None
+    }
+
+    fn listing_table_sources(&self) -> Vec<Arc<dyn datafusion_expr::TableSource>> {
+        Vec::new()
+    }
+
+    /// Returns the exact partition count of this scan when statically guaranteed (for example,
+    /// an in-memory `MemTable`), or `None` when the runtime partition count is unknown or may
+    /// exceed 1 (for example, file or lakehouse tables).
+    fn known_partition_count(&self) -> Option<usize> {
+        None
+    }
+
     async fn scan(
         &self,
         state: &SessionState,
         projection: Option<&[usize]>,
         filters: &[Expr],
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>>;
+
+    async fn scan_with_limit(
+        &self,
+        state: &SessionState,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        self.scan(state, projection, filters).await
+    }
+
+    async fn scan_with_options(
+        &self,
+        state: &SessionState,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+        _require_input_file_metadata: bool,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        self.scan_with_limit(state, projection, filters, limit)
+            .await
+    }
 }
 
 /// Pinned execution plan builder for opaque relation extensions (`RelationKind::Extension`) and
@@ -53,15 +107,86 @@ pub trait PinnedPlanBuilder: Send + Sync {
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>>;
 }
 
+fn unwrap_table_provider(mut provider: &Arc<dyn TableProvider>) -> &Arc<dyn TableProvider> {
+    while let Some(renamed) = provider
+        .downcast_ref::<sail_common_datafusion::rename::table_provider::RenameTableProvider>(
+    ) {
+        provider = renamed.inner();
+    }
+    provider
+}
+
 /// Adapts any DataFusion `TableProvider` into a `PinnedScanProvider`.
 pub struct TableProviderScanAdapter {
     provider: Arc<dyn TableProvider>,
+    cached_statistics: Option<datafusion_common::Statistics>,
+    cached_partition_count: Option<usize>,
 }
 
 impl TableProviderScanAdapter {
     pub fn new(provider: Arc<dyn TableProvider>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            cached_statistics: None,
+            cached_partition_count: None,
+        }
     }
+
+    /// Probes lightweight file-listing statistics and output partition count for `ListingTable`
+    /// providers (including those wrapped in `RenameTableProvider`) whose synchronous
+    /// `TableProvider::statistics()` returns `None`.
+    pub async fn with_session_metadata(
+        provider: Arc<dyn TableProvider>,
+        state: &SessionState,
+    ) -> Self {
+        use datafusion::physical_plan::ExecutionPlanProperties;
+        use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+
+        let mut cached_statistics = provider.statistics();
+        let mut cached_partition_count = None;
+        let inner = unwrap_table_provider(&provider);
+        if inner
+            .downcast_ref::<datafusion::datasource::listing::ListingTable>()
+            .is_some()
+            && let Ok(exec) = provider.scan(state, None, &[], None).await
+        {
+            if cached_statistics.is_none() {
+                let stats_ctx = match state.statistics_registry() {
+                    Some(reg) => StatisticsContext::new_with_registry(reg.clone()),
+                    None => StatisticsContext::new(),
+                };
+                cached_statistics = stats_ctx
+                    .compute(exec.as_ref(), &StatisticsArgs::new())
+                    .ok()
+                    .map(|s| (*s).clone());
+            }
+            cached_partition_count = Some(exec.output_partitioning().partition_count().max(1));
+        }
+        Self {
+            provider,
+            cached_statistics,
+            cached_partition_count,
+        }
+    }
+}
+
+/// Extracts 0-based column indices from the first `Constraint::PrimaryKey` declared on a
+/// `TableProvider` or `TableSource`.
+pub fn extract_primary_key_from_constraints(
+    constraints: Option<&datafusion_common::Constraints>,
+) -> Vec<u32> {
+    let Some(constraints) = constraints else {
+        return Vec::new();
+    };
+    for constraint in constraints.iter() {
+        if let datafusion_common::Constraint::PrimaryKey(indices) = constraint {
+            return indices
+                .iter()
+                .filter_map(|&idx| u32::try_from(idx).ok())
+                .collect();
+        }
+    }
+    Vec::new()
 }
 
 #[async_trait]
@@ -77,6 +202,39 @@ impl PinnedScanProvider for TableProviderScanAdapter {
         Ok(self.provider.supports_filters_pushdown(filters)?)
     }
 
+    fn statistics(&self) -> Option<datafusion_common::Statistics> {
+        self.cached_statistics
+            .clone()
+            .or_else(|| self.provider.statistics())
+    }
+
+    fn is_file_scan(&self) -> bool {
+        unwrap_table_provider(&self.provider)
+            .downcast_ref::<datafusion::datasource::listing::ListingTable>()
+            .is_some()
+    }
+
+    fn primary_key(&self) -> Vec<u32> {
+        extract_primary_key_from_constraints(self.provider.constraints())
+    }
+
+    fn known_partition_count(&self) -> Option<usize> {
+        if let Some(count) = self.cached_partition_count {
+            return Some(count);
+        }
+        let inner = unwrap_table_provider(&self.provider);
+        if let Some(mem) = inner.downcast_ref::<datafusion::datasource::MemTable>() {
+            return Some(mem.batches.len().max(1));
+        }
+        if inner
+            .downcast_ref::<datafusion::datasource::empty::EmptyTable>()
+            .is_some()
+        {
+            return Some(1);
+        }
+        None
+    }
+
     async fn scan(
         &self,
         state: &SessionState,
@@ -84,6 +242,19 @@ impl PinnedScanProvider for TableProviderScanAdapter {
         filters: &[Expr],
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
         Ok(self.provider.scan(state, projection, filters, None).await?)
+    }
+
+    async fn scan_with_limit(
+        &self,
+        state: &SessionState,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        Ok(self
+            .provider
+            .scan(state, projection, filters, limit)
+            .await?)
     }
 }
 
@@ -121,7 +292,14 @@ impl PinnedScanProvider for LogicalPlanScanAdapter {
         projection: Option<&[usize]>,
         _filters: &[Expr],
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-        let exec = state.create_physical_plan(self.plan.as_ref()).await?;
+        let no_opt_state = crate::finalize::without_datafusion_optimizers(state);
+        let raw = no_opt_state
+            .create_physical_plan(self.plan.as_ref())
+            .await?;
+        let exec = crate::finalize::finalize_provider_execution_plan(
+            raw,
+            state.config_options().as_ref(),
+        )?;
         let Some(indices) = projection else {
             return Ok(exec);
         };

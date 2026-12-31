@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
+use datafusion::functions_aggregate::grouping;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{AggregateUDF, ScalarUDF};
 use sail_common::metadata::SAIL_LIST_FIELD_NAME;
@@ -21,6 +22,25 @@ use crate::builtin::common::{
 };
 use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{AggregatePlan, builtin, call_udf, cast, lit, when};
+
+pub(super) fn grouping_fn(input: AggFunctionInput) -> PlanFunctionResult<AggregatePlan> {
+    let AggFunctionInput {
+        arguments,
+        distinct,
+        ignore_nulls,
+        has_filter,
+        order_by_arguments,
+        function_context: _,
+    } = input;
+    if distinct || ignore_nulls.is_some() || has_filter || !order_by_arguments.is_empty() {
+        return Err(PlanFunctionError::invalid(
+            "invalid grouping function clause",
+        ));
+    }
+    let mut plan = AggregatePlan::udf(grouping::grouping_udaf(), arguments, false, false)?;
+    plan.return_field = Arc::new(Field::new("grouping", DataType::Int8, false));
+    Ok(plan)
+}
 
 pub(super) fn grouping_id(input: AggFunctionInput) -> PlanFunctionResult<AggregatePlan> {
     let AggFunctionInput {

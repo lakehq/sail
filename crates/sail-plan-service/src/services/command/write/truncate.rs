@@ -26,12 +26,14 @@ use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_physical_plan::barrier::BarrierExec;
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::error::PlanBackendResult;
+use sail_plan_backend::finalize::{
+    finalize_provider_execution_plan, without_datafusion_optimizers,
+};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{CommandEffects, ExpressionId, PlanGraph, Truncate};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::execute::optimize_required_physical_plan;
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
 use crate::services::command::write::delete::PhysicalDeleteBuilder;
@@ -39,7 +41,9 @@ use crate::services::command::write::partition::{
     decode_partition_items, extract_literal_string, resolve_file_truncate_partition,
     resolve_truncate_partition_scalar,
 };
-use crate::services::command::write::target::resolve_row_level_target;
+use crate::services::command::write::target::{
+    WritableTargetLookup, find_writable_table_or_lake_relation, resolve_row_level_target,
+};
 use crate::services::command::{build_schema_description, name_parts, noop_prepare_response};
 
 pub(crate) async fn resolve(
@@ -61,8 +65,46 @@ pub(crate) async fn resolve(
             view.name
         )));
     }
-    let is_lake = match manager.get_table_or_view(&table_parts).await {
-        Ok(status) => match &status.kind {
+    let fqn = op
+        .eval_context
+        .qualify_object_name(&table_parts)
+        .or_else(|| {
+            manager
+                .resolve_fully_qualified_object_name(&table_parts)
+                .ok()
+        })
+        .unwrap_or_else(|| table_parts.clone());
+    let lookup_res = if let Some(cached) = op
+        .catalog_state
+        .get_cached(&fqn, false)
+        .or_else(|| op.catalog_state.get_cached(&fqn, true))
+    {
+        Ok(cached.clone())
+    } else {
+        let request = sail_catalog::lakehouse::ResolveLakehouseTableRequest {
+            catalog_table: fqn.clone(),
+            operation: sail_common_datafusion::catalog::LakehouseOperation::Write,
+            requested_format: None,
+            options: Vec::new(),
+        };
+        let res = manager
+            .get_catalog_lakehouse_table_or_view(&fqn, request)
+            .await;
+        if let Ok((ref status, ref resolved)) = res {
+            op.catalog_state
+                .insert_cached(fqn.clone(), (status.clone(), resolved.clone()), false);
+            if matches!(status.kind, TableKind::Table { .. }) {
+                op.catalog_state.insert_cached(
+                    fqn.clone(),
+                    (status.clone(), resolved.clone()),
+                    true,
+                );
+            }
+        }
+        res
+    };
+    let is_lake = match lookup_res {
+        Ok((status, _)) => match &status.kind {
             TableKind::Table { format, .. } => registry
                 .get_lake_source(&format.to_ascii_lowercase())
                 .is_ok(),
@@ -77,10 +119,31 @@ pub(crate) async fn resolve(
             CatalogError::NotFound(_, _)
             | CatalogError::NotSupported(_)
             | CatalogError::InvalidNamespace(_),
-        ) => matches!(
-            table_parts.as_slice(),
-            [fmt, _] if registry.get_lake_source(&fmt.to_ascii_lowercase()).is_ok()
-        ),
+        ) => {
+            if matches!(
+                table_parts.as_slice(),
+                [fmt, _] if registry.get_lake_source(&fmt.to_ascii_lowercase()).is_ok()
+            ) {
+                true
+            } else {
+                match find_writable_table_or_lake_relation(
+                    context,
+                    manager.as_ref(),
+                    &table_parts,
+                    false,
+                )
+                .await?
+                {
+                    WritableTargetLookup::Found { status, .. } => match &status.kind {
+                        TableKind::Table { format, .. } => registry
+                            .get_lake_source(&format.to_ascii_lowercase())
+                            .is_ok(),
+                        _ => false,
+                    },
+                    WritableTargetLookup::NotFound(_) => false,
+                }
+            }
+        }
         Err(err) => return Err(err.into()),
     };
     let schema = if is_lake {
@@ -120,14 +183,15 @@ pub(crate) async fn prepare(
 }
 
 pub(crate) async fn resolve_truncate_lake_table(
-    op: &PlanningOperation,
+    op: &mut PlanningOperation,
     graph: &PlanGraph,
     table: &[String],
     partition: &[(String, Option<ExpressionId>)],
 ) -> PlanServiceResult<(Arc<Schema>, CommandEffects, Arc<dyn PinnedPlanBuilder>)> {
-    let context = &op.context;
-    let config = &op.config;
-    let resolved = resolve_row_level_target(context, config, table).await?;
+    let context = op.context.clone();
+    let config = op.config.clone();
+    let resolved =
+        resolve_row_level_target(&context, &config, table, Some(&mut op.catalog_state)).await?;
     let output_schema = Arc::new(Schema::empty());
     if partition.is_empty() {
         let request = PhysicalTruncateRequest {
@@ -254,12 +318,12 @@ pub(crate) fn wrap_empty_barrier(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn Execut
 }
 
 async fn build_truncate_builder(
-    op: &PlanningOperation,
+    op: &mut PlanningOperation,
     graph: &PlanGraph,
     cmd: &Truncate,
 ) -> PlanServiceResult<Arc<dyn PinnedPlanBuilder>> {
-    let context = &op.context;
-    let config = &op.config;
+    let context = op.context.clone();
+    let config = op.config.clone();
     let table_parts = name_parts(graph, &cmd.table)?;
     let part_items = decode_partition_items(graph, &cmd.partition)?;
     let registry = context.extension::<DataSourceRegistry>()?;
@@ -268,7 +332,48 @@ async fn build_truncate_builder(
         table_parts.as_slice(),
         [fmt, _] if registry.get_lake_source(&fmt.to_ascii_lowercase()).is_ok()
     );
-    let (_, _, builder) = match manager.get_table_or_view(&table_parts).await {
+    let fqn = op
+        .eval_context
+        .qualify_object_name(&table_parts)
+        .or_else(|| {
+            manager
+                .resolve_fully_qualified_object_name(&table_parts)
+                .ok()
+        })
+        .unwrap_or_else(|| table_parts.clone());
+    let lookup_res = if let Some((status, _)) = op
+        .catalog_state
+        .get_cached(&fqn, false)
+        .or_else(|| op.catalog_state.get_cached(&fqn, true))
+    {
+        Ok(status.clone())
+    } else {
+        let request = sail_catalog::lakehouse::ResolveLakehouseTableRequest {
+            catalog_table: fqn.clone(),
+            operation: sail_common_datafusion::catalog::LakehouseOperation::Write,
+            requested_format: None,
+            options: Vec::new(),
+        };
+        match manager
+            .get_catalog_lakehouse_table_or_view(&fqn, request)
+            .await
+        {
+            Ok((status, resolved)) => {
+                op.catalog_state.insert_cached(
+                    fqn.clone(),
+                    (status.clone(), resolved.clone()),
+                    false,
+                );
+                if matches!(status.kind, TableKind::Table { .. }) {
+                    op.catalog_state
+                        .insert_cached(fqn.clone(), (status.clone(), resolved), true);
+                }
+                Ok(status)
+            }
+            Err(err) => Err(err),
+        }
+    };
+    let (_, _, builder) = match lookup_res {
         Ok(status) => match &status.kind {
             TableKind::Table {
                 format,
@@ -304,7 +409,7 @@ async fn build_truncate_builder(
                         )?
                     };
                     catalog_builder(
-                        context,
+                        &context,
                         command::CatalogCommand::TruncateTable {
                             table: table_parts,
                             partition: partition_specs,
@@ -328,23 +433,50 @@ async fn build_truncate_builder(
         ) if path_is_lake => {
             resolve_truncate_lake_table(op, graph, &table_parts, &part_items).await?
         }
-        Err(CatalogError::NotFound(_, _)) => {
-            let partition_specs = part_items
-                .iter()
-                .map(|(col, expr_opt)| {
-                    let val = expr_opt.and_then(|eid| extract_literal_string(graph, eid));
-                    (col.clone(), val)
-                })
-                .collect();
-            catalog_builder(
-                context,
-                command::CatalogCommand::TruncateTable {
-                    table: table_parts,
-                    partition: partition_specs,
-                    case_sensitive: config.case_sensitive,
-                },
-                CommandEffects::data_only(),
-            )?
+        Err(
+            err @ (CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::InvalidNamespace(_)),
+        ) => {
+            match find_writable_table_or_lake_relation(
+                &context,
+                manager.as_ref(),
+                &table_parts,
+                false,
+            )
+            .await?
+            {
+                WritableTargetLookup::Found { status, .. }
+                    if matches!(
+                        &status.kind,
+                        TableKind::Table { format, .. }
+                            if registry
+                                .get_lake_source(&format.to_ascii_lowercase())
+                                .is_ok()
+                    ) =>
+                {
+                    resolve_truncate_lake_table(op, graph, &table_parts, &part_items).await?
+                }
+                _ if matches!(err, CatalogError::NotFound(_, _)) => {
+                    let partition_specs = part_items
+                        .iter()
+                        .map(|(col, expr_opt)| {
+                            let val = expr_opt.and_then(|eid| extract_literal_string(graph, eid));
+                            (col.clone(), val)
+                        })
+                        .collect();
+                    catalog_builder(
+                        &context,
+                        command::CatalogCommand::TruncateTable {
+                            table: table_parts,
+                            partition: partition_specs,
+                            case_sensitive: config.case_sensitive,
+                        },
+                        CommandEffects::data_only(),
+                    )?
+                }
+                _ => return Err(err.into()),
+            }
         }
         Err(err) => return Err(err.into()),
     };
@@ -437,11 +569,12 @@ impl PinnedPlanBuilder for PhysicalTruncateBuilder {
         _inputs: Vec<Arc<dyn ExecutionPlan>>,
         state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let no_opt_state = without_datafusion_optimizers(state);
         let plan = self
             .lake_source
-            .plan_physical_truncate(state, self.request.clone())
+            .plan_physical_truncate(&no_opt_state, self.request.clone())
             .await?;
-        let plan = optimize_required_physical_plan(plan, state.config_options().as_ref())?;
+        let plan = finalize_provider_execution_plan(plan, state.config_options().as_ref())?;
         Ok(wrap_empty_barrier(plan))
     }
 }

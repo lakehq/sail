@@ -42,7 +42,14 @@ pub(crate) fn rebuild_relation_with_bound_scope(
         | RelationKind::WithParameters(_)
         | RelationKind::NamedWindows(_)
         | RelationKind::ExchangeWrite(_)
-        | RelationKind::ExchangeRead(_) => return Err(PlanError::ConstraintViolation { origin }),
+        | RelationKind::ExchangeRead(_)
+        | RelationKind::PartitionedTopK(_)
+        | RelationKind::LocalLimit(_)
+        | RelationKind::Buffer(_)
+        | RelationKind::Cooperative(_)
+        | RelationKind::OutputRequirement(_) => {
+            return Err(PlanError::ConstraintViolation { origin });
+        }
         _ => {}
     }
 

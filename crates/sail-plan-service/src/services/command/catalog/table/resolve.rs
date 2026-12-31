@@ -110,7 +110,7 @@ pub(crate) async fn resolve(
             op.registry.register_site_builder(scope_id, site, builder);
             build_schema_description(&schema, None, effects, req)
         }
-        CatalogCommand::ShowPartitions(c) => show::resolve_show_partitions(op, graph, c).await,
+        CatalogCommand::ShowPartitions(_) => show::resolve_show_partitions(),
         CatalogCommand::ShowTableProperties(c) => {
             show::resolve_show_table_properties(op, graph, site, scope_id, c)
         }
