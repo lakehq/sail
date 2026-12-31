@@ -151,8 +151,7 @@ fn procedure_metadata_root(
     table_url: &url::Url,
     metadata: &TableMetadata,
 ) -> Result<Option<(url::Url, StoreContext)>> {
-    let Some(root) = crate::table::metadata_root_on_other_authority(table_url, &metadata.location)
-    else {
+    let Some(root) = crate::table::metadata_root_override(table_url, &metadata.location) else {
         return Ok(None);
     };
     let store = ctx.runtime_env().object_store_registry.get_store(&root)?;

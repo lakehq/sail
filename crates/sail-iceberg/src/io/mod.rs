@@ -246,10 +246,29 @@ pub(crate) fn onelake_path_in_store(
     Ok(Some(path))
 }
 
+/// The registry can create a generic HTTP client for any origin. Only switch
+/// HTTP origins for URLs handled by the OneLake storage client.
+pub(crate) fn allow_http_store_redirect(table: &Url, target: &Url) -> bool {
+    if !matches!(target.scheme(), "http" | "https")
+        || (table.scheme() == target.scheme() && table.authority() == target.authority())
+    {
+        return true;
+    }
+    [table, target].into_iter().all(|url| {
+        is_onelake_location(url)
+            && url.password().is_none()
+            && (url.scheme() != "https" || url.username().is_empty())
+            && onelake_workspace(url).is_ok()
+    })
+}
+
 /// Cross-authority files need their own store. OneLake also mixes workspace-bound
 /// Azure URIs and host-bound HTTPS URIs. Keep unrelated scheme mismatches on the
 /// table store for proxies and `equal_schemes` aliases.
 fn use_file_store(table: &Url, file: &Url) -> bool {
+    if !allow_http_store_redirect(table, file) {
+        return false;
+    }
     let table_scheme = canonical_storage_scheme(table.scheme());
     let file_scheme = canonical_storage_scheme(file.scheme());
     if table_scheme == file_scheme {
@@ -710,6 +729,43 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn http_files_keep_the_table_store_and_cache_scope()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use datafusion::execution::object_store::DefaultObjectStoreRegistry;
+        use object_store::memory::InMemory;
+
+        use crate::table::cache::IcebergMetadataCache;
+
+        let onelake = "https://onelake.dfs.fabric.microsoft.com";
+        for (base, origin) in [
+            ("http://warehouse.test", "http://archive.test"),
+            ("https://warehouse.test", "https://warehouse.test"),
+            ("https://warehouse.test", "https://warehouse.test:8443"),
+            ("https://warehouse.test", onelake),
+            (onelake, "https://archive.test"),
+        ] {
+            let table = Url::parse(&format!("{base}/ws/table/"))?;
+            let file = format!("{origin}/ws/table/metadata/m.avro");
+            let (store_url, osu) = object_store_url_for_path(&table, &file)?;
+            assert_eq!(store_url, table);
+            assert_eq!(osu.as_str(), format!("{base}/"));
+
+            let cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(1024)));
+            let ctx = StoreContext::new(Arc::new(InMemory::new()), &table)?
+                .with_registry(Arc::new(DefaultObjectStoreRegistry::new()))
+                .with_cache(IcebergCacheContext::for_test(cache, &table));
+            let (store, path) = ctx.resolve_object(&file)?;
+            assert!(Arc::ptr_eq(&store, &ctx.base));
+            assert_eq!(path.as_ref(), "ws/table/metadata/m.avro");
+            assert!(Arc::ptr_eq(
+                &ctx.cache_for(&file).ok_or("missing file cache")?,
+                ctx.cache.as_ref().ok_or("missing table cache")?,
+            ));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn mixed_onelake_uris_use_the_file_store_and_cache_scope()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -721,9 +777,16 @@ mod tests {
         let abfs = "abfss://ws@onelake.dfs.fabric.microsoft.com/";
         let wasb = "wasbs://other@onelake.blob.fabric.microsoft.com/";
         let https = "https://onelake.dfs.fabric.microsoft.com/";
+        let blob = "https://onelake.blob.fabric.microsoft.com/";
         let workspace = "My%20Workspace%2520/";
         let key = "lake/t/key=a%2Fb/snap-1-01234567-89ab-cdef-0123-456789abcdef.avro";
         for (table, file, prefix, file_store) in [
+            (
+                format!("{https}{workspace}lake/t/"),
+                format!("{blob}{workspace}{key}"),
+                "My Workspace%20/",
+                blob,
+            ),
             (
                 format!("{abfs}lake/t/"),
                 format!("{https}{workspace}{key}"),

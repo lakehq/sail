@@ -1385,7 +1385,7 @@ pub(crate) async fn plan_iceberg_write(
     };
     // A pinned read may use an alias. Only the metadata can redirect the write root.
     let redirect = table.as_ref().and_then(|table| {
-        crate::table::metadata_root_on_other_authority(&table_url, &table.metadata().location)
+        crate::table::metadata_root_override(&table_url, &table.metadata().location)
     });
     let table = match (pins, table) {
         (Some(pins), Some(table)) => Some(

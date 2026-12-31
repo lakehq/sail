@@ -81,7 +81,7 @@ struct PartialProgress {
 
 impl RewriteDataFilesPlan {
     pub(crate) fn metadata_root(&self, table_url: &url::Url) -> Option<url::Url> {
-        crate::table::metadata_root_on_other_authority(table_url, self.metadata_root.as_deref()?)
+        crate::table::metadata_root_override(table_url, self.metadata_root.as_deref()?)
     }
 }
 

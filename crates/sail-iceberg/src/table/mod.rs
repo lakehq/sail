@@ -14,7 +14,7 @@ pub use metadata_loader::find_latest_metadata_file;
 use url::Url;
 
 use crate::datasource::scan::IcebergScan;
-use crate::io::{StoreContext, is_onelake_location};
+use crate::io::{StoreContext, allow_http_store_redirect, is_onelake_location};
 use crate::operations::Transaction;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::spec::snapshots::MAIN_BRANCH;
@@ -216,13 +216,10 @@ impl Table {
             }
         };
 
-        let (table_url, store_ctx) = match metadata_root_on_other_authority(
-            &table_url,
-            &metadata.location,
-        ) {
+        let (table_url, store_ctx) = match metadata_root_override(&table_url, &metadata.location) {
             Some(metadata_url) => {
                 log::debug!(
-                    "Iceberg table location {} is on a different authority than {}; reading the table from its metadata location",
+                    "Using Iceberg metadata root {} for catalog location {}",
                     metadata_url,
                     table_url,
                 );
@@ -534,17 +531,23 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Result<&Snapshot> {
         })
 }
 
-/// Resolve relative files against the metadata root when it names a different authority.
-/// OneLake may report a friendly HTTPS or ABFSS location for a table written under
-/// a GUID-based ABFSS root. Other stores retain the catalog root across schemes.
-pub(crate) fn metadata_root_on_other_authority(
-    table_url: &Url,
-    metadata_location: &str,
-) -> Option<Url> {
+/// OneLake can replace friendly names with IDs in the authority or path.
+/// Other stores retain the catalog root for path-only and cross-scheme changes.
+pub(crate) fn metadata_root_override(table_url: &Url, metadata_location: &str) -> Option<Url> {
     let metadata_url = sail_data_source::parse_absolute_directory_url(metadata_location)?;
-    let compatible_scheme = metadata_url.scheme() == table_url.scheme()
-        || (is_onelake_location(table_url) && is_onelake_location(&metadata_url));
-    (compatible_scheme && metadata_url.authority() != table_url.authority()).then_some(metadata_url)
+    if !allow_http_store_redirect(table_url, &metadata_url) {
+        return None;
+    }
+    let onelake = is_onelake_location(table_url) && is_onelake_location(&metadata_url);
+    if metadata_url.authority() != table_url.authority() {
+        return (onelake || metadata_url.scheme() == table_url.scheme()).then_some(metadata_url);
+    }
+    if !onelake {
+        return None;
+    }
+    let catalog_path = crate::utils::url_to_object_path(table_url).ok()?;
+    let metadata_path = crate::utils::url_to_object_path(&metadata_url).ok()?;
+    (catalog_path != metadata_path).then_some(metadata_url)
 }
 
 #[cfg(test)]
@@ -552,7 +555,7 @@ mod tests {
     use datafusion::common::{DataFusionError, Result};
     use url::Url;
 
-    use super::metadata_root_on_other_authority;
+    use super::metadata_root_override;
 
     fn url(raw: &str) -> Result<Url> {
         Url::parse(raw).map_err(|e| DataFusionError::External(Box::new(e)))
@@ -566,12 +569,44 @@ mod tests {
             "https://onelake.dfs.fabric.microsoft.com/workspace/item.Lakehouse/Tables/raw/t/",
         ] {
             assert_eq!(
-                metadata_root_on_other_authority(&url(catalog)?, location),
+                metadata_root_override(&url(catalog)?, location),
                 Some(url(
                     "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t/"
                 )?)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn onelake_metadata_root_can_change_within_the_same_authority() -> Result<()> {
+        for (catalog, location) in [
+            (
+                "https://onelake.dfs.fabric.microsoft.com/workspace/item.Lakehouse/Tables/raw/t/",
+                "https://onelake.dfs.fabric.microsoft.com/8f0c/3a1d/Tables/raw/t",
+            ),
+            (
+                "https://onelake.dfs.fabric.microsoft.com/8f0c/item.Lakehouse/Tables/raw/t/",
+                "https://onelake.dfs.fabric.microsoft.com/8f0c/3a1d/Tables/raw/t",
+            ),
+            (
+                "abfss://8f0c@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/raw/t/",
+                "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t",
+            ),
+        ] {
+            assert_eq!(
+                metadata_root_override(&url(catalog)?, location),
+                Some(url(&format!("{location}/"))?)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn equivalent_onelake_paths_keep_the_catalog_root() -> Result<()> {
+        let catalog = url("https://onelake.dfs.fabric.microsoft.com/%77orkspace/item/Tables/t")?;
+        let location = "https://onelake.dfs.fabric.microsoft.com/workspace/item/Tables/t/";
+        assert_eq!(metadata_root_override(&catalog, location), None);
         Ok(())
     }
 
@@ -585,10 +620,7 @@ mod tests {
             ("https://example.com/t/", abfss),
             (https, "s3://onelake.blob.fabric.microsoft.com/t"),
         ] {
-            assert_eq!(
-                metadata_root_on_other_authority(&url(catalog)?, location),
-                None
-            );
+            assert_eq!(metadata_root_override(&url(catalog)?, location), None);
         }
         Ok(())
     }
@@ -597,7 +629,7 @@ mod tests {
     fn metadata_location_on_the_same_authority_keeps_the_table_url() -> Result<()> {
         let table_url = url("s3://bucket/warehouse/db/t/")?;
         for location in ["s3://bucket/old/db/t", "s3://bucket/warehouse/db/t"] {
-            assert_eq!(metadata_root_on_other_authority(&table_url, location), None);
+            assert_eq!(metadata_root_override(&table_url, location), None);
         }
         Ok(())
     }
@@ -606,7 +638,7 @@ mod tests {
     fn metadata_location_with_another_scheme_keeps_the_table_url() -> Result<()> {
         let table_url = url("s3://bucket/db/t/")?;
         for location in ["s3a://other/db/t", "db/t"] {
-            assert_eq!(metadata_root_on_other_authority(&table_url, location), None);
+            assert_eq!(metadata_root_override(&table_url, location), None);
         }
         Ok(())
     }
