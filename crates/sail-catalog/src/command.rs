@@ -39,7 +39,7 @@ use crate::provider::{
     AlterDatabaseOptions, AlterTableOptions, CreateDatabaseOptions, CreateTableColumnOptions,
     CreateTableMode, CreateTableOptions, CreateTemporaryViewOptions, CreateViewOptions,
     DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions, DropViewOptions,
-    LakeSourceCreateMetadataMode, StagedTableCreate,
+    StagedTableCreate,
 };
 use crate::storage_credentials::{
     begin_table_access_and_install_credentials, install_create_plan_storage_credentials,
@@ -2187,7 +2187,7 @@ async fn prepare_create_table_storage_metadata(
         )));
     }
 
-    let LakehouseCreateMaterialization::BeforeCatalogLakeSource { context, mode } =
+    let LakehouseCreateMaterialization::BeforeCatalogLakeSource { context, .. } =
         &create_plan.materialization
     else {
         return Ok(Some(PreparedTableCreate {
@@ -2204,19 +2204,16 @@ async fn prepare_create_table_storage_metadata(
     if let Some(location) = &create_plan.table.status.location {
         options.location = Some(location.clone());
     }
-    let mut delta_create = create_plan.staged.as_deref().map(|staged| {
+    let delta_create = create_plan.staged.as_deref().map(|staged| {
         options.properties = staged.properties.clone();
         DeltaCreateOptions {
             staging_table_id: staged.staging_table_id.clone(),
             staging_context: staged.staging_context.clone(),
             required_properties: staged.required_properties.clone(),
             required_protocol: staged.required_protocol.clone(),
-            ..Default::default()
+            existing_catalog_schema: None,
         }
     });
-    if *mode == LakeSourceCreateMetadataMode::DeltaLogDiscovery {
-        delta_create.get_or_insert_default().discover_existing = true;
-    }
     // Delta verifies an existing location when the name is being registered for
     // the first time. Only a replacement of a catalog entry can truncate it.
     let verify_location = is_delta_ddl_create_or_replace(&options) && !existed_before;
@@ -2227,15 +2224,6 @@ async fn prepare_create_table_storage_metadata(
         delta_create,
     )?;
     let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
-    if metadata.already_exists {
-        if options.mode.ignore_if_exists() {
-            return Ok(None);
-        }
-        return Err(CatalogError::AlreadyExists(
-            CatalogObject::Table,
-            table.join("."),
-        ));
-    }
     let materialized_pointer = sail_common_datafusion::catalog::managed::metadata_location_value(
         metadata
             .properties
@@ -2757,7 +2745,7 @@ pub fn staged_lake_source_create_table_info(
             staging_context: staged.staging_context.clone(),
             required_properties: staged.required_properties.clone(),
             required_protocol: staged.required_protocol.clone(),
-            ..Default::default()
+            existing_catalog_schema: None,
         }),
     )
 }

@@ -150,9 +150,6 @@ impl From<&crate::catalog::TableColumnStatus> for LakeSourceCreateTableColumn {
     Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, serde::Serialize, serde::Deserialize,
 )]
 pub struct DeltaCreateOptions {
-    /// Treat an existing log as an already published table instead of registering its schema.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub discover_existing: bool,
     /// The ID of the staging table allocated by the catalog, when creating a staged table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_table_id: Option<String>,
@@ -199,8 +196,6 @@ impl LakeSourceCreateTableInfo {
 /// Storage metadata created by a lake source before catalog registration.
 #[derive(Default)]
 pub struct LakeSourceCreateTableResult {
-    /// The lake source discovered a previously published table and skipped creation.
-    pub already_exists: bool,
     /// Best-effort storage maintenance to run only after catalog publication succeeds.
     pub post_commit: Option<LakeSourcePostCommit>,
     pub iceberg_display: Option<Box<crate::catalog::iceberg::IcebergTableDisplay>>,

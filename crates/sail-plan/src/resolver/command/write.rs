@@ -905,20 +905,7 @@ impl PlanResolver<'_> {
                         | WriteMode::ReplaceOn(_)
                         | WriteMode::TruncatePartitions
                 );
-                // Discovery may lag a committed Delta log. Staged REPLACE validates
-                // that log before planning any data files.
-                if requires_existing
-                    && info.is_none()
-                    && !(is_replace
-                        && effective_is_delta
-                        && self
-                            .ctx
-                            .extension::<CatalogManager>()?
-                            .has_lakehouse_capability(
-                                table.parts(),
-                                LakehouseCapability::DeltaLogDiscovery,
-                            )?)
-                {
+                if requires_existing && info.is_none() {
                     return Err(PlanError::analysis(format!(
                         "[TABLE_OR_VIEW_NOT_FOUND] The table or view {} cannot be found",
                         table

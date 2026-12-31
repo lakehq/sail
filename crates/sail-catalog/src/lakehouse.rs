@@ -38,8 +38,6 @@ pub enum LakehouseCapability {
     RequireEmptyManagedLocation,
     CatalogCommit,
     DeltaRatifiedCommits,
-    /// A committed Delta log publishes a table before the catalog lists it.
-    DeltaLogDiscovery,
     IcebergRestCommit,
     IcebergRestScanPlanning,
     IcebergImportRegistration,
@@ -543,11 +541,18 @@ pub fn plan_lakehouse_create_from_requirement(
     );
     let materialization = match mode {
         None => LakehouseCreateMaterialization::None,
-        Some(mode) => LakehouseCreateMaterialization::BeforeCatalogLakeSource {
-            mode,
-            context: (mode == LakeSourceCreateMetadataMode::CatalogCoordinated)
-                .then(|| Box::new(execution.clone())),
-        },
+        Some(LakeSourceCreateMetadataMode::PathManaged) => {
+            LakehouseCreateMaterialization::BeforeCatalogLakeSource {
+                mode: LakeSourceCreateMetadataMode::PathManaged,
+                context: None,
+            }
+        }
+        Some(LakeSourceCreateMetadataMode::CatalogCoordinated) => {
+            LakehouseCreateMaterialization::BeforeCatalogLakeSource {
+                mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
+                context: Some(Box::new(execution.clone())),
+            }
+        }
     };
 
     LakehouseCreatePlan {

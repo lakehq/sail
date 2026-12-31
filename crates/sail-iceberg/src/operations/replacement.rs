@@ -1481,7 +1481,6 @@ pub(crate) async fn commit_empty_replacement(
             }
         }
         ReplacementAuthority::Path { .. }
-        | ReplacementAuthority::DeltaLogDiscovery { .. }
         | ReplacementAuthority::DeltaCatalogMetadataSync { .. } => {
             plan_err!("empty Iceberg table replacement requires catalog authority")
         }

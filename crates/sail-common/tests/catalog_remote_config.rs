@@ -6,27 +6,6 @@ use sail_common::config::{AppConfig, CacheType, CatalogType, IcebergRestOAuthCon
 use secrecy::ExposeSecret;
 
 #[test]
-fn onelake_bearer_token_forwarding_requires_separate_opt_in() {
-    let mut options = serde_json::json!({
-        "type": "onelake", "name": "ol", "url": "ws/lh.Lakehouse", "api": "delta",
-        "bearer_token": "example", "vended_credentials": true
-    });
-    for enabled in [false, true] {
-        if enabled {
-            options["forward_bearer_token"] = true.into();
-        }
-        let CatalogType::OneLake {
-            forward_bearer_token,
-            ..
-        } = serde_json::from_value(options.clone()).unwrap()
-        else {
-            panic!("expected OneLake");
-        };
-        assert_eq!(forward_bearer_token, enabled);
-    }
-}
-
-#[test]
 fn test_remote_catalogs_default_vended_credentials_to_false() {
     let cases = [
         r#"{"type": "iceberg_rest", "name": "rest", "uri": "http://localhost:8181"}"#,

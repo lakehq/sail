@@ -27,7 +27,7 @@ use sail_common_datafusion::catalog::delta::{
 };
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, CatalogTableColumnIdentity, ExistingCatalogSchema,
-    LakehouseExecutionContext, ReplacementAuthority,
+    LakehouseExecutionContext,
 };
 use sail_common_datafusion::column_features::{
     ColumnFeatureKey, ColumnFeatures, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
@@ -2045,7 +2045,6 @@ impl DeltaLakeSource {
             delta_create,
         } = info;
         let DeltaCreateOptions {
-            discover_existing,
             staging_table_id,
             staging_context: _,
             required_properties,
@@ -2138,12 +2137,6 @@ impl DeltaLakeSource {
             None,
         )
         .await?;
-        if discover_existing && existing_table.is_some() {
-            return Ok(LakeSourceCreateTableResult {
-                already_exists: true,
-                ..Default::default()
-            });
-        }
 
         if let Some((key, _)) = properties
             .iter()
@@ -2342,18 +2335,12 @@ impl DeltaLakeSource {
             .await?;
             return Ok(LakeSourceCreateTableResult::default());
         }
-        let Some(finalized) =
+        let finalized =
             CommitBuilder::from(CommitProperties::from_session_config(ctx.session_config())?)
                 .with_actions(actions)
-                .commit_or_discover(replace_snapshot, log_store, operation, discover_existing)
+                .build(replace_snapshot, log_store, operation)
                 .await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-        else {
-            return Ok(LakeSourceCreateTableResult {
-                already_exists: true,
-                ..Default::default()
-            });
-        };
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let mut result = LakeSourceCreateTableResult::default();
         if report_create_commit {
             result.created_metadata = Some(finalized.created_commit.ok_or_else(|| {
@@ -2416,28 +2403,17 @@ impl DeltaLakeSource {
         let log_store =
             create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        // A discovery catalog can lag the log. Load the active files so that a
-        // replacement can remove them even before the name becomes visible.
-        let discovers_log = matches!(
-            replacement.authority,
-            ReplacementAuthority::DeltaLogDiscovery { .. }
-        );
         let existing_table = try_open_catalog_table(
             ctx,
             None,
             log_store.clone(),
             DeltaSnapshotConfig {
-                require_files: replacement.existing || discovers_log,
+                require_files: replacement.existing,
                 ..Default::default()
             },
             None,
         )
         .await?;
-
-        if discovers_log && !replacement.existing && existing_table.is_some() {
-            validate_replace_overwrite_schema_properties(&properties)?;
-            replacement.existing = true;
-        }
 
         let declared_schema = delta_create_table_arrow_schema(&columns)?;
         if declared_schema.fields().is_empty() {
@@ -2451,8 +2427,9 @@ impl DeltaLakeSource {
 
         let manager = ctx.extension::<sail_catalog::manager::CatalogManager>()?;
 
-        // First registration of an external log verifies the stored definition
-        // and preserves the existing data.
+        // Delta verifies an existing location when the name is being registered for
+        // the first time (`CREATE OR REPLACE` on a missing catalog table). Only a
+        // replacement of an existing catalog entry can truncate it.
         if !replacement.existing
             && let Some(table) = existing_table.as_ref()
         {
@@ -2600,9 +2577,6 @@ async fn validate_missing_delta_replacement_location(
         return plan_err!(
             "[DELTA_METADATA_ABSENT_EXISTING_CATALOG_TABLE] Table {name} exists in the catalog but no Delta metadata was found at {table_url}"
         );
-    }
-    if replacement.require_existing {
-        return plan_err!("[TABLE_OR_VIEW_NOT_FOUND] The table or view {name} cannot be found");
     }
     let contents = log_store
         .object_store(None)

@@ -156,8 +156,6 @@ pub enum CreateTableMetadataRequirement {
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum LakeSourceCreateMetadataMode {
     PathManaged,
-    /// A committed Delta log publishes a managed table before catalog discovery.
-    DeltaLogDiscovery,
     CatalogCoordinated,
 }
 

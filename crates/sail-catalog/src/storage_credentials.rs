@@ -167,8 +167,6 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
         create_plan.materialization,
         LakehouseCreateMaterialization::None
     ) && create_plan.staged.is_none()
-        // CTAS may write files directly without a separate metadata creation step.
-        && !matches!(create_plan.table.initial_credentials, TableStorageCredentialsUpdate::FetchOnDemand)
     {
         return Ok(None);
     }
@@ -1259,46 +1257,6 @@ mod tests {
             .unwrap();
             assert!(provider.requests.lock().unwrap().is_empty());
         }
-    }
-
-    #[tokio::test]
-    async fn create_fetches_requested_credentials_without_metadata_materialization() {
-        let provider = Arc::new(TtlCatalog {
-            response: || {
-                Ok(Some(TableStorageCredentials {
-                    credential: StorageCredential::GcsOauth {
-                        token: "test-token".into(),
-                    },
-                    expires_at_ms: None,
-                    access: StorageAccess::ReadWrite,
-                }))
-            },
-            requests: Mutex::new(Vec::new()),
-            vended_credentials: true,
-        });
-        let (ctx, _, stores) = test_session(Arc::clone(&provider));
-        let reference = vec!["default".to_string(), "items".to_string()];
-        let mut plan = LakehouseCreatePlan {
-            table: test_resolved_table(),
-            materialization: LakehouseCreateMaterialization::None,
-            staged: None,
-        };
-        plan.table.execution.operation = LakehouseOperation::Create;
-        install_create_plan_storage_credentials(&ctx, &reference, &mut plan)
-            .await
-            .unwrap();
-        assert_eq!(stores.routes_version(), 0);
-        assert!(provider.requests.lock().unwrap().is_empty());
-
-        plan.table.initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
-        install_create_plan_storage_credentials(&ctx, &reference, &mut plan)
-            .await
-            .unwrap();
-        assert_eq!(
-            *provider.requests.lock().unwrap(),
-            [StorageAccess::ReadWrite]
-        );
-        assert_eq!(stores.routes().unwrap().routes.len(), 1);
     }
 
     #[tokio::test]

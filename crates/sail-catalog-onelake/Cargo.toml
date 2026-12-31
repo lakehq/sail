@@ -30,7 +30,3 @@ url = { workspace = true }
 [dev-dependencies]
 axum = { workspace = true }
 datafusion = { workspace = true }
-sail-delta-lake = { path = "../sail-delta-lake" }
-sail-physical-optimizer = { path = "../sail-physical-optimizer" }
-sail-plan = { path = "../sail-plan" }
-serde_json = { workspace = true }

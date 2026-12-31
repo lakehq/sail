@@ -94,11 +94,6 @@ pub enum ReplacementAuthority {
         metadata_location: Option<String>,
         execution: LakehouseExecutionContext,
     },
-    /// The catalog discovers tables from storage. A committed log may precede
-    /// the catalog entry and is itself the publication of the table.
-    DeltaLogDiscovery {
-        execution: LakehouseExecutionContext,
-    },
     DeltaCatalogMetadataSync {
         /// Provider-specific table identity/version observed at staging time:
         /// - HMS: stringified `Table.id` (when present)
@@ -114,7 +109,6 @@ impl ReplacementAuthority {
         match self {
             Self::Path { .. }
             | Self::IcebergMetadataLocationCas { .. }
-            | Self::DeltaLogDiscovery { .. }
             | Self::DeltaCatalogMetadataSync { .. } => None,
             Self::IcebergRestExisting { metadata_json, .. }
             | Self::IcebergRestStagedCreate { metadata_json, .. } => Some(metadata_json),
@@ -129,7 +123,6 @@ impl ReplacementAuthority {
         match self {
             Self::Path { .. }
             | Self::IcebergRestStagedCreate { .. }
-            | Self::DeltaLogDiscovery { .. }
             | Self::DeltaCatalogMetadataSync { .. } => None,
             Self::IcebergRestExisting {
                 metadata_location, ..
@@ -146,7 +139,6 @@ impl ReplacementAuthority {
             Self::IcebergRestExisting { execution, .. }
             | Self::IcebergRestStagedCreate { execution, .. }
             | Self::IcebergMetadataLocationCas { execution, .. }
-            | Self::DeltaLogDiscovery { execution }
             | Self::DeltaCatalogMetadataSync { execution, .. } => Some(execution),
         }
     }

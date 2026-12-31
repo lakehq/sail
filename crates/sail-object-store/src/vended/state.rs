@@ -344,7 +344,6 @@ fn validate_initial_credential(credential: &StorageCredential) -> DataFusionResu
         }
         StorageCredential::S3 { endpoint: None, .. }
         | StorageCredential::AzureSas { .. }
-        | StorageCredential::OneLakeBearer { .. }
         | StorageCredential::GcsOauth { .. } => {}
     }
     Ok(())

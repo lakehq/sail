@@ -7136,11 +7136,7 @@ dependencies = [
  "sail-catalog-unity",
  "sail-common",
  "sail-common-datafusion",
- "sail-delta-lake",
  "sail-object-store",
- "sail-physical-optimizer",
- "sail-plan",
- "serde_json",
  "tokio",
  "url",
 ]

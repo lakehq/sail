@@ -330,9 +330,6 @@ impl From<TableStorageCredentials> for driver::GetStorageCredentialsResponse {
             StorageCredential::AzureSas { token } => {
                 Credential::AzureSas(driver::AzureSasStorageCredential { token })
             }
-            StorageCredential::OneLakeBearer { token } => {
-                Credential::OneLakeBearer(driver::OneLakeBearerStorageCredential { token })
-            }
             StorageCredential::GcsOauth { token } => {
                 Credential::GcsOauth(driver::GcsOauthStorageCredential { token })
             }
@@ -371,9 +368,6 @@ pub(crate) fn storage_credentials_from_response(
         Some(Credential::AzureSas(driver::AzureSasStorageCredential { token })) => {
             StorageCredential::AzureSas { token }
         }
-        Some(Credential::OneLakeBearer(driver::OneLakeBearerStorageCredential { token })) => {
-            StorageCredential::OneLakeBearer { token }
-        }
         Some(Credential::GcsOauth(driver::GcsOauthStorageCredential { token })) => {
             StorageCredential::GcsOauth { token }
         }
@@ -394,26 +388,6 @@ pub(crate) fn storage_credentials_from_response(
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn one_lake_bearer_round_trips_through_credential_response() {
-        use prost::Message;
-
-        let credentials = TableStorageCredentials {
-            credential: StorageCredential::OneLakeBearer {
-                token: "test-token".into(),
-            },
-            expires_at_ms: None,
-            access: StorageAccess::ReadWrite,
-        };
-        let bytes =
-            driver::GetStorageCredentialsResponse::from(credentials.clone()).encode_to_vec();
-        let response = driver::GetStorageCredentialsResponse::decode(bytes.as_slice()).unwrap();
-        assert_eq!(
-            storage_credentials_from_response(response, credentials.access).unwrap(),
-            credentials
-        );
-    }
 
     #[test]
     fn storage_routes_are_sent_without_showing_the_token() {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion_common::Result as DataFusionResult;
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use object_store::azure::{
-    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzure, MicrosoftAzureBuilder,
+    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzureBuilder,
 };
 use object_store::gcp::{
     GcpCredential, GcpCredentialProvider, GoogleCloudStorage, GoogleCloudStorageBuilder,
@@ -169,22 +169,6 @@ pub(super) fn target_store_location(target: &StorageRouteTarget) -> Url {
     url
 }
 
-pub(super) fn build_vended_onelake_store(
-    location: &Url,
-    provider: VendedCredentialProvider,
-) -> Result<MicrosoftAzure> {
-    // Account and endpoint overrides from the environment must never receive a catalog token.
-    let options = apply_env_client_options(ClientOptions::new(), "AZURE_");
-    crate::azure::apply_onelake_url(
-        MicrosoftAzureBuilder::new().with_client_options(options),
-        location,
-    )?
-    .with_credentials(Arc::new(VendedCredentialAdapter::<AzureCredential>::new(
-        provider,
-    )))
-    .build()
-}
-
 /// Builds a vended Azure object store isolated from ambient secrets and encryption keys.
 ///
 /// Uses [`MicrosoftAzureBuilder::new`] with an explicit non-secret allowlist rather than
@@ -327,14 +311,6 @@ pub(super) fn create_vended_store(
                             get_s3_object_store_for_endpoint_with_env_credentials(&url, &endpoint)
                                 .await
                         }
-                    }))
-                }
-                StorageKind::OneLakeBearer => {
-                    let location = location.clone();
-                    with_multipart(LazyObjectStore::new(move || {
-                        let location = location.clone();
-                        let provider = provider.clone();
-                        async move { build_vended_onelake_store(&location, provider) }
                     }))
                 }
                 StorageKind::AzureSas => {
