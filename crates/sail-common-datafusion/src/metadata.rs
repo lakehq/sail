@@ -469,11 +469,69 @@ pub fn cast_output_nullable(src_field: &Field, target_dt: &DataType) -> bool {
                 && matches!(target_dt, DataType::Timestamp(_, Some(_))))))
 }
 
-/// Wraps `expr` in an explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`)
-/// whose target `Field` preserves only [`TYPE_METADATA_KEYS`] from `target_field`.
+/// Non-empty target field name used on `Cast::new_from_field` / `TryCast::new_from_field`
+/// whenever the cast's output metadata must equal the target `Field`'s metadata verbatim
+/// (including when `metadata` is empty `{}` and `nullable` is `true`), distinguishing it from
+/// upstream DataFusion's `Cast::new` type-only sentinel (`DataType::into_nullable_field_ref()`).
+const EXPLICIT_CAST_FIELD_NAME: &str = "cast";
+
+/// Returns `true` when `target_field` matches upstream DataFusion's `Cast::new` /
+/// `TryCast::new` type-only sentinel (`DataType::into_nullable_field_ref()`: empty name,
+/// `nullable == true`, and empty metadata), for which DataFusion's `ExprSchemable::to_field`
+/// propagates `source_field`'s non-extension metadata instead of using `target_field.metadata()`.
+pub fn is_type_only_cast_field(target_field: &Field) -> bool {
+    target_field.name().is_empty()
+        && target_field.is_nullable()
+        && target_field.metadata().is_empty()
+}
+
+/// Builds an explicit `Cast::new_from_field` / `TryCast::new_from_field` target [`FieldRef`]
+/// whose `metadata` is applied verbatim by DataFusion's `ExprSchemable::to_field` (even when
+/// `metadata` is empty `{}` and `nullable` is `true`, replacing or clearing source column
+/// metadata rather than inheriting it via DataFusion's `Cast::new` type-only sentinel).
+pub fn explicit_cast_target_field(
+    data_type: DataType,
+    nullable: bool,
+    metadata: Metadata,
+) -> FieldRef {
+    let field = Field::new(EXPLICIT_CAST_FIELD_NAME, data_type, nullable);
+    Arc::new(if metadata.is_empty() {
+        field
+    } else {
+        field.with_metadata(metadata)
+    })
+}
+
+/// Resolves the effective explicit target [`FieldRef`] for an `Expr::Cast` / `Expr::TryCast`
+/// over `source_field`: preserves `source_field`'s non-type metadata when `target_field` is
+/// DataFusion's `Cast::new` type-only sentinel, and uses `target_field` verbatim otherwise.
+pub fn effective_cast_target_field(
+    source_field: &Field,
+    target_field: &FieldRef,
+    is_try: bool,
+) -> FieldRef {
+    if is_type_only_cast_field(target_field) {
+        let preserved_meta =
+            sync_top_level_type_metadata(source_field.metadata(), &Default::default());
+        if preserved_meta.is_empty() {
+            Arc::clone(target_field)
+        } else {
+            explicit_cast_target_field(
+                target_field.data_type().clone(),
+                source_field.is_nullable() || is_try,
+                preserved_meta,
+            )
+        }
+    } else {
+        Arc::clone(target_field)
+    }
+}
+
+/// Wraps `expr` in an explicit-target `Expr::Cast` whose target `Field` preserves only
+/// [`TYPE_METADATA_KEYS`] from `target_field` (stripping non-type column metadata).
 pub fn cast_with_type_metadata(expr: Expr, target_field: &Field) -> Expr {
     let field = Arc::new(field_with_type_metadata(
-        "cast",
+        EXPLICIT_CAST_FIELD_NAME,
         target_field,
         target_field.is_nullable(),
     ));
@@ -554,29 +612,33 @@ pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Ve
         .collect()
 }
 
-/// Casts `expr` (whose current field is `src_field`) to `target_field`, emitting an
-/// explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`) carrying only
-/// [`TYPE_METADATA_KEYS`] from `target_field` whenever either side carries logical-type metadata
-/// (top-level or nested).
+/// Casts `expr` (whose current field is `src_field`) to `target_field`'s logical type,
+/// preserving non-type metadata from `src_field` while synchronizing [`TYPE_METADATA_KEYS`]
+/// from `target_field`.
 pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -> Expr {
-    if fields_have_same_logical_type(src_field, target_field) {
+    let synced_meta = sync_top_level_type_metadata(src_field.metadata(), target_field.metadata());
+    if fields_have_same_logical_type(src_field, target_field)
+        && src_field.metadata() == &synced_meta
+    {
         return expr;
     }
-    let casted = if field_has_type_metadata(src_field) || field_has_type_metadata(target_field) {
+    let out_nullable = cast_output_nullable(src_field, target_field.data_type());
+    let casted = if field_has_type_metadata(src_field)
+        || field_has_type_metadata(target_field)
+        || (!src_field.is_nullable() && out_nullable)
+    {
         let inner_explicit_nullable = matches!(
             &expr,
-            Expr::Cast(inner) if !inner.field.name().is_empty() && inner.field.is_nullable()
+            Expr::Cast(inner) if !is_type_only_cast_field(&inner.field) && inner.field.is_nullable()
         );
-        let field = Arc::new(field_with_type_metadata(
-            "cast",
-            target_field,
-            inner_explicit_nullable || cast_output_nullable(src_field, target_field.data_type()),
-        ));
+        let field = explicit_cast_target_field(
+            target_field.data_type().clone(),
+            inner_explicit_nullable || out_nullable,
+            synced_meta,
+        );
         match expr {
             Expr::Cast(inner)
-                if inner.field.name().is_empty()
-                    && inner.field.is_nullable()
-                    && inner.field.metadata().is_empty()
+                if is_type_only_cast_field(&inner.field)
                     && inner.field.data_type() == target_field.data_type() =>
             {
                 Expr::Cast(Cast::new_from_field(inner.expr, field))

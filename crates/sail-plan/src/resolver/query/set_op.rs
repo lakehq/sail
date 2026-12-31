@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,7 +22,7 @@ use sail_common_datafusion::data_type::{
 };
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
-    fields_have_same_logical_type, overlay_type_metadata,
+    fields_have_same_logical_type, overlay_type_metadata, sync_top_level_type_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
@@ -35,7 +36,9 @@ use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_expr_to_target_field};
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
+use crate::function::datetime_utils::{
+    cast_to_common_timestamp_type_with_field, session_timestamp_targets,
+};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
@@ -447,13 +450,26 @@ impl PlanResolver<'_> {
                     let was_rewritten = rewritten.is_some();
                     let value = rewritten.unwrap_or(value);
                     let (_, source_field) = value.to_field(plan.schema())?;
+                    let expected_meta =
+                        sync_top_level_type_metadata(col_field.metadata(), target_field.metadata());
                     let needs_coercion =
-                        !fields_have_same_logical_type(source_field.as_ref(), target_field);
+                        !fields_have_same_logical_type(source_field.as_ref(), target_field)
+                            || source_field.metadata() != &expected_meta;
                     changed |= was_rewritten || needs_coercion;
                     let value = if needs_coercion {
+                        let source_meta = sync_top_level_type_metadata(
+                            col_field.metadata(),
+                            source_field.metadata(),
+                        );
+                        let source_with_meta =
+                            if was_rewritten && source_field.metadata() != &source_meta {
+                                Cow::Owned(source_field.as_ref().clone().with_metadata(source_meta))
+                            } else {
+                                Cow::Borrowed(source_field.as_ref())
+                            };
                         coerce_expr_to_target_field(
                             value,
-                            source_field.as_ref(),
+                            source_with_meta.as_ref(),
                             target_field,
                             plan.schema(),
                         )?
@@ -744,9 +760,9 @@ impl PlanResolver<'_> {
                     let column = Expr::Column(Column::from((qualifier, field.as_ref())));
                     match session_timestamp_targets(field.data_type(), other.data_type(), timezone)
                     {
-                        Some((target, _)) => cast_to_common_timestamp_type(
+                        Some((target, _)) => cast_to_common_timestamp_type_with_field(
                             column,
-                            field.data_type(),
+                            field.as_ref(),
                             &target,
                             timezone,
                         )

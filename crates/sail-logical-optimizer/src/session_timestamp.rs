@@ -25,7 +25,7 @@ use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::{
     data_types_have_aligned_struct_names, has_unique_field_names, unwrap_dictionary_and_ree,
 };
-use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
+use sail_common_datafusion::metadata::effective_cast_target_field;
 use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
@@ -194,6 +194,9 @@ impl Rewriter<'_> {
             }
         };
 
+        let effective_field = effective_cast_target_field(source_field.as_ref(), &field, is_try);
+        let target_meta = effective_field.metadata();
+
         // Scalar functions may acquire string casts during type coercion, after the Spark
         // resolver has handled explicit casts. Render their timestamps in the same zone.
         if field.data_type().is_string() && has_timestamp(value_type) {
@@ -203,11 +206,13 @@ impl Rewriter<'_> {
                 DataType::Utf8View => ScalarUDF::from(ToUtf8View::new().with_timezone(timezone)),
                 _ => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
             };
-            return Ok(Transformed::new(
-                udf.call(vec![unpack_top(value)]),
-                true,
-                TreeNodeRecursion::Jump,
-            ));
+            let str_expr = udf.call(vec![unpack_top(value)]);
+            let out = if target_meta.is_empty() {
+                str_expr
+            } else {
+                cast_or_try_cast_field(str_expr, effective_field, is_try)
+            };
+            return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
         }
 
         if matches!(field.data_type(), DataType::Date32 | DataType::Date64)
@@ -216,10 +221,11 @@ impl Rewriter<'_> {
         {
             let date32 = ScalarUDF::from(Date::new(is_try))
                 .call(vec![unpack_top(value), lit(self.session_timezone)]);
-            let out = if *field.data_type() == DataType::Date32 && field.metadata().is_empty() {
+            let out = if *effective_field.data_type() == DataType::Date32 && target_meta.is_empty()
+            {
                 date32
             } else {
-                cast_or_try_cast_field(date32, field, is_try)
+                cast_or_try_cast_field(date32, effective_field, is_try)
             };
             return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
         }
@@ -233,13 +239,16 @@ impl Rewriter<'_> {
                 self.session_timezone,
                 is_try,
             );
-            let with_meta = if field.metadata().is_empty() {
+            let with_meta = if target_meta.is_empty() {
                 time_expr
             } else {
-                cast_or_try_cast_field(time_expr, Arc::clone(&field), is_try)
+                cast_or_try_cast_field(time_expr, Arc::clone(&effective_field), is_try)
             };
-            let truncated =
-                truncate_time_expr_if_needed(with_meta, Some(source_field.as_ref()), &field);
+            let truncated = truncate_time_expr_if_needed(
+                with_meta,
+                Some(source_field.as_ref()),
+                &effective_field,
+            );
             return Ok(Transformed::new(truncated, true, TreeNodeRecursion::Jump));
         }
 
@@ -264,10 +273,10 @@ impl Rewriter<'_> {
                     is_try,
                     from_date,
                 );
-                let out = if unit == TimeUnit::Microsecond && field.metadata().is_empty() {
+                let out = if unit == TimeUnit::Microsecond && target_meta.is_empty() {
                     instant
                 } else {
-                    cast_or_try_cast_field(instant, field, is_try)
+                    cast_or_try_cast_field(instant, effective_field, is_try)
                 };
                 return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
             }
@@ -282,10 +291,10 @@ impl Rewriter<'_> {
                     is_try,
                 )?);
                 let instant = udf.call(vec![unpack_top(value)]);
-                let leaf_target = if !field.is_nullable() {
-                    Arc::new(field.as_ref().clone().with_nullable(true))
+                let leaf_target = if !effective_field.is_nullable() {
+                    Arc::new(effective_field.as_ref().clone().with_nullable(true))
                 } else {
-                    field
+                    effective_field
                 };
                 let out = if unit == TimeUnit::Microsecond
                     && matches_timezone
@@ -364,21 +373,10 @@ impl Rewriter<'_> {
                 } else {
                     instant
                 };
-                let is_type_only =
-                    field.name().is_empty() && field.is_nullable() && field.metadata().is_empty();
-                let target_meta = if is_type_only {
-                    let mut meta = source_field.metadata().clone();
-                    for key in TYPE_METADATA_KEYS {
-                        meta.remove(key);
-                    }
-                    meta
-                } else {
-                    field.metadata().clone()
-                };
                 let rename_to_target = |expr: Expr| {
                     ScalarUDF::from(
                         StructRename::new(field.data_type().clone())
-                            .with_target_metadata(&target_meta),
+                            .with_target_metadata(target_meta),
                     )
                     .call(vec![expr])
                 };

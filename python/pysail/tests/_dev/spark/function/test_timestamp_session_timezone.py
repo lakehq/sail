@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyspark.sql import functions as F  # noqa: N812
+from pyspark.sql import types as T  # noqa: N812
 from pyspark.sql.types import (
     ArrayType,
     IntegerType,
@@ -1849,4 +1851,201 @@ def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coe
                     "{2, 20}",
                 ]
     finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_set_operation_and_to_schema_metadata_preservation_across_temporal_and_interval_coercions(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        m1 = {"comment": "m1"}
+        m2 = {"comment": "m2"}
+
+        # 1. Top-level INTERVAL (YEAR vs YEAR TO MONTH, and HOUR vs DAY TO SECOND) across set operations.
+        iv_y = spark.sql("SELECT INTERVAL '1' YEAR AS iv")
+        iv_y_m1 = iv_y.withMetadata("iv", m1)
+        iv_ym = spark.sql("SELECT INTERVAL '2-3' YEAR TO MONTH AS iv")
+        iv_ym_m1 = iv_ym.withMetadata("iv", m1)
+        iv_ym_m2 = iv_ym.withMetadata("iv", m2)
+
+        assert iv_ym_m1.unionAll(iv_y).schema["iv"].metadata == m1
+        assert iv_ym_m1.exceptAll(iv_y).schema["iv"].metadata == m1
+        assert iv_ym_m1.intersectAll(iv_y).schema["iv"].metadata == m1
+
+        iv_h = spark.sql("SELECT INTERVAL '5' HOUR AS iv")
+        iv_h_m1 = iv_h.withMetadata("iv", m1)
+        iv_ds = spark.sql("SELECT INTERVAL '1 02:03:04' DAY TO SECOND AS iv")
+        iv_ds_m2 = iv_ds.withMetadata("iv", m2)
+
+        if not is_jvm_spark():
+            for df_iv in (
+                iv_y_m1.unionAll(iv_ym),
+                iv_ym.unionAll(iv_y_m1),
+                iv_y_m1.union(iv_ym).distinct(),
+                iv_y_m1.exceptAll(iv_ym),
+                iv_y_m1.exceptAll(iv_ym_m2),
+                iv_y_m1.subtract(iv_ym),
+                iv_y_m1.intersect(iv_ym),
+                iv_y_m1.intersectAll(iv_ym),
+            ):
+                assert df_iv.schema["iv"].metadata == m1
+                wrapped_iv = df_iv.select(F.struct("iv").alias("outer"))
+                assert wrapped_iv.schema["outer"].dataType["iv"].metadata == m1
+            assert iv_y_m1.unionAll(iv_ym_m2).schema["iv"].metadata == m2
+            assert sorted(
+                [tuple(r) for r in iv_y_m1.unionAll(iv_ym).selectExpr("typeof(iv)", "CAST(iv AS STRING)").collect()]
+            ) == [
+                ("interval year to month", "INTERVAL '1-0' YEAR TO MONTH"),
+                ("interval year to month", "INTERVAL '2-3' YEAR TO MONTH"),
+            ]
+
+            for df_dt_iv in (
+                iv_h_m1.unionAll(iv_ds),
+                iv_ds.unionAll(iv_h_m1),
+                iv_h_m1.union(iv_ds).distinct(),
+                iv_h_m1.exceptAll(iv_ds),
+                iv_h_m1.exceptAll(iv_ds_m2),
+                iv_h_m1.subtract(iv_ds),
+                iv_h_m1.intersect(iv_ds),
+                iv_h_m1.intersectAll(iv_ds),
+            ):
+                assert df_dt_iv.schema["iv"].metadata == m1
+            assert iv_h_m1.unionAll(iv_ds_m2).schema["iv"].metadata == m2
+
+        # 2. Duplicate-field and reordered unique-field structs mixing TIMESTAMP_NTZ, DATE, TIMESTAMP, and INT -> BIGINT.
+        dw_ntz = spark.sql("SELECT struct(1 AS a, TIMESTAMP '2024-07-15 12:00:00' AS a) AS s")
+        dn_ntz_m2 = spark.sql("SELECT struct(2 AS a, TIMESTAMP_NTZ '2024-07-15 12:00:00' AS a) AS s").withMetadata(
+            "s", m2
+        )
+        reord_lhs = spark.sql("SELECT struct(DATE '2024-03-10' AS d, 1 AS a) AS s").withMetadata("s", m1)
+        reord_rhs = spark.sql("SELECT struct(CAST(2 AS BIGINT) AS a, TIMESTAMP '2024-07-15 12:00:00' AS d) AS s")
+        dup_dt_m1 = spark.sql("SELECT struct(1 AS a, DATE '2024-03-10' AS a) AS s").withMetadata("s", m1)
+        dup_ts = spark.sql("SELECT struct(CAST(2 AS BIGINT) AS a, TIMESTAMP '2024-07-15 12:00:00' AS a) AS s")
+
+        if not is_jvm_spark():
+            for dup_op in (
+                dw_ntz.unionAll(dn_ntz_m2),
+                dn_ntz_m2.unionAll(dw_ntz),
+                dn_ntz_m2.union(dw_ntz).distinct(),
+                dn_ntz_m2.intersect(dw_ntz),
+                dn_ntz_m2.subtract(dw_ntz),
+            ):
+                assert dup_op.schema["s"].metadata == m2
+                wrapped_dup = dup_op.select(F.struct("s").alias("outer"))
+                assert wrapped_dup.schema["outer"].dataType["s"].metadata == m2
+            assert sorted([r[0] for r in dw_ntz.unionAll(dn_ntz_m2).selectExpr("CAST(s AS STRING)").collect()]) == [
+                "{1, 2024-07-15 12:00:00}",
+                "{2, 2024-07-15 12:00:00}",
+            ]
+
+            for reord_op in (
+                reord_lhs.unionAll(reord_rhs),
+                reord_rhs.unionAll(reord_lhs),
+                reord_lhs.union(reord_rhs).distinct(),
+                reord_lhs.intersect(reord_rhs),
+                reord_lhs.subtract(reord_rhs),
+            ):
+                assert reord_op.schema["s"].metadata == m1
+                wrapped_reord = reord_op.select(F.struct("s").alias("outer"))
+                assert wrapped_reord.schema["outer"].dataType["s"].metadata == m1
+            reord_rows = sorted(
+                [
+                    tuple(r)
+                    for r in reord_rhs.unionAll(reord_lhs)
+                    .select(F.struct("s").alias("outer"))
+                    .sort("outer")
+                    .selectExpr("outer.s.a", "unix_seconds(outer.s.d)")
+                    .collect()
+                ]
+            )
+            assert reord_rows == [(1, 1710057600), (2, 1721070000)]
+
+            for dup_dt_op in (
+                dup_dt_m1.unionAll(dup_ts),
+                dup_ts.unionAll(dup_dt_m1),
+                dup_dt_m1.union(dup_ts).distinct(),
+                dup_dt_m1.intersect(dup_ts),
+                dup_dt_m1.subtract(dup_ts),
+            ):
+                assert dup_dt_op.schema["s"].metadata == m1
+
+            spark.conf.set("spark.sql.ansi.enabled", "false")
+            dup_str = spark.sql("SELECT struct(1 AS a, '2024-03-10' AS a) AS s")
+            for dup_dstr_op in (
+                dup_str.unionAll(dup_dt_m1),
+                dup_dt_m1.unionAll(dup_str),
+                dup_dt_m1.intersect(dup_str),
+                dup_dt_m1.subtract(dup_str),
+            ):
+                assert dup_dstr_op.schema["s"].metadata == m1
+            spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+
+        # 3. df.to(schema) add ({} -> m1), replace (m1 -> m2), and clear (m1 -> {}) on INTERVAL, TIMESTAMP->STRING,
+        #    and duplicate-field structs, including post-OptimizeProjections F.struct(col) metadata preservation.
+        iv_base = spark.range(2).selectExpr("make_ym_interval(CAST(id AS INT) + 1, 0) AS iv")
+        for target_meta in (m1, m2, {}):
+            if is_jvm_spark() and not target_meta:
+                continue
+            src = iv_base if target_meta == m1 else iv_base.withMetadata("iv", m1)
+            to_iv = src.to(StructType([StructField("iv", T.YearMonthIntervalType(0, 1), True, metadata=target_meta)]))
+            assert to_iv.schema["iv"].metadata == target_meta
+            wrapped = to_iv.select(F.struct("iv").alias("outer"))
+            assert wrapped.schema["outer"].dataType["iv"].metadata == target_meta
+            assert [r[0] for r in wrapped.sort("outer").selectExpr("CAST(outer.iv AS STRING)").collect()] == [
+                "INTERVAL '1-0' YEAR TO MONTH",
+                "INTERVAL '2-0' YEAR TO MONTH",
+            ]
+            assert len(wrapped.groupBy("outer").count().select("count").collect()) == 2
+
+        ts_base = spark.range(2).selectExpr(
+            "CASE WHEN id = 0 THEN TIMESTAMP '2024-07-15 12:00:00' ELSE TIMESTAMP '2024-01-15 08:30:00' END AS ts"
+        )
+        for target_meta in (m1, m2, {}):
+            if is_jvm_spark() and not target_meta:
+                continue
+            src = ts_base if target_meta == m1 else ts_base.withMetadata("ts", m1)
+            to_str = src.to(StructType([StructField("ts", T.StringType(), True, metadata=target_meta)]))
+            assert to_str.schema["ts"].metadata == target_meta
+            wrapped = to_str.select(F.struct("ts").alias("outer"))
+            assert wrapped.schema["outer"].dataType["ts"].metadata == target_meta
+            assert [r[0] for r in wrapped.sort("outer").selectExpr("outer.ts").collect()] == [
+                "2024-01-15 08:30:00",
+                "2024-07-15 12:00:00",
+            ]
+            assert len(wrapped.groupBy("outer").count().collect()) == 2
+
+        if not is_jvm_spark():
+            dup_same = spark.range(2).selectExpr("struct(CAST(id AS INT) AS a, CAST(id + 10 AS BIGINT) AS a) AS s")
+            dup_same_type = StructType([StructField("a", IntegerType(), False), StructField("a", LongType(), False)])
+            dup_tz = spark.range(2).selectExpr(
+                "struct(CAST(id AS INT) AS a, "
+                "CASE WHEN id = 0 THEN TIMESTAMP_NTZ '2024-03-10 02:30:00' "
+                "ELSE TIMESTAMP_NTZ '2024-07-15 12:00:00' END AS a) AS s"
+            )
+            dup_tz_type = StructType([StructField("a", IntegerType(), True), StructField("a", TimestampType(), True)])
+            for dup_df, dup_dt, expected_strs in (
+                (dup_same, dup_same_type, ["{0, 10}", "{1, 11}"]),
+                (dup_tz, dup_tz_type, ["{0, 2024-03-10 03:30:00}", "{1, 2024-07-15 12:00:00}"]),
+            ):
+                for target_meta in (m1, m2, {}):
+                    src = dup_df if target_meta == m1 else dup_df.withMetadata("s", m1)
+                    to_dup = src.to(StructType([StructField("s", dup_dt, True, metadata=target_meta)]))
+                    assert to_dup.schema["s"].metadata == target_meta
+                    wrapped = to_dup.select(F.struct("s").alias("outer"))
+                    assert wrapped.schema["outer"].dataType["s"].metadata == target_meta
+                    assert [
+                        r[0] for r in wrapped.sort("outer").selectExpr("CAST(outer.s AS STRING)").collect()
+                    ] == expected_strs
+                    assert sorted(
+                        [
+                            tuple(r)
+                            for r in wrapped.groupBy("outer")
+                            .count()
+                            .selectExpr("CAST(outer.s AS STRING)", "count")
+                            .collect()
+                        ]
+                    ) == [(s, 1) for s in expected_strs]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
         spark.conf.set("spark.sql.session.timeZone", prev_tz)

@@ -996,8 +996,7 @@ fn cast_struct_with_mode(
 
     if renamed_type == unique_to {
         if has_duplicate_names {
-            let has_target_meta = target_field.is_some_and(|tf| !tf.metadata().is_empty());
-            return if from != to || has_target_meta {
+            return if from != to || target_field.is_some() {
                 rename_to_target(expr)
             } else {
                 expr

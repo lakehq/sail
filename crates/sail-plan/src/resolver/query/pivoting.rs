@@ -26,6 +26,7 @@ use sail_common_datafusion::utils::scalar::scalar_from_array;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::explode;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
+use sail_function::scalar::r#struct::struct_rename::cast_struct_for_coercion_to_field;
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
 use crate::error::{PlanError, PlanResult};
@@ -486,7 +487,12 @@ impl PlanResolver<'_> {
                             .clone()
                             .with_nullable(cur_field.is_nullable()),
                     );
-                    expr::Expr::Cast(expr::Cast::new_from_field(Box::new(coerced), cast_target))
+                    cast_struct_for_coercion_to_field(
+                        coerced,
+                        cur_field.data_type(),
+                        cast_target,
+                        false,
+                    )
                 };
                 Ok(ScalarUDF::from(StructFromFields::new(vec![
                     variable_column_name.to_string(),

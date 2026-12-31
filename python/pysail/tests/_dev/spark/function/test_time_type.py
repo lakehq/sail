@@ -3470,3 +3470,105 @@ def test_zero_output_column_python_udtf_preserves_rows_and_time_passthrough(spar
                 assert [tuple(r) for r in arrow_mixed_batch_df.collect()] == [(), ()]
     finally:
         spark.conf.set("spark.sql.execution.pythonUDTF.arrow.enabled", prev_arrow)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail TIME(0..9) metadata preservation across set operations and df.to(schema)",
+)
+def test_time_set_operations_and_to_schema_metadata_preservation(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        m1 = {"comment": "m1"}
+        m2 = {"comment": "m2"}
+
+        # 1. Top-level TIME(p): same-tier (TIME(2) vs TIME(4)) and cross-tier (TIME(2) vs TIME(8)).
+        t2 = spark.sql("SELECT CAST(TIME '01:02:03.45' AS TIME(2)) AS t")
+        t2_m1 = t2.withMetadata("t", m1)
+        t4 = spark.sql("SELECT CAST(TIME '04:05:06.7891' AS TIME(4)) AS t")
+        t4_m2 = t4.withMetadata("t", m2)
+        t8 = spark.sql("SELECT CAST(TIME '09:08:07.12345678' AS TIME(8)) AS t")
+        t8_m2 = t8.withMetadata("t", m2)
+
+        for peer, peer_m2, expected_ty, expected_vals in (
+            (t4, t4_m2, "time(4)", ["01:02:03.45", "04:05:06.7891"]),
+            (t8, t8_m2, "time(8)", ["01:02:03.45", "09:08:07.12345678"]),
+        ):
+            for op_df in (
+                t2_m1.unionAll(peer),
+                peer.unionAll(t2_m1),
+                t2_m1.union(peer).distinct(),
+                t2_m1.exceptAll(peer),
+                t2_m1.exceptAll(peer_m2),
+                t2_m1.subtract(peer),
+                t2_m1.intersect(peer),
+                t2_m1.intersectAll(peer),
+            ):
+                assert op_df.schema["t"].metadata == m1
+                wrapped = op_df.select(F.struct("t").alias("outer"))
+                assert wrapped.schema["outer"].dataType["t"].metadata == m1
+            assert t2_m1.unionAll(peer_m2).schema["t"].metadata == m2
+            assert sorted(
+                [tuple(r) for r in peer.unionAll(t2_m1).selectExpr("typeof(t)", "CAST(t AS STRING)").collect()]
+            ) == [(expected_ty, v) for v in expected_vals]
+
+        # 2. Duplicate-field and reordered unique-field structs mixing TIMESTAMP_NTZ/TIMESTAMP, INT->BIGINT, and TIME(2)/TIME(5)/TIME(8).
+        dup_lhs = spark.sql(
+            "SELECT struct(1 AS a, TIMESTAMP '2024-07-15 12:00:00' AS a, CAST(TIME '04:05:06.78912' AS TIME(5)) AS t) AS s"
+        )
+        dup_rhs_m2 = spark.sql(
+            "SELECT struct(CAST(2 AS BIGINT) AS a, TIMESTAMP_NTZ '2024-03-10 02:30:00' AS a, CAST(TIME '01:02:03.45' AS TIME(2)) AS t) AS s"
+        ).withMetadata("s", m2)
+        for dup_op in (
+            dup_lhs.unionAll(dup_rhs_m2),
+            dup_rhs_m2.unionAll(dup_lhs),
+            dup_rhs_m2.union(dup_lhs).distinct(),
+            dup_rhs_m2.intersect(dup_lhs),
+            dup_rhs_m2.subtract(dup_lhs),
+        ):
+            assert dup_op.schema["s"].metadata == m2
+            wrapped_dup = dup_op.select(F.struct("s").alias("outer"))
+            assert wrapped_dup.schema["outer"].dataType["s"].metadata == m2
+        assert sorted([r[0] for r in dup_lhs.unionAll(dup_rhs_m2).selectExpr("CAST(s AS STRING)").collect()]) == [
+            "{1, 2024-07-15 12:00:00, 04:05:06.78912}",
+            "{2, 2024-03-10 03:30:00, 01:02:03.45}",
+        ]
+
+        reord_lhs_m1 = spark.sql(
+            "SELECT struct(CAST(TIME '01:02:03.45' AS TIME(2)) AS t, TIMESTAMP_NTZ '2024-07-15 12:00:00' AS ts, 1 AS a) AS s"
+        ).withMetadata("s", m1)
+        reord_rhs = spark.sql(
+            "SELECT struct(CAST(2 AS BIGINT) AS a, TIMESTAMP '2024-07-15 12:00:00' AS ts, CAST(TIME '09:08:07.12345678' AS TIME(8)) AS t) AS s"
+        )
+        for reord_op in (
+            reord_lhs_m1.unionAll(reord_rhs),
+            reord_rhs.unionAll(reord_lhs_m1),
+            reord_lhs_m1.union(reord_rhs).distinct(),
+            reord_lhs_m1.intersect(reord_rhs),
+            reord_lhs_m1.subtract(reord_rhs),
+        ):
+            assert reord_op.schema["s"].metadata == m1
+            wrapped_reord = reord_op.select(F.struct("s").alias("outer"))
+            assert wrapped_reord.schema["outer"].dataType["s"].metadata == m1
+
+        # 3. df.to(schema) on top-level TIME(2) (from TIME(6) with truncation and from TIMESTAMP) verifying add, replace, clear.
+        t6_base = spark.range(2).selectExpr(
+            "CASE WHEN id = 0 THEN TIME '12:34:56.789123' ELSE TIME '01:02:03.456789' END AS t"
+        )
+        for target_meta in (m1, m2, {}):
+            src = t6_base if target_meta == m1 else t6_base.withMetadata("t", m1)
+            to_t2 = src.to(T.StructType([T.StructField("t", T.TimeType(2), True, metadata=target_meta)]))
+            assert to_t2.schema["t"].metadata == target_meta
+            wrapped = to_t2.select(F.struct("t").alias("outer"))
+            assert wrapped.schema["outer"].dataType["t"].metadata == target_meta
+            assert [
+                tuple(r)
+                for r in wrapped.sort("outer").selectExpr("typeof(outer.t)", "CAST(outer.t AS STRING)").collect()
+            ] == [
+                ("time(2)", "01:02:03.45"),
+                ("time(2)", "12:34:56.78"),
+            ]
+            assert len(wrapped.groupBy("outer").count().collect()) == 2
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

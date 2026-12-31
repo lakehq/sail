@@ -79,9 +79,9 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, cast_expr_to_field,
     cast_output_nullable, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
-    contains_time_precision_metadata, data_type_contains_ree_time, field_time_precision,
-    field_with_time_precision, fields_have_same_logical_type, overlay_type_metadata,
-    sync_top_level_type_metadata, unwrap_time_encodings,
+    contains_time_precision_metadata, data_type_contains_ree_time, explicit_cast_target_field,
+    field_time_precision, field_with_time_precision, fields_have_same_logical_type,
+    overlay_type_metadata, sync_top_level_type_metadata, unwrap_time_encodings,
 };
 use sail_common_datafusion::time_truncate::{
     field_needs_time_truncation, field_needs_time_truncation_for_coercion,
@@ -1586,8 +1586,11 @@ fn cast_preserving_time_precision(
         && is_time_data_type(src_field.data_type())
         && let Some(src_p) = field_time_precision(src_field.as_ref())
     {
-        let target_field =
-            field_with_time_precision(Field::new("cast", data_type.clone(), out_nullable), src_p);
+        let preserved_meta =
+            sync_top_level_type_metadata(src_field.metadata(), &Default::default());
+        let base_target =
+            explicit_cast_target_field(data_type.clone(), out_nullable, preserved_meta);
+        let target_field = field_with_time_precision(Arc::unwrap_or_clone(base_target), src_p);
         let casted = Expr::Cast(Cast::new_from_field(
             Box::new(expr),
             Arc::new(target_field.clone()),
@@ -1607,15 +1610,15 @@ fn cast_preserving_time_precision(
         let mut cleaned_meta = src_field.metadata().clone();
         cleaned_meta.remove(SPARK_TIME_PRECISION_METADATA_KEY);
         let target_field =
-            Field::new("cast", data_type.clone(), out_nullable).with_metadata(cleaned_meta);
+            explicit_cast_target_field(data_type.clone(), out_nullable, cleaned_meta);
         let casted = Expr::Cast(Cast::new_from_field(
             Box::new(expr),
-            Arc::new(target_field.clone()),
+            Arc::clone(&target_field),
         ));
         return Ok(truncate_time_expr_if_needed(
             casted,
             Some(src_field.as_ref()),
-            &target_field,
+            target_field.as_ref(),
         ));
     }
     let casted = if let Some(ref src_field) = src_field
@@ -1624,25 +1627,28 @@ fn cast_preserving_time_precision(
     {
         let preserved_meta =
             sync_top_level_type_metadata(src_field.metadata(), &Default::default());
-        let target = Arc::new(
-            Field::new("cast", data_type.clone(), out_nullable).with_metadata(preserved_meta),
-        );
+        let target = explicit_cast_target_field(data_type.clone(), out_nullable, preserved_meta);
         cast_struct_for_coercion_to_field(expr, src_field.data_type(), target, false)
-    } else if src_field.as_ref().is_some_and(|f| {
-        !f.is_nullable() && out_nullable && can_cast_types(f.data_type(), data_type)
-    }) {
+    } else if let Some(ref src_field) = src_field
+        && !src_field.is_nullable()
+        && out_nullable
+        && can_cast_types(src_field.data_type(), data_type)
+    {
+        let preserved_meta =
+            sync_top_level_type_metadata(src_field.metadata(), &Default::default());
         Expr::Cast(Cast::new_from_field(
             Box::new(expr),
-            Arc::new(Field::new("cast", data_type.clone(), true)),
+            explicit_cast_target_field(data_type.clone(), true, preserved_meta),
         ))
     } else {
         expr.cast_to(data_type, schema)?
     };
-    let target_field = Field::new("cast", data_type.clone(), out_nullable);
+    let target_field =
+        explicit_cast_target_field(data_type.clone(), out_nullable, Default::default());
     Ok(truncate_time_expr_for_coercion_if_needed(
         casted,
         src_field.as_deref(),
-        &target_field,
+        target_field.as_ref(),
     ))
 }
 
@@ -1652,31 +1658,34 @@ pub fn coerce_expr_to_target_field(
     target_field: &Field,
     schema: &DFSchema,
 ) -> Result<Expr> {
-    if fields_have_same_logical_type(src_field, target_field) {
+    let expected_meta = sync_top_level_type_metadata(src_field.metadata(), target_field.metadata());
+    let (_, current_field) = expr.to_field(schema)?;
+    if fields_have_same_logical_type(current_field.as_ref(), target_field)
+        && current_field.metadata() == &expected_meta
+        && !field_needs_time_truncation_for_coercion(Some(src_field), target_field)
+    {
         return Ok(expr);
     }
     let has_duplicate_names =
         unique_struct_field_names(target_field.data_type()) != *target_field.data_type();
-    let expected_meta = sync_top_level_type_metadata(src_field.metadata(), target_field.metadata());
-    let casted = if src_field.data_type() != target_field.data_type() {
+    let casted = if current_field.data_type() != target_field.data_type() {
         cast_preserving_time_precision(expr, target_field.data_type(), schema)?
     } else {
         expr
     };
     let (_, casted_field) = casted.to_field(schema)?;
-    let casted = if has_duplicate_names {
+    let casted = if has_duplicate_names
+        || !all_nested_structs_coercible_by_name(casted_field.data_type(), target_field.data_type())
+    {
         if fields_have_same_logical_type(casted_field.as_ref(), target_field)
             && casted_field.metadata() == &expected_meta
         {
             casted
         } else {
-            let target = Arc::new(
-                Field::new(
-                    "cast",
-                    target_field.data_type().clone(),
-                    cast_output_nullable(casted_field.as_ref(), target_field.data_type()),
-                )
-                .with_metadata(expected_meta.clone()),
+            let target = explicit_cast_target_field(
+                target_field.data_type().clone(),
+                cast_output_nullable(casted_field.as_ref(), target_field.data_type()),
+                expected_meta.clone(),
             );
             cast_struct_for_coercion_to_field(casted, casted_field.data_type(), target, false)
         }
@@ -1686,16 +1695,11 @@ pub fn coerce_expr_to_target_field(
     let truncated =
         truncate_time_expr_for_coercion_if_needed(casted, Some(src_field), target_field);
     let (_, out_field) = truncated.to_field(schema)?;
-    if out_field.data_type() != target_field.data_type()
-        || (has_duplicate_names && out_field.metadata() != &expected_meta)
-    {
-        let target = Arc::new(
-            Field::new(
-                "cast",
-                target_field.data_type().clone(),
-                out_field.is_nullable(),
-            )
-            .with_metadata(expected_meta),
+    if out_field.data_type() != target_field.data_type() || out_field.metadata() != &expected_meta {
+        let target = explicit_cast_target_field(
+            target_field.data_type().clone(),
+            out_field.is_nullable(),
+            expected_meta,
         );
         Ok(cast_struct_for_coercion_to_field(
             truncated,
@@ -2169,17 +2173,23 @@ fn coerce_union_branch_expr(expr: Expr, src_schema: &DFSchema, dst_field: &Field
         other => (other, None, false),
     };
     let out_nullable = cast_output_nullable(src_field.as_ref(), dst_field.data_type());
+    let make_cast_field = || {
+        explicit_cast_target_field(
+            dst_field.data_type().clone(),
+            out_nullable,
+            sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata()),
+        )
+    };
     let casted =
         if !all_nested_structs_coercible_by_name(src_field.data_type(), dst_field.data_type())
             && can_cast_struct_for_coercion(src_field.data_type(), dst_field.data_type())
         {
-            let cast_meta =
-                sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata());
-            let cast_field = Arc::new(
-                Field::new("cast", dst_field.data_type().clone(), out_nullable)
-                    .with_metadata(cast_meta),
-            );
-            cast_struct_for_coercion_to_field(inner, src_field.data_type(), cast_field, false)
+            cast_struct_for_coercion_to_field(
+                inner,
+                src_field.data_type(),
+                make_cast_field(),
+                false,
+            )
         } else if (!type_meta_differs
             && !dst_has_type_meta
             && !had_alias_metadata
@@ -2188,24 +2198,14 @@ fn coerce_union_branch_expr(expr: Expr, src_schema: &DFSchema, dst_field: &Field
         {
             inner.cast_to(dst_field.data_type(), src_schema)?
         } else {
-            let cast_meta =
-                sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata());
-            let cast_field = Arc::new(
-                Field::new("cast", dst_field.data_type().clone(), out_nullable)
-                    .with_metadata(cast_meta),
-            );
-            Expr::Cast(Cast::new_from_field(Box::new(inner), cast_field))
+            Expr::Cast(Cast::new_from_field(Box::new(inner), make_cast_field()))
         };
     let casted = if field_needs_time_truncation_for_coercion(Some(src_field.as_ref()), dst_field) {
         let truncated =
             truncate_time_expr_for_coercion_if_needed(casted, Some(src_field.as_ref()), dst_field);
-        let cast_meta = sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata());
+        let cast_field = make_cast_field();
         let (_, trunc_field) = truncated.to_field(src_schema)?;
-        if trunc_field.metadata() != &cast_meta {
-            let cast_field = Arc::new(
-                Field::new("cast", dst_field.data_type().clone(), out_nullable)
-                    .with_metadata(cast_meta),
-            );
+        if trunc_field.metadata() != cast_field.metadata() {
             cast_struct_for_coercion_to_field(truncated, dst_field.data_type(), cast_field, false)
         } else {
             truncated

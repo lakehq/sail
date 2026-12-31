@@ -13,8 +13,8 @@ use datafusion_expr::{
 use indexmap::IndexMap;
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
-    cast_output_nullable, field_has_type_metadata, field_with_type_metadata,
-    fields_have_same_logical_type,
+    cast_output_nullable, explicit_cast_target_field, field_has_type_metadata,
+    field_with_type_metadata, fields_have_same_logical_type,
 };
 use sail_common_datafusion::time_truncate::{
     field_needs_time_truncation_by_name, truncate_time_expr_by_name_if_needed,
@@ -100,9 +100,10 @@ impl PlanResolver<'_> {
             } else {
                 let out_nullable =
                     cast_output_nullable(input_field.as_ref(), target_field.data_type());
-                let cast_field = Arc::new(
-                    Field::new("", target_field.data_type().clone(), out_nullable)
-                        .with_metadata(target_field.metadata().clone()),
+                let cast_field = explicit_cast_target_field(
+                    target_field.data_type().clone(),
+                    out_nullable,
+                    target_field.metadata().clone(),
                 );
                 let (expr, unpacked_input_type) = unpack_nested_encoded_structs_for_target(
                     expr,

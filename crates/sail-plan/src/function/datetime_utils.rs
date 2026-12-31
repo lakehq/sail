@@ -12,8 +12,9 @@ use sail_common_datafusion::data_type::{
     unwrap_dictionary_and_ree, unwrap_encoded_field,
 };
 use sail_common_datafusion::metadata::{
-    cast_output_nullable, coerced_type_field, data_type_contains_time, field_time_precision,
-    field_with_type_metadata, fields_have_same_logical_type, overlay_type_metadata,
+    cast_output_nullable, coerced_type_field, data_type_contains_time, explicit_cast_target_field,
+    field_time_precision, field_with_type_metadata, fields_have_same_logical_type,
+    overlay_type_metadata, sync_top_level_type_metadata,
 };
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
@@ -23,7 +24,7 @@ use sail_function::scalar::datetime::timestamp_cast::{
     cast_local_to_ltz_bijective, cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
 use sail_function::scalar::r#struct::struct_rename::{
-    can_cast_struct_for_coercion, cast_struct_for_coercion,
+    can_cast_struct_for_coercion, cast_struct_for_coercion, cast_struct_for_coercion_to_field,
 };
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
@@ -594,6 +595,46 @@ pub(crate) fn cast_to_common_timestamp_type(
         }
         _ if data_type == target => value,
         _ => cast_struct_for_coercion(value, data_type, target, false),
+    }
+}
+
+/// Casts a column/field expression to its common type with TIMESTAMP_NTZ and TIMESTAMP values,
+/// preserving non-type metadata from `field`.
+pub(crate) fn cast_to_common_timestamp_type_with_field(
+    value: expr::Expr,
+    field: &Field,
+    target: &DataType,
+    session_timezone: &Arc<str>,
+) -> expr::Expr {
+    let data_type = field.data_type();
+    if data_type == target {
+        return value;
+    }
+    let preserved_meta = sync_top_level_type_metadata(field.metadata(), &Default::default());
+    let target_field = |metadata| {
+        explicit_cast_target_field(
+            target.clone(),
+            cast_output_nullable(field, target),
+            metadata,
+        )
+    };
+    match (unwrap_dictionary_and_ree(data_type), target) {
+        (DataType::Timestamp(_, _), _)
+        | (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_))) => {
+            let converted = cast_to_session_timestamp(value, data_type, session_timezone);
+            if preserved_meta.is_empty() {
+                converted
+            } else {
+                expr::Expr::Cast(expr::Cast::new_from_field(
+                    Box::new(converted),
+                    target_field(preserved_meta),
+                ))
+            }
+        }
+        _ if preserved_meta.is_empty() => cast_struct_for_coercion(value, data_type, target, false),
+        _ => {
+            cast_struct_for_coercion_to_field(value, data_type, target_field(preserved_meta), false)
+        }
     }
 }
 
