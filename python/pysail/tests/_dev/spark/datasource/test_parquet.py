@@ -2351,6 +2351,12 @@ def test_indexed_array_field_prunes_parquet_leaves(spark, tmp_path, fmt, mapping
         spark.sql("DROP TABLE nested_items")
 
 
+def test_indexed_array_field_with_empty_name(spark, tmp_path):
+    pq.write_table(pa.table({"a": [[{"": 7, "other": 9}]]}), tmp_path / "items.parquet")
+    df = spark.read.parquet(str(tmp_path))
+    assert df.select(df.a[0].getField("")).collect() == [(7,)]
+
+
 def test_indexed_array_field_validity_and_bounds(spark, tmp_path):
     items = [[{"x": 3, "y": "a"}, {"x": 9, "y": "b"}], [None], None, [{"x": None, "y": "c"}], []]
     pq.write_table(pa.table({"id": range(len(items)), "a": items}), tmp_path / "items.parquet")

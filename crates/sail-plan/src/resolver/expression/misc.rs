@@ -450,9 +450,15 @@ impl PlanResolver<'_> {
                         "missing or ambiguous field: {name}"
                     )));
                 };
-                match project_indexed_field(&expr, field, child_is_attribute_path)? {
-                    Some(projected) => projected,
-                    None => expr.field(field.name().to_string()),
+                // Delta CHECK constraints allow indexing but reject projections
+                // over every array element. Preserve the original access for validation.
+                if state.config().validate_scalar_function.is_none()
+                    && let Some(projected) =
+                        project_indexed_field(&expr, field, child_is_attribute_path)?
+                {
+                    projected
+                } else {
+                    expr.field(field.name().to_string())
                 }
             }
             _ => {

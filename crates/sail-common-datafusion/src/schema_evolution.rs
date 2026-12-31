@@ -440,7 +440,10 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
                 .as_ref()
                 .clone()
                 .with_data_type(requested.clone());
-            let input = physical_projection(&cast.input_field, &target, cast.matching)?;
+            let Some(input) = physical_projection(&cast.input_field, &target, cast.matching)?
+            else {
+                return Ok(None);
+            };
             let Some(value) = self.project_parquet_access(&cast.expr, input.data_type())? else {
                 return Ok(None);
             };
@@ -463,8 +466,7 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
                 cast.target_field(),
                 StructFieldMatching::Name,
             )?
-            .data_type()
-                == requested
+            .is_some_and(|field| field.data_type() == requested)
         {
             return self.project_parquet_path(column, &[], expr, requested);
         }
@@ -709,7 +711,12 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         // as usual, including renames and type promotions.
         let clipped;
         if path.is_empty() && requested != physical.data_type() {
-            clipped = physical_projection(physical, &target, self.matching)?;
+            let Some(projected) = physical_projection(physical, &target, self.matching)? else {
+                // An older file can lack the requested child. Evolve the full
+                // column first so the cast still has overlapping fields.
+                return Ok(None);
+            };
+            clipped = projected;
             if clipped.data_type() != physical.data_type() {
                 leaf = Arc::new(CastExpr::new_with_target_field(
                     leaf,
@@ -967,35 +974,34 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
     }
 }
 
-/// Translate a projected array field path back to the physical schema. Keep
-/// whole subtrees for missing fields (defaults need parent validity) and types
-/// other than lists and structs.
+/// Translate a projected array field path back to the physical schema.
+/// Decline the whole projection when any child is absent or ambiguous.
 fn physical_projection(
     source: &Arc<Field>,
     target: &Field,
     matching: StructFieldMatching,
-) -> Result<Arc<Field>> {
+) -> Result<Option<Arc<Field>>> {
     let ty = match (source.data_type(), target.data_type()) {
         (DataType::List(item), DataType::List(requested)) => {
-            DataType::List(physical_projection(item, requested, matching)?)
+            physical_projection(item, requested, matching)?.map(DataType::List)
         }
         (DataType::LargeList(item), DataType::LargeList(requested)) => {
-            DataType::LargeList(physical_projection(item, requested, matching)?)
+            physical_projection(item, requested, matching)?.map(DataType::LargeList)
         }
         (DataType::Struct(fields), DataType::Struct(requested)) if requested.len() == 1 => {
             let Some((_, child)) = find_matching_struct_field(fields, &requested[0], matching)?
             else {
-                return Ok(Arc::clone(source));
+                return Ok(None);
             };
             if fields.iter().filter(|f| f.name() == child.name()).count() != 1 {
-                return Ok(Arc::clone(source));
+                return Ok(None);
             }
-            let projected = physical_projection(child, &requested[0], matching)?;
-            DataType::Struct(vec![projected].into())
+            physical_projection(child, &requested[0], matching)?
+                .map(|field| DataType::Struct(vec![field].into()))
         }
-        _ => return Ok(Arc::clone(source)),
+        _ => return Ok(Some(Arc::clone(source))),
     };
-    Ok(Arc::new(source.as_ref().clone().with_data_type(ty)))
+    Ok(ty.map(|ty| Arc::new(source.as_ref().clone().with_data_type(ty))))
 }
 
 fn narrow_parquet_struct(ty: &DataType, path: &[&str], requested: &DataType) -> Option<DataType> {
@@ -4962,8 +4968,8 @@ mod tests {
         let project = |target| {
             physical_projection(&source, &list(vec![target]), StructFieldMatching::FieldId)
         };
-        assert_eq!(project(field("x", 5))?, list(vec![field("old_x", 5)]));
-        assert_eq!(project(field("x", 9))?, source);
+        assert_eq!(project(field("x", 5))?, Some(list(vec![field("old_x", 5)])));
+        assert_eq!(project(field("x", 9))?, None);
         let mapped = Field::new("x", DataType::Int64, true).with_metadata(HashMap::from([(
             DELTA_COLUMN_MAPPING_PHYSICAL_NAME_METADATA_KEY.to_owned(),
             "old_x".to_owned(),
@@ -4974,7 +4980,7 @@ mod tests {
                 &list(vec![Arc::new(mapped)]),
                 StructFieldMatching::PhysicalName
             )?,
-            list(vec![field("old_x", 5)])
+            Some(list(vec![field("old_x", 5)]))
         );
         Ok(())
     }

@@ -39,12 +39,9 @@ impl ArrayStructField {
     }
 
     fn field_name<'a>(&self, value: Option<&'a ScalarValue>) -> Result<&'a str> {
-        value
-            .and_then(|x| x.try_as_str().flatten())
-            .filter(|x| !x.is_empty())
-            .ok_or_else(|| {
-                plan_datafusion_err!("{} requires a non-empty literal field name", self.name())
-            })
+        value.and_then(|x| x.try_as_str().flatten()).ok_or_else(|| {
+            plan_datafusion_err!("{} requires a literal string field name", self.name())
+        })
     }
 
     fn list_field(data_type: &DataType) -> Result<&FieldRef> {
@@ -192,20 +189,11 @@ impl ScalarUDFImpl for ArrayStructField {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs {
-            args, arg_fields, ..
-        } = args;
-        let field_name = arg_fields
-            .get(1)
-            .and_then(|_| args.get(1))
-            .and_then(|arg| match arg {
-                ColumnarValue::Scalar(value) => value.try_as_str().flatten(),
-                ColumnarValue::Array(_) => None,
-            })
-            .filter(|x| !x.is_empty())
-            .ok_or_else(|| {
-                plan_datafusion_err!("{} requires a non-empty literal field name", self.name())
-            })?;
+        let args = args.args;
+        let field_name = self.field_name(args.get(1).and_then(|arg| match arg {
+            ColumnarValue::Scalar(value) => Some(value),
+            ColumnarValue::Array(_) => None,
+        }))?;
         let arrays = ColumnarValue::values_to_arrays(&args[..1])?;
         let [array] = arrays.as_slice() else {
             return exec_err!("{} requires an array argument", self.name());
