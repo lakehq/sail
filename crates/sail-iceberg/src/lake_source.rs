@@ -138,6 +138,8 @@ impl DataSource for IcebergLakeSource {
         writer_options.target_file_size(&properties)?;
         writer_options.delete_granularity(&properties)?;
         writer_options.target_delete_file_size(&properties)?;
+        writer_options.write_distribution_mode(&properties, true, false)?;
+        writer_options.fanout_enabled(&properties, false)?;
         writer_options.parquet_properties(&properties)?;
         writer_options.variant_shredding_config(&properties)?;
         Ok(())
@@ -555,7 +557,7 @@ impl LakeSource for IcebergLakeSource {
 
     async fn plan_row_level_operation(
         &self,
-        _ctx: &dyn Session,
+        ctx: &dyn Session,
         operation: RowLevelOperation,
     ) -> Result<LogicalPlan> {
         match operation {
@@ -577,8 +579,12 @@ impl LakeSource for IcebergLakeSource {
                     node: Arc::new(node),
                 }))
             }
-            RowLevelOperation::Delete(info) => crate::logical::delete::expand_delete_node(*info),
-            RowLevelOperation::Update(info) => crate::logical::update::expand_update_node(*info),
+            RowLevelOperation::Delete(info) => {
+                crate::logical::delete::expand_delete_node(ctx, *info)
+            }
+            RowLevelOperation::Update(info) => {
+                crate::logical::update::expand_update_node(ctx, *info)
+            }
             RowLevelOperation::Merge(info) => crate::logical::merge::expand_merge_node(*info),
         }
     }
@@ -1444,6 +1450,7 @@ pub(crate) async fn plan_iceberg_write(
     if let Some(target_file_size) = target_file_size {
         options.target_file_size_bytes = Some(target_file_size);
     }
+    options.preserve_input_partitions = preserve_input_partitions;
     let table_schema = table
         .as_ref()
         .filter(|_| !replaces_schema)

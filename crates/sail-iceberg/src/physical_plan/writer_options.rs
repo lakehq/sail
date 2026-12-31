@@ -19,6 +19,8 @@ const PARQUET_SHRED_VARIANTS: &str = "write.parquet.shred-variants";
 const PARQUET_VARIANT_INFERENCE_BUFFER_SIZE: &str = "write.parquet.variant-inference-buffer-size";
 const DELETE_GRANULARITY_PROPERTY: &str = "write.delete.granularity";
 const DELETE_TARGET_FILE_SIZE_PROPERTY: &str = "write.delete.target-file-size-bytes";
+const WRITE_DISTRIBUTION_MODE_PROPERTY: &str = "write.distribution-mode";
+const WRITE_SPARK_FANOUT_ENABLED_PROPERTY: &str = "write.spark.fanout.enabled";
 pub const DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 const SHRED_VARIANTS_OPTION_KEYS: &[&str] = &["shred-variants", "shred_variants", "shredVariants"];
 const VARIANT_INFERENCE_BUFFER_SIZE_OPTION_KEYS: &[&str] = &[
@@ -26,6 +28,27 @@ const VARIANT_INFERENCE_BUFFER_SIZE_OPTION_KEYS: &[&str] = &[
     "variant_inference_buffer_size",
     "variantInferenceBufferSize",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WriteDistributionMode {
+    None,
+    Hash,
+    Range,
+}
+
+impl WriteDistributionMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("none") {
+            Ok(Self::None)
+        } else if value.eq_ignore_ascii_case("hash") {
+            Ok(Self::Hash)
+        } else if value.eq_ignore_ascii_case("range") {
+            Ok(Self::Range)
+        } else {
+            datafusion_common::plan_err!("Unknown Iceberg write distribution mode: {value}")
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PositionDeleteGranularity {
@@ -56,14 +79,19 @@ pub struct VariantShreddingOptionPresence {
 /// during physical writing. It derives serde for use in the physical plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IcebergWriterExecOptions {
-    pub copy_on_write_partitioning: bool,
-    #[serde(default)]
-    pub copy_on_write_single_partition: bool,
     pub target_file_size_bytes: Option<u64>,
     #[serde(default)]
     pub target_delete_file_size_bytes: Option<u64>,
     #[serde(default)]
     pub delete_granularity: Option<String>,
+    #[serde(default)]
+    pub distribution_mode: Option<String>,
+    #[serde(default)]
+    pub fanout_enabled: Option<bool>,
+    #[serde(default)]
+    pub max_open_files_per_task: Option<usize>,
+    #[serde(default)]
+    pub preserve_input_partitions: bool,
     pub compression_codec: Option<String>,
     pub compression_level: Option<String>,
     pub merge_schema: bool,
@@ -84,11 +112,13 @@ pub struct IcebergWriterExecOptions {
 impl Default for IcebergWriterExecOptions {
     fn default() -> Self {
         Self {
-            copy_on_write_partitioning: true,
-            copy_on_write_single_partition: false,
             target_file_size_bytes: None,
             target_delete_file_size_bytes: None,
             delete_granularity: None,
+            distribution_mode: None,
+            fanout_enabled: None,
+            max_open_files_per_task: None,
+            preserve_input_partitions: false,
             compression_codec: None,
             compression_level: None,
             merge_schema: false,
@@ -110,11 +140,13 @@ impl Default for IcebergWriterExecOptions {
 impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
     fn from(options: IcebergWriteOptions) -> Self {
         Self {
-            copy_on_write_partitioning: true,
-            copy_on_write_single_partition: false,
             target_file_size_bytes: options.target_file_size_bytes,
             target_delete_file_size_bytes: options.target_delete_file_size_bytes,
             delete_granularity: options.delete_granularity,
+            distribution_mode: options.distribution_mode,
+            fanout_enabled: options.fanout_enabled,
+            max_open_files_per_task: None,
+            preserve_input_partitions: false,
             compression_codec: options.compression_codec,
             compression_level: options.compression_level,
             merge_schema: options.merge_schema,
@@ -153,15 +185,61 @@ impl IcebergWriterExecOptions {
         Ok(size)
     }
 
-    pub fn validate_explicit_delete_options(&self) -> Result<()> {
+    pub fn validate_explicit_options(&self) -> Result<()> {
         if let Some(value) = self.delete_granularity.as_deref() {
             PositionDeleteGranularity::parse(value)?;
+        }
+        if let Some(value) = self.distribution_mode.as_deref() {
+            WriteDistributionMode::parse(value)?;
         }
         if let Some(size) = self.target_delete_file_size_bytes {
             validate_target_delete_file_size(size)
                 .map_err(|message| DataFusionError::Plan(message.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Resolve effective write distribution mode:
+    /// write option (`distribution-mode`) > table property (`write.distribution-mode`) >
+    /// default (`range` if sorted, `hash` if partitioned, else `none`).
+    pub fn write_distribution_mode(
+        &self,
+        properties: &HashMap<String, String>,
+        is_partitioned: bool,
+        is_sorted: bool,
+    ) -> Result<WriteDistributionMode> {
+        let mode = match self.distribution_mode.as_deref().or_else(|| {
+            properties
+                .get(WRITE_DISTRIBUTION_MODE_PROPERTY)
+                .map(String::as_str)
+        }) {
+            Some(value) => WriteDistributionMode::parse(value)?,
+            None if is_sorted => WriteDistributionMode::Range,
+            None if is_partitioned => WriteDistributionMode::Hash,
+            None => WriteDistributionMode::None,
+        };
+        Ok(match mode {
+            WriteDistributionMode::Range if !is_partitioned && !is_sorted => {
+                WriteDistributionMode::None
+            }
+            WriteDistributionMode::Hash if !is_partitioned => WriteDistributionMode::None,
+            other => other,
+        })
+    }
+
+    /// Unsorted tables can write separate partitions concurrently without a local sort.
+    pub fn fanout_enabled(
+        &self,
+        properties: &HashMap<String, String>,
+        is_sorted: bool,
+    ) -> Result<bool> {
+        if let Some(explicit) = self.fanout_enabled {
+            return Ok(explicit);
+        }
+        if let Some(value) = properties.get(WRITE_SPARK_FANOUT_ENABLED_PROPERTY) {
+            return parse_bool_property(WRITE_SPARK_FANOUT_ENABLED_PROPERTY, value);
+        }
+        Ok(!is_sorted)
     }
 
     /// Resolve effective delete granularity:
@@ -575,13 +653,13 @@ mod tests {
             delete_granularity: Some("bogus".to_string()),
             ..Default::default()
         };
-        assert!(bad_opts.validate_explicit_delete_options().is_err());
+        assert!(bad_opts.validate_explicit_options().is_err());
         for size in [0, i64::MAX as u64 + 1, u64::MAX] {
             let invalid = IcebergWriterExecOptions {
                 target_delete_file_size_bytes: Some(size),
                 ..Default::default()
             };
-            assert!(invalid.validate_explicit_delete_options().is_err());
+            assert!(invalid.validate_explicit_options().is_err());
         }
 
         // JSON roundtrip and backwards-compatible defaults.
@@ -601,6 +679,88 @@ mod tests {
         let legacy: IcebergWriterExecOptions = serde_json::from_value(value).expect("legacy JSON");
         assert_eq!(legacy.delete_granularity, None);
         assert_eq!(legacy.target_delete_file_size_bytes, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn write_distribution_and_fanout_options_resolve_precedence_and_defaults() -> Result<()> {
+        let default_opts = IcebergWriterExecOptions::default();
+        let empty = HashMap::new();
+
+        // Defaults: range if sorted, hash if partitioned, none otherwise.
+        assert_eq!(
+            default_opts.write_distribution_mode(&empty, false, false)?,
+            WriteDistributionMode::None
+        );
+        assert_eq!(
+            default_opts.write_distribution_mode(&empty, true, false)?,
+            WriteDistributionMode::Hash
+        );
+        assert_eq!(
+            default_opts.write_distribution_mode(&empty, false, true)?,
+            WriteDistributionMode::Range
+        );
+        assert_eq!(
+            default_opts.write_distribution_mode(&empty, true, true)?,
+            WriteDistributionMode::Range
+        );
+        assert!(default_opts.fanout_enabled(&empty, false)?);
+        assert!(!default_opts.fanout_enabled(&empty, true)?);
+
+        // Table properties override defaults, and adjustment downgrades hash/range on unpartitioned unsorted tables.
+        let props = HashMap::from([
+            ("write.distribution-mode".to_string(), "none".to_string()),
+            ("write.spark.fanout.enabled".to_string(), "true".to_string()),
+        ]);
+        assert_eq!(
+            default_opts.write_distribution_mode(&props, true, false)?,
+            WriteDistributionMode::None
+        );
+        assert!(default_opts.fanout_enabled(&props, true)?);
+        assert_eq!(
+            default_opts.write_distribution_mode(
+                &HashMap::from([("write.distribution-mode".to_string(), "hash".to_string())]),
+                false,
+                false,
+            )?,
+            WriteDistributionMode::None
+        );
+
+        // Explicit write options override table properties (even invalid ones).
+        let override_opts = IcebergWriterExecOptions {
+            distribution_mode: Some("range".to_string()),
+            fanout_enabled: Some(false),
+            ..Default::default()
+        };
+        let invalid_props = HashMap::from([
+            ("write.distribution-mode".to_string(), "bogus".to_string()),
+            (
+                "write.spark.fanout.enabled".to_string(),
+                "not-a-bool".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            override_opts.write_distribution_mode(&invalid_props, true, false)?,
+            WriteDistributionMode::Range
+        );
+        assert!(!override_opts.fanout_enabled(&invalid_props, false)?);
+
+        // Invalid properties and options fail.
+        assert!(
+            default_opts
+                .write_distribution_mode(&invalid_props, true, false)
+                .is_err()
+        );
+        assert!(default_opts.fanout_enabled(&invalid_props, true).is_err());
+        assert!(
+            IcebergWriterExecOptions {
+                distribution_mode: Some("bogus".to_string()),
+                ..Default::default()
+            }
+            .validate_explicit_options()
+            .is_err()
+        );
 
         Ok(())
     }

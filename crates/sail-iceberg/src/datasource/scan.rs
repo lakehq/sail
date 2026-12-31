@@ -56,7 +56,9 @@ use crate::row_level_metadata::{
 use crate::spec::delete_index::{DeleteFileRef, EqualityDeleteFile, PositionDeleteFile};
 use crate::spec::transform::Transform;
 use crate::spec::types::values::{Datum, Literal};
-use crate::spec::{DataFile, DataFileFormat, ManifestContentType, PartitionSpec, Schema, Snapshot};
+use crate::spec::{
+    DataFile, DataFileFormat, ManifestContentType, PartitionSpec, Schema, Snapshot, StructType,
+};
 use crate::utils::conversions::{primitive_to_scalar_default, to_scalar};
 use crate::utils::get_object_store_from_session;
 
@@ -757,6 +759,7 @@ impl IcebergScan {
         &self,
         store_ctx: &StoreContext,
         data_files: Vec<(DataFile, i64)>,
+        partition_types: &HashMap<i32, StructType>,
     ) -> Result<Vec<PartitionedFile>> {
         let file_metadata = data_files
             .iter()
@@ -764,7 +767,12 @@ impl IcebergScan {
                 Ok((
                     file.file_path.clone(),
                     file.partition_spec_id,
-                    RowLevelFileMetadata::encode(file, self.deletion_vector_snapshot(), &[])?,
+                    RowLevelFileMetadata::encode(
+                        file,
+                        partition_types.get(&file.partition_spec_id),
+                        self.deletion_vector_snapshot(),
+                        &[],
+                    )?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1847,6 +1855,40 @@ impl IcebergScan {
         let mut file_lineage = HashMap::new();
         let mut dirty_units = Vec::new();
 
+        // Push column pruning into row-level Parquet scans so merge-on-read DELETE and
+        // selective MERGE/UPDATE scans decode only predicate, equality-delete, and metadata
+        // columns instead of every column of a wide table.
+        let union_indices: Vec<usize> = match projection {
+            Some(proj) => {
+                let mut indices = Vec::with_capacity(proj.len());
+                for &idx in proj {
+                    if !indices.contains(&idx) {
+                        indices.push(idx);
+                    }
+                }
+                if let Some(expr) = conjunction(parquet_pushdown_filters.iter().cloned()) {
+                    for col_ref in expr.column_refs() {
+                        if let Ok(idx) = self.output_schema.index_of(col_ref.name.as_str())
+                            && !indices.contains(&idx)
+                        {
+                            indices.push(idx);
+                        }
+                    }
+                }
+                indices
+            }
+            None => (0..self.output_schema.fields().len()).collect(),
+        };
+        let union_schema = if projection.is_some() {
+            Arc::new(self.output_schema.project(&union_indices)?)
+        } else {
+            self.output_schema.clone()
+        };
+        let needs_lineage = self.has_row_lineage()
+            && crate::row_lineage::LINEAGE_COLUMNS
+                .iter()
+                .any(|name| union_schema.index_of(name).is_ok());
+
         for task in planned.tasks {
             match task.data_file.file_format {
                 DataFileFormat::Avro | DataFileFormat::Orc => {
@@ -1860,7 +1902,7 @@ impl IcebergScan {
                 DataFileFormat::Parquet => {}
             }
             if task.deletes.is_empty() {
-                if self.has_row_lineage() {
+                if needs_lineage {
                     file_lineage.insert(
                         task.data_file.file_path.clone(),
                         crate::row_lineage::RowLineage {
@@ -1890,14 +1932,24 @@ impl IcebergScan {
         let mut branches: Vec<Arc<dyn ExecutionPlan>> =
             Vec::with_capacity(dirty_units.len() + usize::from(!clean_files.is_empty()));
 
+        let mut partition_types = HashMap::new();
+        if self.format_version == crate::spec::FormatVersion::V2 {
+            for spec in &self.partition_specs {
+                let ty = spec
+                    .partition_type(&self.schema)
+                    .map_err(datafusion_common::DataFusionError::Plan)?;
+                partition_types.insert(spec.spec_id(), ty);
+            }
+        }
         if !clean_files.is_empty() {
-            let partitioned_files = self.create_merge_partitioned_files(&store_ctx, clean_files)?;
+            let partitioned_files =
+                self.create_merge_partitioned_files(&store_ctx, clean_files, &partition_types)?;
             let file_groups = partitioned_files
                 .into_iter()
                 .map(|file| FileGroup::from(vec![file]))
                 .collect::<Vec<_>>();
             let mut delete_scan = self.clone();
-            if self.has_row_lineage() {
+            if needs_lineage {
                 delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
                     &self.arrow_schema,
                 )?);
@@ -1907,10 +1959,29 @@ impl IcebergScan {
                 file_column_name.as_str(),
                 Arc::clone(&reader_factory),
             );
+            let clean_table_schema = parquet_source.table_schema().table_schema();
+            let clean_scan_projection = projection.map(|_| {
+                clean_table_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| {
+                        union_schema.index_of(field.name()).is_ok()
+                            || field.name() == file_column_name
+                            || field.name() == MERGE_PARTITION_SPEC_ID_COLUMN
+                            || field.name() == MERGE_FILE_METADATA_COLUMN
+                            || field.try_extension_type::<RowNumber>().is_ok()
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>()
+            });
+            let clean_scan_projection =
+                clean_scan_projection.filter(|cols| cols.len() < clean_table_schema.fields().len());
             let output_partitioning = Partitioning::UnknownPartitioning(file_groups.len());
             let file_scan_config =
                 FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
                     .with_file_groups(file_groups)
+                    .with_projection_indices(clean_scan_projection)?
                     // Keep whole files together for delete routing and per-file metadata.
                     // These flags also make create_data_scan skip eager footer reads, allowing
                     // the planner to discard this scan for a metadata-only delete.
@@ -1923,14 +1994,18 @@ impl IcebergScan {
                     .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
                     .build();
             let data_scan = create_data_scan(session, file_scan_config).await?;
-            branches.push(Arc::new(
-                IcebergMergeMetadataExec::try_new_partitioned_files(
+            let with_metadata: Arc<dyn ExecutionPlan> =
+                Arc::new(IcebergMergeMetadataExec::try_new_partitioned_files(
                     data_scan,
                     file_column_name.clone(),
                     self.row_index_column_name.clone(),
                     file_lineage,
-                )?,
-            ));
+                )?);
+            if dirty_units.is_empty() {
+                branches.push(with_metadata);
+            } else {
+                branches.push(self.project_scan_schema(with_metadata, &union_schema)?);
+            }
         }
 
         for task in dirty_units {
@@ -1938,12 +2013,10 @@ impl IcebergScan {
             let positional_deletes = task.deletes.positional;
             let equality_deletes = task.deletes.equality;
             let mut delete_scan = self.equality_scan(&equality_deletes)?;
-            let row_lineage = self
-                .has_row_lineage()
-                .then_some(crate::row_lineage::RowLineage {
-                    first_row_id: df.first_row_id,
-                    data_sequence_number: task.data_sequence_number,
-                });
+            let row_lineage = needs_lineage.then_some(crate::row_lineage::RowLineage {
+                first_row_id: df.first_row_id,
+                data_sequence_number: task.data_sequence_number,
+            });
             if row_lineage.is_some() {
                 delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
                     &delete_scan.arrow_schema,
@@ -1953,9 +2026,37 @@ impl IcebergScan {
                 .create_partitioned_files(&store_ctx, vec![(df.clone(), task.added_snapshot_id)])?;
             let parquet_source =
                 delete_scan.build_parquet_source(session, false, Arc::clone(&reader_factory));
+            let dirty_table_schema = parquet_source.table_schema().table_schema();
+            let dirty_scan_projection = projection.map(|_| {
+                let equality_root_names: std::collections::HashSet<String> = equality_deletes
+                    .iter()
+                    .flat_map(|delete| delete.data_file.equality_ids.iter().copied())
+                    .filter_map(|field_id| {
+                        crate::equality_schema::equality_field_path(
+                            delete_scan.schema.as_struct().fields(),
+                            field_id,
+                        )
+                        .and_then(|path| path.first().map(|field| field.name.clone()))
+                    })
+                    .collect();
+                dirty_table_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| {
+                        union_schema.index_of(field.name()).is_ok()
+                            || equality_root_names.contains(field.name())
+                            || field.try_extension_type::<RowNumber>().is_ok()
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>()
+            });
+            let dirty_scan_projection =
+                dirty_scan_projection.filter(|cols| cols.len() < dirty_table_schema.fields().len());
             let file_scan_config =
                 FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
                     .with_file_groups(vec![FileGroup::from(partitioned)])
+                    .with_projection_indices(dirty_scan_projection)?
                     // Preserve file order and absolute row positions for existing deletes and MERGE.
                     // These flags also make create_data_scan skip eager footer reads, allowing
                     // the planner to discard this scan for a metadata-only delete.
@@ -1976,6 +2077,7 @@ impl IcebergScan {
                     df.partition_spec_id,
                     RowLevelFileMetadata::encode(
                         &df,
+                        partition_types.get(&df.partition_spec_id),
                         self.deletion_vector_snapshot(),
                         &positional_deletes,
                     )?,
@@ -1998,7 +2100,7 @@ impl IcebergScan {
                 self.table_uri.clone(),
                 delete_scan.schema.clone(),
             ));
-            branches.push(self.project_scan_schema(apply, &self.output_schema)?);
+            branches.push(self.project_scan_schema(apply, &union_schema)?);
         }
 
         let unioned: Arc<dyn ExecutionPlan> = if branches.len() == 1 {
@@ -2012,7 +2114,7 @@ impl IcebergScan {
         };
 
         let after_filter: Arc<dyn ExecutionPlan> = if !parquet_pushdown_filters.is_empty() {
-            let df_schema = self.output_schema.clone().to_dfschema()?;
+            let df_schema = unioned.schema().to_dfschema()?;
             let pushdown_expr = conjunction(parquet_pushdown_filters.clone()).ok_or_else(|| {
                 datafusion::common::DataFusionError::Internal(
                     "conjunction over non-empty filters returned None".to_string(),
@@ -2025,16 +2127,31 @@ impl IcebergScan {
         };
 
         let after_projection: Arc<dyn ExecutionPlan> = if let Some(proj) = projection {
-            let projected_schema = self.output_schema.clone();
-            let proj_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = proj
-                .iter()
-                .map(|&idx| {
-                    let field = projected_schema.field(idx);
-                    let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
-                    (col, field.name().to_string())
-                })
-                .collect();
-            Arc::new(ProjectionExec::try_new(proj_exprs, after_filter)?)
+            let input_schema = after_filter.schema();
+            let already_projected = proj.len() == input_schema.fields().len()
+                && proj.iter().enumerate().all(|(pos, &idx)| {
+                    input_schema.field(pos).name() == self.output_schema.field(idx).name()
+                });
+            if already_projected {
+                after_filter
+            } else {
+                let proj_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = proj
+                    .iter()
+                    .map(|&idx| {
+                        let field = self.output_schema.field(idx);
+                        let local_idx = input_schema.index_of(field.name()).map_err(|_| {
+                            datafusion::common::DataFusionError::Internal(format!(
+                                "Missing projected column '{}' in merge scan",
+                                field.name()
+                            ))
+                        })?;
+                        let col: Arc<dyn PhysicalExpr> =
+                            Arc::new(Column::new(field.name(), local_idx));
+                        Ok((col, field.name().to_string()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Arc::new(ProjectionExec::try_new(proj_exprs, after_filter)?)
+            }
         } else {
             after_filter
         };

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::catalog::Session;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchemaRef, Result, plan_err};
 use datafusion_expr::expr::{WindowFunction, WindowFunctionParams};
@@ -11,23 +12,34 @@ use datafusion_expr::{
 };
 use sail_common_datafusion::datasource::{
     MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN, MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN,
-    RowLevelCommand, RowLevelOperationType, RowLevelWriteMode,
+    RowLevelCommand, RowLevelOperationType, RowLevelTarget, RowLevelWriteMode,
 };
 use sail_common_datafusion::min_max::min_max_agg::Max;
 
 use crate::datasource::scan::IcebergScan;
 use crate::logical::IcebergTableSource;
+use crate::options::ResolveOptions;
+use crate::options::r#gen::IcebergWriteOptions;
 use crate::spec::TableMetadata;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IcebergRowLevelOptions {
     properties: std::collections::HashMap<String, String>,
+    unpartitioned_unsorted: bool,
 }
 
 impl From<&TableMetadata> for IcebergRowLevelOptions {
     fn from(metadata: &TableMetadata) -> Self {
         Self {
             properties: metadata.properties.clone(),
+            unpartitioned_unsorted: metadata
+                .default_partition_spec()
+                .is_none_or(|spec| spec.is_unpartitioned())
+                && metadata
+                    .sort_orders
+                    .iter()
+                    .find(|order| Some(order.order_id as i32) == metadata.default_sort_order_id)
+                    .is_none_or(|order| order.is_unsorted()),
         }
     }
 }
@@ -63,6 +75,41 @@ impl IcebergRowLevelOptions {
             )
         }
     }
+}
+
+pub(crate) fn distribution_mode_property(command: RowLevelCommand) -> &'static str {
+    match command {
+        RowLevelCommand::Truncate | RowLevelCommand::Delete => "write.delete.distribution-mode",
+        RowLevelCommand::Update => "write.update.distribution-mode",
+        RowLevelCommand::Merge => "write.merge.distribution-mode",
+    }
+}
+
+pub(crate) fn update_delete_row_index(
+    session: &dyn Session,
+    plan: &LogicalPlan,
+    target: &RowLevelTarget,
+    command: RowLevelCommand,
+    mode: RowLevelWriteMode,
+) -> Result<Option<&'static str>> {
+    if mode == RowLevelWriteMode::MergeOnRead {
+        return Ok(Some(MERGE_ROW_INDEX_COLUMN));
+    }
+    // Without table ordering or partition keys, CoW range distribution uses
+    // the original (file, position) pair. Hash distribution only needs the file.
+    let scan = target_scan(plan)?;
+    if !scan.row_level_options.unpartitioned_unsorted {
+        return Ok(None);
+    }
+    let options = IcebergWriteOptions::resolve(session, target.options.clone())?;
+    let mode = options.distribution_mode.as_ref().or_else(|| {
+        scan.row_level_options
+            .properties
+            .get(distribution_mode_property(command))
+    });
+    Ok(mode
+        .is_some_and(|value| value.eq_ignore_ascii_case("range"))
+        .then_some(MERGE_ROW_INDEX_COLUMN))
 }
 
 pub(crate) fn validate_row_level_columns(

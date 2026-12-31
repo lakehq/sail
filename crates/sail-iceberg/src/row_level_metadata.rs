@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema as ArrowSchema};
@@ -8,7 +9,7 @@ use parquet::arrow::RowNumber;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::delete_index::{DeleteFileRef, PositionDeleteFile};
-use crate::spec::{DataFile, Literal, PrimitiveLiteral};
+use crate::spec::{DataFile, Literal, PrimitiveLiteral, StructType};
 
 pub(crate) const MERGE_PARTITION_SPEC_ID_COLUMN: &str = "__sail_iceberg_partition_spec_id";
 pub(crate) const MERGE_FILE_METADATA_COLUMN: &str = "__sail_iceberg_file_metadata";
@@ -43,6 +44,7 @@ pub(crate) struct DeletionVectorTarget {
 impl RowLevelFileMetadata {
     pub fn encode(
         file: &DataFile,
+        partition_type: Option<&StructType>,
         deletion_vector_snapshot: Option<i64>,
         positional_deletes: &[DeleteFileRef],
     ) -> Result<String> {
@@ -58,8 +60,21 @@ impl RowLevelFileMetadata {
                 })
             })
             .transpose()?;
+        // V2 distribution and position delete grouping use the encoded partition.
+        // Older manifests may store the same partition with narrower numeric types.
+        let mut partition = file.partition.clone();
+        if let Some(ty) = partition_type {
+            for (value, field) in partition.iter_mut().zip(ty.fields()) {
+                if let Some(Literal::Primitive(value)) = value
+                    && let Some(primitive) = field.field_type.as_primitive_type()
+                    && let Some(Cow::Owned(promoted)) = primitive.promote_literal(value)
+                {
+                    *value = promoted;
+                }
+            }
+        }
         serde_json::to_string(&Self {
-            partition: file.partition.clone(),
+            partition,
             deletion_vector,
         })
         .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error)))
@@ -82,6 +97,14 @@ mod partition_serde {
             .iter()
             .map(|value| match value {
                 None | Some(Literal::Null) => Ok(None),
+                // Both the v2 JSON group key and the typed exchange key use this tuple.
+                // Iceberg partition equality ignores NaN payloads but preserves signed zeros.
+                Some(Literal::Primitive(PrimitiveLiteral::Float(v))) if v.is_nan() => {
+                    Ok(Some(Value(PrimitiveLiteral::Float(f32::NAN.into()))))
+                }
+                Some(Literal::Primitive(PrimitiveLiteral::Double(v))) if v.is_nan() => {
+                    Ok(Some(Value(PrimitiveLiteral::Double(f64::NAN.into()))))
+                }
                 Some(Literal::Primitive(value)) => Ok(Some(Value(value.clone()))),
                 Some(_) => Err(serde::ser::Error::custom("non-primitive partition value")),
             })
@@ -174,6 +197,29 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn partition_transport_groups_nans_and_preserves_signed_zeros() -> serde_json::Result<()> {
+        let encode = |f: f32, d: f64| {
+            serde_json::to_string(&RowLevelFileMetadata {
+                partition: vec![
+                    Some(Literal::Primitive(PrimitiveLiteral::Float(f.into()))),
+                    Some(Literal::Primitive(PrimitiveLiteral::Double(d.into()))),
+                ],
+                deletion_vector: None,
+            })
+        };
+        assert_eq!(
+            encode(
+                f32::from_bits(0xffc0_0001),
+                f64::from_bits(0x7ff8_0000_0000_0001)
+            )?,
+            encode(f32::NAN, f64::NAN)?
+        );
+        assert_ne!(encode(-0.0, 0.0)?, encode(0.0, 0.0)?);
+        assert_ne!(encode(0.0, -0.0)?, encode(0.0, 0.0)?);
+        Ok(())
+    }
 
     #[test]
     fn partition_transport_preserves_numeric_types_and_bits() -> Result<()> {

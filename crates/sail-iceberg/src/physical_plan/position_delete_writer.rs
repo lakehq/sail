@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, Int32Array, Int64Array, StringArray};
+use datafusion::arrow::array::{Array, Int32Array, Int64Array, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch as ArrowRecordBatch;
 use datafusion_common::{DataFusionError, Result};
+use futures::StreamExt;
+use futures::stream::{self, TryStreamExt};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
@@ -138,8 +140,11 @@ impl PositionDeleteAccumulator {
                 ))
             })?;
 
-        for row in 0..batch.num_rows() {
+        let num_rows = batch.num_rows();
+        let mut row = 0;
+        while row < num_rows {
             if file_paths.is_null(row) || row_indices.is_null(row) {
+                row += 1;
                 continue;
             }
             if partition_spec_ids.is_null(row) || partitions.is_null(row) {
@@ -151,6 +156,22 @@ impl PositionDeleteAccumulator {
             let file_path = file_paths.value(row);
             let partition_spec_id = partition_spec_ids.value(row);
             let metadata_json = partitions.value(row);
+
+            // Process contiguous rows from the same data file and partition in one map lookup
+            // so hot MoR DELETE batches avoid per-row String allocations and BTreeMap probes.
+            let mut end = row + 1;
+            while end < num_rows
+                && !file_paths.is_null(end)
+                && !row_indices.is_null(end)
+                && !partition_spec_ids.is_null(end)
+                && !partitions.is_null(end)
+                && file_paths.value(end) == file_path
+                && partition_spec_ids.value(end) == partition_spec_id
+                && partitions.value(end) == metadata_json
+            {
+                end += 1;
+            }
+
             let group_key = match self.granularity {
                 PositionDeleteGranularity::File => {
                     PositionDeleteGroupKey::File(file_path.to_string())
@@ -183,16 +204,20 @@ impl PositionDeleteAccumulator {
                 }),
             };
 
-            let row_index = row_indices.value(row);
-            if row_index < 0 {
-                return Err(DataFusionError::Plan(format!(
-                    "MERGE position delete row index must be non-negative, got {row_index}"
-                )));
-            }
-            rows.positions_by_file
+            let positions = rows
+                .positions_by_file
                 .entry(file_path.to_string())
-                .or_default()
-                .insert(row_index as u64);
+                .or_default();
+            for idx in row..end {
+                let row_index = row_indices.value(idx);
+                if row_index < 0 {
+                    return Err(DataFusionError::Plan(format!(
+                        "MERGE position delete row index must be non-negative, got {row_index}"
+                    )));
+                }
+                positions.insert(row_index as u64);
+            }
+            row = end;
         }
         Ok(())
     }
@@ -207,38 +232,58 @@ impl PositionDeleteAccumulator {
         if self.rows_by_group.is_empty() {
             return Ok(vec![]);
         }
-        let mut vectors = Vec::new();
+        let mut pending = Vec::new();
         for rows in self.rows_by_group.into_values() {
+            let partition_spec_id = rows.target.partition_spec_id;
+            let partition = rows.target.partition;
+            let target = rows.target.deletion_vector;
             for (path, positions) in rows.positions_by_file {
-                let target = rows.target.deletion_vector.as_ref().ok_or_else(|| {
+                let target = target.clone().ok_or_else(|| {
                     datafusion_common::exec_datafusion_err!(
                         "Iceberg deletion vector requires pinned target metadata: {path}"
                     )
                 })?;
-                let mut combined = positions;
-                combined |= super::delete_apply_exec::load_deleted_positions(
-                    table_store,
-                    &target.positional_deletes,
-                    &path,
-                    metadata_size_hint,
-                )
-                .await?;
-                if combined
-                    .max()
-                    .is_some_and(|position| position >= target.record_count)
-                {
-                    return datafusion_common::exec_err!(
-                        "Iceberg deletion vector position exceeds the data file row count: {path}"
-                    );
-                }
-                vectors.push(crate::io::deletion_vector::DeletionVector {
-                    referenced_data_file: path,
-                    partition_spec_id: rows.target.partition_spec_id,
-                    partition: rows.target.partition.clone(),
-                    positions: combined,
-                });
+                pending.push((
+                    path,
+                    positions,
+                    partition_spec_id,
+                    partition.clone(),
+                    target,
+                ));
             }
         }
+        const MAX_CONCURRENT_DV_MERGES: usize = 16;
+        let vectors = stream::iter(pending)
+            .map(
+                |(path, mut positions, partition_spec_id, partition, target)| async move {
+                    if !target.positional_deletes.is_empty() {
+                        positions |= super::delete_apply_exec::load_deleted_positions(
+                            table_store,
+                            &target.positional_deletes,
+                            &path,
+                            metadata_size_hint,
+                        )
+                        .await?;
+                    }
+                    if positions
+                        .max()
+                        .is_some_and(|position| position >= target.record_count)
+                    {
+                        return datafusion_common::exec_err!(
+                            "Iceberg deletion vector position exceeds the data file row count: {path}"
+                        );
+                    }
+                    Ok(crate::io::deletion_vector::DeletionVector {
+                        referenced_data_file: path,
+                        partition_spec_id,
+                        partition,
+                        positions,
+                    })
+                },
+            )
+            .buffered(MAX_CONCURRENT_DV_MERGES)
+            .try_collect::<Vec<_>>()
+            .await?;
         let puffin_target_size =
             usize::try_from(self.target_delete_file_size_bytes).unwrap_or(usize::MAX);
         crate::io::deletion_vector::write_deletion_vectors(
@@ -442,10 +487,11 @@ async fn write_rolling_position_delete_files(
                 let mut max_pos: Option<i64> = None;
 
                 while cursor.is_some() {
-                    let mut paths: Vec<String> = Vec::with_capacity(chunk_rows);
+                    let mut path_builder =
+                        StringBuilder::with_capacity(chunk_rows, chunk_rows.saturating_mul(64));
                     let mut pos_values: Vec<i64> = Vec::with_capacity(chunk_rows);
 
-                    while paths.len() < chunk_rows {
+                    while pos_values.len() < chunk_rows {
                         let Some(active) = cursor.as_mut() else {
                             break;
                         };
@@ -462,7 +508,7 @@ async fn write_rolling_position_delete_files(
                             }
                             min_pos = Some(min_pos.map_or(pos_i64, |m| m.min(pos_i64)));
                             max_pos = Some(max_pos.map_or(pos_i64, |m| m.max(pos_i64)));
-                            paths.push(active.path.clone());
+                            path_builder.append_value(&active.path);
                             pos_values.push(pos_i64);
                             if active.iter.peek().is_none() {
                                 cursor = next_non_empty_cursor(&mut map_iter);
@@ -472,15 +518,13 @@ async fn write_rolling_position_delete_files(
                         }
                     }
 
-                    if paths.is_empty() {
+                    if pos_values.is_empty() {
                         break;
                     }
-                    let path_refs: Vec<Option<&str>> =
-                        paths.iter().map(|s| Some(s.as_str())).collect();
                     let batch = ArrowRecordBatch::try_new(
                         Arc::clone(&delete_schema),
                         vec![
-                            Arc::new(StringArray::from(path_refs)),
+                            Arc::new(path_builder.finish()),
                             Arc::new(Int64Array::from(pos_values)),
                         ],
                     )?;

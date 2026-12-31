@@ -6,15 +6,119 @@ use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray,
 };
 use datafusion::arrow::compute::{cast, filter_record_batch};
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::catalog::Session;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{CaseExpr, Column, NotExpr};
+use datafusion::physical_expr::projection::ProjectionExprs;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::unnest::{ListUnnest, UnnestExec};
+use datafusion_common::{DataFusionError, Result, ScalarValue, ToDFSchema};
+use datafusion_expr::{col, lit, when};
 use sail_common_datafusion::datasource::{
     MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN, MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN,
     RowLevelOperationType, RowLevelWriteMode,
 };
 
 use crate::row_level_metadata::{MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN};
+
+/// Expand updates once before the exchange. Only deletes carry source file
+/// metadata and only data rows carry destination values and row lineage.
+pub(crate) fn split_position_delta(
+    session: &dyn Session,
+    input: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    use RowLevelOperationType::*;
+    let schema = input.schema();
+    let op = col(OPERATION_COLUMN);
+    let is_update = op.clone().in_list(
+        [Update, MatchedUpdate, NotMatchedBySourceUpdate]
+            .map(|tag| lit(tag.as_i32()))
+            .to_vec(),
+        false,
+    );
+    let is_delete = op.clone().in_list(
+        [Delete, MatchedDelete, NotMatchedBySourceDelete]
+            .map(|tag| lit(tag.as_i32()))
+            .to_vec(),
+        false,
+    );
+    let sides = |values: &[bool]| {
+        let values = values
+            .iter()
+            .copied()
+            .map(ScalarValue::from)
+            .collect::<Vec<_>>();
+        lit(ScalarValue::List(ScalarValue::new_list(
+            &values,
+            &DataType::Boolean,
+            false,
+        )))
+    };
+    let flags = when(is_update.clone(), sides(&[true, false]))
+        .when(is_delete, sides(&[true]))
+        .otherwise(sides(&[false]))?;
+    let mut marker = "__sail_iceberg_is_delete".to_string();
+    while schema.index_of(&marker).is_ok() {
+        marker.push('_');
+    }
+    let index = schema.fields().len();
+    let identity = ProjectionExprs::from_indices(&(0..index).collect::<Vec<_>>(), &schema);
+    let flags = session.create_physical_expr(flags, &schema.clone().to_dfschema()?)?;
+    let input = ProjectionExec::try_new(
+        identity
+            .iter()
+            .cloned()
+            .chain([ProjectionExpr::new(flags, marker.clone())]),
+        input,
+    )?;
+    let mut fields = schema.fields().to_vec();
+    fields.push(Arc::new(Field::new(&marker, DataType::Boolean, false)));
+    let expanded = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    let input = UnnestExec::new(
+        Arc::new(input),
+        vec![ListUnnest {
+            index_in_input_schema: index,
+            depth: 1,
+        }],
+        vec![],
+        expanded.clone(),
+        Default::default(),
+    )?;
+
+    // Count the logical action on the replacement only. The additional
+    // position delete has no separate effect on the action summary.
+    let action = session.create_physical_expr(
+        when(col(&marker).and(is_update), lit(Noop.as_i32())).otherwise(op)?,
+        &expanded.to_dfschema()?,
+    )?;
+    let delete: Arc<dyn PhysicalExpr> = Arc::new(Column::new(&marker, index));
+    let data: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(delete.clone()));
+    let expressions = identity
+        .iter()
+        .map(|column| {
+            let keep = match column.alias.as_str() {
+                OPERATION_COLUMN => {
+                    return Ok(ProjectionExpr::new(action.clone(), column.alias.clone()));
+                }
+                MERGE_FILE_COLUMN
+                | MERGE_ROW_INDEX_COLUMN
+                | MERGE_PARTITION_SPEC_ID_COLUMN
+                | MERGE_FILE_METADATA_COLUMN => delete.clone(),
+                _ => data.clone(),
+            };
+            let expr = CaseExpr::try_new(None, vec![(keep, column.expr.clone())], None)?;
+            Ok(ProjectionExpr::new(Arc::new(expr), column.alias.clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        expressions,
+        Arc::new(input),
+        &schema,
+    )?))
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct IcebergMergeRowProjection {
@@ -151,16 +255,6 @@ impl IcebergMergeRowProjection {
             })
             .collect()
     }
-
-    pub(crate) fn project_position_delete_rows(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let mask = merge_operation_mask(
-            batch,
-            self.operation_index,
-            merge_operation_writes_position_delete,
-        )?;
-        filter_record_batch(batch, &mask)
-            .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))
-    }
 }
 
 fn merge_operation_mask(
@@ -196,15 +290,6 @@ fn merge_operation_writes_data(value: i32) -> bool {
         || value == RowLevelOperationType::NotMatchedBySourceUpdate.as_i32()
 }
 
-fn merge_operation_writes_position_delete(value: i32) -> bool {
-    value == RowLevelOperationType::Delete.as_i32()
-        || value == RowLevelOperationType::Update.as_i32()
-        || value == RowLevelOperationType::MatchedDelete.as_i32()
-        || value == RowLevelOperationType::MatchedUpdate.as_i32()
-        || value == RowLevelOperationType::NotMatchedBySourceDelete.as_i32()
-        || value == RowLevelOperationType::NotMatchedBySourceUpdate.as_i32()
-}
-
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
@@ -213,8 +298,11 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn merge_projection_routes_updates_to_data_and_position_deletes() {
+    #[tokio::test]
+    async fn merge_projection_routes_updates_to_data_and_position_deletes() {
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::context::SessionContext;
+        use datafusion::physical_plan::collect;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, true),
             Field::new(MERGE_FILE_COLUMN, DataType::Utf8, true),
@@ -247,7 +335,16 @@ mod tests {
             ],
         )
         .expect("merge batch");
-        let projection = IcebergMergeRowProjection::try_new(schema).expect("merge projection");
+        let session = SessionContext::new();
+        let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).expect("input");
+        let plan = split_position_delta(&session.state(), input).expect("position delta");
+        let schema = plan.schema();
+        let projection =
+            IcebergMergeRowProjection::try_new(schema.clone()).expect("merge projection");
+        let batches = collect(plan, session.task_ctx())
+            .await
+            .expect("expanded rows");
+        let batch = datafusion::arrow::compute::concat_batches(&schema, &batches).expect("batch");
 
         let data_rows = projection
             .project_data_rows(&batch, Some(RowLevelWriteMode::MergeOnRead), false)
@@ -260,15 +357,15 @@ mod tests {
             .expect("Int32 ids");
         assert_eq!(data_ids.values(), &[1, 3]);
 
-        let delete_rows = projection
-            .project_position_delete_rows(&batch)
-            .expect("position-delete rows");
-        let positions = delete_rows
+        let positions = batch
             .column_by_name(MERGE_ROW_INDEX_COLUMN)
             .expect("row index")
             .as_any()
             .downcast_ref::<Int64Array>()
             .expect("Int64 row indices");
-        assert_eq!(positions.values(), &[0, 1]);
+        assert_eq!(
+            positions.iter().collect::<Vec<_>>(),
+            vec![Some(0), None, Some(1), None, None]
+        );
     }
 }

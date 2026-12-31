@@ -377,6 +377,23 @@ impl ExecutionPlan for IcebergMergeMetadataExec {
         let stream = try_stream! {
             let mut stream = child;
             while let Some(batch) = stream.try_next().await? {
+                if data_file_path.is_none() && file_lineage.is_empty() {
+                    // Fast path: no per-file lineage lookup needed, so avoid scanning
+                    // file_path strings per row to split batches into runs.
+                    let position_column = Arc::clone(batch.column(row_position_index));
+                    let positions = position_column.as_any().downcast_ref::<Int64Array>()
+                        .ok_or_else(|| DataFusionError::Execution("Iceberg physical row positions must be long".to_string()))?;
+                    if positions.null_count() != 0 || positions.values().iter().any(|position| *position < 0) {
+                        Err(DataFusionError::Execution("Invalid Iceberg physical row positions".to_string()))?;
+                    }
+                    let batch = batch.project(&data_projection)?;
+                    let mut columns = batch.columns().to_vec();
+                    if include_row_index {
+                        columns.push(position_column);
+                    }
+                    yield RecordBatch::try_new(output_schema.clone(), columns)?;
+                    continue;
+                }
                 let file_paths = if data_file_path.is_none() {
                     file_column_name.as_deref().map(|name| {
                         batch.column_by_name(name)

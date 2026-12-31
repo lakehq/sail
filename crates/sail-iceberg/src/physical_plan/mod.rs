@@ -18,6 +18,7 @@ mod position_delete_writer;
 pub mod procedure_exec;
 mod rewrite_exec;
 pub mod scan_by_data_files_exec;
+mod source_partition_expr;
 pub mod statistics_exec;
 pub mod table_stats_exec;
 pub(crate) mod write_context;
@@ -40,6 +41,7 @@ pub use plan_builder::{IcebergPlanBuilder, IcebergTableConfig};
 pub use procedure_exec::{IcebergProcedureExec, validate_iceberg_procedure_call_identity};
 pub use rewrite_exec::IcebergRewriteExec;
 pub use scan_by_data_files_exec::IcebergScanByDataFilesExec;
+pub use source_partition_expr::IcebergSourcePartitionExpr;
 pub use statistics_exec::IcebergStatisticsExec;
 pub use table_stats_exec::IcebergTableStatsExec;
 pub use write_context::{

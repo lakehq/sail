@@ -81,8 +81,7 @@ data:
                                 RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                   ProjectionExec: expr=[id@0 as id]
                                     IcebergMergeMetadataExec: data_file_column=__sail_file_path
-                                      ProjectionExec: expr=[id@0 as id, value@1 as value, part@2 as part, __sail_file_path@3 as __sail_file_path, __sail_iceberg_partition_spec_id@4 as __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata@5 as __sail_iceberg_file_metadata, __sail_iceberg_row_position@6 as __sail_iceberg_row_position]
-                                        DataSourceExec: file_groups={1 group: [[<tmp>/iceberg_cow/data/part=A/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, value, part, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
+                                      DataSourceExec: file_groups={1 group: [[<tmp>/iceberg_cow/data/part=A/part-<uuid>-00000000000000000000.parquet]]}, projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, __sail_iceberg_file_metadata, __sail_iceberg_row_position], output_partitioning=UnknownPartitioning(1), file_type=parquet
 ---
 name: "test_explain_selects_cow_without_writing[UPDATE iceberg_cow SET value = value + 1 WHERE id = 1]"
 data:

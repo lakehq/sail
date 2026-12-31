@@ -99,6 +99,33 @@ ALTER TABLE events WRITE ORDERED BY event_time DESC NULLS LAST;
 
 Existing files keep their original partition specs. The write order applies to newly written files. Use `ORDER BY` in queries when result ordering matters.
 
+## Write Distribution and Fanout
+
+For appends and overwrites, choose how Sail distributes rows among writer tasks with the `write.distribution-mode` table property.
+The `spark.sql.iceberg.distribution-mode` session setting overrides the table property. The `distribution-mode` write option takes precedence over both.
+
+- `none` keeps the input distribution. Several tasks can write files for the same partition. This is the default for unpartitioned, unsorted tables.
+- `hash` routes rows with the same Iceberg partition values to one task after applying transforms such as `bucket` and `days`. This is the default for partitioned, unsorted tables.
+- `range` samples partition and sort keys to divide the input into ordered ranges. A large partition can span tasks. This is the default for tables with a write sort order.
+
+On unsorted tables, fanout lets a task write to several partitions concurrently without first sorting the rows by partition.
+Set `write.spark.fanout.enabled` to `false` to group rows by partition within each task and keep only one data file open at a time.
+The `fanout-enabled` write option overrides that property. Sail honors the table sort order with either setting.
+
+Each Iceberg fanout task can keep up to 32 data files open. Set `parquet.max_open_files_per_task` to a smaller value to lower this limit for local and distributed writes.
+When a task reaches the limit, it closes the least recently used file. More rows for that partition can produce another file.
+
+```python
+df.writeTo("metrics").option("distribution-mode", "hash").option("fanout-enabled", "false").append()
+```
+
+For row-level operations, use `write.delete.distribution-mode`, `write.update.distribution-mode`, or `write.merge.distribution-mode`.
+For copy-on-write updates and deletes on an unsorted, unpartitioned table, `hash` groups rows by source file. With `range`, Sail also uses row positions so several tasks can rewrite one large file.
+
+For merge-on-read updates, Sail routes replacement rows by their new partition and sort keys. It uses the original file and row position to record each deletion.
+On unpartitioned tables in `hash` mode, all replacement rows go to one task.
+Version 3 writers keep all deletions for a source file together to produce one deletion vector, even when the mode is `none`.
+
 ## Format Version
 
 Sail creates version 2 Iceberg tables by default. Set `format-version` in `TBLPROPERTIES` to create a table in another supported version:

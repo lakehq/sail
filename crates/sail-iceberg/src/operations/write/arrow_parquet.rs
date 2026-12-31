@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -24,15 +25,48 @@ use tokio::io::AsyncWriteExt;
 
 use crate::datasource::type_converter::{iceberg_field_id, is_uuid_arrow_field};
 
-/// Abort uploads abandoned before completion starts.
+/// Use smaller upload buffers while leaving 10% of the 10,000-part limit
+/// for the final row group and footer. Keep BufWriter's 10 MiB default for larger files.
+pub(super) fn parquet_upload_part_size(target_file_size_bytes: u64) -> usize {
+    const SMALL_PART_SIZE: usize = 5 * 1024 * 1024;
+    if target_file_size_bytes <= 9_000 * SMALL_PART_SIZE as u64 {
+        SMALL_PART_SIZE
+    } else {
+        10 * 1024 * 1024
+    }
+}
+
+// Multipart uploads split Bytes without copying. A tail or an in-flight part
+// keeps the entire allocation alive until the last slice is dropped.
+struct UploadBuffer {
+    bytes: Bytes,
+    buffered_bytes: Arc<AtomicUsize>,
+}
+
+impl AsRef<[u8]> for UploadBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for UploadBuffer {
+    fn drop(&mut self) {
+        self.buffered_bytes
+            .fetch_sub(self.bytes.len(), Ordering::Relaxed);
+    }
+}
+
+/// Abort uploads abandoned before completion starts, and track buffered upload bytes.
 pub(crate) struct ParquetObjectSink {
     output: Option<BufWriter>,
+    buffered_bytes: Arc<AtomicUsize>,
 }
 
 impl ParquetObjectSink {
-    pub(crate) fn new(output: BufWriter) -> Self {
+    pub(crate) fn new(output: BufWriter, buffered_bytes: Arc<AtomicUsize>) -> Self {
         Self {
             output: Some(output),
+            buffered_bytes,
         }
     }
 }
@@ -43,8 +77,14 @@ impl AsyncFileWriter for ParquetObjectSink {
             let output = self.output.as_mut().ok_or_else(|| {
                 ParquetError::General("Iceberg Parquet sink is closed".to_string())
             })?;
+            self.buffered_bytes
+                .fetch_add(bytes.len(), Ordering::Relaxed);
+            let buffer = UploadBuffer {
+                bytes,
+                buffered_bytes: Arc::clone(&self.buffered_bytes),
+            };
             output
-                .put(bytes)
+                .put(Bytes::from_owner(buffer))
                 .await
                 .map_err(|error| ParquetError::External(Box::new(error)))
         })
@@ -84,6 +124,7 @@ pub struct ParquetFileMeta {
 pub struct ArrowParquetWriter<W: AsyncFileWriter = Vec<u8>> {
     writer: AsyncArrowWriter<W>,
     storage_schema: SchemaRef,
+    sink_buffered_bytes: Option<Arc<AtomicUsize>>,
 }
 
 impl<W: AsyncFileWriter> ArrowParquetWriter<W> {
@@ -91,6 +132,15 @@ impl<W: AsyncFileWriter> ArrowParquetWriter<W> {
         schema: &datafusion::arrow::datatypes::Schema,
         props: WriterProperties,
         output: W,
+    ) -> Result<Self, String> {
+        Self::try_new_with_sink_memory(schema, props, output, None)
+    }
+
+    pub fn try_new_with_sink_memory(
+        schema: &datafusion::arrow::datatypes::Schema,
+        props: WriterProperties,
+        output: W,
+        sink_buffered_bytes: Option<Arc<AtomicUsize>>,
     ) -> Result<Self, String> {
         let fields = schema
             .fields()
@@ -111,6 +161,7 @@ impl<W: AsyncFileWriter> ArrowParquetWriter<W> {
         Ok(Self {
             writer,
             storage_schema,
+            sink_buffered_bytes,
         })
     }
 
@@ -159,8 +210,23 @@ impl<W: AsyncFileWriter> ArrowParquetWriter<W> {
             .saturating_add(self.writer.in_progress_size()) as u64
     }
 
+    pub fn in_progress_size(&self) -> usize {
+        self.writer.in_progress_size()
+    }
+
     pub fn memory_size(&self) -> usize {
-        self.writer.memory_size()
+        self.writer.memory_size().saturating_add(
+            self.sink_buffered_bytes
+                .as_ref()
+                .map_or(0, |bytes| bytes.load(Ordering::Relaxed)),
+        )
+    }
+
+    pub async fn flush(&mut self) -> Result<(), String> {
+        self.writer
+            .flush()
+            .await
+            .map_err(|e| format!("parquet flush: {e}"))
     }
 
     pub async fn close(mut self) -> Result<(W, ParquetFileMeta), String> {
@@ -310,6 +376,39 @@ mod tests {
     use parquet::basic::Repetition;
 
     use super::*;
+
+    #[test]
+    fn upload_part_size_leaves_room_for_file_rollover() {
+        const MIB: u64 = 1024 * 1024;
+        let threshold = 9_000 * 5 * MIB;
+        assert_eq!(parquet_upload_part_size(512 * MIB), 5 * 1024 * 1024);
+        assert_eq!(parquet_upload_part_size(threshold), 5 * 1024 * 1024);
+        assert_eq!(parquet_upload_part_size(threshold + 1), 10 * 1024 * 1024);
+
+        let part_size = parquet_upload_part_size(64 * 1024 * MIB) as u64;
+        assert_eq!((60 * 1024 * MIB).div_ceil(part_size), 6_144);
+    }
+
+    #[tokio::test]
+    async fn multipart_slices_retain_the_full_upload_buffer() -> parquet::errors::Result<()> {
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+
+        let buffered = Arc::new(AtomicUsize::new(0));
+        let part_size = parquet_upload_part_size(512 * 1024 * 1024);
+        let output = BufWriter::with_capacity(
+            Arc::new(InMemory::new()),
+            Path::from("data.parquet"),
+            part_size,
+        );
+        let mut sink = ParquetObjectSink::new(output, Arc::clone(&buffered));
+        let len = part_size + 1;
+        sink.write(Bytes::from(vec![0; len])).await?;
+        assert_eq!(buffered.load(Ordering::Relaxed), len);
+        sink.complete().await?;
+        assert_eq!(buffered.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
 
     #[test]
     fn uuid_annotations_distinguish_fixed_fields_and_round_trip_nested_schemas()
