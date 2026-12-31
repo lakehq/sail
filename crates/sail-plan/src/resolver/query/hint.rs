@@ -13,7 +13,7 @@ use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitio
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{HintBoundary, PlanResolverState};
 use crate::streaming::rewriter::is_streaming_plan;
 
 impl PlanResolver<'_> {
@@ -280,13 +280,11 @@ impl PlanResolver<'_> {
                         };
                         return Ok(Transformed::new(plan, true, TreeNodeRecursion::Jump));
                     }
-                    let reference = match target {
-                        LogicalPlan::SubqueryAlias(alias) => Some(&alias.alias),
-                        LogicalPlan::TableScan(scan) => Some(&scan.table_name),
-                        _ => state.hint_relation(target),
-                    };
-                    if let Some(reference) = reference {
-                        let found = match_reference(state, reference, matched);
+                    if let Some(boundary) = state.hint_boundary(target) {
+                        let found = match boundary {
+                            HintBoundary::With => false,
+                            HintBoundary::Relation(name) => match_reference(state, &name, matched),
+                        };
                         return Ok(Transformed::new(
                             if found { wrap(plan, strategy) } else { plan },
                             found,
@@ -461,6 +459,29 @@ fn output_join(plan: &LogicalPlan) -> Option<&datafusion_expr::Join> {
     }
 }
 
+/// Spark cannot pull a hint through WithCTE. After lowering WITH, hide only
+/// the relation whose hint would reach the output. A DataFrame hint can
+/// still target either side of a join inside the WITH body.
+pub(super) fn register_with_hint_boundary(mut plan: &LogicalPlan, state: &mut PlanResolverState) {
+    loop {
+        if state.hint_boundary(plan).is_some() {
+            state.register_hint_boundary(plan, HintBoundary::With);
+            return;
+        }
+        if let LogicalPlan::Join(join) = plan
+            && (join.join_type == datafusion_common::JoinType::LeftMark
+                || state.join_hint_barrier(join).is_some())
+        {
+            plan = &join.left;
+            continue;
+        }
+        match plan.inputs().as_slice() {
+            [child] => plan = child,
+            _ => return,
+        }
+    }
+}
+
 /// A hint on a relation can be overridden by name. A hint on an intervening
 /// operator (e.g. a filter) hides the relation below it from outer hints.
 pub(super) fn blocks_left_hint(plan: &LogicalPlan, state: &PlanResolverState) -> bool {
@@ -468,11 +489,7 @@ pub(super) fn blocks_left_hint(plan: &LogicalPlan, state: &PlanResolverState) ->
     loop {
         if let Some(hint) = JoinHintNode::from_plan(current) {
             let inner = hint.input.as_ref();
-            let is_relation = matches!(
-                inner,
-                LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_)
-            ) || state.hint_relation(inner).is_some();
-            if is_relation {
+            if matches!(state.hint_boundary(inner), Some(HintBoundary::Relation(_))) {
                 return false;
             }
             return output_join(inner)

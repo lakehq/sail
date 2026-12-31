@@ -250,6 +250,8 @@ impl PlanResolver<'_> {
             state.insert_cte_info(reference, cte);
         }
         let plan = self.resolve_query_plan(input, state).await?;
+        let (plan, _) = JoinHintNode::take_from_input(plan)?;
+        super::hint::register_with_hint_boundary(&plan, state);
         // Spark's `WithCTE` also has the CTE definitions as children, so
         // missing-reference recovery resolves only against the query output.
         Self::restore_cte_output_bindings(&plan, state)?;

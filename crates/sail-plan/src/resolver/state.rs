@@ -25,6 +25,29 @@ use crate::shared_cte::CteDefinition;
 
 type SchemaKey = Vec<(Option<TableReference>, String)>;
 
+type HintBoundaryKey = (
+    std::mem::Discriminant<LogicalPlan>,
+    SchemaKey,
+    Option<SchemaKey>,
+);
+
+fn hint_boundary_key(plan: &LogicalPlan) -> HintBoundaryKey {
+    (
+        std::mem::discriminant(plan),
+        schema_key(plan.schema()),
+        plan.inputs()
+            .first()
+            .map(|input| schema_key(input.schema())),
+    )
+}
+
+/// Scope visible to a named join hint after lowering SQL relations.
+#[derive(Debug, Clone)]
+pub enum HintBoundary {
+    Relation(TableReference),
+    With,
+}
+
 /// Inputs hidden from outer named hints when a set operation or LATERAL
 /// subquery has already been lowered to a join.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,13 +392,7 @@ pub(super) struct PlanResolverState {
     next_origin: usize,
     /// Multipart relation names represented by opaque DataFusion qualifiers.
     relation_names: HashMap<TableReference, Vec<String>>,
-    /// Original relation boundaries, including temporary views without a SubqueryAlias.
-    hint_relations: Vec<(
-        std::mem::Discriminant<LogicalPlan>,
-        SchemaKey,
-        Option<SchemaKey>,
-        TableReference,
-    )>,
+    hint_boundaries: HashMap<HintBoundaryKey, HintBoundary>,
     /// Joins lowered from INTERSECT, EXCEPT, or LATERAL:
     synthetic_joins: HashMap<(SchemaKey, SchemaKey), JoinHintBarrier>,
     /// A map from the generated opaque field ID to field information.
@@ -456,7 +473,7 @@ impl PlanResolverState {
             bound_metadata: HashSet::new(),
             next_origin: 0,
             relation_names: HashMap::new(),
-            hint_relations: vec![],
+            hint_boundaries: HashMap::new(),
             synthetic_joins: HashMap::new(),
             fields: HashMap::new(),
             plan_schemas: HashMap::new(),
@@ -493,33 +510,25 @@ impl PlanResolverState {
     }
 
     pub fn register_hint_relation(&mut self, plan: &LogicalPlan, name: TableReference) {
-        let input = plan
-            .inputs()
-            .first()
-            .map(|input| schema_key(input.schema()));
-        self.hint_relations.push((
-            std::mem::discriminant(plan),
-            schema_key(plan.schema()),
-            input,
-            name,
-        ));
+        self.register_hint_boundary(plan, HintBoundary::Relation(name));
     }
 
-    pub fn hint_relation(&self, plan: &LogicalPlan) -> Option<&TableReference> {
-        let discriminant = std::mem::discriminant(plan);
-        let output = schema_key(plan.schema());
-        let input = plan
-            .inputs()
-            .first()
-            .map(|input| schema_key(input.schema()));
-        self.hint_relations.iter().rev().find_map(
-            |(expected_kind, expected_output, expected_input, name)| {
-                (*expected_kind == discriminant
-                    && *expected_output == output
-                    && *expected_input == input)
-                    .then_some(name)
-            },
-        )
+    pub fn register_hint_boundary(&mut self, plan: &LogicalPlan, boundary: HintBoundary) {
+        self.hint_boundaries
+            .insert(hint_boundary_key(plan), boundary);
+    }
+
+    pub fn hint_boundary(&self, plan: &LogicalPlan) -> Option<HintBoundary> {
+        if !self.hint_boundaries.is_empty()
+            && let Some(boundary) = self.hint_boundaries.get(&hint_boundary_key(plan))
+        {
+            return Some(boundary.clone());
+        }
+        match plan {
+            LogicalPlan::SubqueryAlias(alias) => Some(HintBoundary::Relation(alias.alias.clone())),
+            LogicalPlan::TableScan(scan) => Some(HintBoundary::Relation(scan.table_name.clone())),
+            _ => None,
+        }
     }
 
     pub fn register_synthetic_join(&mut self, plan: &LogicalPlan, barrier: JoinHintBarrier) {

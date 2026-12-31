@@ -1360,6 +1360,47 @@ def test_projected_correlated_exists_over_hinted_volatile_cte(spark, hint_config
     assert limit_zero_query.collect() == [Row(id=i, e=False) for i in range(4)]
 
 
+@pytest.mark.parametrize("hint", ["BROADCAST(a)", "BROADCAST"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT l.id FROM ({body}) l JOIN range(6) r ON l.id = r.id",
+        "SELECT id FROM range(6) WHERE id IN ({body})",
+    ],
+    ids=["derived", "in"],
+)
+def test_with_output_hint_does_not_reach_enclosing_join(spark, hint_config, hint, query):  # noqa: ARG001
+    body = f"WITH a AS (SELECT id FROM range(4)) SELECT /*+ {hint} */ id FROM a"  # noqa: S608
+    result = spark.sql(query.format(body=body))
+    assert sorted(result.collect()) == [Row(id=i) for i in range(4)]
+    if not is_jvm_spark():
+        assert "mode=CollectLeft" not in result._explain_string()  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("query", "broadcasts"),
+    [
+        ("SELECT * FROM range(4) a", True),
+        ("WITH a AS (SELECT * FROM range(4)) SELECT * FROM a", False),
+        ("WITH t AS (SELECT * FROM range(4)) SELECT * FROM t a", False),
+        ("WITH t AS (SELECT * FROM range(4)) SELECT * FROM range(4) a", False),
+        ("WITH t AS (SELECT * FROM range(4)) SELECT a.id FROM t a JOIN range(8) b ON a.id=b.id", True),
+    ],
+)
+def test_dataframe_named_hint_on_with_query(spark, hint_config, query, broadcasts):  # noqa: ARG001
+    left = spark.sql(query)
+    right = spark.range(6)
+    for hinted, expected in [
+        (left.hint("BROADCAST", "a"), broadcasts),
+        (left.alias("a").hint("BROADCAST", "a"), True),
+        (left.hint("BROADCAST"), True),
+    ]:
+        result = hinted.join(right, "id")
+        assert sorted(result.collect()) == [Row(id=i) for i in range(4)]
+        if not is_jvm_spark():
+            assert result._explain_string().count("mode=CollectLeft") == int(expected)  # noqa: SLF001
+
+
 def test_cte_definition_strips_top_level_join_hint_and_keeps_internal_hints_and_sharing(
     spark,
     hint_config,  # noqa: ARG001
