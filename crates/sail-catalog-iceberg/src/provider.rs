@@ -3156,7 +3156,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         }
 
         let catalog_config = self.resolved_catalog_config().await?;
-        let format_version = requested_iceberg_format_version(&properties)?;
         let fields = columns_to_nested_fields(&columns)?;
 
         let struct_type = StructType::new(fields.clone());
@@ -3186,20 +3185,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let partition_spec = build_partition_spec(&partition_by, bucket_by.as_ref(), &name_to_id)?;
         let write_order = build_sort_order(&sort_by, &name_to_id)?;
 
+        let mut properties = properties;
+        let minimum = normalize_iceberg_format_version(
+            &mut properties,
+            sail_iceberg::operations::helpers::format_version_for_schema(&schema),
+        )?;
         let mut props = HashMap::new();
         if let Some(c) = comment {
             props.insert("comment".to_string(), c);
         }
-        for (k, v) in properties {
-            props.insert(k, v);
-        }
-        let minimum = sail_iceberg::operations::helpers::format_version_for_schema(&schema);
-        if minimum > FormatVersion::V1 {
-            props.insert(
-                "format-version".to_string(),
-                (minimum.max(format_version) as i32).to_string(),
-            );
-        }
+        props.extend(properties);
 
         let request = crate::r#gen::CreateTableRequest {
             name: table.to_string(),
@@ -3259,12 +3254,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             }
         };
 
-        Self::validate_created_table(
-            &request,
-            &result,
-            minimum.max(format_version),
-            is_write_precondition,
-        )?;
+        Self::validate_created_table(&request, &result, minimum, is_write_precondition)?;
         if self.options.vended_credentials && access_delegation.is_some() {
             self.table_s3_defaults
                 .record(database, table, result.config.as_ref());
@@ -3326,7 +3316,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     table.to_string(),
                 ));
             }
-            Ok(result) => (result, true),
+            Ok(result) => {
+                normalize_iceberg_format_version(&mut property_updates, FormatVersion::V1)?;
+                (result, true)
+            }
             Err(CatalogError::NotFound(CatalogObject::Table, _))
                 if !options.mode.replace_requires_existing() =>
             {
@@ -3335,7 +3328,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         "Staged Iceberg table creation is not supported by the catalog".to_string(),
                     ));
                 }
-                let version = requested_iceberg_format_version(&property_updates)?;
                 let fields = columns_to_nested_fields(&options.columns)?;
                 let (names, _) = sail_iceberg::spec::SchemaBuilder::build_name_indexes(
                     &StructType::new(fields.clone()),
@@ -3344,18 +3336,15 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     .with_fields(fields)
                     .build()
                     .map_err(|error| CatalogError::External(error.to_string()))?;
-                let mut properties: HashMap<_, _> = property_updates
+                let minimum = normalize_iceberg_format_version(
+                    &mut property_updates,
+                    sail_iceberg::operations::helpers::format_version_for_schema(&schema),
+                )?;
+                let properties: HashMap<_, _> = property_updates
                     .iter()
                     .filter(|(key, _)| !key.starts_with("option."))
                     .cloned()
                     .collect();
-                let minimum = sail_iceberg::operations::helpers::format_version_for_schema(&schema);
-                if minimum > FormatVersion::V1 {
-                    properties.insert(
-                        "format-version".into(),
-                        (minimum.max(version) as i32).to_string(),
-                    );
-                }
                 let partition_spec = build_partition_spec(&options.partition_by, None, &names)?;
                 let request = crate::r#gen::CreateTableRequest {
                     name: table.to_string(),
@@ -3420,12 +3409,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         ));
                     }
                 };
-                Self::validate_created_table(
-                    &request,
-                    &staged_result,
-                    minimum.max(version),
-                    false,
-                )?;
+                Self::validate_created_table(&request, &staged_result, minimum, false)?;
                 if self.options.vended_credentials && access_delegation.is_some() {
                     self.table_s3_defaults
                         .record(database, table, staged_result.config.as_ref());
@@ -4892,10 +4876,13 @@ fn replace_view_request(
     })
 }
 
-fn requested_iceberg_format_version(
-    properties: &[(String, String)],
+/// REST and the replacement writer both expect a single numeric format-version.
+/// Leave the service default alone when the schema and caller require no version.
+fn normalize_iceberg_format_version(
+    properties: &mut Vec<(String, String)>,
+    minimum: FormatVersion,
 ) -> CatalogResult<FormatVersion> {
-    let Some((_, value)) = properties.iter().find(|(key, _)| {
+    fn is_version(key: &str) -> bool {
         matches!(
             key.trim().to_ascii_lowercase().as_str(),
             "format-version"
@@ -4905,19 +4892,35 @@ fn requested_iceberg_format_version(
                 | "metadata.format_version"
                 | "metadata.formatversion"
         )
-    }) else {
-        // Without an explicit version the service chooses its default.
-        return Ok(FormatVersion::V1);
-    };
-
-    match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "v1" => Ok(FormatVersion::V1),
-        "2" | "v2" => Ok(FormatVersion::V2),
-        "3" | "v3" => Ok(FormatVersion::V3),
-        value => Err(CatalogError::InvalidArgument(format!(
-            "unsupported Iceberg format-version: {value}"
-        ))),
     }
+
+    let mut requested = None;
+    for (_, value) in properties.iter().filter(|(key, _)| is_version(key)) {
+        let version = match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "v1" => FormatVersion::V1,
+            "2" | "v2" => FormatVersion::V2,
+            "3" | "v3" => FormatVersion::V3,
+            value => {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "unsupported Iceberg format-version: {value}"
+                )));
+            }
+        };
+        if requested.is_some_and(|previous| previous != version) {
+            return Err(CatalogError::InvalidArgument(
+                "conflicting Iceberg format-version properties".into(),
+            ));
+        }
+        requested = Some(version);
+    }
+    let version = requested.unwrap_or(minimum).max(minimum);
+    if requested.is_some() {
+        properties.retain(|(key, _)| !is_version(key));
+    }
+    if requested.is_some() || minimum > FormatVersion::V1 {
+        properties.push(("format-version".into(), (version as i32).to_string()));
+    }
+    Ok(version)
 }
 
 /// Converts table column options to Iceberg nested fields.
@@ -10207,6 +10210,36 @@ mod tests {
             sail_iceberg::operations::helpers::format_version_for_schema(&schema),
             FormatVersion::V1
         );
+    }
+
+    #[test]
+    fn create_normalizes_version_aliases_before_schema_promotion() {
+        let mut props = vec![("custom".into(), "value".into())];
+        assert_eq!(
+            normalize_iceberg_format_version(&mut props, FormatVersion::V1).unwrap(),
+            FormatVersion::V1
+        );
+        assert_eq!(props.len(), 1);
+        props.extend([
+            ("metadata.format_version".into(), " v2 ".into()),
+            ("FormatVersion".into(), "2".into()),
+        ]);
+        assert_eq!(
+            normalize_iceberg_format_version(&mut props, FormatVersion::V3).unwrap(),
+            FormatVersion::V3
+        );
+        assert_eq!(
+            props,
+            [
+                ("custom".into(), "value".into()),
+                ("format-version".into(), "3".into())
+            ]
+        );
+        props.push(("format_version".into(), "1".into()));
+        assert!(matches!(
+            normalize_iceberg_format_version(&mut props, FormatVersion::V1),
+            Err(CatalogError::InvalidArgument(_))
+        ));
     }
 
     #[tokio::test]

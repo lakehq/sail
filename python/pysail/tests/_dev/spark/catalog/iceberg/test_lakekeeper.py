@@ -383,3 +383,28 @@ def test_nullable_null_default(
         assert spark.table(table).collect() == ([(None, 7)] if mixed else [(None,)])
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("mode", ["ddl", "ctas", "staged", "replace"])
+def test_canonical_format_version(
+    spark: SparkSession, lakekeeper_endpoint: str, lakekeeper_warehouse_id: str, mode: str
+) -> None:
+    table = f"sail.{NAMESPACE}.format_version_{mode}"
+    create = "CREATE OR REPLACE" if mode in {"staged", "replace"} else "CREATE"
+    columns = "(id INT)" if mode == "ddl" else ""
+    query = "" if mode == "ddl" else "AS SELECT 1 AS id"
+    try:
+        if mode == "replace":
+            spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg TBLPROPERTIES ('format-version'='2')")
+        spark.sql(
+            f"{create} TABLE {table} {columns} USING iceberg "
+            f"TBLPROPERTIES ('format_version'='v3', 'custom'='kept') {query}"
+        )
+        metadata = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, table)["metadata"]
+        assert metadata["format-version"] == 3
+        assert metadata["properties"]["custom"] == "kept"
+        assert "format_version" not in metadata["properties"]
+        if query:
+            assert spark.table(table).collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
