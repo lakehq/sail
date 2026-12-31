@@ -674,7 +674,7 @@ impl Default for IcebergStatisticsConfig {
                 IcebergFallbackOperation::Delete,
             ],
             rewrite_data_files_mode: IcebergRewriteStatisticsMode::Auto,
-            collect_on_write: true,
+            collect_on_write: false,
             collect_on_write_min_rows: 10_000,
             collect_on_write_max_columns: 64,
             collect_on_write_max_value_bytes: 16_384,
@@ -1456,6 +1456,7 @@ mod tests {
             config.execution.iceberg_statistics,
             IcebergStatisticsConfig::default()
         );
+        assert!(!config.execution.iceberg_statistics.collect_on_write);
 
         let invalid = toml::from_str::<IcebergStatisticsConfig>(
             r#"
@@ -1475,7 +1476,7 @@ mod tests {
             puffin_ndv_max_row_drift = 0.25
             puffin_ndv_fallback_operations = ["append", "replace", "overwrite"]
             rewrite_data_files_mode = "refresh"
-            collect_on_write = false
+            collect_on_write = true
             collect_on_write_min_rows = 500
             collect_on_write_max_columns = 32
             collect_on_write_max_value_bytes = 4096
@@ -1494,7 +1495,7 @@ mod tests {
             parsed.rewrite_data_files_mode,
             IcebergRewriteStatisticsMode::Refresh
         );
-        assert!(!parsed.collect_on_write);
+        assert!(parsed.collect_on_write);
         assert_eq!(parsed.collect_on_write_min_rows, 500);
         assert_eq!(parsed.collect_on_write_max_columns, 32);
         assert_eq!(parsed.collect_on_write_max_value_bytes, 4096);

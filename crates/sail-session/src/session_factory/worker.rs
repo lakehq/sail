@@ -193,7 +193,7 @@ mod tests {
     #[tokio::test]
     async fn worker_has_iceberg_statistics_config() -> Result<(), Box<dyn std::error::Error>> {
         let mut config = AppConfig::load()?;
-        config.execution.iceberg_statistics.collect_on_write = false;
+        config.execution.iceberg_statistics.collect_on_write = true;
         config
             .execution
             .iceberg_statistics
@@ -201,7 +201,7 @@ mod tests {
         let session = worker_session(config)?;
         let context = session.task_ctx();
         let stats = context.extension::<IcebergStatisticsSessionConfig>()?;
-        assert!(!stats.config().collect_on_write);
+        assert!(stats.config().collect_on_write);
         assert_eq!(stats.config().collect_on_write_min_rows, 42);
         Ok(())
     }

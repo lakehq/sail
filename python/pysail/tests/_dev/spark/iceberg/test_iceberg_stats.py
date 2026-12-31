@@ -15,6 +15,9 @@ from pysail.testing.spark.session import spark_connect_server, spark_session_fac
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import _local_file_path
 
+_COLLECT_ON_WRITE = "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE"
+_COLLECT_ON_WRITE_MIN_ROWS = "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MIN_ROWS"
+
 
 def _blobs(file):
     content = _local_file_path(file["statistics-path"]).read_bytes()
@@ -779,7 +782,9 @@ def test_rewrite_data_files_app_config_mode_none_skips_inheritance(tmp_path):
     name = "rewrite_mode_none"
     path = tmp_path / name
     with (
-        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__REWRITE_DATA_FILES_MODE": "none"}) as server,
+        spark_connect_server(
+            envs={_COLLECT_ON_WRITE: "true", "SAIL_EXECUTION__ICEBERG_STATISTICS__REWRITE_DATA_FILES_MODE": "none"}
+        ) as server,
         spark_session_factory(server.remote) as sessions,
     ):
         isolated = sessions.create()
@@ -1223,10 +1228,41 @@ def test_rewrite_data_files_preserves_subset_blob_metadata_properties(spark, tmp
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+@pytest.fixture
+def collect_on_write_spark():
+    with (
+        spark_connect_server(envs={_COLLECT_ON_WRITE: "true"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        yield sessions.create()
+
+
+def test_collect_on_write_is_opt_in(spark, tmp_path):
+    path = tmp_path / "cow_default"
+    spark.sql(
+        f"CREATE TABLE cow_default USING iceberg LOCATION '{escape_sql_string_literal(str(path))}' AS "
+        "SELECT id % 7 AS k FROM range(10000)"
+    )
+    try:
+        assert not _find_latest_metadata(path).get("statistics")
+        assert not list((path / "metadata").glob("*.stats"))
+
+        spark.sql("CALL system.compute_table_stats('cow_default')").collect()
+        [manual] = _find_latest_metadata(path)["statistics"]
+        assert _blobs(manual)[1][0] == 7
+
+        spark.sql("INSERT INTO cow_default SELECT 7 FROM range(10000)")
+        meta = _find_latest_metadata(path)
+        assert meta["current-snapshot-id"] != manual["snapshot-id"]
+        assert meta["statistics"] == [manual]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS cow_default")
+
+
 def test_collect_on_write_ctas_rtas_overwrite_and_planner_ndv(tmp_path):
     ctas_path = tmp_path / "cow_ctas"
     with (
-        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MIN_ROWS": "0"}) as server,
+        spark_connect_server(envs={_COLLECT_ON_WRITE: "true", _COLLECT_ON_WRITE_MIN_ROWS: "0"}) as server,
         spark_session_factory(server.remote) as sessions,
     ):
         spark = sessions.create()
@@ -1318,7 +1354,7 @@ def test_collect_on_write_ctas_rtas_overwrite_and_planner_ndv(tmp_path):
 def test_collect_on_write_incremental_append_union_foreign_blobs_and_compaction_chain(tmp_path):
     path = tmp_path / "cow_incremental"
     with (
-        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MIN_ROWS": "0"}) as server,
+        spark_connect_server(envs={_COLLECT_ON_WRITE: "true", _COLLECT_ON_WRITE_MIN_ROWS: "0"}) as server,
         spark_session_factory(server.remote) as sessions,
     ):
         spark = sessions.create()
@@ -1419,7 +1455,8 @@ def test_collect_on_write_incremental_append_union_foreign_blobs_and_compaction_
         assert any(b["type"] == "custom-lz4-v1" and raw == custom_payload for b, raw in s4_raw)
 
 
-def test_collect_on_write_spark_uuid_sketch_requires_refresh(spark, tmp_path):
+def test_collect_on_write_spark_uuid_sketch_requires_refresh(collect_on_write_spark, tmp_path):
+    spark = collect_on_write_spark
     path = tmp_path / "cow_uuid"
     value = "CAST('00112233-4455-6677-8899-aabbccddeeff' AS UUID)"
     spark.sql(
@@ -1461,7 +1498,8 @@ def test_collect_on_write_schema_evolution_on_append(tmp_path, max_value_bytes):
     with (
         spark_connect_server(
             envs={
-                "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MIN_ROWS": "0",
+                _COLLECT_ON_WRITE: "true",
+                _COLLECT_ON_WRITE_MIN_ROWS: "0",
                 "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MAX_VALUE_BYTES": str(max_value_bytes),
             }
         ) as server,
@@ -1531,7 +1569,8 @@ def test_collect_on_write_schema_evolution_on_append(tmp_path, max_value_bytes):
 
 @pytest.mark.parametrize("expire", [False, True])
 @pytest.mark.parametrize("cherry_pick", [False, True])
-def test_collect_on_write_restored_nullable_field(spark, tmp_path, expire, cherry_pick):
+def test_collect_on_write_restored_nullable_field(collect_on_write_spark, tmp_path, expire, cherry_pick):
+    spark = collect_on_write_spark
     path = tmp_path / "cow_restore"
     spark.sql(f"CREATE TABLE cow_restore (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'")
     try:
@@ -1566,7 +1605,8 @@ def test_collect_on_write_restored_nullable_field(spark, tmp_path, expire, cherr
         spark.sql("DROP TABLE IF EXISTS cow_restore")
 
 
-def test_collect_on_write_after_expiring_promoted_column_schema(spark, tmp_path):
+def test_collect_on_write_after_expiring_promoted_column_schema(collect_on_write_spark, tmp_path):
+    spark = collect_on_write_spark
     path = tmp_path / "cow_expired_schema"
     spark.sql(
         f"CREATE TABLE cow_expired_schema (id INT, tag STRING) USING iceberg "
@@ -1596,7 +1636,8 @@ def test_collect_on_write_after_expiring_promoted_column_schema(spark, tmp_path)
 
 
 @pytest.mark.parametrize("survivor", [False, True])
-def test_collect_on_write_initial_default_after_position_deletes(spark, tmp_path, survivor):
+def test_collect_on_write_initial_default_after_position_deletes(collect_on_write_spark, tmp_path, survivor):
+    spark = collect_on_write_spark
     path = tmp_path / "cow_defaults"
     spark.sql(
         f"CREATE TABLE cow_defaults (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}' "
@@ -1634,8 +1675,8 @@ def test_collect_on_write_guardrails_and_non_eligible_writes(tmp_path):
     with (
         spark_connect_server(
             envs={
-                "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE": "false",
-                "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MIN_ROWS": "0",
+                _COLLECT_ON_WRITE: "false",
+                _COLLECT_ON_WRITE_MIN_ROWS: "0",
             }
         ) as server,
         spark_session_factory(server.remote) as sessions,
@@ -1655,8 +1696,8 @@ def test_collect_on_write_guardrails_and_non_eligible_writes(tmp_path):
     with (
         spark_connect_server(
             envs={
-                "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE": "true",
-                "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MIN_ROWS": "100",
+                _COLLECT_ON_WRITE: "true",
+                _COLLECT_ON_WRITE_MIN_ROWS: "100",
                 "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MAX_COLUMNS": "2",
                 "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MAX_VALUE_BYTES": "32",
             }
@@ -1758,7 +1799,7 @@ def test_collect_on_write_guardrails_and_non_eligible_writes(tmp_path):
 def test_collect_on_write_branch_target_independence(tmp_path):
     path = tmp_path / "cow_branch"
     with (
-        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MIN_ROWS": "0"}) as server,
+        spark_connect_server(envs={_COLLECT_ON_WRITE: "true", _COLLECT_ON_WRITE_MIN_ROWS: "0"}) as server,
         spark_session_factory(server.remote) as sessions,
     ):
         spark = sessions.create()
