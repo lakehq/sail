@@ -256,6 +256,12 @@ struct AcquiredToken {
 
 impl AcquiredToken {
     fn into_cached(self, refresh_margin: Duration) -> object_store::Result<CachedToken> {
+        if self.token.trim().is_empty() {
+            return Err(token_request_error(
+                "OneLake token response was empty".into(),
+                true,
+            ));
+        }
         if self.ttl == Some(Duration::ZERO) {
             return Err(token_request_error(
                 "OneLake token is already expired".into(),
@@ -2158,7 +2164,9 @@ mod tests {
                             StatusCode::OK,
                             r#"{"access_token":"expired","expires_in":0}"#,
                         ),
-                        3 => (StatusCode::FORBIDDEN, ""),
+                        3 => (StatusCode::OK, r#"{"access_token":"","expires_in":3600}"#),
+                        4 => (StatusCode::OK, r#"{"access_token":"  ","expires_in":3600}"#),
+                        5 => (StatusCode::FORBIDDEN, ""),
                         _ => {
                             // Simulate a storage 401 during the token service request.
                             invalidator.invalidate_if_matching("cached");
@@ -2173,7 +2181,7 @@ mod tests {
         });
 
         let initial = provider.get_credential().await.unwrap();
-        for expected_calls in [2, 3] {
+        for expected_calls in [2, 3, 4, 5] {
             make_refresh_due(&provider);
             let (catalog, storage) =
                 tokio::join!(provider.get_bearer_token(), provider.get_credential());
@@ -2185,9 +2193,9 @@ mod tests {
         make_refresh_due(&provider);
         // A permanent error must be surfaced even before hard expiry.
         assert!(provider.get_bearer_token().await.is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert!(provider.get_bearer_token().await.is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
         assert!(provider.cache.lock().unwrap().is_none());
     }
 

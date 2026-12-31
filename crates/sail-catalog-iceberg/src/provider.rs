@@ -1355,6 +1355,60 @@ impl IcebergRestCatalogProvider {
         }
     }
 
+    // As with on-demand refresh, a catalog may decline to vend credentials for
+    // an otherwise writable table. Never hide a missing table or an invalid grant.
+    fn optional_credential_response<T>(response: CatalogResult<T>) -> CatalogResult<Option<T>> {
+        match response {
+            Ok(value) => Ok(Some(value)),
+            Err(
+                CatalogError::Unauthorized(_)
+                | CatalogError::Forbidden(_)
+                | CatalogError::CredentialUnavailable(_)
+                | CatalogError::External(_),
+            ) => {
+                log::warn!(
+                    "Iceberg credential request failed after creation, using configured storage"
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn load_created_table_credentials(
+        &self,
+        config: &CatalogConfig<'_>,
+        database: &Namespace,
+        table: &str,
+        result: &mut crate::r#gen::LoadTableResult,
+    ) -> CatalogResult<TableStorageCredentialsUpdate> {
+        let Some(entries) = Self::optional_credential_response(
+            self.load_credential_entries(config, database, table).await,
+        )?
+        else {
+            return Ok(TableStorageCredentialsUpdate::NoneIssued);
+        };
+        if !entries.is_empty() {
+            result.storage_credentials = Some(entries);
+            return self.extract_initial_credentials(config, result);
+        }
+        let Some(fresh) = Self::optional_credential_response(
+            self.load_table_result(database, table, config.access_delegation())
+                .await,
+        )?
+        else {
+            return Ok(TableStorageCredentialsUpdate::NoneIssued);
+        };
+        if fresh.metadata.table_uuid != result.metadata.table_uuid
+            || fresh.metadata.location != result.metadata.location
+        {
+            return Err(CatalogError::StaleMetadata(
+                "Created Iceberg table changed while loading storage credentials".into(),
+            ));
+        }
+        self.extract_initial_credentials(config, &fresh)
+    }
+
     fn extract_initial_credentials(
         &self,
         catalog_config: &CatalogConfig<'_>,
@@ -2920,25 +2974,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         {
             // Install the complete set of routes before writing. A single lookup at
             // the table root would lose more specific data and metadata grants.
-            let entries = self
-                .load_credential_entries(catalog_config, database, table)
+            initial_credentials = self
+                .load_created_table_credentials(catalog_config, database, table, &mut result)
                 .await?;
-            if entries.is_empty() {
-                let fresh = self
-                    .load_table_result(database, table, access_delegation.as_deref())
-                    .await?;
-                if fresh.metadata.table_uuid != result.metadata.table_uuid
-                    || fresh.metadata.location != result.metadata.location
-                {
-                    return Err(CatalogError::StaleMetadata(
-                        "Created Iceberg table changed while loading storage credentials".into(),
-                    ));
-                }
-                initial_credentials = self.extract_initial_credentials(catalog_config, &fresh)?;
-            } else {
-                result.storage_credentials = Some(entries);
-                initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
-            }
         }
         let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
         Ok((status, initial_credentials))
@@ -7076,6 +7114,64 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_table_allows_configured_storage_when_optional_vending_fails() {
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        for reload in [false, true] {
+            for (status, kind) in [
+                (403, "ForbiddenException"),
+                (500, "ServerErrorException"),
+                (404, "NoSuchTableException"),
+            ] {
+                let ctx =
+                    TestContext::new_with_vended_credentials(Some("rest"), HashMap::new(), true)
+                        .await;
+                let mut response = create_table_response_with_access_session_hints();
+                response["config"] = serde_json::json!({});
+                response["storage-credentials"] = serde_json::json!([]);
+                ctx.mock_post_json(&ctx.path("/namespaces/db1/tables"), response)
+                    .await;
+                let credentials = ctx.path("/namespaces/db1/tables/table1/credentials");
+                let endpoint = if reload {
+                    ctx.mock_get_json(&credentials, serde_json::json!({"storage-credentials": []}))
+                        .await;
+                    ctx.path("/namespaces/db1/tables/table1")
+                } else {
+                    credentials
+                };
+                Mock::given(method("GET"))
+                    .and(path(endpoint))
+                    .respond_with(
+                        ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                            "error": {"code": status, "type": kind, "message": "unavailable"}
+                        })),
+                    )
+                    .expect(1)
+                    .mount(&ctx.server)
+                    .await;
+                let result = ctx
+                    .catalog
+                    .create_table_with_credentials(
+                        &namespace,
+                        "table1",
+                        simple_create_table_options(),
+                    )
+                    .await;
+                if status == 404 {
+                    assert!(matches!(
+                        result,
+                        Err(CatalogError::NotFound(CatalogObject::Table, _))
+                    ));
+                } else {
+                    assert!(matches!(
+                        result,
+                        Ok((_, TableStorageCredentialsUpdate::NoneIssued))
+                    ));
+                }
+            }
+        }
     }
 
     #[tokio::test]
