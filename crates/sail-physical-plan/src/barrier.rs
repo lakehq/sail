@@ -13,6 +13,8 @@ use datafusion::physical_plan::{
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use futures::{StreamExt, TryStreamExt};
 use sail_catalog::command::CatalogCommand;
+use sail_common_datafusion::catalog::iceberg::CreatedIcebergTable;
+use sail_common_datafusion::extension::task_context_with_extension;
 
 use crate::catalog_command::CatalogCommandExec;
 
@@ -62,14 +64,33 @@ impl BarrierExec {
         &self.plan
     }
 
-    fn conditional_create(&self) -> Result<Option<ConditionalCreate>> {
+    fn prepare_create(&self, context: &mut Arc<TaskContext>) -> Result<Option<ConditionalCreate>> {
         for precondition in &self.preconditions {
             if precondition.exists(|node| {
-                Ok(matches!(
-                    node.downcast_ref::<CatalogCommandExec>()
-                        .map(|exec| exec.command()),
-                    Some(CatalogCommand::CreateTableForConditionalWrite { .. })
-                ))
+                let Some(exec) = node.downcast_ref::<CatalogCommandExec>() else {
+                    return Ok(false);
+                };
+                let (options, conditional) = match exec.command() {
+                    CatalogCommand::CreateTableForConditionalWrite { options, .. } => {
+                        (options, true)
+                    }
+                    CatalogCommand::CreateTable { options, .. } => (options, false),
+                    _ => return Ok(false),
+                };
+                // Both job preparation and direct execution may visit the same barrier.
+                if options.is_write_precondition
+                    && options.format.eq_ignore_ascii_case("iceberg")
+                    && context
+                        .session_config()
+                        .get_extension::<CreatedIcebergTable>()
+                        .is_none()
+                {
+                    *context = task_context_with_extension(
+                        context,
+                        Arc::new(CreatedIcebergTable::default()),
+                    );
+                }
+                Ok(conditional)
             })? {
                 if self.preconditions.len() != 1
                     || self.properties.output_partitioning().partition_count() != 1
@@ -88,12 +109,15 @@ impl BarrierExec {
 pub struct ConditionalCreate(Arc<dyn ExecutionPlan>);
 
 impl ConditionalCreate {
-    pub fn extract(plan: Arc<dyn ExecutionPlan>) -> Result<(Arc<dyn ExecutionPlan>, Option<Self>)> {
+    pub fn extract(
+        plan: Arc<dyn ExecutionPlan>,
+        context: &mut Arc<TaskContext>,
+    ) -> Result<(Arc<dyn ExecutionPlan>, Option<Self>)> {
         let mut create = None;
         let plan = plan
             .transform_up(|node| {
                 if let Some(barrier) = node.downcast_ref::<BarrierExec>()
-                    && let Some(condition) = barrier.conditional_create()?
+                    && let Some(condition) = barrier.prepare_create(context)?
                 {
                     if create.replace(condition).is_some() {
                         return internal_err!("multiple conditional CTAS operations in one plan");
@@ -193,7 +217,7 @@ impl ExecutionPlan for BarrierExec {
     fn execute(
         &self,
         partition: usize,
-        context: Arc<TaskContext>,
+        mut context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let num_partitions = self.properties.output_partitioning().partition_count();
         if partition >= num_partitions {
@@ -204,7 +228,7 @@ impl ExecutionPlan for BarrierExec {
                 num_partitions
             );
         }
-        let conditional_create = self.conditional_create()?;
+        let conditional_create = self.prepare_create(&mut context)?;
         let preconditions = self.preconditions.clone();
         let plan = self.plan.clone();
         let schema = self.schema();

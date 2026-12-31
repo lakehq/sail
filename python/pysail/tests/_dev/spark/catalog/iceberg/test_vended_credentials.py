@@ -143,6 +143,8 @@ class _TableVendPolicy:
     credentials_status_override: int | None = None
     # Return `200 {"storage-credentials": []}` on GET /credentials to trigger legacy config fallback.
     credentials_empty_list: bool = False
+    # Simulate a table replaced at the same location after a successful create.
+    create_response_uuid: str | None = None
     # Inject an error status on POST /tables when `stage-create: true` (e.g. 409 Conflict).
     fail_stage_create_status: int | None = None
     # Inject a custom (status, error_type, message) on stage-create POST /tables.
@@ -947,6 +949,9 @@ def _vending_proxy(
                         access_delegation=delegation,
                         is_load_table=False,
                     )
+                    create_uuid = proxy.get_policy(parsed_body["name"]).create_response_uuid
+                    if create_uuid is not None and not parsed_body.get("stage-create"):
+                        payload["metadata"]["table-uuid"] = create_uuid
                     content = json.dumps(payload).encode()
                 elif proxy.namespace_prefix:
                     payload = proxy.rewrite_response_for_namespace_prefix(parts, response.json())
@@ -3351,6 +3356,36 @@ def test_clamping_remote_signing_eviction_and_raw_paths(
             vending_catalog.clear_policy(name)
         for tbl in all_tables:
             spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
+
+
+def test_non_staged_ctas_rejects_recreated_table(
+    sail_mode: SailMode,
+    vending_catalog: _VendingProxy,
+) -> None:
+    """A competing table with the same path and schema must never receive the first creator's data."""
+    with (
+        _vended_server(vending_catalog.url, mode=sail_mode) as server_remote,
+        spark_session_factory(server_remote) as sessions,
+    ):
+        session = sessions.create()
+        session.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
+        for ddl in ("CREATE OR REPLACE TABLE", "CREATE TABLE", "CREATE TABLE IF NOT EXISTS"):
+            name = _unique_name("recreated_ctas")
+            table = f"{NAMESPACE}.{name}"
+            vending_catalog.set_policy(
+                name,
+                _TableVendPolicy(
+                    fail_stage_create_error=(501, "NotImplementedException", "unsupported"),
+                    create_response_uuid=str(uuid.uuid4()),
+                ),
+            )
+            try:
+                with pytest.raises(Exception, match=r"(?i)uuid"):
+                    session.sql(f"{ddl} {table} USING iceberg AS SELECT 7 AS id").collect()
+                assert session.table(table).collect() == []
+            finally:
+                vending_catalog.clear_policy(name)
+                session.sql(f"DROP TABLE IF EXISTS {table}").collect()
 
 
 def test_non_staged_ctas_skips_concurrent_table(

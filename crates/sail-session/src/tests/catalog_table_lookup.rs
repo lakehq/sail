@@ -207,7 +207,19 @@ impl CatalogProvider for SnapshotCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        self.inner.create_table(database, table, options).await
+        let write = options.is_write_precondition;
+        let mut status = self.inner.create_table(database, table, options).await?;
+        if self.iceberg_rest_commits
+            && write
+            && let TableKind::Table { properties, .. } = &mut status.kind
+        {
+            // The caller sees the UUID the catalog assigned at creation.
+            properties.push((
+                "metadata.table-uuid".into(),
+                "11111111-2222-3333-4444-555555555555".into(),
+            ));
+        }
+        Ok(status)
     }
 
     async fn stage_table_replacement(
@@ -216,6 +228,9 @@ impl CatalogProvider for SnapshotCatalogProvider {
         table: &str,
         options: sail_catalog::provider::StageTableOptions,
     ) -> CatalogResult<Option<sail_catalog::lakehouse::StagedTableReplacement>> {
+        if self.iceberg_rest_commits {
+            return Ok(None);
+        }
         self.inner
             .stage_table_replacement(database, table, options)
             .await
@@ -282,6 +297,12 @@ impl CatalogProvider for SnapshotCatalogProvider {
         } = &mut status.kind
         {
             properties.push((SNAPSHOT.to_string(), load.to_string()));
+            if self.iceberg_rest_commits && format.eq_ignore_ascii_case("iceberg") {
+                properties.push((
+                    "metadata-location".into(),
+                    format!("memory:///{table}/metadata/v1.metadata.json"),
+                ));
+            }
             is_delta = format.eq_ignore_ascii_case("delta");
         }
         // The ID of the table in the catalog that ratifies its commits.

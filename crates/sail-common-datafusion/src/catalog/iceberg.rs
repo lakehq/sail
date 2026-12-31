@@ -1,8 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::OnceLock;
+
+use datafusion_common::{Result, exec_datafusion_err, internal_datafusion_err};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::managed;
+use crate::extension::SessionExtension;
+
+/// Driver task state for a non-staged Iceberg REST create followed by a write.
+/// The create and commit can run in different stages of the same job.
+#[derive(Default)]
+pub struct CreatedIcebergTable(OnceLock<(Vec<String>, Uuid)>);
+
+impl SessionExtension for CreatedIcebergTable {
+    fn name() -> &'static str {
+        "CreatedIcebergTable"
+    }
+}
+
+impl CreatedIcebergTable {
+    pub fn record(&self, table: &[String], properties: &[(String, String)]) -> Result<()> {
+        // The REST provider writes the response UUID under this exact key.
+        let uuid = properties
+            .iter()
+            .find(|(key, _)| key == "metadata.table-uuid")
+            .and_then(|(_, value)| Uuid::parse_str(value).ok())
+            .ok_or_else(|| {
+                exec_datafusion_err!("Iceberg REST create returned no valid table UUID")
+            })?;
+        self.0.set((table.to_vec(), uuid)).map_err(|_| {
+            internal_datafusion_err!("Iceberg table was already created for this write")
+        })
+    }
+
+    pub fn uuid(&self, table: &[String]) -> Result<Uuid> {
+        self.0
+            .get()
+            .filter(|(created, _)| created == table)
+            .map(|(_, uuid)| *uuid)
+            .ok_or_else(|| {
+                internal_datafusion_err!(
+                    "Missing Iceberg table UUID from the create for this write"
+                )
+            })
+    }
+}
 
 /// Ignore trailing directory separators while preserving filesystem and URI roots.
 pub fn strip_trailing_slashes(mut location: &str) -> &str {

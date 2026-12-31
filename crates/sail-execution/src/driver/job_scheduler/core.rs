@@ -61,7 +61,7 @@ impl JobScheduler {
         &mut self,
         ctx: &mut ActorContext<DriverActor>,
         plan: Arc<dyn ExecutionPlan>,
-        context: Arc<TaskContext>,
+        mut context: Arc<TaskContext>,
         mut access_cleanups: Vec<TableAccessCleanup>,
     ) -> ExecutionResult<(JobId, SendableRecordBatchStream)> {
         let mut cleanup_guard = TableAccessCleanupGuard::new(access_cleanups.clone());
@@ -70,7 +70,7 @@ impl JobScheduler {
             cleanup_guard.extend(extracted_cleanups.clone());
             access_cleanups.extend(extracted_cleanups);
         }
-        let (plan, create) = ConditionalCreate::extract(plan)?;
+        let (plan, create) = ConditionalCreate::extract(plan, &mut context)?;
         let job_id = self.next_job_id()?;
 
         debug!(

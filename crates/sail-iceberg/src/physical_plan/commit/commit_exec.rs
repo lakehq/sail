@@ -21,7 +21,10 @@ use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
 use object_store::ObjectStoreExt;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::iceberg::CreatedIcebergTable;
+use sail_common_datafusion::catalog::{
+    CommitAuthority, LakehouseExecutionContext, LakehouseOperation,
+};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
@@ -1167,6 +1170,20 @@ impl IcebergCommitExec {
                     added_data_files_count,
                     ..Default::default()
                 });
+            }
+            // The writer was planned before the REST create. Require the UUID
+            // returned to the driver, including on retries after a pointer refresh.
+            if let Some(table) = commit_info.lakehouse_table.as_mut()
+                && table.operation == LakehouseOperation::Create
+                && table.commit == CommitAuthority::IcebergRestCommit
+            {
+                let uuid = context
+                    .extension::<CreatedIcebergTable>()?
+                    .uuid(table.catalog_table())?;
+                table.table_identity.table_id = Some(uuid.to_string());
+                commit_info
+                    .requirements
+                    .push(TableRequirement::UuidMatch { uuid });
             }
             let uses_conflict_validation = dynamic_partition_overwrite
                 || overwrite_filter.is_some()

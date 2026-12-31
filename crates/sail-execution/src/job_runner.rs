@@ -93,8 +93,8 @@ impl JobRunner for LocalJobRunner {
             attempt: None,
             operator_id: None,
         };
-        let context = ctx.task_ctx();
-        let (plan, create) = ConditionalCreate::extract(plan)?;
+        let mut context = ctx.task_ctx();
+        let (plan, create) = ConditionalCreate::extract(plan, &mut context)?;
         let has_range_repartition = plan.exists(|node| Ok(node.is::<RangeRepartitionExec>()))?;
         let input: SendableRecordBatchStream = if has_range_repartition || create.is_some() {
             // Resolve partitions on first poll so dropping the stream also stops the sample.

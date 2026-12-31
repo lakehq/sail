@@ -9,12 +9,13 @@ use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
 use sail_common_datafusion::catalog::display::{
     PropertyRedaction, PropertyRedactor, TableListing, is_user_table_property,
 };
+use sail_common_datafusion::catalog::iceberg::CreatedIcebergTable;
 use sail_common_datafusion::catalog::managed::{
     PREVIOUS_METADATA_LOCATION_KEY, is_metadata_location_key,
 };
 use sail_common_datafusion::catalog::{
-    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
-    TableAccessCleanupGuard, TableKind,
+    CommitAuthority, FunctionStatus, LakehouseExecutionContext, LakehouseOperation,
+    PartitionTransform, TableAccessCleanupGuard, TableKind,
 };
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SourceInfo, is_lakehouse_format,
@@ -784,6 +785,8 @@ impl CatalogCommand {
                     cleanup_guard.run_now();
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
+                let bind_created_table = options.is_write_precondition
+                    && create_plan.table.execution.commit == CommitAuthority::IcebergRestCommit;
                 let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
                     let staging_table_id = create_plan
                         .staged
@@ -847,6 +850,10 @@ impl CatalogCommand {
                     post_commit.await;
                 }
                 cleanup_guard.run_now();
+                if bind_created_table {
+                    ctx.extension::<CreatedIcebergTable>()?
+                        .record(&table, status.kind.properties())?;
+                }
                 let location = match &status.kind {
                     TableKind::Table { location, .. } => location.as_deref(),
                     _ => None,

@@ -1206,11 +1206,7 @@ async fn test_iceberg_catalog_write_rechecks_legacy_path_pin() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_iceberg_rest_ctas_skips_table_created_after_planning() -> TestResult {
-    use sail_common_datafusion::session::job::JobRunner;
-    use sail_execution::job_runner::LocalJobRunner;
-
+fn rest_ctas_fixture() -> TestResult<(Fixture, Arc<InMemory>)> {
     let mut catalog = SnapshotCatalogProvider::new(create_memory_catalog()?, TableNames::Exact);
     catalog.iceberg_rest_commits = true;
     let fixture = Fixture::try_new_with_catalog(catalog, false)?;
@@ -1219,6 +1215,56 @@ async fn test_iceberg_rest_ctas_skips_table_created_after_planning() -> TestResu
         .session
         .extension::<DataSourceRegistry>()?
         .register_data_source(Arc::new(IcebergLakeSource))?;
+    Ok((fixture, store))
+}
+
+#[tokio::test]
+async fn test_iceberg_rest_ctas_rejects_recreated_table_at_same_location() -> TestResult {
+    use sail_common_datafusion::session::job::JobRunner;
+    use sail_execution::job_runner::LocalJobRunner;
+
+    for create in [
+        "CREATE TABLE",
+        "CREATE OR REPLACE TABLE",
+        "CREATE TABLE IF NOT EXISTS",
+    ] {
+        let (fixture, store) = rest_ctas_fixture()?;
+        let sql = format!("{create} i USING iceberg LOCATION 'memory:///i/' AS SELECT 99L AS k");
+        let logical = Box::pin(
+            fixture
+                .resolver()
+                .resolve_named_plan(from_ast_statement(parse_one_statement(&sql)?)?),
+        )
+        .await?
+        .plan;
+        let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+        // The first refresh resolves to another table with the same schema and location.
+        let (file, contents) = metadata(1);
+        store.put(&file, contents.clone().into()).await?;
+        let runner = LocalJobRunner::default();
+        let error = require_err(
+            runner
+                .execute(&fixture.session, physical)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await,
+            "CTAS must reject the replacement table",
+        )?;
+        assert!(
+            error.to_string().contains("Catalog UUID does not match"),
+            "{create}: {error}"
+        );
+        assert_eq!(store.get(&file).await?.bytes().await?, contents);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_rest_ctas_skips_table_created_after_planning() -> TestResult {
+    use sail_common_datafusion::session::job::JobRunner;
+    use sail_execution::job_runner::LocalJobRunner;
+
+    let (fixture, store) = rest_ctas_fixture()?;
     let sql =
         "CREATE TABLE IF NOT EXISTS i USING iceberg LOCATION 'memory:///i/' AS SELECT 99L AS k";
     let logical = Box::pin(
