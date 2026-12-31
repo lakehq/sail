@@ -803,6 +803,37 @@ fn parse_storage_credentials<'a>(
     Ok(parsed)
 }
 
+/// A manifest may use an endpoint absent from the table configuration. If several
+/// grants cover a OneLake root, select the best grant for each explicit endpoint
+/// there. Never install an ancestor grant at its broader warehouse scope.
+fn clamped_onelake_aliases(
+    root: &CredentialTarget<'_>,
+    entries: &[ParsedStorageCredential<'_>],
+) -> Vec<String> {
+    if !root.prefix().host().is_some_and(is_onelake_storage_host) {
+        return Vec::new();
+    }
+    let covering = entries
+        .iter()
+        .filter(|entry| root.rank(&entry.prefix).is_some());
+    if covering.clone().nth(1).is_none() {
+        return Vec::new();
+    }
+    covering
+        .filter_map(|entry| {
+            let IcebergCredentialPrefix::Location { prefix, .. } = &entry.prefix else {
+                return None;
+            };
+            // Remove only the object key. HTTPS includes the workspace in the URL path.
+            let mut base = entry.raw_prefix.trim_end_matches('/');
+            for _ in prefix.raw_segments() {
+                base = base.rsplit_once('/')?.0;
+            }
+            Some(format!("{base}/{}", root.prefix().raw_segments().join("/")))
+        })
+        .collect()
+}
+
 fn select_best_covering(
     target: &CredentialTarget<'_>,
     parsed: &[ParsedStorageCredential<'_>],
@@ -964,22 +995,10 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
                 .as_deref()
                 .filter(|route| route.host().is_some_and(is_onelake_storage_host))
                 .unwrap_or(entry_loc);
-            if entry_loc.is_bucket_root() {
+            if entry_loc.is_bucket_root()
+                || location_covers_with_fabric_alias(entry_loc, table_prefix)
+            {
                 continue;
-            }
-            if location_covers_with_fabric_alias(entry_loc, table_prefix) {
-                // The root selection already clamps ancestor grants to this table. Keep
-                // a distinct grant for an explicit OneLake alias of the root itself,
-                // even if that endpoint occurs only in manifest file locations.
-                let distinct_root_grant = route.host().is_some_and(is_onelake_storage_host)
-                    && route != &table.route
-                    && entry_loc.decoded_segments().len() == table_prefix.decoded_segments().len()
-                    && best_table_match.as_ref().is_some_and(|(rank, selected)| {
-                        rank.3 == EndpointRank::Exact || *selected != extracted
-                    });
-                if !distinct_root_grant {
-                    continue;
-                }
             }
             // Broad ancestors covering out-of-root table locations (e.g. a shared warehouse
             // prefix covering `write.data.path` and sibling tables) must not be installed
@@ -1051,7 +1070,15 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
         // Bind clamped routes for explicit table-owned locations outside `table_location`
         // (e.g. `write.data.path` / `write.metadata.path`) when a covering entry exists
         // and no exact-authority, exact-raw route already covers them.
-        for extra in &parsed_additional_locations {
+        let aliases: Vec<_> = table_roots
+            .iter()
+            .flat_map(|root| clamped_onelake_aliases(root, &parsed))
+            .collect();
+        let alias_targets: Vec<_> = aliases
+            .iter()
+            .filter_map(|url| CredentialTarget::parse(url))
+            .collect();
+        for extra in parsed_additional_locations.iter().chain(&alias_targets) {
             if best_table_match.is_some() && exact_raw_covers(&table.route, &extra.route) {
                 continue;
             }
@@ -1497,71 +1524,88 @@ mod tests {
 
     #[test]
     fn onelake_load_and_refresh_prefer_the_original_endpoint_for_equivalent_prefixes() {
-        let abfs = "abfss://ws@onelake.dfs.fabric.microsoft.com/lh/t";
-        let https = "https://onelake.dfs.fabric.microsoft.com/ws/lh/t";
+        let dfs = "abfss://ws@onelake.dfs.fabric.microsoft.com/lh/t";
+        let blob = "wasbs://ws@onelake.blob.fabric.microsoft.com/lh/t";
         let props = HashMap::new();
-        let endpoints = [(abfs, "abfs"), (https, "https")];
-        let mut entries = endpoints.map(|(prefix, token)| crate::r#gen::StorageCredential {
-            prefix: prefix.to_string(),
-            config: HashMap::from([(
-                "adls.sas-token.onelake.dfs.fabric.microsoft.com".to_string(),
-                token.to_string(),
-            )]),
-        });
-        for _ in 0..2 {
-            for (table, extra) in [
-                (abfs, None),
-                (https, None),
-                (abfs, Some(https)),
-                (abfs.trim_end_matches("/t"), None),
-                (https.trim_end_matches("/t"), None),
-                (abfs.trim_end_matches("/t"), Some(https)),
-                ("abfss://ws@onelake.dfs.fabric.microsoft.com/lh/other", None),
-                (
-                    "abfss://ws@onelake.dfs.fabric.microsoft.com/lh/other",
-                    Some(https),
-                ),
-            ] {
-                let extras = extra.map(str::to_string);
-                let routes = extract_table_storage_credentials_with_locations(
-                    table,
-                    extras.as_slice(),
-                    &props,
-                    None,
-                    Some(&entries),
-                )
-                .unwrap();
-                assert_eq!(routes.len(), 2, "{table} {extra:?}");
-                for (target, token) in endpoints {
-                    let expected = TableStorageCredentials {
-                        credential: StorageCredential::AzureSas {
-                            token: token.to_string(),
-                        },
-                        expires_at_ms: None,
-                        access: StorageAccess::ReadWrite,
-                    };
-                    let route = routes
-                        .iter()
-                        .find(|route| route.location == target)
-                        .unwrap();
+        for (azure, https, paired, host) in [
+            (
+                dfs,
+                "https://onelake.dfs.fabric.microsoft.com/ws/lh/t",
+                blob,
+                "onelake.dfs.fabric.microsoft.com",
+            ),
+            (
+                blob,
+                "https://onelake.blob.fabric.microsoft.com/ws/lh/t",
+                dfs,
+                "onelake.blob.fabric.microsoft.com",
+            ),
+        ] {
+            let endpoints = [(azure, "azure"), (https, "https")];
+            let mut entries = endpoints.map(|(prefix, token)| crate::r#gen::StorageCredential {
+                prefix: prefix.to_string(),
+                config: HashMap::from([(format!("adls.sas-token.{host}"), token.to_string())]),
+            });
+            for _ in 0..2 {
+                for (table, extra) in [
+                    (azure, None),
+                    (https, None),
+                    (paired, None),
+                    (azure, Some(https)),
+                    (azure.trim_end_matches("/t"), None),
+                    (https.trim_end_matches("/t"), None),
+                    (azure.trim_end_matches("/t"), Some(https)),
+                    ("abfss://ws@onelake.dfs.fabric.microsoft.com/lh/other", None),
+                    (
+                        "abfss://ws@onelake.dfs.fabric.microsoft.com/lh/other",
+                        Some(https),
+                    ),
+                ] {
+                    let extras = extra.map(str::to_string);
+                    let routes = extract_table_storage_credentials_with_locations(
+                        table,
+                        extras.as_slice(),
+                        &props,
+                        None,
+                        Some(&entries),
+                    )
+                    .unwrap();
                     assert_eq!(
-                        route.credentials,
-                        ScopedStorageCredentials::Vended(expected.clone())
+                        routes.len(),
+                        if table == paired { 3 } else { 2 },
+                        "{table} {extra:?}"
                     );
-                    assert_eq!(
-                        select_refreshed_storage_credential(
-                            &route.location,
-                            &props,
-                            None,
-                            &entries,
-                            None
-                        )
-                        .unwrap(),
-                        RefreshedStorageCredential::Vended(expected)
-                    );
+                    for (target, token) in endpoints {
+                        let expected = TableStorageCredentials {
+                            credential: StorageCredential::AzureSas {
+                                token: token.to_string(),
+                            },
+                            expires_at_ms: None,
+                            access: StorageAccess::ReadWrite,
+                        };
+                        let route = routes
+                            .iter()
+                            .find(|route| route.location == target)
+                            .unwrap();
+                        assert_eq!(
+                            route.credentials,
+                            ScopedStorageCredentials::Vended(expected.clone())
+                        );
+                        assert_eq!(
+                            select_refreshed_storage_credential(
+                                &route.location,
+                                &props,
+                                None,
+                                &entries,
+                                None
+                            )
+                            .unwrap(),
+                            RefreshedStorageCredential::Vended(expected)
+                        );
+                    }
                 }
+                entries.reverse();
             }
-            entries.reverse();
         }
     }
 
@@ -1592,7 +1636,28 @@ mod tests {
                     Some(&entries),
                 )
                 .unwrap();
-                assert_eq!(routes.len(), 1);
+                assert_eq!(routes.len(), 3);
+                for (host, token) in [(dfs, "paired"), (blob, "same-host")] {
+                    let target = format!("https://{host}/ws/lh/t");
+                    let route = routes
+                        .iter()
+                        .find(|route| route.location == target)
+                        .unwrap();
+                    let ScopedStorageCredentials::Vended(grant) = &route.credentials else {
+                        unreachable!("expected vended credentials");
+                    };
+                    assert_eq!(
+                        grant.credential,
+                        StorageCredential::AzureSas {
+                            token: token.to_string()
+                        }
+                    );
+                    assert_eq!(
+                        select_refreshed_storage_credential(&target, &props, None, &entries, None)
+                            .unwrap(),
+                        RefreshedStorageCredential::Vended(grant.clone())
+                    );
+                }
                 let ScopedStorageCredentials::Vended(selected) = &routes[0].credentials else {
                     unreachable!("expected vended credentials");
                 };
