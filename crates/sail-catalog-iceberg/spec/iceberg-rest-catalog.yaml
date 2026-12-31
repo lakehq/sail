@@ -12,6 +12,8 @@
 #     (https://github.com/apache/iceberg/commit/f035953769)
 #   - `POST /v1/{prefix}/namespaces/{namespace}/register-view` and `RegisterViewRequest`
 #     (https://github.com/apache/iceberg/commit/bf54961551, omitting `idempotency-key`)
+#   - `data-access` parameter for `registerTable`
+#     (https://github.com/apache/iceberg/commit/459332131f, omitting `idempotency-key`)
 #   - `POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister`,
 #     `UnregisterTableResult`, and `UnregisterTableResponse`
 #     (https://github.com/apache/iceberg/commit/d2cde29504, omitting `idempotency-key`)
