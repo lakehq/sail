@@ -3029,7 +3029,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             Err(CatalogError::NotFound(CatalogObject::Table, _))
                 if !options.mode.replace_requires_existing() =>
             {
+                // Only a confirmed missing CREATE OR REPLACE target may downgrade to
+                // ordinary creation. A concurrent winner still fails that create.
+                let allow_create =
+                    options.mode == sail_catalog::provider::CreateTableMode::CreateOrReplace;
                 if self.stage_create_unsupported.load(Ordering::Relaxed) {
+                    if allow_create {
+                        return Ok(None);
+                    }
                     return Err(CatalogError::UnsupportedCapability(
                         "Staged Iceberg table creation is not supported by the catalog".to_string(),
                     ));
@@ -3115,6 +3122,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         }
                         if Self::is_stage_create_unsupported(&error) {
                             self.stage_create_unsupported.store(true, Ordering::Relaxed);
+                            if allow_create {
+                                return Ok(None);
+                            }
                             return Err(CatalogError::UnsupportedCapability(format!(
                                 "Staged Iceberg table creation is not supported by the catalog: {}",
                                 self.sanitized_api_error(&error)

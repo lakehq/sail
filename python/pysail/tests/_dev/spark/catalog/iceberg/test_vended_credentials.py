@@ -2805,8 +2805,8 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
                 spark.sql(f"SELECT * FROM {NAMESPACE}.{err_lt_name}").collect()
         vending_catalog.clear_policy(err_lt_name)
 
-        # Unambiguous 501/406 on stage-create map to UnsupportedCapability; run on isolated servers
-        # so caching staged-create unsupport never pollutes the shared module server.
+        # A confirmed missing CREATE OR REPLACE target can use ordinary creation.
+        # Test both initial and cached staging rejection on isolated servers.
         for idx, (status, err_type) in enumerate(
             (
                 (501, "NotImplementedException"),
@@ -2824,10 +2824,22 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
                 spark_session_factory(iso_remote) as iso_sessions,
             ):
                 iso_spark = iso_sessions.create()
-                with pytest.raises(Exception, match=r"(?i)Staged Iceberg table creation is not supported"):
-                    iso_spark.sql(
-                        f"CREATE OR REPLACE TABLE {NAMESPACE}.{unsup_name} USING iceberg AS SELECT 1 AS id"
-                    ).collect()
+                ctas = f"{NAMESPACE}.{unsup_name}"
+                ddl = f"{NAMESPACE}.{_unique_name('cached_unsup')}"
+                created_tables.extend([ctas, ddl])
+                start = vending_catalog.mark()
+                iso_spark.sql(f"CREATE OR REPLACE TABLE {ctas} USING iceberg AS SELECT 1 AS id").collect()
+                assert iso_spark.table(ctas).collect() == [(1,)]
+                assert [(staged, code) for _, _, staged, code, _ in _create_table_requests(vending_catalog, start)] == [
+                    (True, status),
+                    (False, 200),
+                ]
+                start = vending_catalog.mark()
+                iso_spark.sql(f"CREATE OR REPLACE TABLE {ddl} (id BIGINT) USING iceberg").collect()
+                assert iso_spark.table(ddl).collect() == []
+                assert [(staged, code) for _, _, staged, code, _ in _create_table_requests(vending_catalog, start)] == [
+                    (False, 200)
+                ]
 
         # 405, 400 UnsupportedOperationException, and 400 BadRequestException on stage-create map
         # to "Failed to stage Iceberg table" (never silently reclassified as UnsupportedCapability).
