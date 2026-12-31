@@ -102,112 +102,90 @@ impl RelationRewriter for PushDownFilterRelationRewriter {
         relation: Relation,
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        match relation.kind {
-            RelationKind::Filter(filter) => {
-                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
-                let Some(child) = graph.relation(mapped_input) else {
-                    return Err(PlanError::InvalidIndex {
-                        origin: relation.origin,
-                    });
-                };
-                let child = child.clone();
-                match child.kind {
-                    RelationKind::Filter(inner_filter) => {
-                        self.changed = true;
-                        let combined = combine_and(
-                            graph,
-                            inner_filter.predicate,
-                            filter.predicate,
-                            self.boolean_type,
-                            self.default_name,
-                            relation.origin,
-                        )?;
-                        rebuild_filter_relation(
-                            graph,
-                            inner_filter.input,
-                            combined,
-                            child.schema,
-                            relation.origin,
-                        )
-                    }
-                    RelationKind::Project(project) => {
-                        let can_substitute = is_pure_total_expression(graph, filter.predicate)
-                            && !project_has_volatile_expression(graph, &project);
-                        let substitution = if can_substitute {
-                            build_passthrough_substitution(
-                                graph,
-                                &project,
-                                child.schema.as_ready(),
-                                filter.predicate,
-                            )?
-                        } else {
-                            None
-                        };
-                        if let Some(substitution) = substitution {
-                            self.changed = true;
-                            let predicate = substitute_attributes(
-                                graph,
-                                filter.predicate,
-                                substitution.as_slice(),
-                            )?;
-                            let grandchild_schema = graph
-                                .require_relation_schema(project.input, relation.origin)?
-                                .clone();
-                            let pushed_filter_id = rebuild_filter_relation(
-                                graph,
-                                project.input,
-                                predicate,
-                                Deferred::Ready(grandchild_schema),
-                                relation.origin,
-                            )?;
-                            graph.add_relation_detached(Relation {
-                                kind: RelationKind::Project(Project {
-                                    input: pushed_filter_id,
-                                    items: project.items,
-                                }),
-                                schema: child.schema,
-                                origin: child.origin,
-                            })
-                        } else {
-                            rebuild_filter_relation(
-                                graph,
-                                mapped_input,
-                                filter.predicate,
-                                relation.schema,
-                                relation.origin,
-                            )
-                        }
-                    }
-                    RelationKind::Join(join) if can_push_filter_into_join(&join) => self
-                        .push_filter_into_join(
-                            graph,
-                            join,
-                            child.schema,
-                            child.origin,
-                            filter.predicate,
-                            relation.origin,
-                        ),
-                    _ => rebuild_filter_relation(
-                        graph,
-                        mapped_input,
-                        filter.predicate,
-                        relation.schema,
-                        relation.origin,
-                    ),
-                }
+        let origin = relation.origin;
+        let schema = relation.schema;
+        let filter = match relation.kind.into_filter() {
+            Ok(filter) => filter,
+            Err(kind) => {
+                return remap_relation_children(
+                    graph,
+                    id,
+                    Relation {
+                        kind,
+                        schema,
+                        origin,
+                    },
+                    mapped,
+                );
+            }
+        };
+        let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
+        let Some(child) = graph.relation(mapped_input) else {
+            return Err(PlanError::InvalidIndex { origin });
+        };
+        let child = child.clone();
+        match child.kind {
+            RelationKind::Filter(inner_filter) => {
+                self.changed = true;
+                let combined = combine_and(
+                    graph,
+                    inner_filter.predicate,
+                    filter.predicate,
+                    self.boolean_type,
+                    self.default_name,
+                    origin,
+                )?;
+                rebuild_filter_relation(graph, inner_filter.input, combined, child.schema, origin)
             }
             RelationKind::Project(project) => {
-                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Project(Project {
-                        input: mapped_input,
-                        items: project.items,
-                    }),
-                    schema: relation.schema,
-                    origin: relation.origin,
-                })
+                let can_substitute = is_pure_total_expression(graph, filter.predicate)
+                    && !project_has_volatile_expression(graph, &project);
+                let substitution = if can_substitute {
+                    build_passthrough_substitution(
+                        graph,
+                        &project,
+                        child.schema.as_ready(),
+                        filter.predicate,
+                    )?
+                } else {
+                    None
+                };
+                if let Some(substitution) = substitution {
+                    self.changed = true;
+                    let predicate =
+                        substitute_attributes(graph, filter.predicate, substitution.as_slice())?;
+                    let grandchild_schema = graph
+                        .require_relation_schema(project.input, origin)?
+                        .clone();
+                    let pushed_filter_id = rebuild_filter_relation(
+                        graph,
+                        project.input,
+                        predicate,
+                        Deferred::Ready(grandchild_schema),
+                        origin,
+                    )?;
+                    graph.add_relation_detached(Relation {
+                        kind: RelationKind::Project(Project {
+                            input: pushed_filter_id,
+                            items: project.items,
+                        }),
+                        schema: child.schema,
+                        origin: child.origin,
+                    })
+                } else {
+                    rebuild_filter_relation(graph, mapped_input, filter.predicate, schema, origin)
+                }
             }
-            _ => remap_relation_children(graph, id, relation, mapped),
+            RelationKind::Join(join) if can_push_filter_into_join(&join) => self
+                .push_filter_into_join(
+                    graph,
+                    join,
+                    child.schema,
+                    child.origin,
+                    filter.predicate,
+                    origin,
+                ),
+            _ => rebuild_filter_relation(graph, mapped_input, filter.predicate, schema, origin),
         }
     }
 }
@@ -225,18 +203,16 @@ impl ExpressionRewriter for PushDownFilterExpressionRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::Column(ColumnReference::Resolved(attribute_id)) => {
-                let replaced = find_substitution(self.substitution, attribute_id);
-                graph.add_expression(Expression {
-                    kind: ExpressionKind::Column(ColumnReference::Resolved(replaced)),
-                    field: expression.field,
-                    properties: expression.properties,
-                    origin,
-                })
-            }
-            _ => rebuild_analyzed_expression(graph, expression, mapped),
+        if let Some(attribute_id) = expression.kind.as_resolved_column() {
+            let replaced = find_substitution(self.substitution, attribute_id);
+            return graph.add_expression(Expression {
+                kind: ExpressionKind::Column(ColumnReference::Resolved(replaced)),
+                field: expression.field,
+                properties: expression.properties,
+                origin,
+            });
         }
+        rebuild_analyzed_expression(graph, expression, mapped)
     }
 }
 

@@ -5,8 +5,7 @@ use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::graph::{
-    AttributeId, CallArgument, ColumnReference, Expression, ExpressionId, ExpressionKind, Origin,
-    PlanGraph,
+    AttributeId, ColumnReference, Expression, ExpressionId, ExpressionKind, Origin, PlanGraph,
 };
 
 /// Bottom-up node rewriter used with `rewrite_expression`.
@@ -30,23 +29,6 @@ pub fn require_mapped_expression(
         return Err(PlanError::InvalidIndex { origin });
     };
     Ok(mapped_id)
-}
-
-/// Remaps all expression IDs inside a slice of function call arguments.
-pub fn remap_call_arguments(
-    arguments: &[CallArgument],
-    mapped: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Vec<CallArgument>> {
-    let mut remapped = Vec::with_capacity(arguments.len());
-    for argument in arguments {
-        let expression = require_mapped_expression(mapped, argument.expression, origin)?;
-        remapped.push(CallArgument {
-            name: argument.name,
-            expression,
-        });
-    }
-    Ok(remapped)
 }
 
 /// Rewrites an expression tree bottom-up in post-order without recursion.

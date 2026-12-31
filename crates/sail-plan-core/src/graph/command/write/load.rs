@@ -29,16 +29,6 @@ impl Load {
         push_partition_scoped_expressions(self.partition.as_slice(), out);
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        let mut i = 0usize;
-        while i < self.partition.len() {
-            if let Some(expr) = self.partition[i].value {
-                out.push(expr);
-            }
-            i += 1;
-        }
-    }
-
     pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,

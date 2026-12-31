@@ -125,24 +125,6 @@ impl ProcedureCommand {
         }
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        match self {
-            ProcedureCommand::CallProcedure(cmd) => {
-                for &expr in &cmd.arguments {
-                    out.push(expr);
-                }
-                for &(_, expr) in &cmd.named_arguments {
-                    out.push(expr);
-                }
-            }
-            ProcedureCommand::CallTableProcedure(cmd) => {
-                for &(_, expr) in &cmd.arguments {
-                    out.push(expr);
-                }
-            }
-        }
-    }
-
     pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,

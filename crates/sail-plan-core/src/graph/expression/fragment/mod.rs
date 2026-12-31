@@ -9,9 +9,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
+use crate::graph::PlanGraph;
+#[cfg(not(lean))]
+use crate::graph::PlanRoot;
 use crate::graph::context::PlanContext;
-use crate::graph::data_type::{Attribute, DataType, Field, RelationSchema};
+#[cfg(not(lean))]
+use crate::graph::data_type::Attribute;
+use crate::graph::data_type::{DataType, Field, RelationSchema};
+#[cfg(not(lean))]
 use crate::graph::deferred::Deferred;
+#[cfg(not(lean))]
+use crate::graph::expression::ExpressionKind;
 use crate::graph::expression::fragment::extract::extract_expression_fragment;
 use crate::graph::expression::fragment::import::{
     import_expression_fragment, import_external_function_binding,
@@ -21,14 +29,18 @@ use crate::graph::expression::fragment::remap::{
     remap_data_type_with_optional_map, remap_value_with_optional_map,
 };
 use crate::graph::expression::fragment::validate::validate_fragment;
-use crate::graph::expression::{Expression, ExpressionKind, ExpressionProperties};
-use crate::graph::id::{DataTypeId, ExpressionId, FunctionId, RelationId, SymbolId, ValueId};
+use crate::graph::expression::{Expression, ExpressionProperties};
+#[cfg(not(lean))]
+use crate::graph::id::RelationId;
+use crate::graph::id::{DataTypeId, ExpressionId, FunctionId, SymbolId, ValueId};
 use crate::graph::origin::Origin;
+#[cfg(not(lean))]
 use crate::graph::relation::{Empty, Relation, RelationKind};
-use crate::graph::resources::{ExternalFunctionBinding, FunctionDefinition, PlanResources};
+#[cfg(not(lean))]
+use crate::graph::resources::PlanResources;
+use crate::graph::resources::{ExternalFunctionBinding, FunctionDefinition};
 use crate::graph::symbol::SymbolTable;
 use crate::graph::value::{TypedValue, ValueStore};
-use crate::graph::{PlanGraph, PlanRoot};
 
 /// Self-contained portable expression fragment carrying only the symbols, data types, values,
 /// expressions, and bound function definitions reachable from its roots.
@@ -57,6 +69,7 @@ impl ExpressionFragment {
 
     /// Converts a closed expression fragment (without unbound `ArgumentSlot`s) into a minimal
     /// `PlanGraph` suitable for host-side expression evaluation or filter pushdown translation.
+    #[cfg(not(lean))]
     pub fn to_eval_graph(&self) -> PlanResult<PlanGraph> {
         self.validate()?;
         check_no_argument_slots(self.expressions.as_slice())?;
@@ -319,6 +332,7 @@ impl PlanGraph {
     }
 }
 
+#[cfg(not(lean))]
 fn check_no_argument_slots(expressions: &[Expression]) -> PlanResult<()> {
     let mut i = 0usize;
     while i < expressions.len() {
@@ -332,6 +346,7 @@ fn check_no_argument_slots(expressions: &[Expression]) -> PlanResult<()> {
     Ok(())
 }
 
+#[cfg(not(lean))]
 fn clone_or_empty_schema(schema: Option<&RelationSchema>) -> RelationSchema {
     match schema {
         Some(schema) => schema.clone(),
@@ -339,6 +354,7 @@ fn clone_or_empty_schema(schema: Option<&RelationSchema>) -> RelationSchema {
     }
 }
 
+#[cfg(not(lean))]
 fn compute_next_attribute_id(attributes: &[Attribute]) -> u32 {
     let mut next = 1u32;
     let mut i = 0usize;
@@ -352,6 +368,7 @@ fn compute_next_attribute_id(attributes: &[Attribute]) -> u32 {
     next
 }
 
+#[cfg(not(lean))]
 fn expression_next_site_id(expression: &Expression) -> u32 {
     match &expression.kind {
         ExpressionKind::FunctionCall(call) => call.site.0.saturating_add(1),
@@ -359,6 +376,7 @@ fn expression_next_site_id(expression: &Expression) -> u32 {
     }
 }
 
+#[cfg(not(lean))]
 fn compute_next_site_id(expressions: &[Expression]) -> u32 {
     let mut next = 1u32;
     let mut i = 0usize;

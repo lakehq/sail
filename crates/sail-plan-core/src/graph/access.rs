@@ -2,7 +2,9 @@
 
 use alloc::borrow::ToOwned;
 use alloc::string::String;
+#[cfg(not(lean))]
 use alloc::vec;
+#[cfg(not(lean))]
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
@@ -12,20 +14,24 @@ use crate::graph::data_type::{DataType, Field, RelationSchema};
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{Expression, ExpressionProperties};
 use crate::graph::id::{
-    CommandId, DataTypeId, ExpressionId, FunctionId, RelationId, SiteId, SnapshotId, SourceId,
-    SymbolId, ValueId,
+    CommandId, DataTypeId, ExpressionId, RelationId, SourceId, SymbolId, ValueId,
 };
+#[cfg(not(lean))]
+use crate::graph::id::{FunctionId, SiteId, SnapshotId};
 use crate::graph::origin::Origin;
-use crate::graph::relation::{
-    Empty, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax, TaskPlacement,
-};
-use crate::graph::resources::{FunctionDefinition, PlanResources, SourceDefinition};
+#[cfg(not(lean))]
+use crate::graph::relation::{Empty, RelationKind, Scan, SnapshotSelector, SourceSyntax};
+use crate::graph::relation::{Relation, TaskPlacement};
+#[cfg(not(lean))]
+use crate::graph::resources::FunctionDefinition;
+use crate::graph::resources::{PlanResources, SourceDefinition};
 use crate::graph::symbol::SymbolTable;
 use crate::graph::value::{Value, ValueStore};
 use crate::graph::{PlanGraph, PlanRoot};
 
 impl PlanGraph {
     /// Starts a new graph with an unresolved `Scan` leaf as root.
+    #[cfg(not(lean))]
     pub fn from_scan(
         context: PlanContext,
         source: Deferred<SourceId, SourceSyntax>,
@@ -55,6 +61,7 @@ impl PlanGraph {
     }
 
     /// Starts a new graph with an `Empty` leaf relation as root.
+    #[cfg(not(lean))]
     pub fn from_empty(context: PlanContext, produce_one_row: bool, origin: Origin) -> Self {
         let relation = Relation::new(RelationKind::Empty(Empty { produce_one_row }), origin);
         Self {
@@ -73,6 +80,7 @@ impl PlanGraph {
     }
 
     /// Starts a new graph with a leaf command as root.
+    #[cfg(not(lean))]
     pub fn from_command(context: PlanContext, command: Command) -> Self {
         Self {
             root: PlanRoot::Command(CommandId(0)),
@@ -98,6 +106,7 @@ impl PlanGraph {
     }
 
     /// Updates the planning operation identifier associated with this graph.
+    #[cfg(not(lean))]
     pub fn set_operation_id(&mut self, operation_id: u64) {
         self.context.operation_id = operation_id;
     }
@@ -106,6 +115,7 @@ impl PlanGraph {
         &self.symbols
     }
 
+    #[cfg(not(lean))]
     pub fn symbols_mut(&mut self) -> &mut SymbolTable {
         &mut self.symbols
     }
@@ -138,6 +148,7 @@ impl PlanGraph {
         &mut self.resources
     }
 
+    #[cfg(not(lean))]
     pub fn next_attribute_id(&self) -> u32 {
         self.next_attribute_id
     }
@@ -255,6 +266,7 @@ impl PlanGraph {
         self.commands.get_mut(id.0 as usize)
     }
 
+    #[cfg(not(lean))]
     pub fn function(&self, id: FunctionId) -> Option<&FunctionDefinition> {
         self.resources.function(id)
     }

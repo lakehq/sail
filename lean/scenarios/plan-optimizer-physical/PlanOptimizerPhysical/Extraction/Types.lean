@@ -28,7 +28,7 @@ set_option maxRecDepth 2048
 namespace sail_plan_optimizer
 
 /-- [sail_plan_optimizer::physical::bind_columns::expression::VerifySourceBoundVisitor]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns/expression.rs', lines 238:0-240:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns/expression.rs', lines 239:0-241:1 -/
 structure physical.bind_columns.expression.VerifySourceBoundVisitor where
   source_schema : sail_plan_core.graph.data_type.Schema
 

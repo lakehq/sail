@@ -156,40 +156,41 @@ impl ExpressionRewriter for BindColumnsExpressionRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::Column(column) => match column {
+        if let Some(column) = expression.kind.as_column() {
+            let attribute_id = match column {
                 ColumnReference::Resolved(attribute_id)
                 | ColumnReference::Bound {
                     attribute: attribute_id,
                     ..
-                } => {
-                    let (input_idx, position, child_attribute) =
-                        find_bound_slot(self.left_schema, self.right_schema, attribute_id, origin)?;
-                    let Some(field) = expression.field.as_ready() else {
-                        return Err(PlanError::ConstraintViolation { origin });
-                    };
-                    if child_attribute.field.data_type != field.data_type
-                        || child_attribute.field.nullable != field.nullable
-                    {
-                        return Err(PlanError::TypeMismatch { origin });
-                    }
-                    graph.add_expression(Expression {
-                        kind: ExpressionKind::Column(ColumnReference::Bound {
-                            attribute: attribute_id,
-                            slot: InputSlot {
-                                input: InputIndex(input_idx),
-                                position,
-                            },
-                        }),
-                        field: expression.field,
-                        properties: expression.properties,
-                        origin,
-                    })
+                } => *attribute_id,
+                ColumnReference::Unresolved(_) => {
+                    return Err(PlanError::UnresolvedColumn { origin });
                 }
-                ColumnReference::Unresolved(_) => Err(PlanError::UnresolvedColumn { origin }),
-            },
-            _ => rebuild_analyzed_expression(graph, expression, mapped),
+            };
+            let (input_idx, position, child_attribute) =
+                find_bound_slot(self.left_schema, self.right_schema, attribute_id, origin)?;
+            let Some(field) = expression.field.as_ready() else {
+                return Err(PlanError::ConstraintViolation { origin });
+            };
+            if child_attribute.field.data_type != field.data_type
+                || child_attribute.field.nullable != field.nullable
+            {
+                return Err(PlanError::TypeMismatch { origin });
+            }
+            return graph.add_expression(Expression {
+                kind: ExpressionKind::Column(ColumnReference::Bound {
+                    attribute: attribute_id,
+                    slot: InputSlot {
+                        input: InputIndex(input_idx),
+                        position,
+                    },
+                }),
+                field: expression.field,
+                properties: expression.properties,
+                origin,
+            });
         }
+        rebuild_analyzed_expression(graph, expression, mapped)
     }
 }
 

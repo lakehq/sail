@@ -2,6 +2,7 @@
 
 pub(crate) mod fragment;
 mod ops;
+#[cfg(not(lean))]
 mod remap;
 
 use alloc::vec;

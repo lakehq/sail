@@ -3,10 +3,10 @@
 use alloc::string::String;
 
 /// Store assignment policy controlling type coercion strictness on table writes.
-#[derive(Clone, Copy, Default)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, Default, PartialEq, Eq))]
 pub enum StoreAssignmentPolicy {
-    #[default]
+    #[cfg_attr(not(lean), default)]
     Ansi,
     Strict,
     Legacy,
@@ -30,6 +30,7 @@ pub struct SemanticOptions {
     pub legacy_allow_parameterless_count: bool,
 }
 
+#[cfg(not(lean))]
 impl Default for SemanticOptions {
     fn default() -> Self {
         Self {
@@ -61,6 +62,7 @@ pub struct PlanningOptions {
     pub max_optimization_rounds: u32,
 }
 
+#[cfg(not(lean))]
 impl Default for PlanningOptions {
     fn default() -> Self {
         Self {
@@ -84,6 +86,7 @@ pub struct PlanContext {
     pub planning: PlanningOptions,
 }
 
+#[cfg(not(lean))]
 impl Default for PlanContext {
     fn default() -> Self {
         Self {

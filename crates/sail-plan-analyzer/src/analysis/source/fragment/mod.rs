@@ -1,40 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0
 
-mod expression;
-mod relation;
-
 use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
+use sail_plan_core::graph::remap::{
+    GraphIdMaps, RemapErrorKind, allocate_fresh_relation_site, clear_aggregate_slot_mapping,
+    import_function_definitions, remap_expression_kind, remap_relation_kind, reset_pivot_resolved,
+};
 use sail_plan_core::graph::{
-    CallArgument, DataTypeId, Expression, ExpressionId, FunctionDefinition, FunctionId,
-    FunctionKey, FunctionPrimitiveKey, Origin, PlanGraph, PlanRoot, Relation, RelationId,
-    SnapshotDefinition, SnapshotId, SnapshotKey, SortOrderExpression, SourceDefinition, SourceId,
-    SourceKey, SymbolId, ValueId, WindowFrame, WindowFrameBoundary, WindowSpec,
+    DataTypeId, Expression, ExpressionId, ExpressionKind, FunctionId, Origin, PlanGraph, PlanRoot,
+    Relation, RelationId, RelationKind, SnapshotDefinition, SnapshotId, SnapshotKey,
+    SourceDefinition, SourceId, SourceKey, SymbolId, ValueId,
 };
 use sail_plan_core::rewrite::require_mapped_relation;
 
-use crate::analysis::source::fragment::expression::import_expression;
-use crate::analysis::source::fragment::relation::import_relation;
 use crate::analysis::source::helpers::{
     remap_data_type_table, remap_schema, remap_symbol_table, remap_value_store,
     require_mapped_symbol,
 };
 
 #[derive(Clone, Copy)]
-pub(crate) struct FragmentImportContext<'a> {
-    pub(crate) symbol_map: &'a [SymbolId],
-    pub(crate) type_map: &'a [DataTypeId],
-    pub(crate) value_map: &'a [ValueId],
-    pub(crate) source_map: &'a [SourceId],
-    pub(crate) snapshot_map: &'a [SnapshotId],
-    pub(crate) function_map: &'a [FunctionId],
-    pub(crate) origin: Origin,
+struct FragmentImportContext<'a> {
+    symbol_map: &'a [SymbolId],
+    type_map: &'a [DataTypeId],
+    value_map: &'a [ValueId],
+    source_map: &'a [SourceId],
+    snapshot_map: &'a [SnapshotId],
+    function_map: &'a [FunctionId],
+    origin: Origin,
 }
 
-/// Imports an entire self-contained `PlanGraph` fragment (e.g., an expanded view) into `graph`,
-/// remapping symbols, data types, values, resources, expressions, and relations with fresh sites.
+impl<'a> FragmentImportContext<'a> {
+    fn id_maps(
+        self,
+        expr_map: &'a [Option<ExpressionId>],
+        relation_map: &'a [Option<RelationId>],
+    ) -> GraphIdMaps<'a> {
+        GraphIdMaps {
+            symbols: Some(self.symbol_map),
+            data_types: Some(self.type_map),
+            values: Some(self.value_map),
+            functions: Some(self.function_map),
+            sources: Some(self.source_map),
+            snapshots: Some(self.snapshot_map),
+            expressions: Some(expr_map),
+            relations: Some(relation_map),
+            error_kind: RemapErrorKind::Response,
+        }
+    }
+}
+
+/// Imports an entire self-contained `PlanGraph` fragment (for example, an expanded view) into
+/// `graph`, remapping symbols, data types, values, resources, expressions, and relations with
+/// fresh sites.
 pub(crate) fn import_plan_graph_fragment(
     graph: &mut PlanGraph,
     fragment: &PlanGraph,
@@ -61,10 +80,11 @@ pub(crate) fn import_plan_graph_fragment(
         symbol_map.as_slice(),
         source_map.as_slice(),
     )?;
-    let function_map = import_fragment_functions(
+    let function_map = import_function_definitions(
         graph,
         fragment.resources().functions.as_slice(),
         symbol_map.as_slice(),
+        RemapErrorKind::Response,
     )?;
 
     let ctx = FragmentImportContext {
@@ -90,132 +110,52 @@ pub(crate) fn import_plan_graph_fragment(
     require_mapped_relation(relation_map.as_slice(), fragment_root, origin)
 }
 
-pub(crate) fn remap_relation_ids(
-    ids: &[RelationId],
-    mapped: &[Option<RelationId>],
-    origin: Origin,
-) -> PlanResult<Vec<RelationId>> {
-    let mut out = Vec::with_capacity(ids.len());
-    for &id in ids {
-        out.push(require_mapped_relation(mapped, id, origin)?);
-    }
-    Ok(out)
-}
-
-pub(crate) fn remap_with_relation_ids(
-    refs: &[(Option<i64>, RelationId)],
-    mapped: &[Option<RelationId>],
-    origin: Origin,
-) -> PlanResult<Vec<(Option<i64>, RelationId)>> {
-    let mut out = Vec::with_capacity(refs.len());
-    for &(plan_id, relation) in refs {
-        out.push((plan_id, require_mapped_relation(mapped, relation, origin)?));
-    }
-    Ok(out)
-}
-
-pub(crate) fn require_mapped_expr(
-    map: &[Option<ExpressionId>],
-    id: ExpressionId,
-    origin: Origin,
-) -> PlanResult<ExpressionId> {
-    let Some(&Some(mapped)) = map.get(id.0 as usize) else {
-        return Err(PlanError::InvalidResponse { origin });
+fn import_expression(
+    graph: &mut PlanGraph,
+    expr: &Expression,
+    ctx: FragmentImportContext<'_>,
+    relation_map: &[Option<RelationId>],
+    expr_map: &[Option<ExpressionId>],
+) -> PlanResult<Expression> {
+    let origin = if expr.origin.id.is_some() {
+        expr.origin
+    } else {
+        ctx.origin
     };
-    Ok(mapped)
-}
-
-pub(crate) fn remap_expr_list(
-    ids: &[ExpressionId],
-    map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Vec<ExpressionId>> {
-    let mut out = Vec::with_capacity(ids.len());
-    for &id in ids {
-        out.push(require_mapped_expr(map, id, origin)?);
+    let maps = ctx.id_maps(expr_map, relation_map);
+    let mut kind = remap_expression_kind(&expr.kind, maps, origin)?;
+    if let ExpressionKind::FunctionCall(call) = &mut kind {
+        call.site = graph.allocate_site_id()?;
     }
-    Ok(out)
+    Ok(Expression::new(kind, origin))
 }
 
-pub(crate) fn remap_opt_expr(
-    id: Option<ExpressionId>,
-    map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Option<ExpressionId>> {
-    match id {
-        Some(id) => Ok(Some(require_mapped_expr(map, id, origin)?)),
-        None => Ok(None),
-    }
-}
-
-pub(crate) fn remap_call_args_full(
-    args: &[CallArgument],
-    symbol_map: &[SymbolId],
+fn import_relation(
+    graph: &mut PlanGraph,
+    relation: &Relation,
+    ctx: FragmentImportContext<'_>,
+    relation_map: &[Option<RelationId>],
     expr_map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Vec<CallArgument>> {
-    let mut out = Vec::with_capacity(args.len());
-    for arg in args {
-        let name = match arg.name {
-            Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
-            None => None,
-        };
-        out.push(CallArgument {
-            name,
-            expression: require_mapped_expr(expr_map, arg.expression, origin)?,
-        });
+) -> PlanResult<Relation> {
+    let origin = if relation.origin.id.is_some() {
+        relation.origin
+    } else {
+        ctx.origin
+    };
+    if matches!(
+        relation.kind,
+        RelationKind::ExchangeWrite(_)
+            | RelationKind::ExchangeRead(_)
+            | RelationKind::FragmentInput(_)
+    ) {
+        return Err(PlanError::InvalidResponse { origin });
     }
-    Ok(out)
-}
-
-pub(crate) fn remap_sort_orders_full(
-    orders: &[SortOrderExpression],
-    expr_map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Vec<SortOrderExpression>> {
-    let mut out = Vec::with_capacity(orders.len());
-    for order in orders {
-        out.push(SortOrderExpression {
-            expression: require_mapped_expr(expr_map, order.expression, origin)?,
-            ascending: order.ascending,
-            nulls_first: order.nulls_first,
-            explicit_direction: order.explicit_direction,
-            explicit_nulls: order.explicit_nulls,
-        });
-    }
-    Ok(out)
-}
-
-pub(crate) fn remap_window_spec_full(
-    spec: &WindowSpec,
-    symbol_map: &[SymbolId],
-    expr_map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<WindowSpec> {
-    match spec {
-        WindowSpec::Named(sym) => Ok(WindowSpec::Named(require_mapped_symbol(*sym, symbol_map)?)),
-        WindowSpec::Inline {
-            cluster_by,
-            partition_by,
-            order_by,
-            frame,
-        } => {
-            let frame = match frame {
-                Some(f) => Some(WindowFrame {
-                    kind: f.kind,
-                    lower: remap_window_boundary_full(f.lower, expr_map, origin)?,
-                    upper: remap_window_boundary_full(f.upper, expr_map, origin)?,
-                }),
-                None => None,
-            };
-            Ok(WindowSpec::Inline {
-                cluster_by: remap_expr_list(cluster_by.as_slice(), expr_map, origin)?,
-                partition_by: remap_expr_list(partition_by.as_slice(), expr_map, origin)?,
-                order_by: remap_sort_orders_full(order_by.as_slice(), expr_map, origin)?,
-                frame,
-            })
-        }
-    }
+    let maps = ctx.id_maps(expr_map, relation_map);
+    let mut kind = remap_relation_kind(&relation.kind, maps, origin)?;
+    allocate_fresh_relation_site(graph, &mut kind)?;
+    clear_aggregate_slot_mapping(&mut kind);
+    reset_pivot_resolved(&mut kind);
+    Ok(Relation::new(kind, origin))
 }
 
 fn import_fragment_nodes(
@@ -377,49 +317,4 @@ fn import_fragment_snapshots(
         map.push(graph.add_snapshot(def)?);
     }
     Ok(map)
-}
-
-fn import_fragment_functions(
-    graph: &mut PlanGraph,
-    functions: &[FunctionDefinition],
-    symbol_map: &[SymbolId],
-) -> PlanResult<Vec<FunctionId>> {
-    let mut map = Vec::with_capacity(functions.len());
-    for func in functions {
-        let def = FunctionDefinition {
-            key: FunctionKey {
-                name: require_mapped_symbol(func.key.name, symbol_map)?,
-                version: func.key.version,
-            },
-            primitive: FunctionPrimitiveKey {
-                name: require_mapped_symbol(func.primitive.name, symbol_map)?,
-                version: func.primitive.version,
-            },
-            kind: func.kind,
-            options: func.options,
-        };
-        map.push(graph.resources_mut().add_function(def)?);
-    }
-    Ok(map)
-}
-
-fn remap_window_boundary_full(
-    boundary: WindowFrameBoundary,
-    expr_map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<WindowFrameBoundary> {
-    match boundary {
-        WindowFrameBoundary::UnboundedPreceding => Ok(WindowFrameBoundary::UnboundedPreceding),
-        WindowFrameBoundary::CurrentRow => Ok(WindowFrameBoundary::CurrentRow),
-        WindowFrameBoundary::UnboundedFollowing => Ok(WindowFrameBoundary::UnboundedFollowing),
-        WindowFrameBoundary::Preceding(id) => Ok(WindowFrameBoundary::Preceding(
-            require_mapped_expr(expr_map, id, origin)?,
-        )),
-        WindowFrameBoundary::Following(id) => Ok(WindowFrameBoundary::Following(
-            require_mapped_expr(expr_map, id, origin)?,
-        )),
-        WindowFrameBoundary::Value(id) => Ok(WindowFrameBoundary::Value(require_mapped_expr(
-            expr_map, id, origin,
-        )?)),
-    }
 }

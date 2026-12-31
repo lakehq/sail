@@ -94,16 +94,6 @@ impl MaintenanceCommand {
         }
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        if let MaintenanceCommand::AnalyzeTable(cmd) = self {
-            for item in &cmd.partition {
-                if let Some(expr) = item.value {
-                    out.push(expr);
-                }
-            }
-        }
-    }
-
     pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,

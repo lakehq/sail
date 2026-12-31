@@ -15,6 +15,7 @@ pub struct SchemaBinding {
     pub plan_id: Option<i64>,
 }
 
+#[cfg(not(lean))]
 impl SchemaBinding {
     pub fn new(schema: RelationSchema, qualifier: Option<SymbolId>) -> Self {
         Self {
@@ -57,6 +58,7 @@ impl ExpressionScope {
     }
 
     /// Scope seeing two graph relations in order (for example target then source in MERGE).
+    #[cfg(not(lean))]
     pub fn relations(first: RelationId, second: RelationId) -> Self {
         Self {
             inputs: vec![ScopeInput::Relation(first), ScopeInput::Relation(second)],
@@ -124,6 +126,7 @@ impl ExpressionUseContext {
         }
     }
 
+    #[cfg(not(lean))]
     pub const fn optional_proposal() -> Self {
         Self {
             allow_default_keyword: false,

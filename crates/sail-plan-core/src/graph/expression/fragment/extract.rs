@@ -7,21 +7,17 @@ use crate::error::{PlanError, PlanResult};
 use crate::graph::PlanGraph;
 use crate::graph::data_type::{Attribute, Field, RelationSchema};
 use crate::graph::deferred::Deferred;
-use crate::graph::expression::fragment::remap::{
-    copy_metadata, copy_optional_metadata, map_case_branches, map_expression_id,
-    map_expression_slice, map_grouping_sets, map_optional_expression_id, map_sort_orders,
-    map_window_boundary,
-};
+use crate::graph::expression::fragment::remap::{copy_metadata, copy_optional_metadata};
 use crate::graph::expression::fragment::{CompactTableBuilder, ExpressionFragment};
 use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression, ColumnReference,
-    Expression, ExpressionKind, FunctionCall, FunctionSyntax, GetStructField,
-    GroupingSetExpression, InListExpression, LambdaExpression, LambdaParameter, LikeExpression,
-    MultiAliasSyntax, SortOrderExpression, UnresolvedColumn, UpdateFields, WindowExpression,
-    WindowFrame, WindowSpec,
+    Expression, ExpressionKind, FunctionCall, FunctionSyntax, GetStructField, InListExpression,
+    LambdaExpression, LambdaParameter, LikeExpression, MultiAliasSyntax, SortOrderExpression,
+    UnresolvedColumn, UpdateFields, WindowExpression, WindowSpec,
 };
 use crate::graph::id::{ExpressionId, FunctionId, SymbolId};
 use crate::graph::origin::Origin;
+use crate::graph::remap::{GraphIdMaps, RemapErrorKind};
 use crate::graph::resources::{FunctionDefinition, FunctionKey, FunctionPrimitiveKey};
 use crate::graph::symbol::SymbolTable;
 use crate::graph::value::TypedValue;
@@ -70,7 +66,11 @@ pub(crate) fn extract_expression_fragment(
         reachable_expressions.as_slice(),
         &mut state,
     )?;
-    let mapped_roots = map_expression_slice(expression_map.as_slice(), roots, Origin::none())?;
+    let root_maps = GraphIdMaps {
+        expressions: Some(expression_map.as_slice()),
+        ..GraphIdMaps::identity(RemapErrorKind::Fragment)
+    };
+    let mapped_roots = root_maps.expression_list(roots, Origin::none())?;
     let (output_field, origin) =
         extract_fragment_output_metadata(expressions.as_slice(), mapped_roots.as_slice());
 
@@ -122,7 +122,10 @@ impl<'a> FragmentExtractContext<'a> {
         state: &mut FragmentExtractState,
     ) -> PlanResult<ExpressionKind> {
         let graph = self.graph;
-        let expression_map = self.expression_map;
+        let maps = GraphIdMaps {
+            expressions: Some(self.expression_map),
+            ..GraphIdMaps::identity(RemapErrorKind::Fragment)
+        };
         match kind {
             ExpressionKind::Literal(typed_value) => {
                 Ok(ExpressionKind::Literal(state.tables.copy_typed_value(
@@ -159,7 +162,7 @@ impl<'a> FragmentExtractContext<'a> {
                 expression: child,
             } => Ok(ExpressionKind::Unary {
                 operator: *operator,
-                expression: map_expression_id(expression_map, *child, origin)?,
+                expression: maps.expression(*child, origin)?,
             }),
             ExpressionKind::Binary {
                 operator,
@@ -167,11 +170,11 @@ impl<'a> FragmentExtractContext<'a> {
                 right,
             } => Ok(ExpressionKind::Binary {
                 operator: *operator,
-                left: map_expression_id(expression_map, *left, origin)?,
-                right: map_expression_id(expression_map, *right, origin)?,
+                left: maps.expression(*left, origin)?,
+                right: maps.expression(*right, origin)?,
             }),
             ExpressionKind::Cast(cast) => Ok(ExpressionKind::Cast(CastExpression {
-                expression: map_expression_id(expression_map, cast.expression, origin)?,
+                expression: maps.expression(cast.expression, origin)?,
                 target_type: state.tables.copy_data_type(
                     &graph.symbols,
                     graph.data_types.as_slice(),
@@ -181,22 +184,18 @@ impl<'a> FragmentExtractContext<'a> {
                 is_try: cast.is_try,
             })),
             ExpressionKind::Case(case) => Ok(ExpressionKind::Case(CaseExpression {
-                operand: map_optional_expression_id(expression_map, case.operand, origin)?,
-                when_then: map_case_branches(expression_map, case.when_then.as_slice(), origin)?,
-                else_expression: map_optional_expression_id(
-                    expression_map,
-                    case.else_expression,
-                    origin,
-                )?,
+                operand: maps.opt_expression(case.operand, origin)?,
+                when_then: maps.case_branches(case.when_then.as_slice(), origin)?,
+                else_expression: maps.opt_expression(case.else_expression, origin)?,
             })),
             ExpressionKind::InList(in_list) => Ok(ExpressionKind::InList(InListExpression {
-                expression: map_expression_id(expression_map, in_list.expression, origin)?,
-                list: map_expression_slice(expression_map, in_list.list.as_slice(), origin)?,
+                expression: maps.expression(in_list.expression, origin)?,
+                list: maps.expression_list(in_list.list.as_slice(), origin)?,
                 negated: in_list.negated,
             })),
             ExpressionKind::Like(like) => Ok(ExpressionKind::Like(LikeExpression {
-                expression: map_expression_id(expression_map, like.expression, origin)?,
-                pattern: map_expression_id(expression_map, like.pattern, origin)?,
+                expression: maps.expression(like.expression, origin)?,
+                pattern: maps.expression(like.pattern, origin)?,
                 negated: like.negated,
                 escape_char: like.escape_char,
                 case_insensitive: like.case_insensitive,
@@ -204,34 +203,26 @@ impl<'a> FragmentExtractContext<'a> {
             })),
             ExpressionKind::GetStructField(get) => {
                 Ok(ExpressionKind::GetStructField(GetStructField {
-                    expression: map_expression_id(expression_map, get.expression, origin)?,
+                    expression: maps.expression(get.expression, origin)?,
                     field_index: get.field_index,
                     field_name: state.tables.copy_symbol(&graph.symbols, get.field_name)?,
                 }))
             }
             ExpressionKind::ExtractValue { child, extraction } => {
                 Ok(ExpressionKind::ExtractValue {
-                    child: map_expression_id(expression_map, *child, origin)?,
-                    extraction: map_expression_id(expression_map, *extraction, origin)?,
+                    child: maps.expression(*child, origin)?,
+                    extraction: maps.expression(*extraction, origin)?,
                 })
             }
             ExpressionKind::UpdateFields(update) => {
                 Ok(ExpressionKind::UpdateFields(UpdateFields {
-                    struct_expression: map_expression_id(
-                        expression_map,
-                        update.struct_expression,
-                        origin,
-                    )?,
+                    struct_expression: maps.expression(update.struct_expression, origin)?,
                     field_path: copy_symbol_slice(
                         &graph.symbols,
                         &mut state.tables,
                         update.field_path.as_slice(),
                     )?,
-                    value_expression: map_optional_expression_id(
-                        expression_map,
-                        update.value_expression,
-                        origin,
-                    )?,
+                    value_expression: maps.opt_expression(update.value_expression, origin)?,
                 }))
             }
             ExpressionKind::FunctionCall(call) => {
@@ -249,17 +240,17 @@ impl<'a> FragmentExtractContext<'a> {
                         is_user_defined: syntax.is_user_defined,
                         is_internal: syntax.is_internal,
                         ignore_nulls: syntax.ignore_nulls,
-                        filter: map_optional_expression_id(expression_map, syntax.filter, origin)?,
-                        order_by: map_sort_orders(
-                            expression_map,
-                            syntax.order_by.as_slice(),
-                            origin,
-                        )?,
+                        filter: maps.opt_expression(syntax.filter, origin)?,
+                        order_by: maps.sort_orders(syntax.order_by.as_slice(), origin)?,
                         capabilities: syntax.capabilities,
                     }),
                 };
-                let arguments =
-                    self.copy_call_arguments(call.arguments.as_slice(), origin, &mut state.tables)?;
+                let arguments = self.copy_call_arguments(
+                    call.arguments.as_slice(),
+                    maps,
+                    origin,
+                    &mut state.tables,
+                )?;
                 let argument_constants = copy_optional_typed_values_into_fragment(
                     graph,
                     &mut state.tables,
@@ -272,8 +263,8 @@ impl<'a> FragmentExtractContext<'a> {
                     argument_constants,
                     is_distinct: call.is_distinct,
                     ignore_nulls: call.ignore_nulls,
-                    filter: map_optional_expression_id(expression_map, call.filter, origin)?,
-                    order_by: map_sort_orders(expression_map, call.order_by.as_slice(), origin)?,
+                    filter: maps.opt_expression(call.filter, origin)?,
+                    order_by: maps.sort_orders(call.order_by.as_slice(), origin)?,
                 }))
             }
             ExpressionKind::Window(window) => {
@@ -281,38 +272,10 @@ impl<'a> FragmentExtractContext<'a> {
                     WindowSpec::Named(symbol) => {
                         WindowSpec::Named(state.tables.copy_symbol(&graph.symbols, *symbol)?)
                     }
-                    WindowSpec::Inline {
-                        cluster_by,
-                        partition_by,
-                        order_by,
-                        frame,
-                    } => {
-                        let frame = match frame {
-                            Some(frame) => Some(WindowFrame {
-                                kind: frame.kind,
-                                lower: map_window_boundary(expression_map, frame.lower, origin)?,
-                                upper: map_window_boundary(expression_map, frame.upper, origin)?,
-                            }),
-                            None => None,
-                        };
-                        WindowSpec::Inline {
-                            cluster_by: map_expression_slice(
-                                expression_map,
-                                cluster_by.as_slice(),
-                                origin,
-                            )?,
-                            partition_by: map_expression_slice(
-                                expression_map,
-                                partition_by.as_slice(),
-                                origin,
-                            )?,
-                            order_by: map_sort_orders(expression_map, order_by.as_slice(), origin)?,
-                            frame,
-                        }
-                    }
+                    WindowSpec::Inline { .. } => maps.window_spec(&window.spec, origin)?,
                 };
                 Ok(ExpressionKind::Window(WindowExpression {
-                    function: map_expression_id(expression_map, window.function, origin)?,
+                    function: maps.expression(window.function, origin)?,
                     spec,
                 }))
             }
@@ -322,29 +285,15 @@ impl<'a> FragmentExtractContext<'a> {
                     &mut state.tables,
                     lambda.parameters.as_slice(),
                 )?,
-                body: map_expression_id(expression_map, lambda.body, origin)?,
+                body: maps.expression(lambda.body, origin)?,
             })),
             ExpressionKind::LambdaVariable { name, id } => Ok(ExpressionKind::LambdaVariable {
                 name: copy_symbol_slice(&graph.symbols, &mut state.tables, name.as_slice())?,
                 id: *id,
             }),
-            ExpressionKind::GroupingSet(grouping) => {
-                Ok(ExpressionKind::GroupingSet(match grouping {
-                    GroupingSetExpression::Rollup(items) => GroupingSetExpression::Rollup(
-                        map_expression_slice(expression_map, items.as_slice(), origin)?,
-                    ),
-                    GroupingSetExpression::Cube(items) => GroupingSetExpression::Cube(
-                        map_expression_slice(expression_map, items.as_slice(), origin)?,
-                    ),
-                    GroupingSetExpression::GroupingSets(sets) => {
-                        GroupingSetExpression::GroupingSets(map_grouping_sets(
-                            expression_map,
-                            sets.as_slice(),
-                            origin,
-                        )?)
-                    }
-                }))
-            }
+            ExpressionKind::GroupingSet(grouping) => Ok(ExpressionKind::GroupingSet(
+                maps.grouping_set_expression(grouping, origin)?,
+            )),
             ExpressionKind::Wildcard { qualifier } => Ok(ExpressionKind::Wildcard {
                 qualifier: copy_symbol_slice(
                     &graph.symbols,
@@ -353,7 +302,7 @@ impl<'a> FragmentExtractContext<'a> {
                 )?,
             }),
             ExpressionKind::Alias(alias) => Ok(ExpressionKind::Alias(AliasSyntax {
-                expression: map_expression_id(expression_map, alias.expression, origin)?,
+                expression: maps.expression(alias.expression, origin)?,
                 name: state.tables.copy_symbol(&graph.symbols, alias.name)?,
                 metadata: copy_optional_metadata(
                     &alias.metadata,
@@ -362,7 +311,7 @@ impl<'a> FragmentExtractContext<'a> {
                 )?,
             })),
             ExpressionKind::MultiAlias(alias) => Ok(ExpressionKind::MultiAlias(MultiAliasSyntax {
-                expression: map_expression_id(expression_map, alias.expression, origin)?,
+                expression: maps.expression(alias.expression, origin)?,
                 names: copy_symbol_slice(
                     &graph.symbols,
                     &mut state.tables,
@@ -375,9 +324,9 @@ impl<'a> FragmentExtractContext<'a> {
                 )?,
             })),
             ExpressionKind::Between(between) => Ok(ExpressionKind::Between(BetweenSyntax {
-                expression: map_expression_id(expression_map, between.expression, origin)?,
-                low: map_expression_id(expression_map, between.low, origin)?,
-                high: map_expression_id(expression_map, between.high, origin)?,
+                expression: maps.expression(between.expression, origin)?,
+                low: maps.expression(between.low, origin)?,
+                high: maps.expression(between.high, origin)?,
                 negated: between.negated,
             })),
             ExpressionKind::UnresolvedRegex { pattern, plan_id } => {
@@ -391,7 +340,7 @@ impl<'a> FragmentExtractContext<'a> {
             }),
             ExpressionKind::IdentifierClause { expression: child } => {
                 Ok(ExpressionKind::IdentifierClause {
-                    expression: map_expression_id(expression_map, *child, origin)?,
+                    expression: maps.expression(*child, origin)?,
                 })
             }
             ExpressionKind::UnresolvedTemporal { kind, value } => {
@@ -402,7 +351,7 @@ impl<'a> FragmentExtractContext<'a> {
             }
             ExpressionKind::SortOrder(order) => {
                 Ok(ExpressionKind::SortOrder(SortOrderExpression {
-                    expression: map_expression_id(expression_map, order.expression, origin)?,
+                    expression: maps.expression(order.expression, origin)?,
                     ascending: order.ascending,
                     nulls_first: order.nulls_first,
                     explicit_direction: order.explicit_direction,
@@ -421,6 +370,7 @@ impl<'a> FragmentExtractContext<'a> {
     fn copy_call_arguments(
         self,
         arguments: &[CallArgument],
+        maps: GraphIdMaps<'_>,
         origin: Origin,
         tables: &mut CompactTableBuilder,
     ) -> PlanResult<Vec<CallArgument>> {
@@ -434,7 +384,7 @@ impl<'a> FragmentExtractContext<'a> {
             };
             out.push(CallArgument {
                 name,
-                expression: map_expression_id(self.expression_map, argument.expression, origin)?,
+                expression: maps.expression(argument.expression, origin)?,
             });
             i += 1;
         }

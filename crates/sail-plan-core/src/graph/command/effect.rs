@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 use crate::graph::id::SymbolId;
 
 /// Independent execution mutation flags declared or resolved for a command.
-#[derive(Clone, Copy, Default)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, Default, PartialEq, Eq))]
 pub struct CommandEffects {
     /// Session-scoped state or resource mutation.
     pub session: bool,
@@ -60,6 +60,7 @@ impl CommandEffects {
     }
 
     /// Returns an effect set affecting only external state.
+    #[cfg(not(lean))]
     pub const fn external_only() -> Self {
         Self {
             session: false,
@@ -90,6 +91,7 @@ impl CommandEffects {
     }
 
     /// Returns `true` when all four mutation flags are `false`.
+    #[cfg(not(lean))]
     pub const fn is_read_only(&self) -> bool {
         !self.session && !self.catalog && !self.data && !self.external
     }
@@ -105,6 +107,7 @@ impl CommandEffects {
     }
 
     /// Returns `true` when every flag set in `other` is also set in `self`.
+    #[cfg(not(lean))]
     pub const fn contains(self, other: Self) -> bool {
         (!other.session || self.session)
             && (!other.catalog || self.catalog)
@@ -123,20 +126,20 @@ pub struct WriteSortRequirement {
 }
 
 /// Portable input distribution required on a write command executable input.
-#[derive(Clone, Default)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, Default, PartialEq, Eq))]
 pub enum WriteDistribution {
-    #[default]
+    #[cfg_attr(not(lean), default)]
     Unspecified,
     SinglePartition,
     HashPartitioned(Vec<SymbolId>),
 }
 
 /// Portable publication contract supplied by a storage provider for a write command.
-#[derive(Clone, Copy, Default)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, Default, PartialEq, Eq))]
 pub enum WritePublication {
-    #[default]
+    #[cfg_attr(not(lean), default)]
     Direct,
     Atomic,
     Staged,
@@ -145,8 +148,8 @@ pub enum WritePublication {
 
 /// Portable physical requirements supplied by a storage provider for command planning and
 /// physical enforcement.
-#[derive(Clone, Default)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, Default, PartialEq, Eq))]
 pub struct CommandPhysicalRequirements {
     pub required_ordering: Vec<WriteSortRequirement>,
     pub required_distribution: WriteDistribution,

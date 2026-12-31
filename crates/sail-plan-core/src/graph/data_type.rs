@@ -131,6 +131,7 @@ pub enum DataType {
 }
 
 impl DataType {
+    #[cfg(not(lean))]
     pub fn as_decimal128(&self) -> Option<(u8, i8)> {
         match self {
             Self::Decimal128 { precision, scale } => Some((*precision, *scale)),
@@ -138,6 +139,7 @@ impl DataType {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn as_decimal256(&self) -> Option<(u8, i8)> {
         match self {
             Self::Decimal256 { precision, scale } => Some((*precision, *scale)),
@@ -192,6 +194,7 @@ impl DataType {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
@@ -200,6 +203,7 @@ impl DataType {
         matches!(self, Self::Utf8 | Self::LargeUtf8 | Self::Utf8View)
     }
 
+    #[cfg(not(lean))]
     pub fn is_binary(&self) -> bool {
         matches!(self, Self::Binary | Self::LargeBinary | Self::BinaryView)
     }
@@ -251,6 +255,7 @@ impl Schema {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn with_metadata(mut self, metadata: Metadata) -> Self {
         self.metadata = metadata;
         self
@@ -281,6 +286,7 @@ impl RelationSchema {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn with_metadata(mut self, metadata: Metadata) -> Self {
         self.metadata = metadata;
         self

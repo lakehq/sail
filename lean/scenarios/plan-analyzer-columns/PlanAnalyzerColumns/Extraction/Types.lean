@@ -154,7 +154,7 @@ structure analysis.resolve_columns.scope.OuterStructRefRewriter where
   context : analysis.resolve_columns.scope.OuterBindContext
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::relation::JoinSidesVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/relation.rs', lines 2108:0-2113:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/relation.rs', lines 2100:0-2105:1 -/
 structure analysis.resolve_columns.relation.JoinSidesVisitor where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
   right_schema : sail_plan_core.graph.data_type.RelationSchema
@@ -185,7 +185,7 @@ structure analysis.resolve_columns.relation.UsingJoinContext where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::relation::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/relation.rs', lines 1493:38-1493:65 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/relation.rs', lines 1490:38-1490:65 -/
 @[reducible]
 def analysis.resolve_columns.relation.ResolveColumnsRelationRewriter.resolve_project_item.closure
   :=

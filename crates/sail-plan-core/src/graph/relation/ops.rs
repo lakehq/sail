@@ -54,10 +54,32 @@ impl RelationKind {
         }
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns the unmatched enum by value to avoid cloning"
+    )]
+    pub fn into_scan(self) -> Result<Scan, Self> {
+        match self {
+            Self::Scan(scan) => Ok(scan),
+            other => Err(other),
+        }
+    }
+
     pub fn as_filter(&self) -> Option<&Filter> {
         match self {
             Self::Filter(filter) => Some(filter),
             _ => None,
+        }
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns the unmatched enum by value to avoid cloning"
+    )]
+    pub fn into_filter(self) -> Result<Filter, Self> {
+        match self {
+            Self::Filter(filter) => Ok(filter),
+            other => Err(other),
         }
     }
 
@@ -68,10 +90,32 @@ impl RelationKind {
         }
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns the unmatched enum by value to avoid cloning"
+    )]
+    pub fn into_project(self) -> Result<Project, Self> {
+        match self {
+            Self::Project(project) => Ok(project),
+            other => Err(other),
+        }
+    }
+
     pub fn as_join(&self) -> Option<&Join> {
         match self {
             Self::Join(join) => Some(join),
             _ => None,
+        }
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns the unmatched enum by value to avoid cloning"
+    )]
+    pub fn into_join(self) -> Result<Join, Self> {
+        match self {
+            Self::Join(join) => Ok(join),
+            other => Err(other),
         }
     }
 

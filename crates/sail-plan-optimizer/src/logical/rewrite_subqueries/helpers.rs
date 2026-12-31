@@ -157,11 +157,7 @@ pub(crate) fn append_passthrough_select_items(
 }
 
 pub(crate) fn append_attrs_to_vec(dst: &mut Vec<Attribute>, src: &[Attribute]) {
-    let mut i = 0usize;
-    while i < src.len() {
-        dst.push(src[i].clone());
-        i += 1;
-    }
+    sail_plan_core::graph::remap::append_cloned(dst, src);
 }
 
 pub(crate) fn append_tail_schema_attrs(
@@ -250,13 +246,7 @@ impl RelationVisitor for RelationContainsOuterRefVisitor {
 }
 
 fn contains_attr_id(list: &[AttributeId], target: AttributeId) -> bool {
-    let mut seen = false;
-    for &existing in list {
-        if existing == target {
-            seen = true;
-        }
-    }
-    seen
+    sail_plan_core::graph::remap::slice_contains(list, &target)
 }
 
 pub(crate) fn collect_resolved_column_attrs(
@@ -358,15 +348,15 @@ impl ExpressionRewriter for OuterRefToColumnRewriter {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::OuterReference { attribute } => graph.add_expression(Expression {
+        if let Some(attribute) = expression.kind.as_outer_reference() {
+            return graph.add_expression(Expression {
                 kind: ExpressionKind::Column(ColumnReference::Resolved(attribute)),
                 field: expression.field,
                 properties: expression.properties,
                 origin,
-            }),
-            _ => rebuild_analyzed_expression(graph, expression, mapped),
+            });
         }
+        rebuild_analyzed_expression(graph, expression, mapped)
     }
 }
 

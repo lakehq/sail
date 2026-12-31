@@ -5,23 +5,31 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
+#[cfg(not(lean))]
 use crate::graph::command::Command;
 use crate::graph::data_type::{Attribute, DataType, Field};
 use crate::graph::deferred::Deferred;
+#[cfg(not(lean))]
 use crate::graph::expression::{
-    BinaryOperator, CallArgument, CaseExpression, CastExpression, CastNaming, ColumnReference,
-    Expression, ExpressionKind, ExpressionProperties, FunctionCall, FunctionSyntax,
-    InListExpression, LikeExpression, SortOrderExpression, UnaryOperator, UnresolvedColumn,
+    BinaryOperator, CaseExpression, CastExpression, CastNaming, ColumnReference,
+    ExpressionProperties, InListExpression, LikeExpression, UnaryOperator, UnresolvedColumn,
+};
+use crate::graph::expression::{
+    CallArgument, Expression, ExpressionKind, FunctionCall, FunctionSyntax, SortOrderExpression,
 };
 use crate::graph::id::{
-    AttributeId, CommandId, DataTypeId, ExpressionId, FunctionId, OriginId, RelationId, SiteId,
-    SnapshotId, SourceId, SymbolId, ValueId,
+    AttributeId, CommandId, DataTypeId, ExpressionId, RelationId, SiteId, SnapshotId, SourceId,
+    SymbolId, ValueId,
 };
+#[cfg(not(lean))]
+use crate::graph::id::{FunctionId, OriginId};
 use crate::graph::origin::Origin;
 use crate::graph::relation::Relation;
 use crate::graph::resources::{SnapshotDefinition, SourceDefinition};
 use crate::graph::symbol::format_generated_column_name;
-use crate::graph::value::{TypedValue, Value};
+#[cfg(not(lean))]
+use crate::graph::value::TypedValue;
+use crate::graph::value::Value;
 use crate::graph::{PlanGraph, PlanRoot};
 
 impl PlanGraph {
@@ -140,6 +148,7 @@ impl PlanGraph {
     }
 
     /// Adds a command atomically and updates the root to the new command.
+    #[cfg(not(lean))]
     pub fn add_command(&mut self, command: Command) -> PlanResult<CommandId> {
         let next = self.commands.len();
         if next >= u32::MAX as usize {
@@ -170,6 +179,7 @@ impl PlanGraph {
     }
 
     /// Sets an existing command as root.
+    #[cfg(not(lean))]
     pub fn set_command_root(&mut self, id: CommandId) -> PlanResult<()> {
         if (id.0 as usize) >= self.commands.len() {
             return Err(PlanError::InvalidIndex {
@@ -249,6 +259,7 @@ impl PlanGraph {
     // --- Shared Graph Builder Helpers ---
 
     /// Builds a typed literal expression with constant, non-fallible properties.
+    #[cfg(not(lean))]
     pub fn add_literal(
         &mut self,
         typed_value: TypedValue,
@@ -265,6 +276,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved column reference expression.
+    #[cfg(not(lean))]
     pub fn add_unresolved_column(
         &mut self,
         qualifier: Vec<SymbolId>,
@@ -286,6 +298,7 @@ impl PlanGraph {
     }
 
     /// Builds a column reference expression from a `ColumnReference`.
+    #[cfg(not(lean))]
     pub fn add_column(
         &mut self,
         reference: ColumnReference,
@@ -302,6 +315,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved unary operator expression.
+    #[cfg(not(lean))]
     pub fn add_unary(
         &mut self,
         operator: UnaryOperator,
@@ -318,6 +332,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved binary operator expression.
+    #[cfg(not(lean))]
     pub fn add_binary(
         &mut self,
         operator: BinaryOperator,
@@ -336,6 +351,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved cast expression.
+    #[cfg(not(lean))]
     pub fn add_cast(
         &mut self,
         expression: ExpressionId,
@@ -356,6 +372,7 @@ impl PlanGraph {
     }
 
     /// Builds a typed cast expression with explicit result field and semantic properties.
+    #[cfg(not(lean))]
     pub fn add_typed_cast(
         &mut self,
         expression: ExpressionId,
@@ -380,6 +397,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved CASE expression.
+    #[cfg(not(lean))]
     pub fn add_case(
         &mut self,
         operand: Option<ExpressionId>,
@@ -398,6 +416,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved IN-list expression.
+    #[cfg(not(lean))]
     pub fn add_in_list(
         &mut self,
         expression: ExpressionId,
@@ -416,6 +435,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved LIKE expression.
+    #[cfg(not(lean))]
     pub fn add_like(
         &mut self,
         expression: ExpressionId,
@@ -506,6 +526,7 @@ impl PlanGraph {
 
     /// Builds an unresolved inline user-defined function call referencing an operation-wide
     /// `inline_id` without fabricating synthetic function names.
+    #[cfg(not(lean))]
     pub fn add_inline_call(
         &mut self,
         display_name: SymbolId,
@@ -543,6 +564,7 @@ impl PlanGraph {
     }
 
     /// Builds a bound function call with an existing `FunctionId`, result field, and properties.
+    #[cfg(not(lean))]
     #[expect(clippy::too_many_arguments)]
     pub fn add_bound_call(
         &mut self,
@@ -575,6 +597,7 @@ impl PlanGraph {
     }
 
     /// Builds an expression fragment parameter placeholder slot.
+    #[cfg(not(lean))]
     pub fn add_argument_slot(
         &mut self,
         index: u32,
@@ -592,6 +615,7 @@ impl PlanGraph {
     /// Remaps every `Origin` handle across relations, expressions, and commands: non-empty
     /// origins are shifted by `offset`, while `Origin::none()` nodes receive `fallback` so an
     /// imported view or fragment retains both specific source spans and nested scope context.
+    #[cfg(not(lean))]
     pub fn remap_origins(&mut self, offset: u32, fallback: Origin) {
         let map_origin = |orig: Origin| match orig.id {
             Some(id) => Origin::new(OriginId(id.0.saturating_add(offset))),
@@ -616,6 +640,7 @@ impl PlanGraph {
 
     /// Replaces every `Origin` handle across relations, expressions, and commands with
     /// `fallback`. Used when importing a stored fragment whose own origin table is empty.
+    #[cfg(not(lean))]
     pub fn reset_origins(&mut self, fallback: Origin) {
         let mut r = 0usize;
         while r < self.relations.len() {

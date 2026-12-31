@@ -45,15 +45,6 @@ impl CloneTable {
         }
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        if let Some(temporal) = self.temporal {
-            let expr = match temporal {
-                TableTemporal::Version { value } | TableTemporal::Timestamp { value } => value,
-            };
-            out.push(expr);
-        }
-    }
-
     pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,

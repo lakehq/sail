@@ -59,7 +59,7 @@ structure logical.rewrite_subqueries.helpers.SubqueryRewriteContext where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::helpers::OuterRefToColumnRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/helpers.rs', lines 350:0-350:32 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/helpers.rs', lines 340:0-340:32 -/
 @[reducible]
 def logical.rewrite_subqueries.helpers.OuterRefToColumnRewriter := Unit
 
@@ -139,7 +139,7 @@ inductive logical.rewrite_subqueries.filter.OuterFilterWrapper where
   logical.rewrite_subqueries.filter.OuterFilterWrapper
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::helpers::RelationContainsOuterRefVisitor]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/helpers.rs', lines 222:0-224:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/helpers.rs', lines 218:0-220:1 -/
 structure logical.rewrite_subqueries.helpers.RelationContainsOuterRefVisitor
   where
   found : Bool
@@ -201,12 +201,12 @@ structure logical.rewrite_subqueries.exists.OffsetExistsInput where
   negated : Bool
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::RefreshExprColumnsFromSchema]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 611:0-613:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 605:0-607:1 -/
 structure logical.rewrite_subqueries.scalar.RefreshExprColumnsFromSchema where
   schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::InequalityJoinedAggInput]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 422:0-432:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 416:0-426:1 -/
 structure logical.rewrite_subqueries.scalar.InequalityJoinedAggInput where
   outer_with_rid : sail_plan_core.graph.id.RelationId
   outer_rid_schema : sail_plan_core.graph.data_type.RelationSchema
@@ -225,7 +225,7 @@ structure logical.rewrite_subqueries.lateral.ScopedOuterRefToColumnRewriter
   left_schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::InequalityScalarAggSpec]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 413:0-420:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 407:0-414:1 -/
 structure logical.rewrite_subqueries.scalar.InequalityScalarAggSpec where
   top_proj_expr : core.option.Option sail_plan_core.graph.id.ExpressionId
   top_proj_attr : core.option.Option sail_plan_core.graph.data_type.Attribute

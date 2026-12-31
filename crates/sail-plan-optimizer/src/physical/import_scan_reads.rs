@@ -7,8 +7,8 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     AttributeId, ColumnReference, CommandKind, DataType, DataTypeId, Deferred, Expression,
     ExpressionId, ExpressionKind, Filter, InputIndex, InputSlot, Origin, PlanGraph, PlanRoot,
-    Project, PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan, ScanRead,
-    SelectItem, SiteId, SnapshotId, SourceId, SymbolId,
+    PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan, ScanRead, SelectItem,
+    SiteId, SnapshotId, SourceId, SymbolId,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, collect_referenced_attributes, combine_conjuncts,
@@ -193,17 +193,18 @@ impl RelationRewriter for ImportScanReadsRelationRewriter<'_> {
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
         let index = id.0 as usize;
-        match relation.kind {
-            RelationKind::Scan(scan) => {
-                self.import_scan(graph, id, scan, relation.schema, relation.origin)
-            }
-            RelationKind::Filter(filter) => {
-                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
-                let child_schema = graph
-                    .require_relation_schema(mapped_input, relation.origin)?
-                    .clone();
+        let origin = relation.origin;
+        let schema = relation.schema;
+        let kind = match relation.kind.into_scan() {
+            Ok(scan) => return self.import_scan(graph, id, scan, schema, origin),
+            Err(kind) => kind,
+        };
+        let kind = match kind.into_filter() {
+            Ok(filter) => {
+                let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
                 let override_predicate = self.filter_residual[index];
-                match override_predicate {
+                return match override_predicate {
                     Some(None) => Ok(mapped_input),
                     Some(Some(residual_predicate)) => graph.add_relation_detached(Relation {
                         kind: RelationKind::Filter(Filter {
@@ -211,7 +212,7 @@ impl RelationRewriter for ImportScanReadsRelationRewriter<'_> {
                             predicate: residual_predicate,
                         }),
                         schema: Deferred::Ready(child_schema),
-                        origin: relation.origin,
+                        origin,
                     }),
                     None => graph.add_relation_detached(Relation {
                         kind: RelationKind::Filter(Filter {
@@ -219,23 +220,22 @@ impl RelationRewriter for ImportScanReadsRelationRewriter<'_> {
                             predicate: filter.predicate,
                         }),
                         schema: Deferred::Ready(child_schema),
-                        origin: relation.origin,
+                        origin,
                     }),
-                }
+                };
             }
-            RelationKind::Project(project) => {
-                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Project(Project {
-                        input: mapped_input,
-                        items: project.items,
-                    }),
-                    schema: relation.schema,
-                    origin: relation.origin,
-                })
-            }
-            _ => remap_relation_children(graph, id, relation, mapped),
-        }
+            Err(kind) => kind,
+        };
+        remap_relation_children(
+            graph,
+            id,
+            Relation {
+                kind,
+                schema,
+                origin,
+            },
+            mapped,
+        )
     }
 }
 
@@ -360,39 +360,37 @@ impl ExpressionRewriter for ImportScanReadsExpressionRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::Column(column) => {
-                let bound = match column {
-                    ColumnReference::Resolved(attribute_id) => {
-                        let Some(position) =
-                            self.source_relation_schema.find_position(attribute_id)
-                        else {
-                            return Err(PlanError::UnresolvedColumn { origin });
-                        };
-                        ColumnReference::Bound {
-                            attribute: attribute_id,
-                            slot: InputSlot {
-                                input: InputIndex(0),
-                                position,
-                            },
-                        }
-                    }
-                    ColumnReference::Bound { attribute, slot } => {
-                        ColumnReference::Bound { attribute, slot }
-                    }
-                    ColumnReference::Unresolved(_) => {
+        if let Some(column) = expression.kind.as_column() {
+            let bound = match column {
+                ColumnReference::Resolved(attribute_id) => {
+                    let Some(position) = self.source_relation_schema.find_position(*attribute_id)
+                    else {
                         return Err(PlanError::UnresolvedColumn { origin });
+                    };
+                    ColumnReference::Bound {
+                        attribute: *attribute_id,
+                        slot: InputSlot {
+                            input: InputIndex(0),
+                            position,
+                        },
                     }
-                };
-                graph.add_expression(Expression {
-                    kind: ExpressionKind::Column(bound),
-                    field: expression.field,
-                    properties: expression.properties,
-                    origin,
-                })
-            }
-            _ => rebuild_analyzed_expression(graph, expression, mapped),
+                }
+                ColumnReference::Bound { attribute, slot } => ColumnReference::Bound {
+                    attribute: *attribute,
+                    slot: *slot,
+                },
+                ColumnReference::Unresolved(_) => {
+                    return Err(PlanError::UnresolvedColumn { origin });
+                }
+            };
+            return graph.add_expression(Expression {
+                kind: ExpressionKind::Column(bound),
+                field: expression.field,
+                properties: expression.properties,
+                origin,
+            });
         }
+        rebuild_analyzed_expression(graph, expression, mapped)
     }
 }
 

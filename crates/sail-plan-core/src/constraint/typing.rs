@@ -48,11 +48,7 @@ pub(crate) fn is_command_expressions_skipped(command: &Command) -> bool {
 }
 
 fn append_relation_schema_attributes(dst: &mut Vec<Attribute>, src: &RelationSchema) {
-    let mut i = 0usize;
-    while i < src.attributes.len() {
-        dst.push(src.attributes[i].clone());
-        i += 1;
-    }
+    crate::graph::remap::append_cloned(dst, src.attributes.as_slice());
 }
 
 fn resolve_command_scope_input(

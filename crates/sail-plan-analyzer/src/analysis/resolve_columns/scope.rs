@@ -606,7 +606,7 @@ impl ExpressionRewriter for OuterStructRefRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        if let ExpressionKind::Column(ColumnReference::Unresolved(ref unresolved)) = expression.kind
+        if let Some(unresolved) = expression.kind.as_unresolved_column()
             && !unresolved.qualifier.is_empty()
             && let Some((root_attribute_id, steps)) = find_outer_struct_path_steps(
                 graph,

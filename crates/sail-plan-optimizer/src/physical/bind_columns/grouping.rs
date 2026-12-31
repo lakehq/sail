@@ -144,11 +144,7 @@ fn step_group_expr(
 }
 
 fn append_expr_ids(dst: &mut Vec<ExpressionId>, src: &[ExpressionId]) {
-    let mut i = 0usize;
-    while i < src.len() {
-        dst.push(src[i]);
-        i += 1;
-    }
+    sail_plan_core::graph::remap::append_cloned(dst, src);
 }
 
 fn append_false_to_masks(masks: &mut [Vec<bool>]) {
@@ -191,11 +187,7 @@ fn append_combined_masks(out: &mut Vec<Vec<bool>>, base: &[bool], right: &[Vec<b
 }
 
 fn append_bools(dst: &mut Vec<bool>, src: &[bool]) {
-    let mut i = 0usize;
-    while i < src.len() {
-        dst.push(src[i]);
-        i += 1;
-    }
+    sail_plan_core::graph::remap::append_cloned(dst, src);
 }
 
 fn expand_grouping_set_masks(

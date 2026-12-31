@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use alloc::vec::Vec;
-
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{ExpressionId, Origin, PlanGraph, RelationId, SymbolId, WindowSpec};
 
@@ -31,17 +29,6 @@ pub(crate) fn find_mapped_relation(
         }
     }
     target
-}
-
-pub(crate) fn find_mapped_relations(
-    map: &[(RelationId, RelationId)],
-    targets: &[RelationId],
-) -> Vec<RelationId> {
-    let mut out = Vec::with_capacity(targets.len());
-    for &target in targets {
-        out.push(find_mapped_relation(map, target));
-    }
-    out
 }
 
 pub(crate) fn has_duplicate_window_name(

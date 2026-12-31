@@ -5,21 +5,23 @@ use alloc::vec::Vec;
 
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
+#[cfg(not(lean))]
+use crate::graph::command::CommandPhysicalRequirements;
 use crate::graph::command::helpers::{
     are_dynamic_expressions_valid, are_physical_requirements_valid, are_relations_valid,
     are_schema_bindings_valid, has_relation_id, push_scope_relation_inputs,
     remap_deferred_relations, remap_dynamic_expressions,
 };
 use crate::graph::command::{
-    AlterTableOperation, CatalogCommand, Command, CommandEffects, CommandKind,
-    CommandPhysicalRequirements, DynamicExpression, DynamicExpressionStatus, InsertMode,
-    ScopedExpression, TableContents, WriteCommand,
+    AlterTableOperation, CatalogCommand, Command, CommandEffects, CommandKind, DynamicExpression,
+    DynamicExpressionStatus, InsertMode, ScopedExpression, TableContents, WriteCommand,
 };
 use crate::graph::deferred::Deferred;
 use crate::graph::id::{CommandId, ExpressionId, RelationId, SiteId};
 use crate::graph::origin::Origin;
 
 impl Command {
+    #[cfg(not(lean))]
     pub fn new(kind: CommandKind, origin: Origin) -> Self {
         Self {
             kind,
@@ -239,46 +241,29 @@ impl Command {
         expression_map: &[Option<ExpressionId>],
         command_map: &[Option<CommandId>],
     ) -> PlanResult<Command> {
-        let kind = self
-            .kind
-            .remap_ids(relation_map, expression_map, command_map, self.origin)?;
-        let executable_inputs =
-            remap_deferred_relations(&self.executable_inputs, Some(relation_map), self.origin)?;
-        let dynamic_expressions = remap_dynamic_expressions(
-            self.dynamic_expressions.as_slice(),
-            Some(relation_map),
-            Some(expression_map),
-            self.origin,
-        )?;
-        Ok(Command {
-            kind,
-            site: self.site,
-            schema: self.schema.clone(),
-            result: self.result,
-            effects: self.effects,
-            placement: self.placement,
-            executable_inputs,
-            schema_bindings: self.schema_bindings.clone(),
-            dynamic_expressions,
-            skipped: self.skipped,
-            defer_command_expressions: self.defer_command_expressions,
-            analysis_round: self.analysis_round,
-            analysis_complete: self.analysis_complete,
-            requires_driver_handle: self.requires_driver_handle,
-            physical_requirements: self.physical_requirements.clone(),
-            origin: self.origin,
-        })
+        self.remap_optional_ids(Some(relation_map), Some(expression_map), Some(command_map))
     }
 
     /// Remaps only `RelationId` references inside this command.
     pub fn remap_relations(&self, relation_map: &[Option<RelationId>]) -> PlanResult<Command> {
-        let kind = self.kind.remap_relations(relation_map, self.origin)?;
+        self.remap_optional_ids(Some(relation_map), None, None)
+    }
+
+    fn remap_optional_ids(
+        &self,
+        relation_map: Option<&[Option<RelationId>]>,
+        expression_map: Option<&[Option<ExpressionId>]>,
+        command_map: Option<&[Option<CommandId>]>,
+    ) -> PlanResult<Command> {
+        let kind =
+            self.kind
+                .remap_optional_ids(relation_map, expression_map, command_map, self.origin)?;
         let executable_inputs =
-            remap_deferred_relations(&self.executable_inputs, Some(relation_map), self.origin)?;
+            remap_deferred_relations(&self.executable_inputs, relation_map, self.origin)?;
         let dynamic_expressions = remap_dynamic_expressions(
             self.dynamic_expressions.as_slice(),
-            Some(relation_map),
-            None,
+            relation_map,
+            expression_map,
             self.origin,
         )?;
         Ok(Command {
@@ -521,17 +506,12 @@ impl CommandKind {
     }
 
     pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        match self {
-            CommandKind::Noop
-            | CommandKind::Explain(_)
-            | CommandKind::Display(_)
-            | CommandKind::Session(_)
-            | CommandKind::Cache(_)
-            | CommandKind::Streaming(_) => {}
-            CommandKind::Catalog(command) => command.push_all_expressions(out),
-            CommandKind::Write(command) => command.push_all_expressions(out),
-            CommandKind::Procedure(command) => command.push_all_expressions(out),
-            CommandKind::Maintenance(command) => command.push_all_expressions(out),
+        let mut scoped = Vec::new();
+        self.push_scoped_expressions(&mut scoped);
+        let mut i = 0usize;
+        while i < scoped.len() {
+            out.push(scoped[i].expression);
+            i += 1;
         }
     }
 
@@ -542,42 +522,12 @@ impl CommandKind {
         command_map: &[Option<CommandId>],
         origin: Origin,
     ) -> PlanResult<CommandKind> {
-        match self {
-            CommandKind::Noop => Ok(CommandKind::Noop),
-            CommandKind::Explain(command) => Ok(CommandKind::Explain(command.remap_ids(
-                Some(relation_map),
-                Some(command_map),
-                origin,
-            )?)),
-            CommandKind::Display(command) => Ok(CommandKind::Display(
-                command.remap_relations(Some(relation_map), origin)?,
-            )),
-            CommandKind::Session(command) => Ok(CommandKind::Session(
-                command.remap_relations(Some(relation_map), origin)?,
-            )),
-            CommandKind::Cache(command) => Ok(CommandKind::Cache(
-                command.remap_relations(Some(relation_map), origin)?,
-            )),
-            CommandKind::Streaming(command) => Ok(CommandKind::Streaming(
-                command.remap_relations(Some(relation_map), origin)?,
-            )),
-            CommandKind::Catalog(command) => Ok(CommandKind::Catalog(command.remap_ids(
-                Some(relation_map),
-                Some(expression_map),
-                origin,
-            )?)),
-            CommandKind::Write(command) => Ok(CommandKind::Write(command.remap_ids(
-                Some(relation_map),
-                Some(expression_map),
-                origin,
-            )?)),
-            CommandKind::Procedure(command) => Ok(CommandKind::Procedure(
-                command.remap_expressions(Some(expression_map), origin)?,
-            )),
-            CommandKind::Maintenance(command) => Ok(CommandKind::Maintenance(
-                command.remap_expressions(Some(expression_map), origin)?,
-            )),
-        }
+        self.remap_optional_ids(
+            Some(relation_map),
+            Some(expression_map),
+            Some(command_map),
+            origin,
+        )
     }
 
     pub fn remap_relations(
@@ -585,38 +535,7 @@ impl CommandKind {
         relation_map: &[Option<RelationId>],
         origin: Origin,
     ) -> PlanResult<CommandKind> {
-        match self {
-            CommandKind::Noop => Ok(CommandKind::Noop),
-            CommandKind::Explain(command) => Ok(CommandKind::Explain(command.remap_ids(
-                Some(relation_map),
-                None,
-                origin,
-            )?)),
-            CommandKind::Display(command) => Ok(CommandKind::Display(
-                command.remap_relations(Some(relation_map), origin)?,
-            )),
-            CommandKind::Session(command) => Ok(CommandKind::Session(
-                command.remap_relations(Some(relation_map), origin)?,
-            )),
-            CommandKind::Cache(command) => Ok(CommandKind::Cache(
-                command.remap_relations(Some(relation_map), origin)?,
-            )),
-            CommandKind::Streaming(command) => Ok(CommandKind::Streaming(
-                command.remap_relations(Some(relation_map), origin)?,
-            )),
-            CommandKind::Catalog(command) => Ok(CommandKind::Catalog(command.remap_ids(
-                Some(relation_map),
-                None,
-                origin,
-            )?)),
-            CommandKind::Write(command) => Ok(CommandKind::Write(command.remap_ids(
-                Some(relation_map),
-                None,
-                origin,
-            )?)),
-            CommandKind::Procedure(command) => Ok(CommandKind::Procedure(command.clone())),
-            CommandKind::Maintenance(command) => Ok(CommandKind::Maintenance(command.clone())),
-        }
+        self.remap_optional_ids(Some(relation_map), None, None, origin)
     }
 
     pub fn remap_expressions(
@@ -624,28 +543,50 @@ impl CommandKind {
         expression_map: &[Option<ExpressionId>],
         origin: Origin,
     ) -> PlanResult<CommandKind> {
+        self.remap_optional_ids(None, Some(expression_map), None, origin)
+    }
+
+    fn remap_optional_ids(
+        &self,
+        relation_map: Option<&[Option<RelationId>]>,
+        expression_map: Option<&[Option<ExpressionId>]>,
+        command_map: Option<&[Option<CommandId>]>,
+        origin: Origin,
+    ) -> PlanResult<CommandKind> {
         match self {
-            CommandKind::Noop
-            | CommandKind::Explain(_)
-            | CommandKind::Display(_)
-            | CommandKind::Session(_)
-            | CommandKind::Cache(_)
-            | CommandKind::Streaming(_) => Ok(self.clone()),
+            CommandKind::Noop => Ok(CommandKind::Noop),
+            CommandKind::Explain(command) => Ok(CommandKind::Explain(command.remap_ids(
+                relation_map,
+                command_map,
+                origin,
+            )?)),
+            CommandKind::Display(command) => Ok(CommandKind::Display(
+                command.remap_relations(relation_map, origin)?,
+            )),
+            CommandKind::Session(command) => Ok(CommandKind::Session(
+                command.remap_relations(relation_map, origin)?,
+            )),
+            CommandKind::Cache(command) => Ok(CommandKind::Cache(
+                command.remap_relations(relation_map, origin)?,
+            )),
+            CommandKind::Streaming(command) => Ok(CommandKind::Streaming(
+                command.remap_relations(relation_map, origin)?,
+            )),
             CommandKind::Catalog(command) => Ok(CommandKind::Catalog(command.remap_ids(
-                None,
-                Some(expression_map),
+                relation_map,
+                expression_map,
                 origin,
             )?)),
             CommandKind::Write(command) => Ok(CommandKind::Write(command.remap_ids(
-                None,
-                Some(expression_map),
+                relation_map,
+                expression_map,
                 origin,
             )?)),
             CommandKind::Procedure(command) => Ok(CommandKind::Procedure(
-                command.remap_expressions(Some(expression_map), origin)?,
+                command.remap_expressions(expression_map, origin)?,
             )),
             CommandKind::Maintenance(command) => Ok(CommandKind::Maintenance(
-                command.remap_expressions(Some(expression_map), origin)?,
+                command.remap_expressions(expression_map, origin)?,
             )),
         }
     }

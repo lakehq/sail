@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod reachability;
-mod remap;
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::graph::command::Command;
-use crate::graph::compact::remap::CompactRemapContext;
 use crate::graph::expression::Expression;
 use crate::graph::id::{CommandId, ExpressionId, RelationId};
 use crate::graph::origin::Origin;
 use crate::graph::relation::Relation;
+use crate::graph::remap::{GraphIdMaps, remap_expression_kind, remap_relation_kind};
 use crate::graph::{PlanGraph, PlanRoot};
 use crate::rewrite::require_mapped_relation;
 
@@ -37,27 +36,28 @@ impl PlanGraph {
             build_relation_index_map(reachable_relations.as_slice());
         let (expression_map, next_expression) =
             build_expression_index_map(reachable_expressions.as_slice());
-        let context = CompactRemapContext {
-            expression_map: expression_map.as_slice(),
-            relation_map: relation_map.as_slice(),
-        };
+        let maps = GraphIdMaps::expressions_and_relations(
+            expression_map.as_slice(),
+            relation_map.as_slice(),
+        );
 
         let expressions = compact_expressions_slice(
             self.expressions.as_slice(),
             reachable_expressions.as_slice(),
-            context,
+            maps,
             next_expression as usize,
         )?;
         let relations = compact_relations_slice(
             self.relations.as_slice(),
             reachable_relations.as_slice(),
-            context,
+            maps,
             next_relation as usize,
         )?;
         let (commands, command_map) = compact_commands_slice(
             self.commands.as_slice(),
             reachable_commands.as_slice(),
-            context,
+            relation_map.as_slice(),
+            expression_map.as_slice(),
         )?;
         let root = match target_root {
             PlanRoot::Relation(relation_id) => {
@@ -110,14 +110,18 @@ impl PlanGraph {
             compute_replaced_expression_order(self.expressions.as_slice(), replacements);
         apply_replacement_aliases(replacements, expression_map.as_mut_slice());
         let relation_map = build_identity_relation_map(self.relations.len());
-        let context = CompactRemapContext {
-            expression_map: expression_map.as_slice(),
-            relation_map: relation_map.as_slice(),
-        };
+        let maps = GraphIdMaps::expressions_and_relations(
+            expression_map.as_slice(),
+            relation_map.as_slice(),
+        );
         let expressions =
-            emit_ordered_expressions(self.expressions.as_slice(), emit_order.as_slice(), context)?;
-        let relations = remap_all_relations(self.relations.as_slice(), context)?;
-        let commands = remap_all_commands(self.commands.as_slice(), context)?;
+            emit_ordered_expressions(self.expressions.as_slice(), emit_order.as_slice(), maps)?;
+        let relations = remap_all_relations(self.relations.as_slice(), maps)?;
+        let commands = remap_all_commands(
+            self.commands.as_slice(),
+            relation_map.as_slice(),
+            expression_map.as_slice(),
+        )?;
         let rebuilt = PlanGraph {
             root: self.root,
             context: self.context.clone(),
@@ -299,10 +303,32 @@ fn build_identity_relation_map(count: usize) -> Vec<Option<RelationId>> {
     map
 }
 
+fn remap_compacted_expression(
+    expression: &Expression,
+    maps: GraphIdMaps<'_>,
+) -> PlanResult<Expression> {
+    let kind = remap_expression_kind(&expression.kind, maps, Origin::none())?;
+    Ok(Expression {
+        kind,
+        field: expression.field.clone(),
+        properties: expression.properties,
+        origin: expression.origin,
+    })
+}
+
+fn remap_compacted_relation(relation: &Relation, maps: GraphIdMaps<'_>) -> PlanResult<Relation> {
+    let kind = remap_relation_kind(&relation.kind, maps, Origin::none())?;
+    Ok(Relation {
+        kind,
+        schema: relation.schema.clone(),
+        origin: relation.origin,
+    })
+}
+
 fn emit_ordered_expressions(
     expressions: &[Expression],
     emit_order: &[ExpressionId],
-    context: CompactRemapContext<'_>,
+    maps: GraphIdMaps<'_>,
 ) -> PlanResult<Vec<Expression>> {
     let mut out = Vec::with_capacity(emit_order.len());
     let mut i = 0usize;
@@ -313,20 +339,17 @@ fn emit_ordered_expressions(
                 origin: Origin::none(),
             });
         }
-        out.push(context.remap_expression(&expressions[index])?);
+        out.push(remap_compacted_expression(&expressions[index], maps)?);
         i += 1;
     }
     Ok(out)
 }
 
-fn remap_all_relations(
-    relations: &[Relation],
-    context: CompactRemapContext<'_>,
-) -> PlanResult<Vec<Relation>> {
+fn remap_all_relations(relations: &[Relation], maps: GraphIdMaps<'_>) -> PlanResult<Vec<Relation>> {
     let mut out = Vec::with_capacity(relations.len());
     let mut i = 0usize;
     while i < relations.len() {
-        out.push(context.remap_relation(&relations[i])?);
+        out.push(remap_compacted_relation(&relations[i], maps)?);
         i += 1;
     }
     Ok(out)
@@ -359,13 +382,13 @@ fn build_expression_index_map(reachable: &[bool]) -> (Vec<Option<ExpressionId>>,
 fn compact_expressions_slice(
     expressions: &[Expression],
     reachable: &[bool],
-    context: CompactRemapContext<'_>,
+    maps: GraphIdMaps<'_>,
     capacity: usize,
 ) -> PlanResult<Vec<Expression>> {
     let mut compacted = Vec::with_capacity(capacity);
     for (i, expression) in expressions.iter().enumerate() {
         if i < reachable.len() && reachable[i] {
-            compacted.push(context.remap_expression(expression)?);
+            compacted.push(remap_compacted_expression(expression, maps)?);
         }
     }
     Ok(compacted)
@@ -374,13 +397,13 @@ fn compact_expressions_slice(
 fn compact_relations_slice(
     relations: &[Relation],
     reachable: &[bool],
-    context: CompactRemapContext<'_>,
+    maps: GraphIdMaps<'_>,
     capacity: usize,
 ) -> PlanResult<Vec<Relation>> {
     let mut compacted = Vec::with_capacity(capacity);
     for (i, relation) in relations.iter().enumerate() {
         if i < reachable.len() && reachable[i] {
-            compacted.push(context.remap_relation(relation)?);
+            compacted.push(remap_compacted_relation(relation, maps)?);
         }
     }
     Ok(compacted)
@@ -389,18 +412,16 @@ fn compact_relations_slice(
 fn compact_commands_slice(
     commands: &[Command],
     reachable: &[bool],
-    context: CompactRemapContext<'_>,
+    relation_map: &[Option<RelationId>],
+    expression_map: &[Option<ExpressionId>],
 ) -> PlanResult<(Vec<Command>, Vec<Option<CommandId>>)> {
     let mut command_map = vec![None; commands.len()];
     let mut compacted = Vec::new();
     let mut i = 0usize;
     while i < commands.len() {
         if i < reachable.len() && reachable[i] {
-            let remapped = commands[i].remap_ids(
-                context.relation_map,
-                context.expression_map,
-                command_map.as_slice(),
-            )?;
+            let remapped =
+                commands[i].remap_ids(relation_map, expression_map, command_map.as_slice())?;
             command_map[i] = Some(CommandId(compacted.len() as u32));
             compacted.push(remapped);
         }
@@ -411,7 +432,8 @@ fn compact_commands_slice(
 
 fn remap_all_commands(
     commands: &[Command],
-    context: CompactRemapContext<'_>,
+    relation_map: &[Option<RelationId>],
+    expression_map: &[Option<ExpressionId>],
 ) -> PlanResult<Vec<Command>> {
     let mut command_map = Vec::with_capacity(commands.len());
     for i in 0..commands.len() {
@@ -419,11 +441,7 @@ fn remap_all_commands(
     }
     let mut out = Vec::with_capacity(commands.len());
     for command in commands {
-        out.push(command.remap_ids(
-            context.relation_map,
-            context.expression_map,
-            command_map.as_slice(),
-        )?);
+        out.push(command.remap_ids(relation_map, expression_map, command_map.as_slice())?);
     }
     Ok(out)
 }

@@ -181,11 +181,11 @@ impl ExpressionRewriter for ExtractAggregateRewriter {
             self.pure_aliases.push(Some(agg_alias));
             return make_unresolved_col(graph, agg_alias, origin);
         }
-        if let ExpressionKind::Column(ColumnReference::Unresolved(mut unresolved)) = expression.kind
-        {
-            unresolved.resolved_index = None;
+        if let Some(unresolved) = expression.kind.as_unresolved_column() {
+            let mut cleared = unresolved.clone();
+            cleared.resolved_index = None;
             return graph.add_expression(Expression::new(
-                ExpressionKind::Column(ColumnReference::Unresolved(unresolved)),
+                ExpressionKind::Column(ColumnReference::Unresolved(cleared)),
                 origin,
             ));
         }

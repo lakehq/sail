@@ -184,158 +184,152 @@ impl ExpressionRewriter for ScalarSubqueryExtractor<'_> {
             prepared: self.prepared,
             origin,
         };
-        match expression.kind {
-            ExpressionKind::ScalarSubquery { subquery } => {
-                let subquery = remap_subquery_relation(self.mapped_relations, subquery);
-                let left_schema = graph.require_relation_schema(self.current, origin)?.clone();
-                if let Some(inlined_expr) = try_rewrite_one_row_scalar_subquery(
+        if let Some(subquery) = expression.kind.as_scalar_subquery() {
+            let subquery = remap_subquery_relation(self.mapped_relations, subquery);
+            let left_schema = graph.require_relation_schema(self.current, origin)?.clone();
+            if let Some(inlined_expr) = try_rewrite_one_row_scalar_subquery(
+                graph,
+                &left_schema,
+                subquery,
+                orig_nullable,
+                origin,
+            )? {
+                return Ok(inlined_expr);
+            }
+            if let Some((joined_relation, col_expr)) =
+                try_rewrite_empty_grouping_set_scalar_subquery(
                     graph,
+                    self.current,
                     &left_schema,
                     subquery,
                     orig_nullable,
-                    origin,
-                )? {
-                    return Ok(inlined_expr);
-                }
-                if let Some((joined_relation, col_expr)) =
-                    try_rewrite_empty_grouping_set_scalar_subquery(
-                        graph,
-                        self.current,
-                        &left_schema,
-                        subquery,
-                        orig_nullable,
-                        expr_ctx,
-                    )?
-                {
-                    self.current = joined_relation;
-                    return Ok(col_expr);
-                }
-                let orig_sub_schema = graph.require_relation_schema(subquery, origin)?.clone();
-                let Some(first_attr) = orig_sub_schema.attributes.first().cloned() else {
-                    return Err(PlanError::InvalidProjection { origin });
-                };
-                let top = extract_top_limit_and_sort(graph, subquery);
-                if let Some((next_current, col_expr)) = try_handle_scalar_subquery_top_limit(
-                    graph,
-                    self.current,
-                    &left_schema,
-                    &first_attr,
-                    &top,
-                    orig_nullable,
                     expr_ctx,
-                )? {
-                    self.current = next_current;
-                    return Ok(col_expr);
-                }
-                let effective_sub = effective_subquery_after_top_sort(subquery, &top);
-                if let Some((next_current, col_expr)) = try_rewrite_inequality_scalar_aggregate(
-                    graph,
-                    self.current,
-                    &left_schema,
-                    effective_sub,
-                    orig_nullable,
-                    expr_ctx,
-                )? {
-                    self.current = next_current;
-                    return Ok(col_expr);
-                }
-                let (clean_sub, corr_filter) = strip_outer_filter(graph, effective_sub, expr_ctx)?;
-                let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
-                let (equi_keys, residual_filter) = split_join_equi_keys(
-                    graph,
-                    corr_filter,
-                    &left_schema,
-                    &sub_schema,
-                    self.boolean_type,
-                    self.and_name,
-                    origin,
-                )?;
-                let is_uncorrelated = equi_keys.is_empty() && residual_filter.is_none();
-                let limited_sub = if is_uncorrelated {
-                    graph.add_relation_detached(Relation {
-                        kind: RelationKind::Limit(Limit {
-                            input: clean_sub,
-                            skip: None,
-                            fetch: None,
-                            resolved_skip: None,
-                            resolved_fetch: Some(1),
-                        }),
-                        schema: Deferred::Ready(sub_schema.clone()),
-                        origin,
-                    })?
-                } else {
-                    clean_sub
-                };
-                let out_schema = build_join_schema(JoinKind::LeftOuter, &left_schema, &sub_schema);
-                let joined = graph.add_relation_detached(Relation {
-                    kind: RelationKind::Join(Join {
-                        left: self.current,
-                        right: limited_sub,
-                        kind: JoinKind::LeftOuter,
-                        condition: Deferred::Ready(JoinCondition {
-                            equi_keys,
-                            filter: residual_filter,
-                            null_aware: false,
-                        }),
-                        join_data_type: None,
-                        strategy: Deferred::pending(),
+                )?
+            {
+                self.current = joined_relation;
+                return Ok(col_expr);
+            }
+            let orig_sub_schema = graph.require_relation_schema(subquery, origin)?.clone();
+            let Some(first_attr) = orig_sub_schema.attributes.first().cloned() else {
+                return Err(PlanError::InvalidProjection { origin });
+            };
+            let top = extract_top_limit_and_sort(graph, subquery);
+            if let Some((next_current, col_expr)) = try_handle_scalar_subquery_top_limit(
+                graph,
+                self.current,
+                &left_schema,
+                &first_attr,
+                &top,
+                orig_nullable,
+                expr_ctx,
+            )? {
+                self.current = next_current;
+                return Ok(col_expr);
+            }
+            let effective_sub = effective_subquery_after_top_sort(subquery, &top);
+            if let Some((next_current, col_expr)) = try_rewrite_inequality_scalar_aggregate(
+                graph,
+                self.current,
+                &left_schema,
+                effective_sub,
+                orig_nullable,
+                expr_ctx,
+            )? {
+                self.current = next_current;
+                return Ok(col_expr);
+            }
+            let (clean_sub, corr_filter) = strip_outer_filter(graph, effective_sub, expr_ctx)?;
+            let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
+            let (equi_keys, residual_filter) = split_join_equi_keys(
+                graph,
+                corr_filter,
+                &left_schema,
+                &sub_schema,
+                self.boolean_type,
+                self.and_name,
+                origin,
+            )?;
+            let is_uncorrelated = equi_keys.is_empty() && residual_filter.is_none();
+            let limited_sub = if is_uncorrelated {
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Limit(Limit {
+                        input: clean_sub,
+                        skip: None,
+                        fetch: None,
+                        resolved_skip: None,
+                        resolved_fetch: Some(1),
                     }),
-                    schema: Deferred::Ready(out_schema),
+                    schema: Deferred::Ready(sub_schema.clone()),
                     origin,
-                })?;
-                self.current = joined;
-                let mut col_field = first_attr.field.clone();
-                col_field.nullable = orig_nullable;
-                let col_expr = graph.add_expression(Expression {
-                    kind: ExpressionKind::Column(ColumnReference::Resolved(first_attr.id)),
-                    field: Deferred::Ready(col_field),
-                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                    origin,
-                })?;
-                if !is_uncorrelated && is_zero_on_empty_count_subquery(graph, clean_sub) {
-                    wrap_zero_on_null_i64(
-                        graph,
-                        col_expr,
-                        first_attr.field.name,
-                        first_attr.field.data_type,
-                        self.boolean_type,
-                        orig_nullable,
-                        origin,
-                    )
-                } else {
-                    Ok(col_expr)
-                }
-            }
-            ExpressionKind::Exists { subquery, negated } => {
-                let subquery = remap_subquery_relation(self.mapped_relations, subquery);
-                rewrite_value_exists(
+                })?
+            } else {
+                clean_sub
+            };
+            let out_schema = build_join_schema(JoinKind::LeftOuter, &left_schema, &sub_schema);
+            let joined = graph.add_relation_detached(Relation {
+                kind: RelationKind::Join(Join {
+                    left: self.current,
+                    right: limited_sub,
+                    kind: JoinKind::LeftOuter,
+                    condition: Deferred::Ready(JoinCondition {
+                        equi_keys,
+                        filter: residual_filter,
+                        null_aware: false,
+                    }),
+                    join_data_type: None,
+                    strategy: Deferred::pending(),
+                }),
+                schema: Deferred::Ready(out_schema),
+                origin,
+            })?;
+            self.current = joined;
+            let mut col_field = first_attr.field.clone();
+            col_field.nullable = orig_nullable;
+            let col_expr = graph.add_expression(Expression {
+                kind: ExpressionKind::Column(ColumnReference::Resolved(first_attr.id)),
+                field: Deferred::Ready(col_field),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin,
+            })?;
+            return if !is_uncorrelated && is_zero_on_empty_count_subquery(graph, clean_sub) {
+                wrap_zero_on_null_i64(
                     graph,
-                    &mut self.current,
-                    subquery,
-                    negated,
+                    col_expr,
+                    first_attr.field.name,
+                    first_attr.field.data_type,
+                    self.boolean_type,
                     orig_nullable,
-                    expr_ctx,
+                    origin,
                 )
-            }
-            ExpressionKind::InSubquery {
-                expression: left_expr_id,
+            } else {
+                Ok(col_expr)
+            };
+        }
+        if let Some((subquery, negated)) = expression.kind.as_exists() {
+            let subquery = remap_subquery_relation(self.mapped_relations, subquery);
+            return rewrite_value_exists(
+                graph,
+                &mut self.current,
                 subquery,
                 negated,
-            } => {
-                let subquery = remap_subquery_relation(self.mapped_relations, subquery);
-                let left_expr = require_mapped_expression(mapped, left_expr_id, origin)?;
-                rewrite_value_in_subquery(
-                    graph,
-                    &mut self.current,
-                    left_expr,
-                    subquery,
-                    negated,
-                    orig_nullable,
-                    expr_ctx,
-                )
-            }
-            _ => rebuild_analyzed_expression(graph, expression, mapped),
+                orig_nullable,
+                expr_ctx,
+            );
         }
+        if let Some((left_expr_id, subquery, negated)) = expression.kind.as_in_subquery() {
+            let subquery = remap_subquery_relation(self.mapped_relations, subquery);
+            let left_expr = require_mapped_expression(mapped, left_expr_id, origin)?;
+            return rewrite_value_in_subquery(
+                graph,
+                &mut self.current,
+                left_expr,
+                subquery,
+                negated,
+                orig_nullable,
+                expr_ctx,
+            );
+        }
+        rebuild_analyzed_expression(graph, expression, mapped)
     }
 }
 
@@ -621,21 +615,19 @@ impl ExpressionRewriter for RefreshExprColumnsFromSchema<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::Column(ColumnReference::Resolved(attr_id)) => {
-                if let Some(attr) = self.schema.find_attribute(attr_id) {
-                    graph.add_expression(Expression {
-                        kind: ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
-                        field: Deferred::Ready(attr.field.clone()),
-                        properties: expression.properties,
-                        origin,
-                    })
-                } else {
-                    graph.add_expression(expression)
-                }
-            }
-            _ => rebuild_analyzed_expression(graph, expression, mapped),
+        if let Some(attr_id) = expression.kind.as_resolved_column() {
+            return if let Some(attr) = self.schema.find_attribute(attr_id) {
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
+                    field: Deferred::Ready(attr.field.clone()),
+                    properties: expression.properties,
+                    origin,
+                })
+            } else {
+                graph.add_expression(expression)
+            };
         }
+        rebuild_analyzed_expression(graph, expression, mapped)
     }
 }
 

@@ -165,17 +165,6 @@ impl WriteCommand {
         }
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        match self {
-            WriteCommand::Insert(command) => command.push_all_expressions(out),
-            WriteCommand::Delete(command) => command.push_all_expressions(out),
-            WriteCommand::Update(command) => command.push_all_expressions(out),
-            WriteCommand::Merge(command) => command.push_all_expressions(out),
-            WriteCommand::Truncate(command) => command.push_all_expressions(out),
-            WriteCommand::Load(command) => command.push_all_expressions(out),
-        }
-    }
-
     pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,

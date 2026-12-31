@@ -236,19 +236,17 @@ impl ExpressionRewriter for ScopedOuterRefToColumnRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::OuterReference { attribute }
-                if self.left_schema.find_attribute(attribute).is_some() =>
-            {
-                graph.add_expression(Expression {
-                    kind: ExpressionKind::Column(ColumnReference::Resolved(attribute)),
-                    field: expression.field,
-                    properties: expression.properties,
-                    origin,
-                })
-            }
-            _ => rebuild_analyzed_expression(graph, expression, mapped),
+        if let Some(attribute) = expression.kind.as_outer_reference()
+            && self.left_schema.find_attribute(attribute).is_some()
+        {
+            return graph.add_expression(Expression {
+                kind: ExpressionKind::Column(ColumnReference::Resolved(attribute)),
+                field: expression.field,
+                properties: expression.properties,
+                origin,
+            });
         }
+        rebuild_analyzed_expression(graph, expression, mapped)
     }
 }
 

@@ -369,7 +369,7 @@ impl ExpressionRewriter for OuterRefRemapRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        if let ExpressionKind::OuterReference { attribute } = expression.kind
+        if let Some(attribute) = expression.kind.as_outer_reference()
             && let Some(target_id) = find_attribute_mapping(self.mapping, attribute)
         {
             return graph.add_expression(Expression {
@@ -508,7 +508,7 @@ impl ExpressionRewriter for RefreshColumnNullabilityRewriter<'_> {
         expression: Expression,
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
-        if let ExpressionKind::Column(ColumnReference::Resolved(attr_id)) = expression.kind
+        if let Some(attr_id) = expression.kind.as_resolved_column()
             && let Some(attr) = self.schema.find_attribute(attr_id)
         {
             let target_nullable = attr.field.nullable;

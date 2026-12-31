@@ -38,12 +38,6 @@ impl Delete {
         }
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        if let Some(cond) = self.condition {
-            out.push(cond);
-        }
-    }
-
     pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,

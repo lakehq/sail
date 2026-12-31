@@ -42,7 +42,7 @@ structure analysis.bind_scopes.worklist.LexicalScope where
     sail_plan_core.graph.expression.WindowSpec)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::helpers::parse_positive_index_bytes::{closure}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 157:47-157:71 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 144:47-144:71 -/
 @[reducible]
 def analysis.bind_scopes.helpers.parse_positive_index_bytes.closure :=
   Std.Usize
@@ -93,7 +93,7 @@ structure analysis.bind_scopes.worklist.BindScopeState where
   active_relations : alloc.vec.Vec Bool
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::BindScopesExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 659:0-663:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 182:0-186:1 -/
 structure analysis.bind_scopes.rewrite.BindScopesExpressionRewriter where
   scope : analysis.bind_scopes.worklist.LexicalScope
   sub_map : Slice (sail_plan_core.graph.id.RelationId ×

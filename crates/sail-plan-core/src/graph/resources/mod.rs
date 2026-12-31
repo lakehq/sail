@@ -30,6 +30,7 @@ pub struct SourceCapabilities {
     pub is_reusable: bool,
 }
 
+#[cfg(not(lean))]
 impl SourceCapabilities {
     pub const fn batch_default() -> Self {
         Self {
@@ -105,6 +106,7 @@ pub struct FunctionOptions {
     pub generator_shape: GeneratorOutputShape,
 }
 
+#[cfg(not(lean))]
 impl FunctionOptions {
     pub const fn pure_total() -> Self {
         Self {

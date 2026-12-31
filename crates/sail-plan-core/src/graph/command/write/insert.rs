@@ -133,24 +133,6 @@ impl Insert {
         push_partition_scoped_expressions(self.partition.items.as_slice(), out);
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        match &self.mode {
-            InsertMode::ReplaceWhere(replace) => out.push(replace.condition),
-            InsertMode::ReplaceOn(replace) => out.push(replace.condition),
-            InsertMode::Append
-            | InsertMode::Overwrite
-            | InsertMode::OverwritePartitions
-            | InsertMode::ReplaceUsing(_) => {}
-        }
-        let mut i = 0usize;
-        while i < self.partition.items.len() {
-            if let Some(expr) = self.partition.items[i].value {
-                out.push(expr);
-            }
-            i += 1;
-        }
-    }
-
     pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,

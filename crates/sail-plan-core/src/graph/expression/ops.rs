@@ -4,10 +4,13 @@ use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::graph::deferred::Deferred;
+#[cfg(not(lean))]
 use crate::graph::expression::{
-    AliasSyntax, BinaryOperator, CaseExpression, CastExpression, ColumnReference, Expression,
-    ExpressionKind, FunctionCall, GetStructField, GroupingSetExpression, InListExpression,
-    LikeExpression, UnaryOperator, UnresolvedColumn, WindowFrameBoundary, WindowSpec,
+    AliasSyntax, CaseExpression, GetStructField, InListExpression, LikeExpression,
+};
+use crate::graph::expression::{
+    BinaryOperator, CastExpression, ColumnReference, Expression, ExpressionKind, FunctionCall,
+    GroupingSetExpression, UnaryOperator, UnresolvedColumn, WindowFrameBoundary, WindowSpec,
 };
 use crate::graph::id::{AttributeId, ExpressionId, RelationId, SymbolId};
 use crate::graph::value::TypedValue;
@@ -34,6 +37,13 @@ impl ExpressionKind {
         }
     }
 
+    pub fn as_resolved_column(&self) -> Option<AttributeId> {
+        match self {
+            Self::Column(ColumnReference::Resolved(attribute)) => Some(*attribute),
+            _ => None,
+        }
+    }
+
     pub fn as_argument_slot(&self) -> Option<u32> {
         match self {
             Self::ArgumentSlot(slot) => Some(*slot),
@@ -48,6 +58,7 @@ impl ExpressionKind {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn as_alias(&self) -> Option<&AliasSyntax> {
         match self {
             Self::Alias(alias) => Some(alias),
@@ -58,6 +69,39 @@ impl ExpressionKind {
     pub fn as_function_call(&self) -> Option<&FunctionCall> {
         match self {
             Self::FunctionCall(call) => Some(call),
+            _ => None,
+        }
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns the unmatched enum by value to avoid cloning"
+    )]
+    pub fn into_function_call(self) -> Result<FunctionCall, Self> {
+        match self {
+            Self::FunctionCall(call) => Ok(call),
+            other => Err(other),
+        }
+    }
+
+    pub fn is_window(&self) -> bool {
+        matches!(self, Self::Window(_))
+    }
+
+    pub fn is_lambda(&self) -> bool {
+        matches!(self, Self::Lambda(_))
+    }
+
+    pub fn as_scalar_subquery(&self) -> Option<RelationId> {
+        match self {
+            Self::ScalarSubquery { subquery } => Some(*subquery),
+            _ => None,
+        }
+    }
+
+    pub fn as_exists(&self) -> Option<(RelationId, bool)> {
+        match self {
+            Self::Exists { subquery, negated } => Some((*subquery, *negated)),
             _ => None,
         }
     }
@@ -90,6 +134,7 @@ impl ExpressionKind {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn as_case(&self) -> Option<&CaseExpression> {
         match self {
             Self::Case(case) => Some(case),
@@ -97,6 +142,7 @@ impl ExpressionKind {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn as_in_list(&self) -> Option<&InListExpression> {
         match self {
             Self::InList(in_list) => Some(in_list),
@@ -104,6 +150,7 @@ impl ExpressionKind {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn as_like(&self) -> Option<&LikeExpression> {
         match self {
             Self::Like(like) => Some(like),
@@ -111,6 +158,7 @@ impl ExpressionKind {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn as_get_struct_field(&self) -> Option<&GetStructField> {
         match self {
             Self::GetStructField(field) => Some(field),
@@ -118,6 +166,7 @@ impl ExpressionKind {
         }
     }
 
+    #[cfg(not(lean))]
     pub fn as_extract_value(&self) -> Option<(ExpressionId, ExpressionId)> {
         match self {
             Self::ExtractValue { child, extraction } => Some((*child, *extraction)),

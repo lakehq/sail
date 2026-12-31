@@ -8,8 +8,8 @@ use crate::error::PlanResult;
 use crate::graph::{CommandId, ExpressionId, ExpressionScope, ExpressionUseContext, PlanGraph};
 pub use crate::rewrite::expression::{
     ExpressionRewriter, ExpressionVisitor, WalkControl, collect_referenced_attributes,
-    push_unique_attribute, push_unique_attributes, remap_call_arguments, require_mapped_expression,
-    rewrite_expression, walk_expression_unique, walk_expressions_unique,
+    push_unique_attribute, push_unique_attributes, require_mapped_expression, rewrite_expression,
+    walk_expression_unique, walk_expressions_unique,
 };
 pub use crate::rewrite::predicate::{
     combine_and, combine_conjuncts, is_pure_total_expression, split_conjuncts,

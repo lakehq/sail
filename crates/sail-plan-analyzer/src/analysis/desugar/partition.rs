@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    Deferred, Expression, ExpressionId, ExpressionKind, FunctionCall, MonotonicId, Origin,
-    PlanGraph, Project, Relation, RelationId, RelationKind, SelectItem, SortOrderExpression,
-    SparkPartitionId, SymbolId,
+    Deferred, Expression, ExpressionId, FunctionCall, MonotonicId, Origin, PlanGraph, Project,
+    Relation, RelationId, RelationKind, SelectItem, SortOrderExpression, SparkPartitionId,
+    SymbolId,
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, rewrite_expression};
 
@@ -46,23 +46,20 @@ impl ExpressionRewriter for ExtractPartitionOpsRewriter {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::FunctionCall(ref call) if call.arguments.is_empty() => {
-                if let Some(kind) = classify_partition_op_call(graph, call) {
-                    if self.reuse_existing
-                        && let Some(existing) =
-                            find_existing_partition_op(self.ops.as_slice(), kind)
-                    {
-                        return make_unresolved_col(graph, existing, origin);
-                    }
-                    let column_name = intern_partition_op_column_name(graph, self.ops.len())?;
-                    self.ops.push((kind, column_name));
-                    return make_unresolved_col(graph, column_name, origin);
-                }
-                rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
+        if let Some(call) = expression.kind.as_function_call()
+            && call.arguments.is_empty()
+            && let Some(kind) = classify_partition_op_call(graph, call)
+        {
+            if self.reuse_existing
+                && let Some(existing) = find_existing_partition_op(self.ops.as_slice(), kind)
+            {
+                return make_unresolved_col(graph, existing, origin);
             }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+            let column_name = intern_partition_op_column_name(graph, self.ops.len())?;
+            self.ops.push((kind, column_name));
+            return make_unresolved_col(graph, column_name, origin);
         }
+        rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
     }
 }
 
@@ -79,17 +76,14 @@ impl ExpressionRewriter for ReplaceExistingPartitionOpsRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::FunctionCall(ref call) if call.arguments.is_empty() => {
-                if let Some(kind) = classify_partition_op_call(graph, call)
-                    && let Some(existing) = find_existing_partition_op(self.ops, kind)
-                {
-                    return make_unresolved_col(graph, existing, origin);
-                }
-                rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
-            }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        if let Some(call) = expression.kind.as_function_call()
+            && call.arguments.is_empty()
+            && let Some(kind) = classify_partition_op_call(graph, call)
+            && let Some(existing) = find_existing_partition_op(self.ops, kind)
+        {
+            return make_unresolved_col(graph, existing, origin);
         }
+        rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
     }
 }
 

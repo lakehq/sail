@@ -97,55 +97,56 @@ impl ExpressionRewriter for MergeUnqualifiedDisambiguator<'_> {
         let origin = expression.origin;
         let saved_field = expression.field;
         let saved_props = expression.properties;
-        match expression.kind {
-            ExpressionKind::Column(ColumnReference::Unresolved(mut unresolved))
-                if unresolved.qualifier.is_empty()
-                    && unresolved.plan_id.is_none()
-                    && !unresolved.is_metadata_column
-                    && unresolved.resolved_index.is_none() =>
-            {
-                let slot_opt = if let Some(target_idx) = find_unique_column_index_in_scope(
+        if let Some(unresolved) = expression.kind.as_unresolved_column()
+            && unresolved.qualifier.is_empty()
+            && unresolved.plan_id.is_none()
+            && !unresolved.is_metadata_column
+            && unresolved.resolved_index.is_none()
+        {
+            let slot_opt = if let Some(target_idx) = find_unique_column_index_in_scope(
+                graph.symbols(),
+                self.target_scope,
+                unresolved.name,
+                self.case_sensitive,
+            ) {
+                Some(target_idx as usize)
+            } else if !scope_contains_visible_column(
+                graph.symbols(),
+                self.target_scope,
+                unresolved.name,
+                self.case_sensitive,
+            ) {
+                find_unique_column_index_in_scope(
                     graph.symbols(),
-                    self.target_scope,
+                    self.source_scope,
                     unresolved.name,
                     self.case_sensitive,
-                ) {
-                    Some(target_idx as usize)
-                } else if !scope_contains_visible_column(
-                    graph.symbols(),
-                    self.target_scope,
-                    unresolved.name,
-                    self.case_sensitive,
-                ) {
-                    find_unique_column_index_in_scope(
-                        graph.symbols(),
-                        self.source_scope,
-                        unresolved.name,
-                        self.case_sensitive,
-                    )
-                    .map(|source_idx| (self.target_len + source_idx) as usize)
-                } else {
-                    None
-                };
-                if let Some(slot_idx) = slot_opt {
-                    unresolved.resolved_index = Some(slot_idx);
-                    return graph.add_expression(Expression::new(
-                        ExpressionKind::Column(ColumnReference::Unresolved(unresolved)),
-                        origin,
-                    ));
-                }
-                Ok(id)
+                )
+                .map(|source_idx| (self.target_len + source_idx) as usize)
+            } else {
+                None
+            };
+            if let Some(slot_idx) = slot_opt {
+                let mut updated = unresolved.clone();
+                updated.resolved_index = Some(slot_idx);
+                return graph.add_expression(Expression::new(
+                    ExpressionKind::Column(ColumnReference::Unresolved(updated)),
+                    origin,
+                ));
             }
-            ExpressionKind::Lambda(_) => Ok(id),
-            other => rebuild_expression_preserving_bound_fn(
-                graph,
-                other,
-                saved_field,
-                saved_props,
-                mapped,
-                origin,
-            ),
+            return Ok(id);
         }
+        if expression.kind.is_lambda() {
+            return Ok(id);
+        }
+        rebuild_expression_preserving_bound_fn(
+            graph,
+            expression.kind,
+            saved_field,
+            saved_props,
+            mapped,
+            origin,
+        )
     }
 }
 

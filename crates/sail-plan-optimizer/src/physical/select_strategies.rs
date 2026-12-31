@@ -63,8 +63,8 @@ impl RelationRewriter for SelectStrategiesRelationRewriter {
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
         let origin = relation.origin;
-        match relation.kind {
-            RelationKind::Join(join) => {
+        match relation.kind.into_join() {
+            Ok(join) => {
                 let left = require_mapped_relation(mapped, join.left, origin)?;
                 let right = require_mapped_relation(mapped, join.right, origin)?;
                 let strategy = match join.strategy {
@@ -100,7 +100,16 @@ impl RelationRewriter for SelectStrategiesRelationRewriter {
                     origin,
                 })
             }
-            _ => remap_relation_children(graph, id, relation, mapped),
+            Err(kind) => remap_relation_children(
+                graph,
+                id,
+                Relation {
+                    kind,
+                    schema: relation.schema,
+                    origin,
+                },
+                mapped,
+            ),
         }
     }
 }

@@ -63,18 +63,16 @@ impl ExpressionRewriter for ExtractWindowRewriter {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::Window(_) => {
-                let win_alias =
-                    intern_window_column_name(graph, self.base_index + self.window_items.len())?;
-                self.window_items.push(WindowItem {
-                    expression: id,
-                    alias: win_alias,
-                });
-                make_unresolved_col(graph, win_alias, origin)
-            }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        if expression.kind.is_window() {
+            let win_alias =
+                intern_window_column_name(graph, self.base_index + self.window_items.len())?;
+            self.window_items.push(WindowItem {
+                expression: id,
+                alias: win_alias,
+            });
+            return make_unresolved_col(graph, win_alias, origin);
         }
+        rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
     }
 }
 
@@ -164,6 +162,13 @@ impl ExpressionRewriter for StageInputFileRewriter {
     }
 }
 
+fn is_window_generator_kind(graph: &PlanGraph, kind: &ExpressionKind) -> bool {
+    match kind.as_function_call() {
+        Some(call) => is_window_generator_call(graph, call),
+        None => false,
+    }
+}
+
 struct ExtractWindowGeneratorsRewriter {
     windows: Vec<(ExpressionId, SymbolId)>,
     case_sensitive: bool,
@@ -178,31 +183,26 @@ impl ExpressionRewriter for ExtractWindowGeneratorsRewriter {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::FunctionCall(ref call) if is_window_generator_call(graph, call) => {
-                let rebuilt = rebuild_expression_with_mapped_children(
-                    graph,
-                    expression.kind,
-                    mapped,
-                    origin,
-                )?;
-                let column_name = match find_matching_window_generator(
-                    graph,
-                    self.windows.as_slice(),
-                    rebuilt,
-                    self.case_sensitive,
-                ) {
-                    Some(existing) => existing,
-                    None => {
-                        let name = intern_window_gen_column_name(graph, self.windows.len())?;
-                        self.windows.push((rebuilt, name));
-                        name
-                    }
-                };
-                make_unresolved_col(graph, column_name, origin)
-            }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        let is_window_gen = is_window_generator_kind(graph, &expression.kind);
+        let rebuilt =
+            rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)?;
+        if is_window_gen {
+            let column_name = match find_matching_window_generator(
+                graph,
+                self.windows.as_slice(),
+                rebuilt,
+                self.case_sensitive,
+            ) {
+                Some(existing) => existing,
+                None => {
+                    let name = intern_window_gen_column_name(graph, self.windows.len())?;
+                    self.windows.push((rebuilt, name));
+                    name
+                }
+            };
+            return make_unresolved_col(graph, column_name, origin);
         }
+        Ok(rebuilt)
     }
 }
 
@@ -220,27 +220,16 @@ impl ExpressionRewriter for ReplaceExistingWindowGenRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::FunctionCall(ref call) if is_window_generator_call(graph, call) => {
-                let rebuilt = rebuild_expression_with_mapped_children(
-                    graph,
-                    expression.kind,
-                    mapped,
-                    origin,
-                )?;
-                if let Some(existing) = find_matching_window_generator(
-                    graph,
-                    self.windows,
-                    rebuilt,
-                    self.case_sensitive,
-                ) {
-                    make_unresolved_col(graph, existing, origin)
-                } else {
-                    Ok(rebuilt)
-                }
-            }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        let is_window_gen = is_window_generator_kind(graph, &expression.kind);
+        let rebuilt =
+            rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)?;
+        if is_window_gen
+            && let Some(existing) =
+                find_matching_window_generator(graph, self.windows, rebuilt, self.case_sensitive)
+        {
+            return make_unresolved_col(graph, existing, origin);
         }
+        Ok(rebuilt)
     }
 }
 

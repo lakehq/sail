@@ -158,8 +158,8 @@ impl ExpressionRewriter for PivotFilterRewriter {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::FunctionCall(mut call) => {
+        match expression.kind.into_function_call() {
+            Ok(mut call) => {
                 if is_aggregate_call(graph, id) {
                     let merged =
                         merge_pivot_filter_condition(graph, call.filter, self.condition, origin)?;
@@ -177,7 +177,7 @@ impl ExpressionRewriter for PivotFilterRewriter {
                         .add_expression(Expression::new(ExpressionKind::FunctionCall(call), origin))
                 }
             }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+            Err(other) => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
         }
     }
 }

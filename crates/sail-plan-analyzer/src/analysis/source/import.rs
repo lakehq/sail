@@ -3,18 +3,17 @@
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
+use sail_plan_core::graph::remap::{GraphIdMaps, is_leaf_relation_kind, remap_relation_kind};
 use sail_plan_core::graph::{
     Command, CommandId, CommandPhysicalRequirements, Deferred, DynamicExpression, Expression,
     ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext, JoinCriteriaSyntax,
     Origin, PlanGraph, Relation, RelationExtension, RelationId, RelationKind, RelationSchema,
     Schema, SchemaBinding, SelectItem, SiteId, SnapshotDefinition, SnapshotId, SnapshotKey,
-    SnapshotMetadata, SourceDefinition, SourceId, SourceKey, SubqueryAlias, SurfaceRelationOp,
-    SymbolId,
+    SnapshotMetadata, SourceDefinition, SourceId, SourceKey, SubqueryAlias, SymbolId,
 };
 use sail_plan_core::rewrite::{
-    ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
-    rewrite_expression, rewrite_relations, rewrite_relations_without_compact,
-    set_mapped_relation_root,
+    ExpressionRewriter, RelationRewriter, require_mapped_expression, rewrite_expression,
+    rewrite_relations, rewrite_relations_without_compact, set_mapped_relation_root,
 };
 use sail_plan_macro::rule;
 
@@ -28,9 +27,7 @@ use crate::analysis::source::command::{
     import_external_dynamic_expressions, import_external_schema_bindings,
     remap_physical_requirements,
 };
-use crate::analysis::source::fragment::{
-    import_plan_graph_fragment, remap_relation_ids, remap_with_relation_ids,
-};
+use crate::analysis::source::fragment::import_plan_graph_fragment;
 use crate::analysis::source::helpers::{
     remap_data_type_table, remap_schema, remap_symbol_table, require_mapped_symbol,
 };
@@ -555,42 +552,36 @@ impl ExpressionRewriter for RemapViewSubqueryExprRewriter {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::ScalarSubquery { subquery } => {
-                let remapped = remap_view_relation_id(self.mapped_relations.as_slice(), subquery);
-                graph.add_expression(Expression::new(
-                    ExpressionKind::ScalarSubquery { subquery: remapped },
-                    origin,
-                ))
-            }
-            ExpressionKind::Exists { subquery, negated } => {
-                let remapped = remap_view_relation_id(self.mapped_relations.as_slice(), subquery);
-                graph.add_expression(Expression::new(
-                    ExpressionKind::Exists {
-                        subquery: remapped,
-                        negated,
-                    },
-                    origin,
-                ))
-            }
-            ExpressionKind::InSubquery {
-                expression,
-                subquery,
-                negated,
-            } => {
-                let remapped_expression = require_mapped_expression(mapped, expression, origin)?;
-                let remapped = remap_view_relation_id(self.mapped_relations.as_slice(), subquery);
-                graph.add_expression(Expression::new(
-                    ExpressionKind::InSubquery {
-                        expression: remapped_expression,
-                        subquery: remapped,
-                        negated,
-                    },
-                    origin,
-                ))
-            }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        if let Some(subquery) = expression.kind.as_scalar_subquery() {
+            let remapped = remap_view_relation_id(self.mapped_relations.as_slice(), subquery);
+            return graph.add_expression(Expression::new(
+                ExpressionKind::ScalarSubquery { subquery: remapped },
+                origin,
+            ));
         }
+        if let Some((subquery, negated)) = expression.kind.as_exists() {
+            let remapped = remap_view_relation_id(self.mapped_relations.as_slice(), subquery);
+            return graph.add_expression(Expression::new(
+                ExpressionKind::Exists {
+                    subquery: remapped,
+                    negated,
+                },
+                origin,
+            ));
+        }
+        if let Some((expr_child, subquery, negated)) = expression.kind.as_in_subquery() {
+            let remapped_expression = require_mapped_expression(mapped, expr_child, origin)?;
+            let remapped = remap_view_relation_id(self.mapped_relations.as_slice(), subquery);
+            return graph.add_expression(Expression::new(
+                ExpressionKind::InSubquery {
+                    expression: remapped_expression,
+                    subquery: remapped,
+                    negated,
+                },
+                origin,
+            ));
+        }
+        rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
     }
 }
 
@@ -626,7 +617,7 @@ fn remap_view_subquery_expr_list(
 
 fn remap_view_subquery_select_items(
     graph: &mut PlanGraph,
-    items: Vec<SelectItem>,
+    items: &[SelectItem],
     mapped: &[Option<RelationId>],
 ) -> PlanResult<Vec<SelectItem>> {
     let mut out = Vec::with_capacity(items.len());
@@ -637,14 +628,14 @@ fn remap_view_subquery_select_items(
                 alias,
                 metadata,
             } => {
-                let remapped_expression = remap_view_subquery_expr(graph, expression, mapped)?;
+                let remapped_expression = remap_view_subquery_expr(graph, *expression, mapped)?;
                 out.push(SelectItem::Expression {
                     expression: remapped_expression,
-                    alias,
-                    metadata,
+                    alias: *alias,
+                    metadata: metadata.clone(),
                 });
             }
-            other => out.push(other),
+            other => out.push(other.clone()),
         }
     }
     Ok(out)
@@ -658,338 +649,51 @@ fn remap_relation_inputs_only(
     mapped: &[Option<RelationId>],
 ) -> PlanResult<RelationId> {
     let origin = relation.origin;
-    let schema = relation.schema;
-    let kind = match relation.kind {
-        RelationKind::Scan(_)
-        | RelationKind::Values(_)
-        | RelationKind::Range(_)
-        | RelationKind::LocalRelation(_)
-        | RelationKind::Empty(_)
-        | RelationKind::FragmentInput(_) => return Ok(id),
-        RelationKind::Project(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            node.items = remap_view_subquery_select_items(graph, node.items, mapped)?;
-            RelationKind::Project(node)
+    if is_leaf_relation_kind(&relation.kind) {
+        return Ok(id);
+    }
+    let mut kind =
+        remap_relation_kind(&relation.kind, GraphIdMaps::relations_only(mapped), origin)?;
+    remap_view_subquery_expressions_in_relation(graph, &mut kind, mapped)?;
+    graph.add_relation_detached(Relation {
+        kind,
+        schema: relation.schema,
+        origin,
+    })
+}
+
+fn remap_view_subquery_expressions_in_relation(
+    graph: &mut PlanGraph,
+    kind: &mut RelationKind,
+    mapped: &[Option<RelationId>],
+) -> PlanResult<()> {
+    match kind {
+        RelationKind::Project(node) => {
+            node.items = remap_view_subquery_select_items(graph, node.items.as_slice(), mapped)?;
         }
-        RelationKind::Filter(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
+        RelationKind::Filter(node) => {
             node.predicate = remap_view_subquery_expr(graph, node.predicate, mapped)?;
-            RelationKind::Filter(node)
         }
-        RelationKind::Join(mut node) => {
-            node.left = require_mapped_relation(mapped, node.left, origin)?;
-            node.right = require_mapped_relation(mapped, node.right, origin)?;
-            node.condition = match node.condition {
-                Deferred::Pending(JoinCriteriaSyntax::On(expr)) => Deferred::Pending(
-                    JoinCriteriaSyntax::On(remap_view_subquery_expr(graph, expr, mapped)?),
-                ),
-                Deferred::Ready(mut cond) => {
-                    if let Some(f) = cond.filter {
-                        cond.filter = Some(remap_view_subquery_expr(graph, f, mapped)?);
-                    }
-                    Deferred::Ready(cond)
+        RelationKind::Join(node) => match &mut node.condition {
+            Deferred::Pending(JoinCriteriaSyntax::On(expr)) => {
+                *expr = remap_view_subquery_expr(graph, *expr, mapped)?;
+            }
+            Deferred::Ready(cond) => {
+                if let Some(f) = cond.filter {
+                    cond.filter = Some(remap_view_subquery_expr(graph, f, mapped)?);
                 }
-                other => other,
-            };
-            RelationKind::Join(node)
-        }
-        RelationKind::Aggregate(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            }
+            Deferred::Pending(_) => {}
+        },
+        RelationKind::Aggregate(node) => {
             node.grouping = remap_view_subquery_expr_list(graph, node.grouping.as_slice(), mapped)?;
             node.aggregates =
                 remap_view_subquery_expr_list(graph, node.aggregates.as_slice(), mapped)?;
             if let Some(h) = node.having {
                 node.having = Some(remap_view_subquery_expr(graph, h, mapped)?);
             }
-            RelationKind::Aggregate(node)
         }
-        RelationKind::Window(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::Window(node)
-        }
-        RelationKind::Sort(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::Sort(node)
-        }
-        RelationKind::Limit(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::Limit(node)
-        }
-        RelationKind::Distinct(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::Distinct(node)
-        }
-        RelationKind::SetOperation(mut node) => {
-            node.left = require_mapped_relation(mapped, node.left, origin)?;
-            node.right = require_mapped_relation(mapped, node.right, origin)?;
-            RelationKind::SetOperation(node)
-        }
-        RelationKind::Generate(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::Generate(node)
-        }
-        RelationKind::LateralJoin(mut node) => {
-            node.left = require_mapped_relation(mapped, node.left, origin)?;
-            node.right = require_mapped_relation(mapped, node.right, origin)?;
-            RelationKind::LateralJoin(node)
-        }
-        RelationKind::Repartition(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::Repartition(node)
-        }
-        RelationKind::Sample(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::Sample(node)
-        }
-        RelationKind::Tail(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::Tail(node)
-        }
-        RelationKind::MonotonicId(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::MonotonicId(node)
-        }
-        RelationKind::SparkPartitionId(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::SparkPartitionId(node)
-        }
-        RelationKind::SeededRandom(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::SeededRandom(node)
-        }
-        RelationKind::SchemaPivot(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::SchemaPivot(node)
-        }
-        RelationKind::Extension(mut node) => {
-            node.inputs = remap_relation_ids(node.inputs.as_slice(), mapped, origin)?;
-            RelationKind::Extension(node)
-        }
-        RelationKind::ExchangeWrite(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::ExchangeWrite(node)
-        }
-        RelationKind::ExchangeRead(mut node) => {
-            node.producer = require_mapped_relation(mapped, node.producer, origin)?;
-            RelationKind::ExchangeRead(node)
-        }
-        RelationKind::SubqueryAlias(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::SubqueryAlias(node)
-        }
-        RelationKind::WithCtes(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            node.ctes = remap_cte_relations(node.ctes.as_slice(), mapped, origin)?;
-            RelationKind::WithCtes(node)
-        }
-        RelationKind::WithRelations(mut node) => {
-            node.root = require_mapped_relation(mapped, node.root, origin)?;
-            node.references = remap_with_relation_ids(node.references.as_slice(), mapped, origin)?;
-            RelationKind::WithRelations(node)
-        }
-        RelationKind::WithParameters(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::WithParameters(node)
-        }
-        RelationKind::NamedWindows(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::NamedWindows(node)
-        }
-        RelationKind::PlanIdScope(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::PlanIdScope(node)
-        }
-        RelationKind::Hint(mut node) => {
-            node.input = require_mapped_relation(mapped, node.input, origin)?;
-            RelationKind::Hint(node)
-        }
-        RelationKind::SurfaceOp(op) => {
-            RelationKind::SurfaceOp(remap_surface_op_input(op, mapped, origin)?)
-        }
-    };
-    graph.add_relation_detached(Relation {
-        kind,
-        schema,
-        origin,
-    })
-}
-
-fn remap_cte_relations(
-    ctes: &[(SymbolId, RelationId)],
-    mapped: &[Option<RelationId>],
-    origin: Origin,
-) -> PlanResult<Vec<(SymbolId, RelationId)>> {
-    let mut out = Vec::with_capacity(ctes.len());
-    for &(name, relation) in ctes {
-        out.push((name, require_mapped_relation(mapped, relation, origin)?));
+        _ => {}
     }
-    Ok(out)
-}
-
-fn remap_surface_op_input(
-    op: SurfaceRelationOp,
-    mapped: &[Option<RelationId>],
-    origin: Origin,
-) -> PlanResult<SurfaceRelationOp> {
-    match op {
-        SurfaceRelationOp::ToDf {
-            input,
-            column_names,
-        } => Ok(SurfaceRelationOp::ToDf {
-            input: require_mapped_relation(mapped, input, origin)?,
-            column_names,
-        }),
-        SurfaceRelationOp::WithColumnsRenamed { input, renames } => {
-            Ok(SurfaceRelationOp::WithColumnsRenamed {
-                input: require_mapped_relation(mapped, input, origin)?,
-                renames,
-            })
-        }
-        SurfaceRelationOp::Drop {
-            input,
-            columns,
-            column_names,
-        } => Ok(SurfaceRelationOp::Drop {
-            input: require_mapped_relation(mapped, input, origin)?,
-            columns,
-            column_names,
-        }),
-        SurfaceRelationOp::WithColumns { input, aliases } => Ok(SurfaceRelationOp::WithColumns {
-            input: require_mapped_relation(mapped, input, origin)?,
-            aliases,
-        }),
-        SurfaceRelationOp::ToSchema {
-            input,
-            target_schema,
-        } => Ok(SurfaceRelationOp::ToSchema {
-            input: require_mapped_relation(mapped, input, origin)?,
-            target_schema,
-        }),
-        SurfaceRelationOp::FillNa {
-            input,
-            columns,
-            values,
-        } => Ok(SurfaceRelationOp::FillNa {
-            input: require_mapped_relation(mapped, input, origin)?,
-            columns,
-            values,
-        }),
-        SurfaceRelationOp::DropNa {
-            input,
-            columns,
-            min_non_nulls,
-        } => Ok(SurfaceRelationOp::DropNa {
-            input: require_mapped_relation(mapped, input, origin)?,
-            columns,
-            min_non_nulls,
-        }),
-        SurfaceRelationOp::Replace {
-            input,
-            columns,
-            replacements,
-        } => Ok(SurfaceRelationOp::Replace {
-            input: require_mapped_relation(mapped, input, origin)?,
-            columns,
-            replacements,
-        }),
-        SurfaceRelationOp::Pivot(mut pivot) => {
-            pivot.input = require_mapped_relation(mapped, pivot.input, origin)?;
-            Ok(SurfaceRelationOp::Pivot(pivot))
-        }
-        SurfaceRelationOp::Unpivot(mut unpivot) => {
-            unpivot.input = require_mapped_relation(mapped, unpivot.input, origin)?;
-            Ok(SurfaceRelationOp::Unpivot(unpivot))
-        }
-        SurfaceRelationOp::TableSample {
-            input,
-            method,
-            seed,
-        } => Ok(SurfaceRelationOp::TableSample {
-            input: require_mapped_relation(mapped, input, origin)?,
-            method,
-            seed,
-        }),
-        SurfaceRelationOp::StatSummary { input, statistics } => {
-            Ok(SurfaceRelationOp::StatSummary {
-                input: require_mapped_relation(mapped, input, origin)?,
-                statistics,
-            })
-        }
-        SurfaceRelationOp::StatDescribe { input, columns } => Ok(SurfaceRelationOp::StatDescribe {
-            input: require_mapped_relation(mapped, input, origin)?,
-            columns,
-        }),
-        SurfaceRelationOp::StatCrosstab {
-            input,
-            left_column,
-            right_column,
-        } => Ok(SurfaceRelationOp::StatCrosstab {
-            input: require_mapped_relation(mapped, input, origin)?,
-            left_column,
-            right_column,
-        }),
-        SurfaceRelationOp::StatCov {
-            input,
-            left_column,
-            right_column,
-        } => Ok(SurfaceRelationOp::StatCov {
-            input: require_mapped_relation(mapped, input, origin)?,
-            left_column,
-            right_column,
-        }),
-        SurfaceRelationOp::StatCorr {
-            input,
-            left_column,
-            right_column,
-            method,
-        } => Ok(SurfaceRelationOp::StatCorr {
-            input: require_mapped_relation(mapped, input, origin)?,
-            left_column,
-            right_column,
-            method,
-        }),
-        SurfaceRelationOp::StatSampleBy {
-            input,
-            column,
-            fractions,
-            seed,
-        } => Ok(SurfaceRelationOp::StatSampleBy {
-            input: require_mapped_relation(mapped, input, origin)?,
-            column,
-            fractions,
-            seed,
-        }),
-        SurfaceRelationOp::LateralView {
-            input,
-            function,
-            arguments,
-            table_alias,
-            column_aliases,
-            outer,
-        } => {
-            let input = match input {
-                Some(id) => Some(require_mapped_relation(mapped, id, origin)?),
-                None => None,
-            };
-            Ok(SurfaceRelationOp::LateralView {
-                input,
-                function,
-                arguments,
-                table_alias,
-                column_aliases,
-                outer,
-            })
-        }
-        SurfaceRelationOp::Deduplicate {
-            input,
-            column_names,
-            all_columns_as_keys,
-            within_watermark,
-        } => Ok(SurfaceRelationOp::Deduplicate {
-            input: require_mapped_relation(mapped, input, origin)?,
-            column_names,
-            all_columns_as_keys,
-            within_watermark,
-        }),
-    }
+    Ok(())
 }

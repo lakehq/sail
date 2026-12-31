@@ -29,18 +29,17 @@ impl ExpressionRewriter for RenameUnresolvedColumnRewriter {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::Column(ColumnReference::Unresolved(mut column)) => {
-                if column.qualifier.is_empty() && column.name == self.from {
-                    column.name = self.to;
-                }
-                graph.add_expression(Expression::new(
-                    ExpressionKind::Column(ColumnReference::Unresolved(column)),
-                    origin,
-                ))
+        if let Some(column) = expression.kind.as_unresolved_column() {
+            let mut renamed = column.clone();
+            if renamed.qualifier.is_empty() && renamed.name == self.from {
+                renamed.name = self.to;
             }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+            return graph.add_expression(Expression::new(
+                ExpressionKind::Column(ColumnReference::Unresolved(renamed)),
+                origin,
+            ));
         }
+        rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
     }
 }
 
@@ -656,32 +655,15 @@ pub(crate) fn dedup_symbol_list(
 }
 
 pub(crate) fn contains_usize(slice: &[usize], target: usize) -> bool {
-    for &value in slice {
-        if value == target {
-            return true;
-        }
-    }
-    false
+    sail_plan_core::graph::remap::slice_contains(slice, &target)
 }
 
 pub(crate) fn contains_expression_id(ids: &[ExpressionId], target: ExpressionId) -> bool {
-    let mut i = 0usize;
-    while i < ids.len() {
-        if ids[i].0 == target.0 {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    sail_plan_core::graph::remap::slice_contains(ids, &target)
 }
 
 pub(crate) fn contains_relation_id(list: &[RelationId], target: RelationId) -> bool {
-    for &id in list {
-        if id == target {
-            return true;
-        }
-    }
-    false
+    sail_plan_core::graph::remap::slice_contains(list, &target)
 }
 
 pub(crate) fn desugar_exprs_equal(

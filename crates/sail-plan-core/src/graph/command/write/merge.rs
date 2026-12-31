@@ -148,37 +148,6 @@ impl Merge {
         }
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        out.push(self.condition);
-        let mut ci = 0usize;
-        while ci < self.clauses.len() {
-            let clause = &self.clauses[ci];
-            if let Some(cond) = clause.condition {
-                out.push(cond);
-            }
-            match &clause.action {
-                MergeActionKind::Delete
-                | MergeActionKind::UpdateAll
-                | MergeActionKind::InsertAll => {}
-                MergeActionKind::UpdateSet(assignments) => {
-                    let mut ai = 0usize;
-                    while ai < assignments.len() {
-                        out.push(assignments[ai].value);
-                        ai += 1;
-                    }
-                }
-                MergeActionKind::InsertColumns { values, .. } => {
-                    let mut vi = 0usize;
-                    while vi < values.len() {
-                        out.push(values[vi]);
-                        vi += 1;
-                    }
-                }
-            }
-            ci += 1;
-        }
-    }
-
     pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,

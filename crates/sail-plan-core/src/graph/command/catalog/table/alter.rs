@@ -194,12 +194,6 @@ impl AlterTable {
         }
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        if let AlterTableOperation::AddCheckConstraint { expression, .. } = &self.operation {
-            out.push(*expression);
-        }
-    }
-
     pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,

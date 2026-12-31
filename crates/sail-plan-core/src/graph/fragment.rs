@@ -2,16 +2,22 @@
 
 use alloc::vec::Vec;
 
+#[cfg(not(lean))]
 use crate::error::{PlanError, PlanResult};
+use crate::graph::PlanGraph;
+#[cfg(not(lean))]
+use crate::graph::PlanRoot;
 use crate::graph::data_type::RelationSchema;
+#[cfg(not(lean))]
 use crate::graph::deferred::Deferred;
 use crate::graph::id::{FragmentInputId, RelationId};
+#[cfg(not(lean))]
 use crate::graph::origin::Origin;
 use crate::graph::relation::{
-    ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, Relation, RelationKind,
-    TaskPlacement,
+    ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, TaskPlacement,
 };
-use crate::graph::{PlanGraph, PlanRoot};
+#[cfg(not(lean))]
+use crate::graph::relation::{Relation, RelationKind};
 
 /// Root selection for `PlanGraph::extract_fragment`.
 #[derive(Clone, Copy)]
@@ -57,6 +63,7 @@ pub struct PlanFragment {
     pub graph: PlanGraph,
 }
 
+#[cfg(not(lean))]
 impl PlanGraph {
     /// Extracts an execution fragment rooted at either the final plan result or an `ExchangeWrite`.
     pub fn extract_fragment(&self, root: FragmentRoot) -> PlanResult<PlanFragment> {
@@ -111,6 +118,7 @@ impl PlanGraph {
     }
 }
 
+#[cfg(not(lean))]
 fn replace_exchange_reads(
     working: &mut PlanGraph,
     inputs: &mut Vec<FragmentInput>,
@@ -122,6 +130,7 @@ fn replace_exchange_reads(
     Ok(())
 }
 
+#[cfg(not(lean))]
 fn replace_exchange_read_at(
     working: &mut PlanGraph,
     id: RelationId,

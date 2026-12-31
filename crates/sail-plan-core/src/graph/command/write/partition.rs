@@ -28,6 +28,7 @@ pub struct PartitionSpec {
 }
 
 impl PartitionSpec {
+    #[cfg(not(lean))]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

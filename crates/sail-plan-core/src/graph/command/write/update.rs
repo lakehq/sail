@@ -53,17 +53,6 @@ impl Update {
         }
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        if let Some(cond) = self.condition {
-            out.push(cond);
-        }
-        let mut i = 0usize;
-        while i < self.assignments.len() {
-            out.push(self.assignments[i].value);
-            i += 1;
-        }
-    }
-
     pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,

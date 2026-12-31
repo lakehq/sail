@@ -62,22 +62,15 @@ impl ExpressionRewriter for SubstituteHavingAliasesRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        match expression.kind {
-            ExpressionKind::Column(ColumnReference::Unresolved(ref unresolved))
-                if unresolved.qualifier.is_empty()
-                    && unresolved.resolved_index.is_none()
-                    && unresolved.plan_id.is_none() =>
-            {
-                if let Some(target) =
-                    resolve_having_alias_target(graph, unresolved.name, self.context)
-                {
-                    Ok(target)
-                } else {
-                    rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
-                }
-            }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        if let Some(unresolved) = expression.kind.as_unresolved_column()
+            && unresolved.qualifier.is_empty()
+            && unresolved.resolved_index.is_none()
+            && unresolved.plan_id.is_none()
+            && let Some(target) = resolve_having_alias_target(graph, unresolved.name, self.context)
+        {
+            return Ok(target);
         }
+        rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
     }
 }
 

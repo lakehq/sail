@@ -64,16 +64,6 @@ impl ShowPartitions {
         push_partition_scoped_expressions(self.partition.as_slice(), out);
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        let mut i = 0usize;
-        while i < self.partition.len() {
-            if let Some(expression) = self.partition[i].value {
-                out.push(expression);
-            }
-            i += 1;
-        }
-    }
-
     pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,
@@ -106,16 +96,6 @@ impl ShowCreateTable {
 impl DescribeTable {
     pub(crate) fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
         push_partition_scoped_expressions(self.partition.as_slice(), out);
-    }
-
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        let mut i = 0usize;
-        while i < self.partition.len() {
-            if let Some(expression) = self.partition[i].value {
-                out.push(expression);
-            }
-            i += 1;
-        }
     }
 
     pub(crate) fn remap_expressions(

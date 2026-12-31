@@ -187,12 +187,5 @@ fn mark_failed_dynamic_expressions(command: &mut Command, failed_active_offsets:
 }
 
 fn has_index(values: &[usize], needle: usize) -> bool {
-    let mut i = 0usize;
-    while i < values.len() {
-        if values[i] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    sail_plan_core::graph::remap::slice_contains(values, &needle)
 }

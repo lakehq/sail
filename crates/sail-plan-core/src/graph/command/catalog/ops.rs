@@ -308,56 +308,6 @@ impl CatalogCommand {
         }
     }
 
-    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        match self {
-            CatalogCommand::ShowPartitions(command) => command.push_all_expressions(out),
-            CatalogCommand::DescribeTable(command) => command.push_all_expressions(out),
-            CatalogCommand::CloneTable(command) => command.push_all_expressions(out),
-            CatalogCommand::AlterTable(command) => command.push_all_expressions(out),
-            CatalogCommand::ListCatalogs(_)
-            | CatalogCommand::CreateCatalog(_)
-            | CatalogCommand::DescribeCatalog(_)
-            | CatalogCommand::CommentOnCatalog(_)
-            | CatalogCommand::ListDatabases(_)
-            | CatalogCommand::GetDatabase(_)
-            | CatalogCommand::DatabaseExists(_)
-            | CatalogCommand::DescribeDatabase(_)
-            | CatalogCommand::CreateDatabase(_)
-            | CatalogCommand::AlterDatabase(_)
-            | CatalogCommand::DropDatabase(_)
-            | CatalogCommand::CommentOnDatabase(_)
-            | CatalogCommand::ShowTables(_)
-            | CatalogCommand::ShowTableExtended(_)
-            | CatalogCommand::ListTables(_)
-            | CatalogCommand::GetTable(_)
-            | CatalogCommand::TableExists(_)
-            | CatalogCommand::ListColumns(_)
-            | CatalogCommand::ShowTableProperties(_)
-            | CatalogCommand::ShowCreateTable(_)
-            | CatalogCommand::DescribeQuery(_)
-            | CatalogCommand::CreateTable(_)
-            | CatalogCommand::ConvertTable(_)
-            | CatalogCommand::DropTable(_)
-            | CatalogCommand::CommentOnTable(_)
-            | CatalogCommand::CommentOnColumn(_)
-            | CatalogCommand::ListViews(_)
-            | CatalogCommand::CreateView(_)
-            | CatalogCommand::DropView(_)
-            | CatalogCommand::AlterView(_)
-            | CatalogCommand::CreateTemporaryView(_)
-            | CatalogCommand::DropTemporaryView(_)
-            | CatalogCommand::ShowFunctions(_)
-            | CatalogCommand::ListFunctions(_)
-            | CatalogCommand::GetFunction(_)
-            | CatalogCommand::FunctionExists(_)
-            | CatalogCommand::DescribeFunction(_)
-            | CatalogCommand::RegisterFunction(_)
-            | CatalogCommand::RegisterTableFunction(_)
-            | CatalogCommand::RefreshFunction(_)
-            | CatalogCommand::DropFunction(_) => {}
-        }
-    }
-
     pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,

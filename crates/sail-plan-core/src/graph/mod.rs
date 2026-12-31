@@ -14,6 +14,7 @@ mod id;
 mod metadata;
 mod origin;
 mod relation;
+pub mod remap;
 mod resources;
 mod symbol;
 mod validate;

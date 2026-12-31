@@ -342,14 +342,7 @@ pub(crate) fn are_expressions_valid(graph: &PlanGraph, expressions: &[Expression
 }
 
 pub(crate) fn has_relation_id(relations: &[RelationId], needle: RelationId) -> bool {
-    let mut i = 0usize;
-    while i < relations.len() {
-        if relations[i] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    crate::graph::remap::slice_contains(relations, &needle)
 }
 
 pub(crate) fn are_named_expressions_valid(

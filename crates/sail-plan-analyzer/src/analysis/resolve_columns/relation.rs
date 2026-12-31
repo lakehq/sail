@@ -1784,12 +1784,7 @@ fn append_non_key_join_projections(
 }
 
 fn contains_attr_id(ids: &[AttributeId], target: AttributeId) -> bool {
-    for &id in ids {
-        if id == target {
-            return true;
-        }
-    }
-    false
+    sail_plan_core::graph::remap::slice_contains(ids, &target)
 }
 
 fn extract_unqualified_unresolved_name(

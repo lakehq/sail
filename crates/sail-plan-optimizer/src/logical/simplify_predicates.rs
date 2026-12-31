@@ -78,9 +78,11 @@ impl RelationRewriter for SimplifyPredicatesRelationRewriter {
         relation: Relation,
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        match relation.kind {
-            RelationKind::Filter(filter) => {
-                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
+        let origin = relation.origin;
+        let schema = relation.schema;
+        let kind = match relation.kind.into_filter() {
+            Ok(filter) => {
+                let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
                 let (predicate, expr_changed) =
                     self.simplify_expression(graph, filter.predicate)?;
                 if expr_changed {
@@ -89,32 +91,44 @@ impl RelationRewriter for SimplifyPredicatesRelationRewriter {
                 // Drop a trivial `WHERE true` filter.
                 if boolean_literal_value(graph, predicate) == Some(true) {
                     self.changed = true;
-                    Ok(mapped_input)
-                } else {
-                    graph.add_relation_detached(Relation {
-                        kind: RelationKind::Filter(Filter {
-                            input: mapped_input,
-                            predicate,
-                        }),
-                        schema: relation.schema,
-                        origin: relation.origin,
-                    })
+                    return Ok(mapped_input);
                 }
+                return graph.add_relation_detached(Relation {
+                    kind: RelationKind::Filter(Filter {
+                        input: mapped_input,
+                        predicate,
+                    }),
+                    schema,
+                    origin,
+                });
             }
-            RelationKind::Project(project) => {
-                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
+            Err(kind) => kind,
+        };
+        let kind = match kind.into_project() {
+            Ok(project) => {
+                let mapped_input = require_mapped_relation(mapped, project.input, origin)?;
                 let items = self.simplify_project_items(graph, project.items.as_slice())?;
-                graph.add_relation_detached(Relation {
+                return graph.add_relation_detached(Relation {
                     kind: RelationKind::Project(Project {
                         input: mapped_input,
                         items,
                     }),
-                    schema: relation.schema,
-                    origin: relation.origin,
-                })
+                    schema,
+                    origin,
+                });
             }
-            _ => remap_relation_children(graph, id, relation, mapped),
-        }
+            Err(kind) => kind,
+        };
+        remap_relation_children(
+            graph,
+            id,
+            Relation {
+                kind,
+                schema,
+                origin,
+            },
+            mapped,
+        )
     }
 }
 
