@@ -1437,10 +1437,10 @@ async fn acquire_azure_cli_token(cfg: &AzureCliConfig) -> object_store::Result<A
 
 fn parse_azure_cli_output(output: std::process::Output) -> object_store::Result<AcquiredToken> {
     if !output.status.success() {
-        return Err(object_store::Error::Generic {
-            store: "MicrosoftAzure",
-            source: format!("Azure CLI token request failed ({})", output.status).into(),
-        });
+        return Err(token_request_error(
+            format!("Azure CLI token request failed ({})", output.status),
+            true,
+        ));
     }
 
     let parsed: AzureCliTokenResponse =
@@ -2192,7 +2192,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn cli_errors_redact_command_output() {
+    fn cli_errors_redact_output_and_only_nonzero_exits_are_transient() {
         use std::os::unix::process::ExitStatusExt;
         for code in [0, 1] {
             let output = std::process::Output {
@@ -2201,6 +2201,7 @@ mod tests {
                 stderr: b"private-sentinel".to_vec(),
             };
             let err = parse_azure_cli_output(output).err().unwrap();
+            assert_eq!(is_transient_token_error(&err), code != 0);
             assert!(err.to_string().contains("Azure CLI"));
             assert!(!format!("{err} {err:?}").contains("private-sentinel"));
         }

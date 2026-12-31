@@ -495,6 +495,56 @@ mod tests {
     }
 
     #[test]
+    fn sas_endpoint_overrides_only_apply_to_ordinary_azure()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use object_store::azure::AzureConfigKey;
+
+        use crate::vended::builders::vended_azure_builder;
+
+        let emulator = "http://127.0.0.1:10000/devstoreaccount1";
+        for (url, account, endpoint, delete_base) in [
+            (
+                "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com",
+                "onelake",
+                None,
+                "https://onelake.blob.fabric.microsoft.com/My%20Workspace",
+            ),
+            (
+                "https://ws.z28.onelake.fabric.microsoft.com/container",
+                "ws.z28",
+                Some("https://ws.z28.onelake.fabric.microsoft.com"),
+                "https://ws.z28.onelake.fabric.microsoft.com/",
+            ),
+            (
+                "az://container",
+                "devstoreaccount1",
+                Some(emulator),
+                "http://127.0.0.1:10000/devstoreaccount1/container",
+            ),
+        ] {
+            let location = Url::parse(url)?;
+            let builder = vended_azure_builder(
+                &location,
+                [
+                    ("AZURE_STORAGE_ENDPOINT".into(), emulator.into()),
+                    (
+                        "AZURE_STORAGE_ACCOUNT_NAME".into(),
+                        "devstoreaccount1".into(),
+                    ),
+                ],
+            )?;
+            let configured = builder.get_config_value(&AzureConfigKey::Endpoint);
+            let name = builder.get_config_value(&AzureConfigKey::AccountName);
+            assert_eq!(configured.as_deref(), endpoint);
+            assert_eq!(name.as_deref(), Some(account));
+            let delete =
+                azure_blob_container_url(&location, configured.as_deref(), name.as_deref());
+            assert_eq!(delete.as_ref().map(Url::as_str), Some(delete_base));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_azure_blob_container_url() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let abfss = Url::parse(
             "abfss://unity-catalog-storage@dbstorage.dfs.core.windows.net/7405616578390300",

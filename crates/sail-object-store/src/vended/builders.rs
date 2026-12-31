@@ -198,33 +198,11 @@ fn build_vended_azure_store(
     provider: AzureCredentialProvider,
 ) -> Result<VendedAzureSasStore> {
     let client_options = apply_env_client_options(ClientOptions::new(), "AZURE_");
-    let mut builder = MicrosoftAzureBuilder::new().with_client_options(client_options.clone());
-    let mut endpoint = None;
-    let mut account_override = None;
-    for (key, value) in std::env::vars_os() {
-        if let (Ok(key), Ok(value)) = (key.into_string(), value.into_string())
-            && key.starts_with("AZURE_")
-            && let Ok(config_key) = key.to_ascii_lowercase().parse::<AzureConfigKey>()
-            && matches!(
-                config_key,
-                AzureConfigKey::Endpoint
-                    | AzureConfigKey::DisableTagging
-                    | AzureConfigKey::AccountName
-            )
-        {
-            if config_key == AzureConfigKey::Endpoint {
-                endpoint = Some(value.clone());
-            } else if config_key == AzureConfigKey::AccountName {
-                account_override = Some(value.clone());
-            }
-            builder = builder.with_config(config_key, value);
-        }
-    }
-    let builder = if crate::azure::is_onelake_url(location) {
-        crate::azure::apply_onelake_url(builder, location)?
-    } else {
-        builder.with_url(canonical_url_string(location))
-    };
+    let builder = vended_azure_builder(location, std::env::vars_os())?
+        .with_client_options(client_options.clone());
+    // The SDK and the single-blob DELETE client must use the same endpoint.
+    let endpoint = builder.get_config_value(&AzureConfigKey::Endpoint);
+    let account_override = builder.get_config_value(&AzureConfigKey::AccountName);
     let inner = builder
         .with_credentials(Arc::clone(&provider))
         .with_skip_signature(false)
@@ -237,6 +215,33 @@ fn build_vended_azure_store(
         provider,
         &client_options,
     )
+}
+
+pub(super) fn vended_azure_builder(
+    location: &Url,
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<MicrosoftAzureBuilder> {
+    let onelake = crate::azure::is_onelake_url(location);
+    let mut builder = MicrosoftAzureBuilder::new();
+    for (key, value) in env {
+        if let (Ok(key), Ok(value)) = (key.into_string(), value.into_string())
+            && key.starts_with("AZURE_")
+            && let Ok(config_key) = key.to_ascii_lowercase().parse::<AzureConfigKey>()
+            && (config_key == AzureConfigKey::DisableTagging
+                || (!onelake
+                    && matches!(
+                        config_key,
+                        AzureConfigKey::Endpoint | AzureConfigKey::AccountName
+                    )))
+        {
+            builder = builder.with_config(config_key, value);
+        }
+    }
+    if onelake {
+        crate::azure::apply_onelake_url(builder, location)
+    } else {
+        Ok(builder.with_url(canonical_url_string(location)))
+    }
 }
 
 /// Builds a vended Google Cloud Storage object store isolated from ambient service-account
