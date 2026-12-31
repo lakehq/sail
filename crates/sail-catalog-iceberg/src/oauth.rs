@@ -13,9 +13,10 @@ use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::openapi::{
     PreparedErrorResponse, REDACTED, SensitiveSecret, can_safely_scrub_header,
-    collect_request_secrets, extend_raw_secrets, extend_url_secrets, finalize_secrets,
-    is_sensitive_query_param, non_empty_json_str, prepare_error_response, read_error_body,
-    sanitize_reqwest_error, sanitize_url, scrub_text_with_secrets, truncate_error_message,
+    can_safely_scrub_raw_secret, collect_request_secrets, extend_raw_secrets, extend_url_secrets,
+    finalize_secrets, is_sensitive_query_param, non_empty_json_str, prepare_error_response,
+    read_error_body, sanitize_reqwest_error, sanitize_url, scrub_text_with_secrets,
+    truncate_error_message,
 };
 use sail_common::utils::http::SAIL_USER_AGENT;
 use secrecy::{ExposeSecret, SecretString};
@@ -467,27 +468,6 @@ fn form_urlencoded_decode(raw: &str) -> String {
 
 fn can_safely_scrub_candidate(value: &str) -> bool {
     value.is_empty() || SensitiveSecret::standalone(value).is_some()
-}
-
-fn can_safely_scrub_raw_and_decoded(raw: &str) -> bool {
-    if !can_safely_scrub_candidate(raw) {
-        return false;
-    }
-    if let Ok(decoded) = percent_decode_str(raw).decode_utf8() {
-        if !can_safely_scrub_candidate(decoded.as_ref()) {
-            return false;
-        }
-        if !can_safely_scrub_candidate(decoded.trim()) {
-            return false;
-        }
-    }
-    true
-}
-
-fn can_safely_scrub_raw_secret(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    can_safely_scrub_raw_and_decoded(raw)
-        && (trimmed == raw || can_safely_scrub_raw_and_decoded(trimmed))
 }
 
 fn can_safely_scrub_url_secrets(endpoint: &str) -> bool {
@@ -1322,6 +1302,8 @@ mod tests {
             ("Cookie", "other=longer; session=Q9x", "Q9x"),
             ("X-Auth", "Basic dXNlcjpROXg=", "Q9x"),
             ("X-Auth", "Digest nonce=Q9x", "Q9x"),
+            ("X-Auth", "Bearer %2551%2539%2578", "Q9x"),
+            ("X-Auth", r#"Digest nonce="Q\9x""#, "Q9x"),
         ] {
             Mock::given(method("POST"))
                 .and(wiremock::matchers::header(name, value))
@@ -1355,6 +1337,7 @@ mod tests {
             ("/padded-short", " Q9x ", "Q9x"),
             ("/encoded-short", "%51%39%78", "Q9x"),
             ("/encoded-padded-short", "%20Q9x%20", "Q9x"),
+            ("/nested-encoding", "%2551%2539%2578", "Q9x"),
         ] {
             let echoed_owned = echoed.to_string();
             Mock::given(method("POST"))

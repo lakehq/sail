@@ -12307,6 +12307,8 @@ mod tests {
             ("X-Auth", "Q9x", "Q9x"),
             ("Cookie", "session=Q9x", "Q9x"),
             ("X-Auth", "Bearer %51%39%78", "Q9x"),
+            ("X-Auth", "Bearer %2551%2539%2578", "Q9x"),
+            ("X-Auth", r#"Digest nonce="Q\9x""#, "Q9x"),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("GET"))

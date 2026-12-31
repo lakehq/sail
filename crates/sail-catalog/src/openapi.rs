@@ -530,7 +530,21 @@ fn visit_raw_and_decoded_secret(raw: &str, mut visit: impl FnMut(&str)) -> bool 
             visit(decoded_trimmed);
         }
     }
-    true
+    // We decode once and do not interpret quoted-pair escapes. An endpoint
+    // may echo a different value after removing another layer of escaping.
+    !decoded.contains('\\')
+        && !decoded.as_bytes().windows(3).any(
+            |w| matches!(w, [b'%', hi, lo] if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()),
+        )
+}
+
+/// Check the raw and trimmed variants collected by `extend_raw_secrets`.
+pub fn can_safely_scrub_raw_secret(raw: &str) -> bool {
+    let mut safe = true;
+    let mut check = |value: &str| safe &= value.len() >= MIN_SCRUB_SECRET_LENGTH;
+    let parsed = visit_raw_and_decoded_secret(raw, &mut check)
+        && (raw == raw.trim() || visit_raw_and_decoded_secret(raw.trim(), check));
+    parsed && safe
 }
 
 fn collect_url_secrets_into(url: &Url, secrets: &mut Vec<SensitiveSecret>) {
@@ -1427,6 +1441,10 @@ mod tests {
             ("Cookie", "session=%22Q9x%22"),
             ("X-Auth", "Bearer Q9x"),
             ("X-Auth", "Bearer%20Q9x"),
+            ("X-Auth", "Bearer %2551%2539%2578"),
+            ("X-Auth", r#"Digest nonce="Q\9x""#),
+            ("X-Auth", r#"Digest nonce="Q%5C9x""#),
+            ("Cookie", r#"session="Q\9x""#),
             ("X-Auth", "Basic dXNlcjpROXg="),
             ("X-Auth", "Basic UTl4Og=="),
             ("X-Auth", "Basic invalid!"),
@@ -1444,6 +1462,7 @@ mod tests {
         for (name, value) in [
             ("Cookie", "session=Q9xy; empty="),
             ("X-Auth", "Bearer Q9xy"),
+            ("X-Auth", "Bearer %51%39%78%79"),
             ("X-Auth", r#"Digest realm="abc", nonce="Q9xy""#),
             ("X-Key", "%20Q9xy%20"),
         ] {
