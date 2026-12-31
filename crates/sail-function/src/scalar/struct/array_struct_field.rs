@@ -15,7 +15,8 @@ use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_datafusion_err,
 };
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ExpressionPlacement, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
+    Signature, Volatility,
 };
 use sail_common_datafusion::metadata::field_with_type_metadata;
 
@@ -157,6 +158,14 @@ impl ScalarUDFImpl for ArrayStructField {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
+        use ExpressionPlacement::*;
+        match args {
+            [Column | MoveTowardsLeafNodes, Literal] => MoveTowardsLeafNodes,
+            _ => KeepInPlace,
+        }
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
