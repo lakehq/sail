@@ -813,9 +813,16 @@ fn clamped_onelake_aliases(
     if !root.prefix().host().is_some_and(is_onelake_storage_host) {
         return Vec::new();
     }
-    let covering = entries
-        .iter()
-        .filter(|entry| root.rank(&entry.prefix).is_some());
+    // Endpoint precedence only breaks ties after path specificity. A more
+    // specific data or metadata grant already shadows a broader table grant.
+    let ranked = entries.iter().filter_map(|entry| {
+        let (kind, raw, depth, _, _) = root.rank(&entry.prefix)?;
+        Some(((kind, raw, depth), entry))
+    });
+    let Some(best) = ranked.clone().map(|(rank, _)| rank).max() else {
+        return Vec::new();
+    };
+    let covering = ranked.filter_map(|(rank, entry)| (rank == best).then_some(entry));
     if covering.clone().nth(1).is_none() {
         return Vec::new();
     }
