@@ -201,6 +201,8 @@ async fn view_candidates(
 struct MetadataPointer {
     raw: Option<String>,
     path: Path,
+    // HTTPS includes the workspace in the key, while ABFS and WASB bind it in the client.
+    alias_read_path: Option<Path>,
 }
 
 impl MetadataPointer {
@@ -211,7 +213,7 @@ impl MetadataPointer {
             &ctx.runtime_env(),
             &store.base,
             self.raw.as_deref(),
-            self.path.as_ref(),
+            self.alias_read_path.as_ref().unwrap_or(&self.path).as_ref(),
         )
         .await
     }
@@ -244,16 +246,29 @@ async fn current_pointer(
         Ok(MetadataPointer {
             raw: None,
             path: Path::parse(path)?,
+            alias_read_path: None,
         })
     } else {
         let pointer = metadata_location_from_properties(&fresh.status.display_properties)
             .ok_or_else(|| {
                 DataFusionError::Plan("Missing authoritative Iceberg metadata pointer".into())
             })?;
-        let path = checked_metadata_pointer(store, url, &pointer)?;
+        let file = crate::utils::parse_absolute_url(&pointer);
+        let (path, alias_read_path) = if let Some(file) = file
+            && let Some(path) = onelake_orphan_path(store, url, &file, &pointer)?
+        {
+            // Validate literal and registered keys in the pointer's original namespace.
+            (
+                path,
+                Some(checked_metadata_pointer(store, &file, &pointer)?),
+            )
+        } else {
+            (checked_metadata_pointer(store, url, &pointer)?, None)
+        };
         Ok(MetadataPointer {
             raw: Some(pointer),
             path,
+            alias_read_path,
         })
     }
 }
@@ -1316,6 +1331,7 @@ mod tests {
 
     async fn setup_pointer_orphan_fixture(
         table_location: &str,
+        pointer_location: &str,
         reference_location: &str,
         marker: &'static str,
         advance_on_get: Option<String>,
@@ -1442,7 +1458,7 @@ mod tests {
             }]
         }))
         .expect("metadata");
-        let pointer = format!("{table_location}/metadata/00001-curr.metadata.json");
+        let pointer = format!("{pointer_location}/metadata/00001-curr.metadata.json");
         store
             .prefixed
             .put(
@@ -1529,7 +1545,8 @@ mod tests {
             "custom://bucket/table",
         ] {
             let (store, ctx, table, url, cutoff_us) =
-                setup_pointer_orphan_fixture(S3_TABLE, references, "table_type", None).await;
+                setup_pointer_orphan_fixture(S3_TABLE, S3_TABLE, references, "table_type", None)
+                    .await;
             // Only the table store contains the manifest list and manifest.
             let mut invocation = orphan_invocation(cutoff_us, false);
             invocation.arguments[6] =
@@ -1568,18 +1585,33 @@ mod tests {
         let wasb = "wasbs://My%20Workspace%2520@onelake.blob.fabric.microsoft.com/lake/table";
         let azure_prefix = "lake/table";
         let https_prefix = "My Workspace%20/lake/table";
+        let id = "00000000-0000-0000-0000-000000000001";
+        let dfs = format!("https://onelake.dfs.fabric.microsoft.com/{id}/lake/table");
+        let blob = format!("https://onelake.blob.fabric.microsoft.com/{id}/lake/table");
+        let guid_prefix = format!("{id}/lake/table");
         for (root, references, prefix, read_prefix) in [
+            (
+                dfs.as_str(),
+                blob.as_str(),
+                guid_prefix.as_str(),
+                guid_prefix.as_str(),
+            ),
             (abfs, https, azure_prefix, https_prefix),
             (https, abfs, https_prefix, azure_prefix),
             (abfs, wasb, azure_prefix, azure_prefix),
         ] {
             let (store, ctx, table, url, cutoff_us) =
-                setup_pointer_orphan_fixture(root, references, "table_type", None).await;
+                setup_pointer_orphan_fixture(root, references, references, "table_type", None)
+                    .await;
             // The listing and reference clients see the same files under their own keys.
             let reader = Arc::new(crate::io::test_store::TestStore::new(Arc::new(
                 InMemory::new(),
             )));
-            for rel in ["metadata/list-1.avro", "metadata/m1.avro"] {
+            for rel in [
+                "metadata/00001-curr.metadata.json",
+                "metadata/list-1.avro",
+                "metadata/m1.avro",
+            ] {
                 let listed = Path::parse(format!("{prefix}/{rel}")).expect("listed key");
                 let referenced = Path::parse(format!("{read_prefix}/{rel}")).expect("read key");
                 let bytes = store
@@ -1608,6 +1640,10 @@ mod tests {
             assert_eq!(
                 *reader.gets.lock().expect("read counts"),
                 std::collections::HashMap::from([
+                    (
+                        format!("{read_prefix}/metadata/00001-curr.metadata.json"),
+                        2
+                    ),
                     (format!("{read_prefix}/metadata/list-1.avro"), 1),
                     (format!("{read_prefix}/metadata/m1.avro"), 1),
                 ])
@@ -1642,7 +1678,7 @@ mod tests {
     async fn remove_orphan_files_https_onelake_handles_sibling_and_explicit_locations() {
         let root = "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/table";
         let (store, ctx, table, url, cutoff_us) =
-            setup_pointer_orphan_fixture(root, root, "table_type", None).await;
+            setup_pointer_orphan_fixture(root, root, root, "table_type", None).await;
         let old_ts = chrono::Utc::now() - chrono::Duration::days(5);
         let decoded_ws = "My Workspace%20";
         let store_ctx =
@@ -1781,7 +1817,7 @@ mod tests {
         let id = "00000000-0000-0000-0000-000000000001";
         let references = format!("https://onelake.blob.fabric.microsoft.com/{id}/lake/table");
         let (store, ctx, table, url, cutoff_us) =
-            setup_pointer_orphan_fixture(root, &references, "table_type", None).await;
+            setup_pointer_orphan_fixture(root, root, &references, "table_type", None).await;
         // Both spellings can be readable even though listing uses only the friendly name.
         for rel in [
             "metadata/list-1.avro",
@@ -1817,6 +1853,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_orphan_files_rejects_ambiguous_onelake_pointers() {
+        let root = "abfss://ws@onelake.dfs.fabric.microsoft.com/lake/table";
+        for pointer in [
+            "abfss://00000000-0000-0000-0000-000000000001@onelake.dfs.fabric.microsoft.com/lake/table",
+            "https://onelake.blob.fabric.microsoft.com/other/lake/table",
+            "https://onelake.blob.fabric.microsoft.com/ws/lake/new metadata",
+        ] {
+            let (store, ctx, table, url, cutoff_us) =
+                setup_pointer_orphan_fixture(root, pointer, root, "table_type", None).await;
+            let error = execute(
+                &ctx,
+                &table,
+                &url,
+                &orphan_invocation(cutoff_us, false),
+                None,
+            )
+            .await
+            .expect_err("reject ambiguous pointer before reading");
+            assert!(
+                matches!(error, DataFusionError::Plan(ref message)
+                    if message.contains("workspace") || message.contains("Ambiguous Iceberg metadata pointer")),
+                "{error}"
+            );
+            store
+                .inner
+                .head(&Path::from("lake/table/data/orphan.parquet"))
+                .await
+                .expect("no files removed");
+        }
+    }
+
+    #[tokio::test]
     async fn remove_orphan_files_aborts_on_ambiguous_onelake_workspace() {
         let root = "abfss://ws@onelake.dfs.fabric.microsoft.com/lake/table";
         for references in [
@@ -1824,7 +1892,7 @@ mod tests {
             "https://other.blob.fabric.microsoft.com/ws/lake/table",
         ] {
             let (store, ctx, table, url, cutoff_us) =
-                setup_pointer_orphan_fixture(root, references, "table_type", None).await;
+                setup_pointer_orphan_fixture(root, root, references, "table_type", None).await;
             let error = execute(
                 &ctx,
                 &table,
@@ -1845,7 +1913,7 @@ mod tests {
     #[tokio::test]
     async fn remove_orphan_files_succeeds_on_pointer_authoritative_catalog() {
         let (store, ctx, table, url, cutoff_us) =
-            setup_pointer_orphan_fixture(S3_TABLE, S3_TABLE, "table_type", None).await;
+            setup_pointer_orphan_fixture(S3_TABLE, S3_TABLE, S3_TABLE, "table_type", None).await;
         assert_eq!(
             table.lakehouse_table().expect("ctx").commit,
             CommitAuthority::IcebergMetadataLocationCas
@@ -1971,6 +2039,7 @@ mod tests {
         let (store, ctx, table, url, cutoff_us) = setup_pointer_orphan_fixture(
             S3_TABLE,
             S3_TABLE,
+            S3_TABLE,
             "table_type",
             Some("s3://bucket/table/metadata/00002-concurrent.metadata.json".into()),
         )
@@ -2010,7 +2079,8 @@ mod tests {
     #[tokio::test]
     async fn remove_orphan_files_rejects_classification_only_registration() {
         let (store, ctx, table, url, cutoff_us) =
-            setup_pointer_orphan_fixture(S3_TABLE, S3_TABLE, "classification", None).await;
+            setup_pointer_orphan_fixture(S3_TABLE, S3_TABLE, S3_TABLE, "classification", None)
+                .await;
         let error = execute(
             &ctx,
             &table,
