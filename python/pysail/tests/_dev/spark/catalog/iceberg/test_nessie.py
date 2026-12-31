@@ -155,3 +155,20 @@ def test_snapshot_procedures_cannot_publish_hidden_history(spark, nessie_iceberg
         assert [r.id for r in spark.table(table).orderBy("id").collect()] == [0, 1]
     finally:
         spark.sql("DROP NAMESPACE nessie_publication CASCADE")
+
+
+def test_nessie_create_reports_downgraded_defaults(spark: SparkSession, nessie_iceberg_rest_endpoint: str) -> None:
+    from pyiceberg.catalog.rest import RestCatalog
+
+    namespace = "nessie_create_defaults"
+    table = f"{namespace}.t"
+    spark.sql(f"CREATE NAMESPACE {namespace}")
+    try:
+        with pytest.raises(Exception, match=r"format-version 2 but requires at least 3.*table may already exist"):
+            spark.sql(f"CREATE TABLE {table} (id INT DEFAULT 3) USING iceberg").collect()
+        # Nessie accepts the request and persists a v2 table without the requested default.
+        reference = RestCatalog("reference", uri=nessie_iceberg_rest_endpoint).load_table(table)
+        assert reference.metadata.format_version == 2
+        assert reference.schema().find_field("id").write_default is None
+    finally:
+        spark.sql(f"DROP NAMESPACE {namespace} CASCADE")

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
@@ -14,7 +15,7 @@ use crate::config::loader::{
     ConfigDefinition, deserialize_non_empty_string, deserialize_non_zero, deserialize_unknown_unit,
 };
 use crate::config::observer::{
-    serialize_non_empty_string, serialize_non_zero, serialize_optional_secret,
+    serialize_non_empty_string, serialize_non_zero, serialize_optional_secret, serialize_secret_map,
 };
 use crate::error::{CommonError, CommonResult};
 
@@ -1047,6 +1048,10 @@ pub enum CatalogType {
         prefix: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         namespace_separator: Option<String>,
+        /// Maximum number of items requested per page for paginated Iceberg REST list
+        /// endpoints (equivalent to Iceberg `rest-page-size`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rest_page_size: Option<i32>,
         /// The value of the `X-Iceberg-Access-Delegation` header sent when loading a table
         /// (and when creating or staging a table if `vended_credentials` is `true`). When
         /// `vended_credentials` is `true`, defaults to `vended-credentials` unless overridden
@@ -1097,6 +1102,15 @@ pub enum CatalogType {
         /// The SigV4 signing name, such as `s3tables` or `s3`. Defaults to `execute-api`.
         #[serde(skip_serializing_if = "Option::is_none")]
         signing_name: Option<String>,
+        /// Custom HTTP headers sent on Iceberg REST catalog requests, including
+        /// `/v1/config` and same-origin OAuth 2.0 token requests (for example
+        /// `Polaris-Realm` for Apache Polaris).
+        #[serde(
+            default,
+            skip_serializing_if = "BTreeMap::is_empty",
+            serialize_with = "serialize_secret_map"
+        )]
+        headers: BTreeMap<String, SecretString>,
         #[serde(default)]
         vended_credentials: bool,
         #[serde(flatten)]
