@@ -2826,3 +2826,198 @@ def test_dataframe_timestamp_to_time_chained_cast_preserves_column_name(spark):
         assert [r.t for r in widened.collect()] == [datetime.time(12, 0, 0, 123000)]
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+def test_nested_struct_time_precision_widening_with_timestamp_ntz_coercion(spark):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        sql = """
+            SELECT
+                id,
+                typeof(s) AS ty,
+                CAST(s.t AS STRING) AS t_full,
+                CAST(CAST(s.t AS TIME(2)) AS STRING) AS t_trunc2,
+                CAST(s.ts AS STRING) AS ts_str
+            FROM (
+                SELECT
+                    id,
+                    CASE WHEN id = 1
+                        THEN named_struct('t', CAST(TIME '09:15:30.12' AS TIME(2)), 'ts', TIMESTAMP '2024-07-15 12:00:00')
+                        ELSE named_struct('t', TIME '09:15:30.123456', 'ts', TIMESTAMP_NTZ '2024-07-15 08:00:00')
+                    END AS s
+                FROM VALUES (1), (2) AS t(id)
+            )
+            ORDER BY id
+        """
+        rows = [tuple(r) for r in spark.sql(sql).collect()]
+        assert rows == [
+            (1, "struct<t:time(6),ts:timestamp>", "09:15:30.12", "09:15:30.12", "2024-07-15 12:00:00"),
+            (2, "struct<t:time(6),ts:timestamp>", "09:15:30.123456", "09:15:30.12", "2024-07-15 08:00:00"),
+        ]
+
+        coal_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT
+                    id,
+                    typeof(s) AS ty,
+                    CAST(s.t AS STRING) AS t_full,
+                    CAST(CAST(s.t AS TIME(2)) AS STRING) AS t_trunc2
+                FROM (
+                    SELECT
+                        id,
+                        COALESCE(
+                            CASE WHEN id = 1 THEN named_struct('t', CAST(TIME '09:15:30.12' AS TIME(2)), 'ts', TIMESTAMP '2024-07-15 12:00:00') END,
+                            named_struct('t', TIME '09:15:30.123456', 'ts', TIMESTAMP_NTZ '2024-07-15 08:00:00')
+                        ) AS s
+                    FROM VALUES (1), (2) AS t(id)
+                )
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert coal_rows == [
+            (1, "struct<t:time(6),ts:timestamp>", "09:15:30.12", "09:15:30.12"),
+            (2, "struct<t:time(6),ts:timestamp>", "09:15:30.123456", "09:15:30.12"),
+        ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+def test_constant_folded_nullable_struct_children_in_intersect_and_predicates(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        inter_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT typeof(s) AS ty, s.t AS val FROM (
+                    SELECT named_struct('t', CAST('12:34:56.9800' AS TIME(4))) AS s
+                    INTERSECT
+                    SELECT named_struct('t', '12:34:56.98') AS s
+                )
+                """
+            ).collect()
+        ]
+        assert inter_rows == [("struct<t:string>", "12:34:56.98")]
+
+        partial_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT id FROM RANGE(2)
+                WHERE named_struct('a', TRY_CAST('1' AS INT), 'id', id)
+                    = named_struct('a', CASE WHEN id = 0 THEN 1 ELSE NULL END, 'id', id)
+                """
+            ).collect()
+        ]
+        assert partial_rows == [(0,)]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Tests Arrow Dictionary, RunEndEncoded, LargeUtf8, and Utf8View keys in map_zip_with temporal/string coercion",
+)
+def test_map_zip_with_encoded_and_large_string_temporal_keys(spark, tmp_path):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        idx = pa.array([0, 1], type=pa.int32())
+        t2_field = pa.field("t2", pa.dictionary(pa.int32(), pa.time64("us")), metadata={"SPARK::time::precision": "2"})
+        dict_t2 = pa.DictionaryArray.from_arrays(
+            idx,
+            pa.array([33_330_100_000, 33_330_120_000], type=pa.time64("us")),
+        )
+        ree_t3 = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 2], type=pa.int32()),
+            pa.array([33_330_100, 33_330_123], type=pa.time32("ms")),
+        )
+        dict_ts = pa.DictionaryArray.from_arrays(
+            idx,
+            pa.array(
+                [
+                    datetime.datetime(2024, 7, 15, 16, 0, tzinfo=datetime.timezone.utc),
+                    datetime.datetime(2024, 3, 10, 5, 0, tzinfo=datetime.timezone.utc),
+                ],
+                type=pa.timestamp("us", tz="UTC"),
+            ),
+        )
+        dict_s = pa.DictionaryArray.from_arrays(
+            idx,
+            pa.array(["2024-07-15 12:00:00", "2024-03-10 01:00:00"], type=pa.string()),
+        )
+        large_s = pa.array(["09:15:30.1", "09:15:30.12"], type=pa.large_string())
+        view_s = pa.array(["2024-07-15 12:00:00", "2024-03-10 01:00:00"], type=pa.string_view())
+
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int32()),
+                t2_field,
+                pa.field("ree_t3", ree_t3.type),
+                pa.field("ts", dict_ts.type),
+                pa.field("ds", dict_s.type),
+                pa.field("ls", pa.large_string()),
+                pa.field("vs", pa.string_view()),
+            ]
+        )
+        ipc_path = tmp_path / "map_zip_encoded_keys.arrow"
+        tbl = pa.table(
+            {
+                "id": pa.array([1, 2], type=pa.int32()),
+                "t2": dict_t2,
+                "ree_t3": ree_t3,
+                "ts": dict_ts,
+                "ds": dict_s,
+                "ls": large_s,
+                "vs": view_s,
+            },
+            schema=schema,
+        )
+        with pa_ipc.new_file(ipc_path, schema) as w:
+            w.write_table(tbl)
+        spark.read.format("arrow").load(str(ipc_path)).createOrReplaceTempView("v_mzk")
+
+        spark.conf.set("spark.sql.session.timeZone", "America/Havana")
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        non_ansi_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT
+                    id,
+                    CAST(map_zip_with(map(t2, 10), map(ls, 20), (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_t2_ls,
+                    CAST(map_zip_with(map(ree_t3, 10), map('09:15:30.1', 20), (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_ree,
+                    CAST(map_zip_with(map(ts, 10), map(vs, 20), (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_ts_vs
+                FROM v_mzk
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert non_ansi_rows == [
+            (1, "{09:15:30.1 -> 30}", "{09:15:30.1 -> 30}", "{2024-07-15 12:00:00 -> 30}"),
+            (2, "{09:15:30.12 -> 30}", "{09:15:30.123 -> 10, 09:15:30.1 -> 20}", "{2024-03-10 01:00:00 -> 30}"),
+        ]
+
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        spark.conf.set("spark.sql.session.timeZone", "+05:30:45")
+        ansi_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT
+                    id,
+                    CAST(map_zip_with(map(ds, 10), map(TIMESTAMP '2024-07-15 12:00:00', 20), (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_ds
+                FROM v_mzk
+                WHERE id = 1
+                """
+            ).collect()
+        ]
+        assert ansi_rows == [(1, "{2024-07-15 12:00:00 -> 30}")]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)

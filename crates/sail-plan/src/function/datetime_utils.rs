@@ -13,7 +13,7 @@ use sail_common_datafusion::data_type::{
 };
 use sail_common_datafusion::metadata::{
     cast_output_nullable, coerced_type_field, data_type_contains_time, field_time_precision,
-    field_with_type_metadata, fields_have_same_logical_type,
+    field_with_type_metadata, fields_have_same_logical_type, overlay_type_metadata,
 };
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
@@ -339,19 +339,18 @@ fn common_timestamp_type(
     session_timezone: &Arc<str>,
 ) -> Option<(DataType, bool)> {
     let field = |left: &FieldRef, right: &FieldRef| {
-        common_timestamp_type(left.data_type(), right.data_type(), session_timezone).map(
-            |(data_type, mixed)| {
-                (
-                    Arc::new(
-                        left.as_ref()
-                            .clone()
-                            .with_data_type(data_type)
-                            .with_nullable(left.is_nullable() || right.is_nullable()),
-                    ),
-                    mixed,
-                )
-            },
-        )
+        let (data_type, mixed) =
+            common_timestamp_type(left.data_type(), right.data_type(), session_timezone)?;
+        let target = Field::new(
+            left.name(),
+            data_type,
+            left.is_nullable() || right.is_nullable(),
+        );
+        let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()]).ok()?;
+        Some((
+            Arc::new(overlay_type_metadata(left.as_ref(), &merged)),
+            mixed,
+        ))
     };
     if left == right {
         return Some((left.clone(), false));

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::simplify_expressions::SimplifyExpressions as DataFusionSimplifyExpressions;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -9,11 +10,12 @@ use datafusion_common::{DFSchema, Result, ScalarValue};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
-    AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, WindowFunctionDefinition,
-    lit,
+    AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF,
+    WindowFunctionDefinition, lit,
 };
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
+use sail_function::scalar::r#struct::struct_rename::StructRename;
 
 use crate::nested_cast::rewrite_plan_casts;
 
@@ -37,7 +39,11 @@ impl OptimizerRule for SimplifyExpressions {
     ) -> Result<Transformed<LogicalPlan>> {
         // Folding first exposes constants written as casts or constant expressions.
         rewrite_plan_casts(plan)?
-            .transform_data(|plan| self.0.rewrite(plan, config))?
+            .transform_data(|plan| {
+                preserve_nested_nullability_across_simplify(plan, |plan| {
+                    self.0.rewrite(plan, config)
+                })
+            })?
             .transform_data(|plan| {
                 let mut candidate = false;
                 plan.apply_expressions(|expr| {
@@ -89,6 +95,132 @@ impl OptimizerRule for SimplifyExpressions {
             })?
             .transform_data(bind_sketch_aggregate_configs)
     }
+}
+
+fn has_nullable_nested_field(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => {
+            field.is_nullable() || has_nullable_nested_field(field.data_type())
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| field.is_nullable() || has_nullable_nested_field(field.data_type())),
+        DataType::Dictionary(_, value_type) => has_nullable_nested_field(value_type),
+        _ => false,
+    }
+}
+
+fn is_pinnable_nested_constructor(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarFunction(func) => !func.func.inner().is::<StructRename>(),
+        Expr::HigherOrderFunction(_) => true,
+        _ => false,
+    }
+}
+
+fn plan_schema_for_simplify(plan: &LogicalPlan) -> Result<DFSchema> {
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())
+        }
+        _ => Ok(merge_schema(&plan.inputs())),
+    }
+}
+
+/// Preserves nested child nullability across DataFusion's constant folder (`ConstEvaluator`),
+/// which otherwise replaces nullable child expressions inside `StructFromFields`, array/map
+/// constructors, and higher-order functions with non-null `Expr::Literal`s and tightens the
+/// enclosing container's `DataType` after `TypeCoercion` has already completed.
+fn preserve_nested_nullability_across_simplify(
+    plan: LogicalPlan,
+    simplify: impl FnOnce(LogicalPlan) -> Result<Transformed<LogicalPlan>>,
+) -> Result<Transformed<LogicalPlan>> {
+    let mut has_candidate = false;
+    plan.apply_expressions(|expr| {
+        has_candidate = expr.exists(|e| Ok(is_pinnable_nested_constructor(e)))?;
+        Ok(if has_candidate {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !has_candidate {
+        return simplify(plan);
+    }
+
+    let schema = plan_schema_for_simplify(&plan)?;
+    let names = NamePreserver::new(&plan);
+    let pin = |expr: Expr| {
+        let name = names.save(&expr);
+        expr.transform_up(|e| {
+            if !is_pinnable_nested_constructor(&e) {
+                return Ok(Transformed::no(e));
+            }
+            let Ok((_, field)) = e.to_field(&schema) else {
+                return Ok(Transformed::no(e));
+            };
+            if !field.metadata().is_empty() || !has_nullable_nested_field(field.data_type()) {
+                return Ok(Transformed::no(e));
+            }
+            let dt = field.data_type().clone();
+            Ok(Transformed::yes(
+                ScalarUDF::from(StructRename::new(dt)).call(vec![e]),
+            ))
+        })
+        .map(|res| res.update_data(|e| name.restore(e)))
+    };
+    let pinned_result = plan.clone().map_expressions(|expr| {
+        if matches!(expr, Expr::GroupingSet(_)) {
+            expr.map_children(pin)
+        } else {
+            pin(expr)
+        }
+    })?;
+    if !pinned_result.transformed {
+        return simplify(plan);
+    }
+
+    let simplified = simplify(pinned_result.data)?;
+    if !simplified.transformed {
+        return Ok(Transformed::no(plan));
+    }
+
+    let post_schema = plan_schema_for_simplify(&simplified.data)?;
+    let post_names = NamePreserver::new(&simplified.data);
+    let unpin = |expr: Expr| {
+        let name = post_names.save(&expr);
+        expr.transform_up(|e| {
+            if let Expr::ScalarFunction(ref sf) = e
+                && let Some(rename) = sf.func.inner().downcast_ref::<StructRename>()
+                && sf.args.len() == 1
+                && let Some(inner) = sf.args.first()
+                && inner
+                    .get_type(&post_schema)
+                    .is_ok_and(|dt| &dt == rename.target_type())
+            {
+                return Ok(Transformed::yes(inner.clone()));
+            }
+            Ok(Transformed::no(e))
+        })
+        .map(|res| res.update_data(|e| name.restore(e)))
+    };
+    let unpinned = simplified
+        .data
+        .map_expressions(|expr| {
+            if matches!(expr, Expr::GroupingSet(_)) {
+                expr.map_children(unpin)
+            } else {
+                unpin(expr)
+            }
+        })?
+        .data;
+    Ok(Transformed::yes(unpinned))
 }
 
 fn is_unbound_sketch_udaf(func: &AggregateUDF) -> bool {

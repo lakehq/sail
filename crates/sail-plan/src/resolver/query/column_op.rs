@@ -19,6 +19,7 @@ use sail_common_datafusion::time_truncate::{
     truncate_time_expr_if_needed,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::r#struct::struct_rename::unpack_nested_encoded_structs_for_target;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -97,8 +98,13 @@ impl PlanResolver<'_> {
                     Field::new("cast", target_field.data_type().clone(), out_nullable)
                         .with_metadata(target_field.metadata().clone()),
                 );
-                let casted = if input_field.data_type() != target_field.data_type()
-                    && !can_cast_types(input_field.data_type(), target_field.data_type())
+                let (expr, unpacked_input_type) = unpack_nested_encoded_structs_for_target(
+                    expr,
+                    input_field.data_type(),
+                    target_field.data_type(),
+                );
+                let casted = if &unpacked_input_type != target_field.data_type()
+                    && !can_cast_types(&unpacked_input_type, target_field.data_type())
                 {
                     expr.cast_to(target_field.data_type(), &input.schema())?
                 } else {
