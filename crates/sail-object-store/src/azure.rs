@@ -1456,9 +1456,12 @@ fn parse_azure_cli_output(output: std::process::Output) -> object_store::Result<
     })
 }
 
-fn apply_azure_env_transport_options(mut builder: MicrosoftAzureBuilder) -> MicrosoftAzureBuilder {
+fn onelake_transport_builder(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> MicrosoftAzureBuilder {
+    let mut builder = MicrosoftAzureBuilder::new();
     let mut client_options = ClientOptions::new();
-    let env: Vec<_> = utf8_env(std::env::vars_os()).collect();
+    let env: Vec<_> = utf8_env(vars).collect();
     // Apply unprefixed client options first so `AZURE_`-prefixed options deterministically win.
     for (key, value) in &env {
         let lower = key.to_ascii_lowercase();
@@ -1475,13 +1478,10 @@ fn apply_azure_env_transport_options(mut builder: MicrosoftAzureBuilder) -> Micr
                 client_options = client_options.with_config(client_key, value.clone());
                 continue;
             }
-            if let Ok(azure_key) = lower.parse::<AzureConfigKey>()
-                && matches!(
-                    azure_key,
-                    AzureConfigKey::Endpoint | AzureConfigKey::DisableTagging
-                )
-            {
-                builder = builder.with_config(azure_key, value.clone());
+            // Storage endpoints belong to the validated OneLake URL, even
+            // when a different Azure account uses an emulator.
+            if let Ok(AzureConfigKey::DisableTagging) = lower.parse::<AzureConfigKey>() {
+                builder = builder.with_config(AzureConfigKey::DisableTagging, value.clone());
             }
         }
     }
@@ -1570,7 +1570,7 @@ fn build_onelake_store(
 pub(crate) fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
     if is_onelake_url(url) {
         let credentials = Arc::new(OneLakeCredentialProvider::from_env()?);
-        let builder = apply_azure_env_transport_options(MicrosoftAzureBuilder::new());
+        let builder = onelake_transport_builder(std::env::vars_os());
         let builder = apply_onelake_url(builder, url)?;
         return build_onelake_store(builder, credentials);
     }
@@ -1601,6 +1601,40 @@ mod tests {
         let mut guard = provider.cache.lock().unwrap();
         let cached = guard.as_mut().unwrap();
         cached.lifetime.as_mut().unwrap().refresh_at = Instant::now();
+    }
+
+    #[test]
+    fn ambient_onelake_endpoints_come_from_the_storage_url() {
+        for (location, expected) in [
+            ("abfss://ws@onelake.dfs.fabric.microsoft.com", None),
+            ("https://westus-onelake.blob.fabric.microsoft.com/ws", None),
+            (
+                "https://ws.z28.onelake.fabric.microsoft.com/ws",
+                Some("https://ws.z28.onelake.fabric.microsoft.com"),
+            ),
+        ] {
+            let builder = onelake_transport_builder([
+                (
+                    "AZURE_STORAGE_ENDPOINT".into(),
+                    "http://localhost:10000".into(),
+                ),
+                ("AZURE_ENDPOINT".into(), "https://other.invalid".into()),
+                ("AZURE_DISABLE_TAGGING".into(), "true".into()),
+            ]);
+            let builder = apply_onelake_url(builder, &Url::parse(location).unwrap()).unwrap();
+            assert_eq!(
+                builder
+                    .get_config_value(&AzureConfigKey::Endpoint)
+                    .as_deref(),
+                expected
+            );
+            assert_eq!(
+                builder
+                    .get_config_value(&AzureConfigKey::DisableTagging)
+                    .as_deref(),
+                Some("true")
+            );
+        }
     }
 
     #[test]

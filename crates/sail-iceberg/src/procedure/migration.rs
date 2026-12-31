@@ -525,6 +525,10 @@ fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Resul
     if migrate {
         return Ok(());
     }
+    // HTTPS workspace aliases may resolve to the same physical directory.
+    if crate::io::is_onelake_location(source_url) && crate::io::is_onelake_location(url) {
+        check_metadata_location(SourceScan::Snapshot, source_url, url)?;
+    }
     let overlaps = if source_url.as_str().starts_with(url.as_str())
         || url.as_str().starts_with(source_url.as_str())
     {
@@ -560,6 +564,20 @@ mod tests {
         let other =
             url::Url::parse("https://onelake.blob.fabric.microsoft.com/A%20B/lake/src/metadata/")?;
         assert!(check_metadata_location(SourceScan::Recursive, &source, &other).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rejects_overlapping_onelake_workspace_aliases()
+    -> std::result::Result<(), url::ParseError> {
+        let source = url::Url::parse("https://onelake.blob.fabric.microsoft.com/Normal/lake/src/")?;
+        let alias =
+            url::Url::parse("https://onelake.blob.fabric.microsoft.com/%4Eormal/lake/src/")?;
+        for target in [alias.clone(), alias.join("nested/")?, alias.join("../")?] {
+            assert!(check_location(false, &source, &target).is_err());
+        }
+        assert!(check_location(false, &source, &alias.join("../sibling/")?).is_ok());
+        assert!(check_location(true, &source, &alias).is_ok());
         Ok(())
     }
 
