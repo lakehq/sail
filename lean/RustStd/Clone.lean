@@ -27,3 +27,11 @@ def alloc.vec.from_elem_global
   CoreModels.alloc.vec.from_elem cloneInst item len
 
 end CoreModels
+
+namespace RustStd.Clone
+
+/-- Identity clone helper for opaque derived `Clone::clone` implementations. -/
+def clone {T : Type _} (self : T) : Aeneas.Std.RustM T :=
+  .ok self
+
+end RustStd.Clone

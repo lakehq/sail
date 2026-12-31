@@ -435,6 +435,19 @@ impl DesugarPlanRelationRewriter {
     }
 }
 
+fn resolve_struct_container_type_id(
+    data_type_id: DataTypeId,
+    resolved_data_type: &DataType,
+) -> Option<DataTypeId> {
+    match resolved_data_type {
+        DataType::Struct { .. } => Some(data_type_id),
+        DataType::List { item }
+        | DataType::LargeList { item }
+        | DataType::FixedSizeList { item, .. } => Some(item.data_type),
+        _ => None,
+    }
+}
+
 pub(crate) fn match_struct_field(
     graph: &PlanGraph,
     data_type: Option<DataTypeId>,
@@ -447,12 +460,9 @@ pub(crate) fn match_struct_field(
     let Some(resolved_data_type) = graph.data_type(data_type_id) else {
         return StructFieldMatch::Unknown;
     };
-    let struct_data_type = match resolved_data_type {
-        DataType::Struct { .. } => data_type_id,
-        DataType::List { item }
-        | DataType::LargeList { item }
-        | DataType::FixedSizeList { item, .. } => item.data_type,
-        _ => return StructFieldMatch::Missing,
+    let Some(struct_data_type) = resolve_struct_container_type_id(data_type_id, resolved_data_type)
+    else {
+        return StructFieldMatch::Missing;
     };
     let Some(DataType::Struct { fields }) = graph.data_type(struct_data_type) else {
         return StructFieldMatch::Missing;
@@ -780,6 +790,56 @@ fn collect_raw_unresolved_columns(
     visitor.out
 }
 
+fn find_unique_matching_column_in_scope(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    unresolved: &UnresolvedColumn,
+    case_sensitive: bool,
+) -> Option<usize> {
+    if count_matching_columns_in_scope(graph, scope, unresolved, case_sensitive) != 1 {
+        return None;
+    }
+    find_first_matching_column_in_scope(graph, scope, unresolved, case_sensitive)
+}
+
+fn find_qualified_struct_root_in_scope(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    unresolved: &UnresolvedColumn,
+    depth: usize,
+    case_sensitive: bool,
+) -> Option<(usize, usize, ScopedColumn)> {
+    if unresolved.qualifier.len() < 2 {
+        return None;
+    }
+    let qualified_root = UnresolvedColumn {
+        qualifier: vec![unresolved.qualifier[0]],
+        name: unresolved.qualifier[1],
+        plan_id: unresolved.plan_id,
+        is_metadata_column: false,
+        resolved_index: None,
+    };
+    let column_idx =
+        find_unique_matching_column_in_scope(graph, scope, &qualified_root, case_sensitive)?;
+    let next_field = if unresolved.qualifier.len() >= 3 {
+        unresolved.qualifier[2]
+    } else {
+        unresolved.name
+    };
+    if !matches!(
+        match_struct_field(
+            graph,
+            scope.columns[column_idx].data_type,
+            next_field,
+            case_sensitive,
+        ),
+        StructFieldMatch::Missing
+    ) {
+        return Some((depth, column_idx, scope.columns[column_idx].clone()));
+    }
+    None
+}
+
 fn find_column_or_struct_root_in_scope(
     graph: &PlanGraph,
     scope: &ScopeInfo,
@@ -787,44 +847,18 @@ fn find_column_or_struct_root_in_scope(
     depth: usize,
     case_sensitive: bool,
 ) -> Option<(usize, usize, ScopedColumn)> {
-    if count_matching_columns_in_scope(graph, scope, unresolved, case_sensitive) == 1
-        && let Some(column_idx) =
-            find_first_matching_column_in_scope(graph, scope, unresolved, case_sensitive)
+    if let Some(column_idx) =
+        find_unique_matching_column_in_scope(graph, scope, unresolved, case_sensitive)
     {
         return Some((depth, column_idx, scope.columns[column_idx].clone()));
     }
     if unresolved.qualifier.is_empty() {
         return None;
     }
-    if unresolved.qualifier.len() >= 2 {
-        let qualified_root = UnresolvedColumn {
-            qualifier: vec![unresolved.qualifier[0]],
-            name: unresolved.qualifier[1],
-            plan_id: unresolved.plan_id,
-            is_metadata_column: false,
-            resolved_index: None,
-        };
-        if count_matching_columns_in_scope(graph, scope, &qualified_root, case_sensitive) == 1
-            && let Some(column_idx) =
-                find_first_matching_column_in_scope(graph, scope, &qualified_root, case_sensitive)
-        {
-            let next_field = if unresolved.qualifier.len() >= 3 {
-                unresolved.qualifier[2]
-            } else {
-                unresolved.name
-            };
-            if !matches!(
-                match_struct_field(
-                    graph,
-                    scope.columns[column_idx].data_type,
-                    next_field,
-                    case_sensitive,
-                ),
-                StructFieldMatch::Missing
-            ) {
-                return Some((depth, column_idx, scope.columns[column_idx].clone()));
-            }
-        }
+    if let Some(found) =
+        find_qualified_struct_root_in_scope(graph, scope, unresolved, depth, case_sensitive)
+    {
+        return Some(found);
     }
     let root_unresolved = UnresolvedColumn {
         qualifier: Vec::new(),
@@ -833,26 +867,23 @@ fn find_column_or_struct_root_in_scope(
         is_metadata_column: false,
         resolved_index: None,
     };
-    if count_matching_columns_in_scope(graph, scope, &root_unresolved, case_sensitive) == 1
-        && let Some(column_idx) =
-            find_first_matching_column_in_scope(graph, scope, &root_unresolved, case_sensitive)
-    {
-        let next_field = if unresolved.qualifier.len() >= 2 {
-            unresolved.qualifier[1]
-        } else {
-            unresolved.name
-        };
-        if matches!(
-            match_struct_field(
-                graph,
-                scope.columns[column_idx].data_type,
-                next_field,
-                case_sensitive,
-            ),
-            StructFieldMatch::Unknown | StructFieldMatch::Unique
-        ) {
-            return Some((depth, column_idx, scope.columns[column_idx].clone()));
-        }
+    let column_idx =
+        find_unique_matching_column_in_scope(graph, scope, &root_unresolved, case_sensitive)?;
+    let next_field = if unresolved.qualifier.len() >= 2 {
+        unresolved.qualifier[1]
+    } else {
+        unresolved.name
+    };
+    if matches!(
+        match_struct_field(
+            graph,
+            scope.columns[column_idx].data_type,
+            next_field,
+            case_sensitive,
+        ),
+        StructFieldMatch::Unknown | StructFieldMatch::Unique
+    ) {
+        return Some((depth, column_idx, scope.columns[column_idx].clone()));
     }
     None
 }

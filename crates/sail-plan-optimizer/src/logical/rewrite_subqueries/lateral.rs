@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
     CaseExpression, CastExpression, CastNaming, ColumnReference, Deferred, Expression,
-    ExpressionId, ExpressionKind, ExpressionProperties, Filter, JoinKind, Origin, PlanGraph,
+    ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, JoinKind, Origin, PlanGraph,
     Project, Relation, RelationId, RelationKind, RelationSchema, SelectItem, TypedValue,
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, rewrite_expression};
@@ -80,6 +80,86 @@ pub(crate) fn try_rewrite_one_row_lateral_join(
     )
 }
 
+fn convert_optional_one_row_filter(
+    graph: &mut PlanGraph,
+    filter_pred: Option<ExpressionId>,
+    left_schema: &RelationSchema,
+) -> PlanResult<Option<Option<ExpressionId>>> {
+    let Some(p) = filter_pred else {
+        return Ok(Some(None));
+    };
+    let cf = convert_outer_refs_in_schema(graph, p, left_schema)?;
+    if expression_has_outer_ref(graph, cf) {
+        return Ok(None);
+    }
+    Ok(Some(Some(cf)))
+}
+
+fn wrap_one_row_filter_case(
+    graph: &mut PlanGraph,
+    pred: ExpressionId,
+    converted_expr: ExpressionId,
+    field: Field,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let mut nullable_field = field.clone();
+    nullable_field.nullable = true;
+    let null_lit = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: field.data_type,
+            value: None,
+        }),
+        field: Deferred::Ready(nullable_field.clone()),
+        properties: Deferred::Ready(ExpressionProperties::constant_total()),
+        origin,
+    })?;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Case(CaseExpression {
+            operand: None,
+            when_then: vec![(pred, converted_expr)],
+            else_expression: Some(null_lit),
+        }),
+        field: Deferred::Ready(nullable_field),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })
+}
+
+fn wrap_nullable_one_row_cast(
+    graph: &mut PlanGraph,
+    converted_expr: ExpressionId,
+    field: Field,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let mut nullable_field = field.clone();
+    nullable_field.nullable = true;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Cast(CastExpression {
+            expression: converted_expr,
+            target_type: field.data_type,
+            naming: CastNaming::Cast,
+            is_try: false,
+        }),
+        field: Deferred::Ready(nullable_field),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })
+}
+
+fn has_any_outer_ref(
+    graph: &PlanGraph,
+    expr: ExpressionId,
+    filter_pred: Option<ExpressionId>,
+) -> bool {
+    if expression_has_outer_ref(graph, expr) {
+        return true;
+    }
+    match filter_pred {
+        Some(p) => expression_has_outer_ref(graph, p),
+        None => false,
+    }
+}
+
 pub(crate) fn try_rewrite_one_row_scalar_subquery(
     graph: &mut PlanGraph,
     left_schema: &RelationSchema,
@@ -95,69 +175,38 @@ pub(crate) fn try_rewrite_one_row_scalar_subquery(
     let Some(SelectItem::Expression { expression, .. }) = items.first() else {
         return Ok(None);
     };
-    if !expression_has_outer_ref(graph, *expression)
-        && !filter_pred.is_some_and(|p| expression_has_outer_ref(graph, p))
-    {
+    if !has_any_outer_ref(graph, *expression, filter_pred) {
         return Ok(None);
     }
     let converted_expr = convert_outer_refs_in_schema(graph, *expression, left_schema)?;
     if expression_has_outer_ref(graph, converted_expr) {
         return Ok(None);
     }
-    let converted_filter = match filter_pred {
-        Some(p) => {
-            let cf = convert_outer_refs_in_schema(graph, p, left_schema)?;
-            if expression_has_outer_ref(graph, cf) {
-                return Ok(None);
-            }
-            Some(cf)
-        }
-        None => None,
+    let Some(converted_filter) = convert_optional_one_row_filter(graph, filter_pred, left_schema)?
+    else {
+        return Ok(None);
     };
     if let Some(pred) = converted_filter
         && let Some(field) = graph.expression_field(converted_expr).cloned()
     {
-        let mut nullable_field = field.clone();
-        nullable_field.nullable = true;
-        let null_lit = graph.add_expression(Expression {
-            kind: ExpressionKind::Literal(TypedValue {
-                data_type: field.data_type,
-                value: None,
-            }),
-            field: Deferred::Ready(nullable_field.clone()),
-            properties: Deferred::Ready(ExpressionProperties::constant_total()),
+        return Ok(Some(wrap_one_row_filter_case(
+            graph,
+            pred,
+            converted_expr,
+            field,
             origin,
-        })?;
-        let case_expr = graph.add_expression(Expression {
-            kind: ExpressionKind::Case(CaseExpression {
-                operand: None,
-                when_then: vec![(pred, converted_expr)],
-                else_expression: Some(null_lit),
-            }),
-            field: Deferred::Ready(nullable_field),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-            origin,
-        })?;
-        return Ok(Some(case_expr));
+        )?));
     }
     if orig_nullable
         && let Some(field) = graph.expression_field(converted_expr).cloned()
         && !field.nullable
     {
-        let mut nullable_field = field.clone();
-        nullable_field.nullable = true;
-        let cast_expr = graph.add_expression(Expression {
-            kind: ExpressionKind::Cast(CastExpression {
-                expression: converted_expr,
-                target_type: field.data_type,
-                naming: CastNaming::Cast,
-                is_try: false,
-            }),
-            field: Deferred::Ready(nullable_field),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        return Ok(Some(wrap_nullable_one_row_cast(
+            graph,
+            converted_expr,
+            field,
             origin,
-        })?;
-        return Ok(Some(cast_expr));
+        )?));
     }
     Ok(Some(converted_expr))
 }

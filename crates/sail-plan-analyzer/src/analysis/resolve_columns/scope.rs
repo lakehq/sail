@@ -802,6 +802,101 @@ fn rewrite_outer_struct_in_relation(
     Ok(())
 }
 
+fn bind_expression_to_outer_attribute(
+    graph: &mut PlanGraph,
+    expression_id: ExpressionId,
+    attribute_id: AttributeId,
+    context: OuterBindContext<'_>,
+) {
+    let field_opt = find_outer_attribute_field(
+        context.outer_schema,
+        attribute_id,
+        context.placeholder_null_type,
+    );
+    if let Some(slot) = graph.expression_mut(expression_id) {
+        slot.kind = ExpressionKind::OuterReference {
+            attribute: attribute_id,
+        };
+        if let Some(field) = field_opt {
+            slot.field = Deferred::Ready(field);
+        }
+    }
+}
+
+fn find_outer_index_sentinel_attribute(
+    graph: &PlanGraph,
+    qualifier: &[SymbolId],
+    column_name: SymbolId,
+    plan_id: Option<i64>,
+    context: OuterBindContext<'_>,
+) -> Option<AttributeId> {
+    if !is_outer_index_sentinel(graph, qualifier) {
+        return None;
+    }
+    let idx_i64 = plan_id?;
+    if idx_i64 < 0 {
+        return None;
+    }
+    let idx = idx_i64 as usize;
+    if idx >= context.outer_schema.attributes.len() {
+        return None;
+    }
+    if graph.symbols().matches(
+        context.outer_schema.attributes[idx].field.name,
+        column_name,
+        context.case_sensitive,
+    ) {
+        Some(context.outer_schema.attributes[idx].id)
+    } else {
+        None
+    }
+}
+
+fn has_outer_struct_path(
+    graph: &mut PlanGraph,
+    qualifier: &[SymbolId],
+    column_name: SymbolId,
+    context: OuterBindContext<'_>,
+    origin: Origin,
+) -> PlanResult<bool> {
+    if qualifier.is_empty() {
+        return Ok(false);
+    }
+    Ok(find_outer_struct_path_steps(graph, qualifier, column_name, context, origin)?.is_some())
+}
+
+fn bind_unresolved_subquery_expression(
+    graph: &mut PlanGraph,
+    expression_id: ExpressionId,
+    qualifier: &[SymbolId],
+    column_name: SymbolId,
+    plan_id: Option<i64>,
+    origin: Origin,
+    context: OuterBindContext<'_>,
+    has_outer_struct: &mut bool,
+) -> PlanResult<()> {
+    if let Some(attribute_id) =
+        find_outer_index_sentinel_attribute(graph, qualifier, column_name, plan_id, context)
+    {
+        bind_expression_to_outer_attribute(graph, expression_id, attribute_id, context);
+        return Ok(());
+    }
+    if has_outer_struct_path(graph, qualifier, column_name, context, origin)? {
+        *has_outer_struct = true;
+        return Ok(());
+    }
+    if let Some(attribute_id) = find_outer_column_preferring_visible(
+        graph,
+        context.outer_schema,
+        column_name,
+        context.case_sensitive,
+        origin,
+    )? {
+        bind_expression_to_outer_attribute(graph, expression_id, attribute_id, context);
+    }
+    Ok(())
+}
+
 fn drain_subquery_expressions(
     graph: &mut PlanGraph,
     relation_stack: &mut Vec<RelationId>,
@@ -812,77 +907,24 @@ fn drain_subquery_expressions(
 ) -> PlanResult<()> {
     while let Some(expression_id) = expression_stack.pop() {
         let idx = expression_id.0 as usize;
-        if idx >= expression_visited.len() || expression_visited[idx] {
+        let skip = idx >= expression_visited.len() || expression_visited[idx];
+        if skip {
             continue;
         }
         expression_visited[idx] = true;
         let unresolved_opt =
             inspect_subquery_expression(graph, expression_id, relation_stack, expression_stack);
         if let Some((qualifier, column_name, plan_id, origin)) = unresolved_opt {
-            if is_outer_index_sentinel(graph, qualifier.as_slice())
-                && let Some(idx_i64) = plan_id
-                && idx_i64 >= 0
-            {
-                let idx = idx_i64 as usize;
-                if idx < context.outer_schema.attributes.len()
-                    && graph.symbols().matches(
-                        context.outer_schema.attributes[idx].field.name,
-                        column_name,
-                        context.case_sensitive,
-                    )
-                {
-                    let attribute_id = context.outer_schema.attributes[idx].id;
-                    let field_opt = find_outer_attribute_field(
-                        context.outer_schema,
-                        attribute_id,
-                        context.placeholder_null_type,
-                    );
-                    if let Some(slot) = graph.expression_mut(expression_id) {
-                        slot.kind = ExpressionKind::OuterReference {
-                            attribute: attribute_id,
-                        };
-                        if let Some(field) = field_opt {
-                            slot.field = Deferred::Ready(field);
-                        }
-                    }
-                    continue;
-                }
-            }
-            let is_struct_path = if qualifier.is_empty() {
-                false
-            } else {
-                find_outer_struct_path_steps(
-                    graph,
-                    qualifier.as_slice(),
-                    column_name,
-                    context,
-                    origin,
-                )?
-                .is_some()
-            };
-            if is_struct_path {
-                *has_outer_struct = true;
-            } else if let Some(attribute_id) = find_outer_column_preferring_visible(
+            bind_unresolved_subquery_expression(
                 graph,
-                context.outer_schema,
+                expression_id,
+                qualifier.as_slice(),
                 column_name,
-                context.case_sensitive,
+                plan_id,
                 origin,
-            )? {
-                let field_opt = find_outer_attribute_field(
-                    context.outer_schema,
-                    attribute_id,
-                    context.placeholder_null_type,
-                );
-                if let Some(slot) = graph.expression_mut(expression_id) {
-                    slot.kind = ExpressionKind::OuterReference {
-                        attribute: attribute_id,
-                    };
-                    if let Some(field) = field_opt {
-                        slot.field = Deferred::Ready(field);
-                    }
-                }
-            }
+                context,
+                has_outer_struct,
+            )?;
         }
     }
     Ok(())

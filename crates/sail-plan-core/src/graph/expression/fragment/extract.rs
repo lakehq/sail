@@ -34,8 +34,11 @@ struct FragmentExtractState {
 
 #[derive(Clone, Copy)]
 struct FragmentExtractContext<'a> {
-    graph: &'a PlanGraph,
     expression_map: &'a [Option<ExpressionId>],
+    // Keep `graph` last because Aeneas emits relative `graph.*` type paths in Lean 4
+    // `structure` declarations, where an earlier field named `graph` shadows the
+    // `sail_plan_core.graph` namespace for subsequent fields.
+    graph: &'a PlanGraph,
 }
 
 pub(crate) fn extract_expression_fragment(
@@ -640,8 +643,8 @@ fn copy_reachable_expressions_into_fragment(
     while i < graph.expressions.len() {
         if i < reachable_expressions.len() && reachable_expressions[i] {
             let context = FragmentExtractContext {
-                graph,
                 expression_map: expression_map.as_slice(),
+                graph,
             };
             let mapped = context.copy_expression(&graph.expressions[i], state)?;
             let id = ExpressionId(expressions.len() as u32);

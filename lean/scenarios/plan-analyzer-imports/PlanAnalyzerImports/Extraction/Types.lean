@@ -489,6 +489,11 @@ structure analysis.source.fragment.FragmentImportContext where
   function_map : Slice sail_plan_core.graph.id.FunctionId
   origin : sail_plan_core.graph.origin.Origin
 
+/-- [sail_plan_analyzer::analysis::source::command::rewrite_insert_to_create_table::{closure}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/command.rs', lines 166:13-166:57 -/
+@[reducible]
+def analysis.source.command.rewrite_insert_to_create_table.closure := Unit
+
 /-- [sail_plan_analyzer::analysis::source::types::CommandResolutionAction]
     Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 77:0-94:1
     Visibility: public -/
@@ -586,25 +591,25 @@ structure analysis.source.types.ResolvedSourceEntry where
   payload : analysis.source.types.ResolvedSourcePayload
 
 /-- [sail_plan_analyzer::analysis::source::import::ImportResolvedSources]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/import.rs', lines 48:0-50:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/import.rs', lines 49:0-51:1
     Visibility: public -/
 structure analysis.source.import.ImportResolvedSources where
   resolved : alloc.vec.Vec analysis.source.types.ResolvedSourceEntry
 
 /-- [sail_plan_analyzer::analysis::source::import::RemapViewSubqueryExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/import.rs', lines 446:0-448:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/import.rs', lines 545:0-547:1 -/
 structure analysis.source.import.RemapViewSubqueryExprRewriter where
   mapped_relations : alloc.vec.Vec (core.option.Option
     sail_plan_core.graph.id.RelationId)
 
 /-- [sail_plan_analyzer::analysis::source::import::ReplaceViewRelationsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/import.rs', lines 398:0-400:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/import.rs', lines 497:0-499:1 -/
 structure analysis.source.import.ReplaceViewRelationsRewriter where
   replacements : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.id.RelationId)
 
 /-- [sail_plan_analyzer::analysis::source::import::RemapViewCommandExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/import.rs', lines 429:0-431:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/import.rs', lines 528:0-530:1 -/
 structure analysis.source.import.RemapViewCommandExprRewriter where
   mapped_relations : Slice (core.option.Option
     sail_plan_core.graph.id.RelationId)

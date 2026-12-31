@@ -24,7 +24,7 @@ pub fn expressions_equal(
     if left == right {
         return true;
     }
-    let context = ExpressionCompareContext { graph, policy };
+    let context = ExpressionCompareContext { policy, graph };
     let mut stack: Vec<(ExpressionId, ExpressionId, bool)> = vec![(left, right, false)];
     let mut active_left = vec![false; graph.expressions().len()];
     while let Some((left_id, right_id, is_exit)) = stack.pop() {
@@ -94,8 +94,11 @@ pub fn expressions_equal_bound_display_key(
 
 #[derive(Clone, Copy)]
 struct ExpressionCompareContext<'a> {
-    graph: &'a PlanGraph,
     policy: ExpressionComparePolicy,
+    // Keep `graph` last because Aeneas emits relative `graph.*` type paths in Lean 4
+    // `structure` declarations, where an earlier field named `graph` shadows the
+    // `sail_plan_core.graph` namespace for subsequent fields.
+    graph: &'a PlanGraph,
 }
 
 impl<'a> ExpressionCompareContext<'a> {

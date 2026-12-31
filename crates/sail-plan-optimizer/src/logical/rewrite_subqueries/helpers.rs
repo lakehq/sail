@@ -230,17 +230,18 @@ impl RelationVisitor for RelationContainsOuterRefVisitor {
         _id: RelationId,
         relation: &Relation,
     ) -> PlanResult<WalkControl> {
-        if let RelationKind::Filter(filter) = &relation.kind
-            && expression_has_outer_ref(graph, filter.predicate)
-        {
-            self.found = true;
-            return Ok(WalkControl::Stop);
-        }
-        if let RelationKind::Join(join) = &relation.kind
-            && let Deferred::Ready(cond) = &join.condition
-            && let Some(filter_expr) = cond.filter
-            && expression_has_outer_ref(graph, filter_expr)
-        {
+        let found = match &relation.kind {
+            RelationKind::Filter(filter) => expression_has_outer_ref(graph, filter.predicate),
+            RelationKind::Join(join) => match &join.condition {
+                Deferred::Ready(cond) => match cond.filter {
+                    Some(filter_expr) => expression_has_outer_ref(graph, filter_expr),
+                    None => false,
+                },
+                Deferred::Pending(_) => false,
+            },
+            _ => false,
+        };
+        if found {
             self.found = true;
             return Ok(WalkControl::Stop);
         }
@@ -396,6 +397,37 @@ pub(crate) fn combine_optional_filters(
     }
 }
 
+fn append_join_side_attributes(
+    out: &mut Vec<Attribute>,
+    schema: &RelationSchema,
+    make_nullable: bool,
+) {
+    for attr in &schema.attributes {
+        out.push(Attribute {
+            id: attr.id,
+            field: Field {
+                name: attr.field.name,
+                data_type: attr.field.data_type,
+                nullable: attr.field.nullable || make_nullable,
+                metadata: attr.field.metadata.clone(),
+            },
+        });
+    }
+}
+
+fn concat_join_attributes(
+    kind: JoinKind,
+    left: &RelationSchema,
+    right: &RelationSchema,
+) -> RelationSchema {
+    let left_null = matches!(kind, JoinKind::RightOuter | JoinKind::FullOuter);
+    let right_null = matches!(kind, JoinKind::LeftOuter | JoinKind::FullOuter);
+    let mut attrs = Vec::with_capacity(left.attributes.len() + right.attributes.len());
+    append_join_side_attributes(&mut attrs, left, left_null);
+    append_join_side_attributes(&mut attrs, right, right_null);
+    RelationSchema::new(attrs)
+}
+
 pub(crate) fn build_join_schema(
     kind: JoinKind,
     left: &RelationSchema,
@@ -404,34 +436,7 @@ pub(crate) fn build_join_schema(
     match kind {
         JoinKind::LeftSemi | JoinKind::LeftAnti => left.clone(),
         JoinKind::RightSemi | JoinKind::RightAnti => right.clone(),
-        _ => {
-            let left_null = matches!(kind, JoinKind::RightOuter | JoinKind::FullOuter);
-            let right_null = matches!(kind, JoinKind::LeftOuter | JoinKind::FullOuter);
-            let mut attrs = Vec::with_capacity(left.attributes.len() + right.attributes.len());
-            for attr in &left.attributes {
-                attrs.push(Attribute {
-                    id: attr.id,
-                    field: Field {
-                        name: attr.field.name,
-                        data_type: attr.field.data_type,
-                        nullable: attr.field.nullable || left_null,
-                        metadata: attr.field.metadata.clone(),
-                    },
-                });
-            }
-            for attr in &right.attributes {
-                attrs.push(Attribute {
-                    id: attr.id,
-                    field: Field {
-                        name: attr.field.name,
-                        data_type: attr.field.data_type,
-                        nullable: attr.field.nullable || right_null,
-                        metadata: attr.field.metadata.clone(),
-                    },
-                });
-            }
-            RelationSchema::new(attrs)
-        }
+        _ => concat_join_attributes(kind, left, right),
     }
 }
 

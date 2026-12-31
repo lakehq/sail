@@ -95,6 +95,83 @@ pub(crate) fn rewrite_exists_subquery(
     })
 }
 
+fn make_exists_bool_literal(
+    graph: &mut PlanGraph,
+    value: bool,
+    boolean_type: DataTypeId,
+    nullable: bool,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let val = graph.add_value(Value::Boolean(value))?;
+    let name = graph.intern_symbol("exists")?;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: boolean_type,
+            value: Some(val),
+        }),
+        field: Deferred::Ready(Field::new(name, boolean_type, nullable)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })
+}
+
+fn prepare_value_exists_subquery(
+    graph: &mut PlanGraph,
+    clean_sub: RelationId,
+    sub_schema: RelationSchema,
+    equi_keys: Vec<JoinKeyPair>,
+    residual_filter: Option<ExpressionId>,
+    exists_offset: u64,
+    ctx: SubqueryRewriteContext<'_>,
+) -> PlanResult<(
+    RelationId,
+    RelationSchema,
+    Vec<JoinKeyPair>,
+    Option<ExpressionId>,
+)> {
+    let origin = ctx.origin;
+    if residual_filter.is_some() {
+        let (final_keys, final_filter) = if !equi_keys.is_empty() {
+            let merged = conjoin_pair_exprs(
+                graph,
+                residual_filter,
+                equi_keys.as_slice(),
+                false,
+                ctx.boolean_type,
+                ctx.and_name,
+                origin,
+            )?;
+            (Vec::new(), merged)
+        } else {
+            (equi_keys, residual_filter)
+        };
+        return Ok((clean_sub, sub_schema, final_keys, final_filter));
+    }
+    if equi_keys.is_empty() {
+        let resolved_skip = if exists_offset > 0 {
+            Some(exists_offset)
+        } else {
+            None
+        };
+        let lim = graph.add_relation_detached(Relation {
+            kind: RelationKind::Limit(Limit {
+                input: clean_sub,
+                skip: None,
+                fetch: None,
+                resolved_skip,
+                resolved_fetch: Some(1),
+            }),
+            schema: Deferred::Ready(sub_schema),
+            origin,
+        })?;
+        let lim_schema = graph.require_relation_schema(lim, origin)?.clone();
+        return Ok((lim, lim_schema, equi_keys, None));
+    }
+    let (proj_sub, proj_schema, projected_keys) =
+        project_subquery_equi_keys(graph, clean_sub, equi_keys.as_slice(), origin)?;
+    Ok((proj_sub, proj_schema, projected_keys, None))
+}
+
 pub(crate) fn rewrite_value_exists(
     graph: &mut PlanGraph,
     current: &mut RelationId,
@@ -108,35 +185,15 @@ pub(crate) fn rewrite_value_exists(
     let (stripped_sub, exists_offset, zero_limit) =
         strip_exists_top_limit_and_sort(graph, subquery)?;
     if zero_limit {
-        let val = graph.add_value(Value::Boolean(negated))?;
-        let name = graph.intern_symbol("exists")?;
-        return graph.add_expression(Expression {
-            kind: ExpressionKind::Literal(TypedValue {
-                data_type: ctx.boolean_type,
-                value: Some(val),
-            }),
-            field: Deferred::Ready(Field::new(name, ctx.boolean_type, nullable)),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-            origin,
-        });
+        return make_exists_bool_literal(graph, negated, ctx.boolean_type, nullable, origin);
     }
     if is_guaranteed_single_row_aggregate(graph, stripped_sub) {
         let result_val = (exists_offset == 0) != negated;
-        let val = graph.add_value(Value::Boolean(result_val))?;
-        let name = graph.intern_symbol("exists")?;
-        return graph.add_expression(Expression {
-            kind: ExpressionKind::Literal(TypedValue {
-                data_type: ctx.boolean_type,
-                value: Some(val),
-            }),
-            field: Deferred::Ready(Field::new(name, ctx.boolean_type, nullable)),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-            origin,
-        });
+        return make_exists_bool_literal(graph, result_val, ctx.boolean_type, nullable, origin);
     }
     let (clean_sub, corr_filter) = strip_outer_filter(graph, stripped_sub, ctx)?;
     let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
-    let (mut equi_keys, mut residual_filter) = split_join_equi_keys(
+    let (equi_keys, residual_filter) = split_join_equi_keys(
         graph,
         corr_filter,
         &left_schema,
@@ -146,7 +203,8 @@ pub(crate) fn rewrite_value_exists(
         origin,
     )?;
     let is_uncorrelated = equi_keys.is_empty() && residual_filter.is_none();
-    if exists_offset > 0 && !is_uncorrelated {
+    let needs_offset_rewrite = exists_offset > 0 && !is_uncorrelated;
+    if needs_offset_rewrite {
         let (next_relation, flag_expr) = rewrite_value_exists_with_offset(
             graph,
             OffsetExistsInput {
@@ -166,47 +224,15 @@ pub(crate) fn rewrite_value_exists(
         return Ok(flag_expr);
     }
     let use_mark_join = residual_filter.is_some();
-    let (dedup_sub, dedup_schema) = if !use_mark_join {
-        if equi_keys.is_empty() {
-            let resolved_skip = if exists_offset > 0 {
-                Some(exists_offset)
-            } else {
-                None
-            };
-            let lim = graph.add_relation_detached(Relation {
-                kind: RelationKind::Limit(Limit {
-                    input: clean_sub,
-                    skip: None,
-                    fetch: None,
-                    resolved_skip,
-                    resolved_fetch: Some(1),
-                }),
-                schema: Deferred::Ready(sub_schema),
-                origin,
-            })?;
-            let lim_schema = graph.require_relation_schema(lim, origin)?.clone();
-            (lim, lim_schema)
-        } else {
-            let (proj_sub, proj_schema, projected_keys) =
-                project_subquery_equi_keys(graph, clean_sub, equi_keys.as_slice(), origin)?;
-            equi_keys = projected_keys;
-            (proj_sub, proj_schema)
-        }
-    } else {
-        if !equi_keys.is_empty() {
-            residual_filter = conjoin_pair_exprs(
-                graph,
-                residual_filter,
-                equi_keys.as_slice(),
-                false,
-                ctx.boolean_type,
-                ctx.and_name,
-                origin,
-            )?;
-            equi_keys = Vec::new();
-        }
-        (clean_sub, sub_schema)
-    };
+    let (dedup_sub, dedup_schema, equi_keys, residual_filter) = prepare_value_exists_subquery(
+        graph,
+        clean_sub,
+        sub_schema,
+        equi_keys,
+        residual_filter,
+        exists_offset,
+        ctx,
+    )?;
     let (marked_sub, mark_attr) =
         build_exists_marker_relation(graph, dedup_sub, &dedup_schema, ctx.boolean_type, origin)?;
     let marked_schema = graph.require_relation_schema(marked_sub, origin)?.clone();

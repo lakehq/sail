@@ -29,3 +29,53 @@ set_option maxHeartbeats 1000000
 set_option maxRecDepth 2048
 open sail_plan_analyzer
 
+/-- [sail_plan_analyzer::analysis::pivot::{impl core::clone::Clone for sail_plan_analyzer::analysis::pivot::ExternalPivotResolution}::clone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/pivot.rs', lines 29:9-29:14
+    Visibility: public -/
+axiom analysis.pivot.ExternalPivotResolution.Insts.CoreCloneClone.clone
+  :
+  analysis.pivot.ExternalPivotResolution → RustM
+    analysis.pivot.ExternalPivotResolution
+
+/-- [sail_plan_analyzer::analysis::source::types::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::types::ExternalSourceDescription}::clone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 41:9-41:14
+    Visibility: public -/
+axiom
+  analysis.source.types.ExternalSourceDescription.Insts.CoreCloneClone.clone
+  :
+  analysis.source.types.ExternalSourceDescription → RustM
+    analysis.source.types.ExternalSourceDescription
+
+/-- [sail_plan_analyzer::analysis::source::types::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::types::CommandResolutionAction}::clone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 75:9-75:14
+    Visibility: public -/
+axiom analysis.source.types.CommandResolutionAction.Insts.CoreCloneClone.clone
+  :
+  analysis.source.types.CommandResolutionAction → RustM
+    analysis.source.types.CommandResolutionAction
+
+/-- [sail_plan_analyzer::analysis::source::types::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::types::ExternalInsertMode}::clone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 112:9-112:14
+    Visibility: public -/
+axiom analysis.source.types.ExternalInsertMode.Insts.CoreCloneClone.clone
+  :
+  analysis.source.types.ExternalInsertMode → RustM
+    analysis.source.types.ExternalInsertMode
+
+/-- [sail_plan_analyzer::analysis::source::types::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::types::ExternalCommandAnalysis}::clone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 134:9-134:14
+    Visibility: public -/
+axiom analysis.source.types.ExternalCommandAnalysis.Insts.CoreCloneClone.clone
+  :
+  analysis.source.types.ExternalCommandAnalysis → RustM
+    analysis.source.types.ExternalCommandAnalysis
+
+/-- [sail_plan_analyzer::analysis::source::types::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::types::ExternalSchemaDescription}::clone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 184:9-184:14
+    Visibility: public -/
+axiom
+  analysis.source.types.ExternalSchemaDescription.Insts.CoreCloneClone.clone
+  :
+  analysis.source.types.ExternalSchemaDescription → RustM
+    analysis.source.types.ExternalSchemaDescription
+

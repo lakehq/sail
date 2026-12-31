@@ -78,7 +78,53 @@ impl UsingJoinProjection {
     }
 }
 
+fn supports_using_or_natural_join(kind: JoinKind) -> bool {
+    !matches!(
+        kind,
+        JoinKind::LeftSemi
+            | JoinKind::LeftAnti
+            | JoinKind::RightSemi
+            | JoinKind::RightAnti
+            | JoinKind::LeftMark
+            | JoinKind::RightMark
+    )
+}
+
 impl DesugarPlanRelationRewriter {
+    fn desugar_join_condition(
+        &self,
+        graph: &mut PlanGraph,
+        condition: Deferred<JoinCondition, JoinCriteriaSyntax>,
+        left_scope: &ScopeInfo,
+        right_scope: &ScopeInfo,
+        combined_scope: &ScopeInfo,
+    ) -> PlanResult<Deferred<JoinCondition, JoinCriteriaSyntax>> {
+        match condition {
+            Deferred::Pending(JoinCriteriaSyntax::On(expr)) => {
+                let expr = self.desugar_expression(graph, expr, combined_scope)?;
+                Ok(Deferred::Pending(JoinCriteriaSyntax::On(expr)))
+            }
+            Deferred::Pending(other) => Ok(Deferred::Pending(other)),
+            Deferred::Ready(cond) => {
+                let equi_keys = self.desugar_join_keys(
+                    graph,
+                    cond.equi_keys.as_slice(),
+                    left_scope,
+                    right_scope,
+                )?;
+                let filter = match cond.filter {
+                    Some(f) => Some(self.desugar_expression(graph, f, combined_scope)?),
+                    None => None,
+                };
+                Ok(Deferred::Ready(JoinCondition {
+                    equi_keys,
+                    filter,
+                    null_aware: cond.null_aware,
+                }))
+            }
+        }
+    }
+
     pub(crate) fn desugar_join(
         &self,
         graph: &mut PlanGraph,
@@ -91,15 +137,7 @@ impl DesugarPlanRelationRewriter {
         let right = require_mapped_relation(mapped, join.right, origin)?;
         let left_scope = require_scope(self.scopes.as_slice(), join.left, origin)?;
         let right_scope = require_scope(self.scopes.as_slice(), join.right, origin)?;
-        if !matches!(
-            join.kind,
-            JoinKind::LeftSemi
-                | JoinKind::LeftAnti
-                | JoinKind::RightSemi
-                | JoinKind::RightAnti
-                | JoinKind::LeftMark
-                | JoinKind::RightMark
-        ) {
+        if supports_using_or_natural_join(join.kind) {
             match &join.condition {
                 Deferred::Pending(JoinCriteriaSyntax::Using(names)) => {
                     let spec = UsingJoinSpec {
@@ -139,30 +177,13 @@ impl DesugarPlanRelationRewriter {
             }
         }
         let combined_scope = left_scope.concat_for_join(&right_scope, join_relation_id);
-        let condition = match join.condition {
-            Deferred::Pending(JoinCriteriaSyntax::On(expr)) => {
-                let expr = self.desugar_expression(graph, expr, &combined_scope)?;
-                Deferred::Pending(JoinCriteriaSyntax::On(expr))
-            }
-            Deferred::Pending(other) => Deferred::Pending(other),
-            Deferred::Ready(cond) => {
-                let equi_keys = self.desugar_join_keys(
-                    graph,
-                    cond.equi_keys.as_slice(),
-                    &left_scope,
-                    &right_scope,
-                )?;
-                let filter = match cond.filter {
-                    Some(f) => Some(self.desugar_expression(graph, f, &combined_scope)?),
-                    None => None,
-                };
-                Deferred::Ready(JoinCondition {
-                    equi_keys,
-                    filter,
-                    null_aware: cond.null_aware,
-                })
-            }
-        };
+        let condition = self.desugar_join_condition(
+            graph,
+            join.condition,
+            &left_scope,
+            &right_scope,
+            &combined_scope,
+        )?;
         let output_scope = compute_join_scope(
             graph,
             join_relation_id,

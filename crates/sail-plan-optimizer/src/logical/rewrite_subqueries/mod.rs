@@ -94,8 +94,7 @@ pub enum SubqueryPreparedCallKind {
 }
 
 /// Typed specification for one system-namespace call prepared before applying `RewriteSubqueries`.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct PreparedSystemCallSpec {
     pub kind: SubqueryPreparedCallKind,
     pub name: String,

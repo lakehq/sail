@@ -155,8 +155,8 @@ pub struct CastExpression {
 }
 
 /// Sort key expression with direction and null ordering.
-#[derive(Clone, Copy, PartialEq)]
-#[cfg_attr(not(lean), derive(Debug, Eq))]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SortOrderExpression {
     pub expression: ExpressionId,
     pub ascending: bool,
@@ -230,8 +230,8 @@ pub enum GeneratorOutputShape {
 }
 
 /// Higher-order lambda parameter inference signature discovered before type checking.
-#[derive(Clone, Copy, PartialEq)]
-#[cfg_attr(not(lean), derive(Debug, Eq))]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum HigherOrderSignature {
     None,
     TransformOrFilter,
@@ -244,8 +244,8 @@ pub enum HigherOrderSignature {
 }
 
 /// Invocation capabilities discovered for a pending function call before desugaring.
-#[derive(Clone, Copy, PartialEq)]
-#[cfg_attr(not(lean), derive(Debug, Eq))]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct FunctionInvocationCapabilities {
     pub is_scalar: bool,
     pub is_aggregate: bool,
@@ -283,8 +283,8 @@ impl FunctionInvocationCapabilities {
 }
 
 /// Unresolved function call syntax preserved until function resolution.
-#[derive(PartialEq, Clone)]
-#[cfg_attr(not(lean), derive(Debug, Eq))]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct FunctionSyntax {
     pub name: Vec<SymbolId>,
     pub inline_id: Option<u32>,

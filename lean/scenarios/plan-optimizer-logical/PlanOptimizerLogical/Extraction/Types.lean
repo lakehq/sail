@@ -45,7 +45,7 @@ structure logical.optimize_projections.OptimizeProjectionsRelationRewriter
 def logical.push_down_filter.PushDownFilter := Unit
 
 /-- [sail_plan_optimizer::logical::push_down_filter::ClassifiedJoinConjuncts]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 504:0-510:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 516:0-522:1 -/
 structure logical.push_down_filter.ClassifiedJoinConjuncts where
   left_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
   right_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
@@ -61,7 +61,7 @@ structure logical.push_down_filter.PushDownFilterRelationRewriter where
   changed : Bool
 
 /-- [sail_plan_optimizer::logical::push_down_filter::PushDownFilterExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 203:0-205:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 215:0-217:1 -/
 structure logical.push_down_filter.PushDownFilterExpressionRewriter where
   substitution : Slice (sail_plan_core.graph.id.AttributeId ×
     sail_plan_core.graph.id.AttributeId)

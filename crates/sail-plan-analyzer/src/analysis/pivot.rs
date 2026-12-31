@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    DataType, DataTypeId, Deferred, Origin, PlanGraph, RelationId, RelationKind, ResolvedPivotData,
-    ResolvedPivotValue, SiteId, SurfaceRelationOp, SymbolId, SymbolTable, TypedValue, ValueId,
-    ValueStore,
+    DataType, DataTypeId, Deferred, Origin, PivotSyntax, PlanGraph, RelationId, RelationKind,
+    ResolvedPivotData, ResolvedPivotValue, SiteId, SurfaceRelationOp, SymbolId, SymbolTable,
+    TypedValue, ValueId, ValueStore,
 };
 use sail_plan_macro::rule;
 
@@ -184,6 +184,13 @@ fn any_subquery_in_list_pending(subqueries: &[RelationId], has_pending_pivot: &[
     false
 }
 
+fn is_valid_pending_pivot(pivot: &PivotSyntax, site: SiteId) -> bool {
+    if pivot.site != site {
+        return false;
+    }
+    pivot.resolved.is_pending()
+}
+
 fn import_resolved_pivot(graph: &mut PlanGraph, entry: &ResolvedPivotEntry) -> PlanResult<()> {
     let res = &entry.resolution;
     let symbol_map = remap_symbol_table(graph, &res.symbols)?;
@@ -210,7 +217,7 @@ fn import_resolved_pivot(graph: &mut PlanGraph, entry: &ResolvedPivotEntry) -> P
     let RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(pivot)) = &mut relation.kind else {
         return Err(PlanError::InvalidResponse { origin });
     };
-    if pivot.site != entry.site || !pivot.resolved.is_pending() {
+    if !is_valid_pending_pivot(pivot, entry.site) {
         return Err(PlanError::InvalidResponse { origin });
     }
     pivot.resolved = Deferred::Ready(ResolvedPivotData {

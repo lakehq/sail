@@ -488,20 +488,35 @@ fn generator_arg_list_item(arg_data_type: &DataType) -> Option<Field> {
     None
 }
 
+fn is_struct_output_generator(shape: GeneratorOutputShape) -> bool {
+    matches!(
+        shape,
+        GeneratorOutputShape::VariantExplode
+            | GeneratorOutputShape::Stack
+            | GeneratorOutputShape::JsonTuple
+    )
+}
+
+fn try_struct_generator_output_types(
+    graph: &PlanGraph,
+    shape: GeneratorOutputShape,
+    generator: ExpressionId,
+    outer: bool,
+) -> Option<Vec<(DataTypeId, bool, Metadata)>> {
+    if !is_struct_output_generator(shape) {
+        return None;
+    }
+    let generator_field = clone_expression_field(graph, generator)?;
+    extract_struct_generator_fields(graph, generator_field.data_type, outer)
+}
+
 fn compute_generator_output_types(
     graph: &mut PlanGraph,
     generator: ExpressionId,
     outer: bool,
 ) -> PlanResult<Vec<(DataTypeId, bool, Metadata)>> {
     let (shape, arg_data_type_option) = generator_call_kind(graph, generator);
-    if matches!(
-        shape,
-        GeneratorOutputShape::VariantExplode
-            | GeneratorOutputShape::Stack
-            | GeneratorOutputShape::JsonTuple
-    ) && let Some(generator_field) = clone_expression_field(graph, generator)
-        && let Some(out) = extract_struct_generator_fields(graph, generator_field.data_type, outer)
-    {
+    if let Some(out) = try_struct_generator_output_types(graph, shape, generator, outer) {
         return Ok(out);
     }
     let Some(arg_data_type_id) = arg_data_type_option else {

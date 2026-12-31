@@ -111,6 +111,17 @@ fn has_prior_structurally_equal_expr(
     false
 }
 
+fn extract_grouping_set_expr(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<(&GroupingSetExpression, Origin)> {
+    let expr = graph.expression(expr_id)?;
+    match &expr.kind {
+        ExpressionKind::GroupingSet(gs) => Some((gs, expr.origin)),
+        _ => None,
+    }
+}
+
 fn step_group_expr(
     graph: &PlanGraph,
     expr_id: ExpressionId,
@@ -119,14 +130,9 @@ fn step_group_expr(
     has_grouping_set_expr: &mut bool,
     origin: Origin,
 ) -> PlanResult<()> {
-    let Some(expr) = graph.expression(expr_id) else {
-        flat_group_expressions.push(expr_id);
-        append_false_to_masks(current_masks);
-        return Ok(());
-    };
-    if let ExpressionKind::GroupingSet(gs) = &expr.kind {
+    if let Some((gs, expr_origin)) = extract_grouping_set_expr(graph, expr_id) {
         *has_grouping_set_expr = true;
-        let (sub_ids, sub_masks) = expand_grouping_set_masks(graph, gs, expr.origin)?;
+        let (sub_ids, sub_masks) = expand_grouping_set_masks(graph, gs, expr_origin)?;
         *current_masks =
             cross_product_masks(current_masks.as_slice(), sub_masks.as_slice(), origin)?;
         append_expr_ids(flat_group_expressions, sub_ids.as_slice());

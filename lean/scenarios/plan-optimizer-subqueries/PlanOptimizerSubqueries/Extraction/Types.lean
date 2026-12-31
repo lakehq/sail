@@ -37,7 +37,7 @@ inductive logical.rewrite_subqueries.SubqueryPreparedCallKind where
 | RowNumber : logical.rewrite_subqueries.SubqueryPreparedCallKind
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryBinding]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 114:0-118:1
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 113:0-117:1
     Visibility: public -/
 structure logical.rewrite_subqueries.PreparedSubqueryBinding where
   kind : logical.rewrite_subqueries.SubqueryPreparedCallKind
@@ -45,7 +45,7 @@ structure logical.rewrite_subqueries.PreparedSubqueryBinding where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryFunctions]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 123:0-125:1
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 122:0-124:1
     Visibility: public -/
 structure logical.rewrite_subqueries.PreparedSubqueryFunctions where
   bindings : alloc.vec.Vec logical.rewrite_subqueries.PreparedSubqueryBinding
@@ -59,7 +59,7 @@ structure logical.rewrite_subqueries.helpers.SubqueryRewriteContext where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::helpers::OuterRefToColumnRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/helpers.rs', lines 349:0-349:32 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/helpers.rs', lines 350:0-350:32 -/
 @[reducible]
 def logical.rewrite_subqueries.helpers.OuterRefToColumnRewriter := Unit
 
@@ -189,7 +189,7 @@ structure logical.rewrite_subqueries.filter.CorrelatedSiteCounter where
   sites : Std.Usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::exists::OffsetExistsInput]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/exists.rs', lines 376:0-385:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/exists.rs', lines 402:0-411:1 -/
 structure logical.rewrite_subqueries.exists.OffsetExistsInput where
   left : sail_plan_core.graph.id.RelationId
   left_schema : sail_plan_core.graph.data_type.RelationSchema
@@ -219,7 +219,7 @@ structure logical.rewrite_subqueries.scalar.InequalityJoinedAggInput where
   agg_origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lateral::ScopedOuterRefToColumnRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/lateral.rs', lines 177:0-179:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/lateral.rs', lines 226:0-228:1 -/
 structure logical.rewrite_subqueries.lateral.ScopedOuterRefToColumnRewriter
   where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
@@ -244,6 +244,14 @@ structure logical.rewrite_subqueries.scalar.ScalarSubqueryExtractor where
   and_name : sail_plan_core.graph.id.SymbolId
   prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions
 
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::offset::RnBoundSpec]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/offset.rs', lines 460:0-465:1 -/
+structure logical.rewrite_subqueries.offset.RnBoundSpec where
+  bound : Std.U64
+  lit_name : Str
+  cmp_name : Str
+  operator : sail_plan_core.graph.expression.BinaryOperator
+
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::offset::TopLimitSortInfo]
     Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/offset.rs', lines 24:0-30:1 -/
 structure logical.rewrite_subqueries.offset.TopLimitSortInfo where
@@ -254,15 +262,8 @@ structure logical.rewrite_subqueries.offset.TopLimitSortInfo where
   fetch : core.option.Option Std.U64
   has_limit_or_sort : Bool
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::lateral::try_rewrite_one_row_scalar_subquery::{closure}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/lateral.rs', lines 99:36-99:74 -/
-@[reducible]
-def logical.rewrite_subqueries.lateral.try_rewrite_one_row_scalar_subquery.closure
-  :=
-  sail_plan_core.graph.PlanGraph
-
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::in_subquery::InScalarClass]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_subquery.rs', lines 905:0-911:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_subquery.rs', lines 952:0-958:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.in_subquery.InScalarClass where
 | Int : Std.U8 → logical.rewrite_subqueries.in_subquery.InScalarClass
@@ -335,7 +336,7 @@ structure logical.rewrite_subqueries.grouping.collect_outer_ref_attributes.Colle
   out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::in_subquery::UnwrapInSubqueryStep]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_subquery.rs', lines 291:0-295:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_subquery.rs', lines 320:0-324:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.in_subquery.UnwrapInSubqueryStep where
 | Found :
@@ -380,9 +381,20 @@ structure logical.rewrite_subqueries.in_predicate.ContainsInSubqueryVisitor
   found : Bool
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::wrap_optional_not::{closure}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1192:59-1192:73 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1241:59-1241:73 -/
 @[reducible]
 def logical.rewrite_subqueries.in_predicate.wrap_optional_not.closure := Unit
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::BinaryArmInput]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1105:0-1112:1 -/
+structure logical.rewrite_subqueries.in_predicate.BinaryArmInput where
+  operator : sail_plan_core.graph.expression.BinaryOperator
+  left : sail_plan_core.graph.id.ExpressionId
+  right : sail_plan_core.graph.id.ExpressionId
+  field : sail_plan_core.graph.data_type.Field
+  properties : sail_plan_core.graph.deferred.Deferred
+    sail_plan_core.graph.expression.ExpressionProperties Unit
+  origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::FoldOp]
     Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 152:0-157:1 -/
@@ -438,8 +450,21 @@ structure logical.rewrite_subqueries.in_predicate.SimplifyInPredicateRewriter
   where
   boolean_type : sail_plan_core.graph.id.DataTypeId
 
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::PushEvalBinaryInput]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1294:0-1302:1 -/
+structure logical.rewrite_subqueries.in_predicate.PushEvalBinaryInput where
+  id : sail_plan_core.graph.id.ExpressionId
+  operator : sail_plan_core.graph.expression.BinaryOperator
+  left : sail_plan_core.graph.id.ExpressionId
+  right : sail_plan_core.graph.id.ExpressionId
+  field : sail_plan_core.graph.deferred.Deferred
+    sail_plan_core.graph.data_type.Field Unit
+  properties : sail_plan_core.graph.deferred.Deferred
+    sail_plan_core.graph.expression.ExpressionProperties Unit
+  origin : sail_plan_core.graph.origin.Origin
+
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::PushNotTask]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1204:0-1220:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1253:0-1269:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.in_predicate.PushNotTask where
 | Eval :
@@ -463,7 +488,7 @@ inductive logical.rewrite_subqueries.in_predicate.PushNotTask where
   logical.rewrite_subqueries.in_predicate.PushNotTask
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::PushNotState]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1222:0-1226:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1271:0-1275:1 -/
 structure logical.rewrite_subqueries.in_predicate.PushNotState where
   active : Slice Bool
   stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.PushNotTask
@@ -494,14 +519,14 @@ structure logical.rewrite_subqueries.offset.LateralTopLimitInput where
   lateral_condition : core.option.Option sail_plan_core.graph.id.ExpressionId
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 218:0-222:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 217:0-221:1 -/
 structure logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   and_name : sail_plan_core.graph.id.SymbolId
   prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::PreparedSystemCallSpec]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 99:0-109:1
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 98:0-108:1
     Visibility: public -/
 structure logical.rewrite_subqueries.PreparedSystemCallSpec where
   kind : logical.rewrite_subqueries.SubqueryPreparedCallKind
@@ -516,7 +541,7 @@ structure logical.rewrite_subqueries.PreparedSystemCallSpec where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::PreparedCallOrigins]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 442:0-446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/mod.rs', lines 441:0-445:1 -/
 structure logical.rewrite_subqueries.PreparedCallOrigins where
   count : core.option.Option sail_plan_core.graph.origin.Origin
   grouping_id : core.option.Option sail_plan_core.graph.origin.Origin

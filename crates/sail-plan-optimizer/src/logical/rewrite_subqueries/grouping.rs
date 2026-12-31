@@ -541,6 +541,57 @@ fn refresh_expr_list_nullability(
     Ok(out)
 }
 
+fn rebuild_non_empty_gs_wrapper(
+    graph: &mut PlanGraph,
+    wrapper: OuterFilterWrapper,
+    rebuilt: RelationId,
+    current_schema: RelationSchema,
+    domain_attr_ids: &[AttributeId],
+) -> PlanResult<(RelationId, RelationSchema)> {
+    let single = rebuild_outer_filter_wrappers(
+        graph,
+        vec![wrapper],
+        rebuilt,
+        current_schema,
+        domain_attr_ids,
+    )?;
+    let next_schema = graph
+        .require_relation_schema(single, Origin::none())?
+        .clone();
+    Ok((single, next_schema))
+}
+
+fn rebuild_empty_gs_wrapper_step(
+    graph: &mut PlanGraph,
+    wrapper: OuterFilterWrapper,
+    rebuilt: RelationId,
+    current_schema: RelationSchema,
+    agg_ctx: EmptyGsAggContext<'_>,
+    handled_empty_gs: &mut bool,
+) -> PlanResult<(RelationId, RelationSchema)> {
+    match wrapper {
+        OuterFilterWrapper::Aggregate(agg, schema, origin) => rebuild_empty_gs_aggregate_wrapper(
+            graph,
+            EmptyGsAggWrapper {
+                agg,
+                schema,
+                origin,
+            },
+            rebuilt,
+            &current_schema,
+            agg_ctx,
+            handled_empty_gs,
+        ),
+        other => rebuild_non_empty_gs_wrapper(
+            graph,
+            other,
+            rebuilt,
+            current_schema,
+            agg_ctx.domain_attr_ids,
+        ),
+    }
+}
+
 fn rebuild_empty_gs_wrappers(
     graph: &mut PlanGraph,
     mut wrappers: Vec<OuterFilterWrapper>,
@@ -557,36 +608,14 @@ fn rebuild_empty_gs_wrappers(
     };
     let mut handled_empty_gs = false;
     while let Some(wrapper) = wrappers.pop() {
-        let (next_relation, next_schema) = match wrapper {
-            OuterFilterWrapper::Aggregate(agg, schema, origin) => {
-                rebuild_empty_gs_aggregate_wrapper(
-                    graph,
-                    EmptyGsAggWrapper {
-                        agg,
-                        schema,
-                        origin,
-                    },
-                    rebuilt,
-                    &current_schema,
-                    agg_ctx,
-                    &mut handled_empty_gs,
-                )?
-            }
-            other => {
-                // Delegate any remaining non-empty-GS wrapper to single-step rebuild.
-                let single = rebuild_outer_filter_wrappers(
-                    graph,
-                    vec![other],
-                    rebuilt,
-                    current_schema,
-                    domain_attr_ids,
-                )?;
-                let next_schema = graph
-                    .require_relation_schema(single, Origin::none())?
-                    .clone();
-                (single, next_schema)
-            }
-        };
+        let (next_relation, next_schema) = rebuild_empty_gs_wrapper_step(
+            graph,
+            wrapper,
+            rebuilt,
+            current_schema,
+            agg_ctx,
+            &mut handled_empty_gs,
+        )?;
         rebuilt = next_relation;
         current_schema = next_schema;
     }

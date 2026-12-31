@@ -6,12 +6,12 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CatalogCommand, ColumnPath, Command, CommandEffects, CommandId, CommandKind,
-    CommandPhysicalRequirements, CommandResultContract, CreateTable, DataTypeId, Deferred,
-    DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, ExpressionScope, Insert,
-    InsertMode, ObjectName, Origin, PartitionColumn, PartitionSpec, PathTarget, PlanGraph,
+    CommandPhysicalRequirements, CommandResultContract, CreateTable, CreateTableMode, DataTypeId,
+    Deferred, DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, ExpressionScope,
+    Insert, InsertMode, ObjectName, Origin, PartitionColumn, PartitionSpec, PathTarget, PlanGraph,
     RelationId, RelationSchema, ReplaceOn, ReplaceUsing, ReplaceWhere, Schema, SchemaBinding,
     ScopeInput, SiteId, SymbolId, TableContents, TableDefinition, TableFileFormat, WriteCommand,
-    WriteDistribution, WriteSortRequirement, WriteTarget,
+    WriteDistribution, WriteExistencePolicy, WriteSortRequirement, WriteTarget,
 };
 use sail_plan_macro::rule;
 
@@ -140,6 +140,125 @@ pub(crate) fn remap_physical_requirements(
     })
 }
 
+fn remap_optional_symbol(
+    symbol: Option<SymbolId>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Option<SymbolId>> {
+    match symbol {
+        Some(sym) => Ok(Some(require_mapped_symbol(sym, symbol_map)?)),
+        None => Ok(None),
+    }
+}
+
+fn rewrite_insert_to_create_table(
+    graph: &mut PlanGraph,
+    command_id: CommandId,
+    name: &[SymbolId],
+    mode: CreateTableMode,
+    external: bool,
+    location: Option<SymbolId>,
+    file_format: Option<SymbolId>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<()> {
+    let mapped_name = remap_symbol_list(name, symbol_map)?;
+    let mapped_loc = remap_optional_symbol(location, symbol_map)?;
+    let mapped_fmt = remap_optional_symbol(file_format, symbol_map)?
+        .map(|format| TableFileFormat::General { format });
+    let Some(cmd) = graph.command_mut(command_id) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    if let CommandKind::Write(WriteCommand::Insert(insert)) = &cmd.kind {
+        let mut partition_by = Vec::with_capacity(insert.input.options.partitioning_columns.len());
+        let mut i = 0usize;
+        while i < insert.input.options.partitioning_columns.len() {
+            partition_by.push(PartitionColumn::Transform(
+                insert.input.options.partitioning_columns[i].clone(),
+            ));
+            i += 1;
+        }
+        let cluster_by = if insert.input.options.clustering_columns.is_empty() {
+            None
+        } else {
+            let mut cols = Vec::with_capacity(insert.input.options.clustering_columns.len());
+            let mut ci = 0usize;
+            while ci < insert.input.options.clustering_columns.len() {
+                cols.push(ColumnPath::new(vec![
+                    insert.input.options.clustering_columns[ci],
+                ]));
+                ci += 1;
+            }
+            Some(cols)
+        };
+        let definition = TableDefinition {
+            external,
+            columns: Vec::new(),
+            comment: None,
+            constraints: Vec::new(),
+            location: mapped_loc,
+            file_format: mapped_fmt,
+            row_format: None,
+            partition_by,
+            sort_by: insert.input.options.sort_columns.clone(),
+            bucket_by: insert.input.options.bucket_by.clone(),
+            cluster_by,
+            options: insert.input.options.options.clone(),
+            properties: insert.input.options.table_properties.clone(),
+        };
+        let contents = TableContents::Query(insert.input.clone());
+        cmd.kind = CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
+            name: ObjectName::new(mapped_name),
+            definition,
+            mode,
+            contents,
+            empty_result: true,
+            allow_format_path_write: false,
+        }));
+    }
+    Ok(())
+}
+
+fn rewrite_create_table_to_path_insert(
+    graph: &mut PlanGraph,
+    command_id: CommandId,
+    format: SymbolId,
+    path: SymbolId,
+    mode: &InsertMode,
+    existence: WriteExistencePolicy,
+    symbol_map: &[SymbolId],
+) -> PlanResult<()> {
+    let mapped_fmt = require_mapped_symbol(format, symbol_map)?;
+    let mapped_path = require_mapped_symbol(path, symbol_map)?;
+    let Some(cmd) = graph.command_mut(command_id) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    if let CommandKind::Catalog(CatalogCommand::CreateTable(create)) = &cmd.kind
+        && let TableContents::Query(input) = &create.contents
+    {
+        let target = WriteTarget::Path(PathTarget {
+            location: Some(mapped_path),
+            provider: Some(mapped_fmt),
+            local: false,
+            file_format: Some(TableFileFormat::General { format: mapped_fmt }),
+            row_format: None,
+            is_directory_insert: false,
+        });
+        cmd.kind = CommandKind::Write(WriteCommand::Insert(Insert {
+            target,
+            input: input.clone(),
+            mode: mode.clone(),
+            partition: PartitionSpec::default(),
+            existence,
+            is_sql_insert: false,
+            resolve_format_path: false,
+        }));
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_command_resolution_action(
     graph: &mut PlanGraph,
     command_id: CommandId,
@@ -163,110 +282,24 @@ pub(crate) fn apply_command_resolution_action(
             external,
             location,
             file_format,
-        } => {
-            let mapped_name = remap_symbol_list(name.as_slice(), symbol_map)?;
-            let mapped_loc = match location {
-                Some(sym) => Some(require_mapped_symbol(*sym, symbol_map)?),
-                None => None,
-            };
-            let mapped_fmt = match file_format {
-                Some(sym) => Some(TableFileFormat::General {
-                    format: require_mapped_symbol(*sym, symbol_map)?,
-                }),
-                None => None,
-            };
-            let Some(cmd) = graph.command_mut(command_id) else {
-                return Err(PlanError::InvalidResponse {
-                    origin: Origin::none(),
-                });
-            };
-            if let CommandKind::Write(WriteCommand::Insert(insert)) = &cmd.kind {
-                let mut partition_by =
-                    Vec::with_capacity(insert.input.options.partitioning_columns.len());
-                let mut i = 0usize;
-                while i < insert.input.options.partitioning_columns.len() {
-                    partition_by.push(PartitionColumn::Transform(
-                        insert.input.options.partitioning_columns[i].clone(),
-                    ));
-                    i += 1;
-                }
-                let cluster_by = if insert.input.options.clustering_columns.is_empty() {
-                    None
-                } else {
-                    let mut cols =
-                        Vec::with_capacity(insert.input.options.clustering_columns.len());
-                    let mut ci = 0usize;
-                    while ci < insert.input.options.clustering_columns.len() {
-                        cols.push(ColumnPath::new(vec![
-                            insert.input.options.clustering_columns[ci],
-                        ]));
-                        ci += 1;
-                    }
-                    Some(cols)
-                };
-                let definition = TableDefinition {
-                    external: *external,
-                    columns: Vec::new(),
-                    comment: None,
-                    constraints: Vec::new(),
-                    location: mapped_loc,
-                    file_format: mapped_fmt,
-                    row_format: None,
-                    partition_by,
-                    sort_by: insert.input.options.sort_columns.clone(),
-                    bucket_by: insert.input.options.bucket_by.clone(),
-                    cluster_by,
-                    options: insert.input.options.options.clone(),
-                    properties: insert.input.options.table_properties.clone(),
-                };
-                let contents = TableContents::Query(insert.input.clone());
-                cmd.kind = CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
-                    name: ObjectName::new(mapped_name),
-                    definition,
-                    mode: *mode,
-                    contents,
-                    empty_result: true,
-                    allow_format_path_write: false,
-                }));
-            }
-            Ok(())
-        }
+        } => rewrite_insert_to_create_table(
+            graph,
+            command_id,
+            name.as_slice(),
+            *mode,
+            *external,
+            *location,
+            *file_format,
+            symbol_map,
+        ),
         CommandResolutionAction::RewriteCreateTableToPathInsert {
             format,
             path,
             mode,
             existence,
-        } => {
-            let mapped_fmt = require_mapped_symbol(*format, symbol_map)?;
-            let mapped_path = require_mapped_symbol(*path, symbol_map)?;
-            let Some(cmd) = graph.command_mut(command_id) else {
-                return Err(PlanError::InvalidResponse {
-                    origin: Origin::none(),
-                });
-            };
-            if let CommandKind::Catalog(CatalogCommand::CreateTable(create)) = &cmd.kind
-                && let TableContents::Query(input) = &create.contents
-            {
-                let target = WriteTarget::Path(PathTarget {
-                    location: Some(mapped_path),
-                    provider: Some(mapped_fmt),
-                    local: false,
-                    file_format: Some(TableFileFormat::General { format: mapped_fmt }),
-                    row_format: None,
-                    is_directory_insert: false,
-                });
-                cmd.kind = CommandKind::Write(WriteCommand::Insert(Insert {
-                    target,
-                    input: input.clone(),
-                    mode: mode.clone(),
-                    partition: PartitionSpec::default(),
-                    existence: *existence,
-                    is_sql_insert: false,
-                    resolve_format_path: false,
-                }));
-            }
-            Ok(())
-        }
+        } => rewrite_create_table_to_path_insert(
+            graph, command_id, *format, *path, mode, *existence, symbol_map,
+        ),
     }
 }
 
@@ -282,50 +315,124 @@ fn import_command_analyses(
     Ok(())
 }
 
+fn remap_optional_command_symbols(
+    graph: &mut PlanGraph,
+    analysis: &ExternalCommandAnalysis,
+) -> PlanResult<Vec<SymbolId>> {
+    if command_analysis_has_symbols(analysis) {
+        remap_symbol_table(graph, &analysis.symbols)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn remap_optional_command_data_types(
+    graph: &mut PlanGraph,
+    analysis: &ExternalCommandAnalysis,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<DataTypeId>> {
+    if command_analysis_needs_types(analysis) {
+        remap_data_type_table(graph, analysis.data_types.as_slice(), symbol_map)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn import_optional_schema_bindings(
+    graph: &mut PlanGraph,
+    bindings: Option<&Vec<ExternalSchemaBinding>>,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<Option<Vec<SchemaBinding>>> {
+    match bindings {
+        Some(ext_bindings) => Ok(Some(import_external_schema_bindings(
+            graph,
+            ext_bindings.as_slice(),
+            symbol_map,
+            type_map,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn build_optional_evolved_target_binding(
+    graph: &mut PlanGraph,
+    target_override: Option<&(RelationId, Schema)>,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<Option<SchemaBinding>> {
+    match target_override {
+        Some((_, target_schema)) => Ok(Some(build_evolved_target_binding(
+            graph,
+            target_schema,
+            symbol_map,
+            type_map,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn remap_optional_schema(
+    schema: Option<&Schema>,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<Option<Schema>> {
+    match schema {
+        Some(ext_schema) => Ok(Some(remap_schema(ext_schema, symbol_map, type_map)?)),
+        None => Ok(None),
+    }
+}
+
+fn apply_optional_external_insert_mode(
+    graph: &mut PlanGraph,
+    command_id: CommandId,
+    mode_override: Option<&ExternalInsertMode>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<()> {
+    match mode_override {
+        Some(mode) => apply_external_insert_mode(graph, command_id, mode, symbol_map),
+        None => Ok(()),
+    }
+}
+
+fn remap_optional_physical_requirements(
+    requirements: Option<&CommandPhysicalRequirements>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Option<CommandPhysicalRequirements>> {
+    match requirements {
+        Some(req) => Ok(Some(remap_physical_requirements(req, symbol_map)?)),
+        None => Ok(None),
+    }
+}
+
 fn import_command_analysis(graph: &mut PlanGraph, entry: &CommandAnalysisEntry) -> PlanResult<()> {
     verify_command_analysis_site(graph, entry.command, entry.site)?;
     let analysis = &entry.analysis;
-    let has_symbols = command_analysis_has_symbols(analysis);
-    let symbol_map = if has_symbols {
-        remap_symbol_table(graph, &analysis.symbols)?
-    } else {
-        Vec::new()
-    };
-    let needs_types = command_analysis_needs_types(analysis);
-    let type_map = if needs_types {
-        remap_data_type_table(graph, analysis.data_types.as_slice(), symbol_map.as_slice())?
-    } else {
-        Vec::new()
-    };
-    let imported_bindings = match &analysis.schema_bindings {
-        Some(ext_bindings) => Some(import_external_schema_bindings(
-            graph,
-            ext_bindings.as_slice(),
-            symbol_map.as_slice(),
-            type_map.as_slice(),
-        )?),
-        None => None,
-    };
-    let evolved_binding = match &analysis.target_relation_schema_override {
-        Some((_, target_schema)) => Some(build_evolved_target_binding(
-            graph,
-            target_schema,
-            symbol_map.as_slice(),
-            type_map.as_slice(),
-        )?),
-        None => None,
-    };
-    let imported_schema = match &analysis.schema {
-        Some(ext_schema) => Some(remap_schema(
-            ext_schema,
-            symbol_map.as_slice(),
-            type_map.as_slice(),
-        )?),
-        None => None,
-    };
-    if let Some(mode_override) = &analysis.insert_mode_override {
-        apply_external_insert_mode(graph, entry.command, mode_override, symbol_map.as_slice())?;
-    }
+    let symbol_map = remap_optional_command_symbols(graph, analysis)?;
+    let type_map = remap_optional_command_data_types(graph, analysis, symbol_map.as_slice())?;
+    let imported_bindings = import_optional_schema_bindings(
+        graph,
+        analysis.schema_bindings.as_ref(),
+        symbol_map.as_slice(),
+        type_map.as_slice(),
+    )?;
+    let evolved_binding = build_optional_evolved_target_binding(
+        graph,
+        analysis.target_relation_schema_override.as_ref(),
+        symbol_map.as_slice(),
+        type_map.as_slice(),
+    )?;
+    let imported_schema = remap_optional_schema(
+        analysis.schema.as_ref(),
+        symbol_map.as_slice(),
+        type_map.as_slice(),
+    )?;
+    apply_optional_external_insert_mode(
+        graph,
+        entry.command,
+        analysis.insert_mode_override.as_deref(),
+        symbol_map.as_slice(),
+    )?;
     let imported_dynamic = import_external_dynamic_expressions(
         graph,
         analysis.dynamic_expressions.as_slice(),
@@ -333,10 +440,10 @@ fn import_command_analysis(graph: &mut PlanGraph, entry: &CommandAnalysisEntry) 
     )?;
     let imported_inputs =
         import_extra_executable_inputs(graph, analysis.extra_executable_inputs.as_slice())?;
-    let imported_requirements = match &analysis.physical_requirements {
-        Some(req) => Some(remap_physical_requirements(req, symbol_map.as_slice())?),
-        None => None,
-    };
+    let imported_requirements = remap_optional_physical_requirements(
+        analysis.physical_requirements.as_ref(),
+        symbol_map.as_slice(),
+    )?;
 
     let Some(cmd) = graph.command_mut(entry.command) else {
         return Err(PlanError::InvalidResponse {

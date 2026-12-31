@@ -39,6 +39,93 @@ pub(crate) fn join_condition_contains_subquery(
     false
 }
 
+fn wrap_optional_residual_filter(
+    graph: &mut PlanGraph,
+    current: RelationId,
+    residuals: &[ExpressionId],
+    ctx: SubqueryRewriteContext<'_>,
+) -> PlanResult<RelationId> {
+    let Some(residual_pred) =
+        combine_conjuncts(graph, residuals, ctx.boolean_type, ctx.and_name, ctx.origin)?
+    else {
+        return Ok(current);
+    };
+    let cur_schema = graph.require_relation_schema(current, ctx.origin)?.clone();
+    graph.add_relation_detached(Relation {
+        kind: RelationKind::Filter(Filter {
+            input: current,
+            predicate: residual_pred,
+        }),
+        schema: Deferred::Ready(cur_schema),
+        origin: ctx.origin,
+    })
+}
+
+fn rewrite_inner_join_with_subqueries(
+    graph: &mut PlanGraph,
+    join: Join,
+    combined_filter: Option<ExpressionId>,
+    orig_out_schema: RelationSchema,
+    mapped: &[Option<RelationId>],
+    ctx: SubqueryRewriteContext<'_>,
+) -> PlanResult<RelationId> {
+    let origin = ctx.origin;
+    let base_join = graph.add_relation_detached(Relation {
+        kind: RelationKind::Join(join),
+        schema: Deferred::Ready(orig_out_schema.clone()),
+        origin,
+    })?;
+    let Some(pred) = combined_filter else {
+        return Ok(base_join);
+    };
+    let conjuncts = split_conjuncts(graph, pred)?;
+    let mut residuals = Vec::new();
+    let current = rewrite_filter_conjuncts(
+        graph,
+        base_join,
+        conjuncts.as_slice(),
+        mapped,
+        &mut residuals,
+        ctx,
+    )?;
+    let filtered = wrap_optional_residual_filter(graph, current, residuals.as_slice(), ctx)?;
+    let final_schema = graph.require_relation_schema(filtered, origin)?.clone();
+    if final_schema.attributes.len() != orig_out_schema.attributes.len() {
+        return project_to_attributes(
+            graph,
+            filtered,
+            orig_out_schema.attributes.as_slice(),
+            origin,
+        );
+    }
+    Ok(filtered)
+}
+
+fn rewrite_outer_join_filter(
+    graph: &mut PlanGraph,
+    left: &mut RelationId,
+    right: &mut RelationId,
+    combined_filter: Option<ExpressionId>,
+    mapped: &[Option<RelationId>],
+    ctx: SubqueryRewriteContext<'_>,
+) -> PlanResult<Option<ExpressionId>> {
+    let Some(filter_expr) = combined_filter else {
+        return Ok(None);
+    };
+    if !expressions_contain_subquery(graph, &[filter_expr]) {
+        return Ok(Some(filter_expr));
+    }
+    let (next_left, f1) =
+        rewrite_scalar_subqueries_in_expr(graph, *left, filter_expr, mapped, ctx)?;
+    *left = next_left;
+    if !expressions_contain_subquery(graph, &[f1]) {
+        return Ok(Some(f1));
+    }
+    let (next_right, f2) = rewrite_scalar_subqueries_in_expr(graph, *right, f1, mapped, ctx)?;
+    *right = next_right;
+    Ok(Some(f2))
+}
+
 pub(crate) fn rewrite_join_with_subqueries(
     graph: &mut PlanGraph,
     join: Join,
@@ -71,84 +158,32 @@ pub(crate) fn rewrite_join_with_subqueries(
     )?;
 
     if join.kind == JoinKind::Inner {
-        let base_join = graph.add_relation_detached(Relation {
-            kind: RelationKind::Join(Join {
-                left,
-                right,
-                kind: JoinKind::Inner,
-                condition: Deferred::Ready(JoinCondition {
-                    equi_keys: kept_equi,
-                    filter: None,
-                    null_aware: cond.null_aware,
-                }),
-                join_data_type: join.join_data_type,
-                strategy: join.strategy,
+        let inner_join = Join {
+            left,
+            right,
+            kind: JoinKind::Inner,
+            condition: Deferred::Ready(JoinCondition {
+                equi_keys: kept_equi,
+                filter: None,
+                null_aware: cond.null_aware,
             }),
-            schema: Deferred::Ready(orig_out_schema.clone()),
-            origin,
-        })?;
-        let Some(pred) = combined_filter else {
-            return Ok(base_join);
+            join_data_type: join.join_data_type,
+            strategy: join.strategy,
         };
-        let conjuncts = split_conjuncts(graph, pred)?;
-        let mut residuals = Vec::new();
-        let current = rewrite_filter_conjuncts(
+        return rewrite_inner_join_with_subqueries(
             graph,
-            base_join,
-            conjuncts.as_slice(),
+            inner_join,
+            combined_filter,
+            orig_out_schema,
             mapped,
-            &mut residuals,
             ctx,
-        )?;
-        let filtered = match combine_conjuncts(
-            graph,
-            residuals.as_slice(),
-            ctx.boolean_type,
-            ctx.and_name,
-            origin,
-        )? {
-            Some(residual_pred) => {
-                let cur_schema = graph.require_relation_schema(current, origin)?.clone();
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Filter(Filter {
-                        input: current,
-                        predicate: residual_pred,
-                    }),
-                    schema: Deferred::Ready(cur_schema),
-                    origin,
-                })?
-            }
-            None => current,
-        };
-        let final_schema = graph.require_relation_schema(filtered, origin)?.clone();
-        if final_schema.attributes.len() != orig_out_schema.attributes.len() {
-            return project_to_attributes(
-                graph,
-                filtered,
-                orig_out_schema.attributes.as_slice(),
-                origin,
-            );
-        }
-        return Ok(filtered);
+        );
     }
 
     // Non-inner join: rewrite uncorrelated / left-side subqueries on `left` and
     // right-side subqueries on `right`, then project back to `orig_out_schema`.
-    let final_filter = match combined_filter {
-        Some(f) if expressions_contain_subquery(graph, &[f]) => {
-            let (next_left, f1) = rewrite_scalar_subqueries_in_expr(graph, left, f, mapped, ctx)?;
-            left = next_left;
-            if expressions_contain_subquery(graph, &[f1]) {
-                let (next_right, f2) =
-                    rewrite_scalar_subqueries_in_expr(graph, right, f1, mapped, ctx)?;
-                right = next_right;
-                Some(f2)
-            } else {
-                Some(f1)
-            }
-        }
-        other => other,
-    };
+    let final_filter =
+        rewrite_outer_join_filter(graph, &mut left, &mut right, combined_filter, mapped, ctx)?;
     let updated_left_schema = graph.require_relation_schema(left, origin)?.clone();
     let updated_right_schema = graph.require_relation_schema(right, origin)?.clone();
     let updated_join_schema =

@@ -4,11 +4,12 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CommandId, Deferred, Expression, ExpressionId, ExpressionKind, ExpressionScope,
-    ExpressionUseContext, JoinCriteriaSyntax, Origin, PlanGraph, Relation, RelationExtension,
-    RelationId, RelationKind, RelationSchema, Schema, SelectItem, SiteId, SnapshotDefinition,
-    SnapshotId, SnapshotKey, SnapshotMetadata, SourceDefinition, SourceId, SourceKey,
-    SubqueryAlias, SurfaceRelationOp, SymbolId,
+    Command, CommandId, CommandPhysicalRequirements, Deferred, DynamicExpression, Expression,
+    ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext, JoinCriteriaSyntax,
+    Origin, PlanGraph, Relation, RelationExtension, RelationId, RelationKind, RelationSchema,
+    Schema, SchemaBinding, SelectItem, SiteId, SnapshotDefinition, SnapshotId, SnapshotKey,
+    SnapshotMetadata, SourceDefinition, SourceId, SourceKey, SubqueryAlias, SurfaceRelationOp,
+    SymbolId,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -34,8 +35,8 @@ use crate::analysis::source::helpers::{
     remap_data_type_table, remap_schema, remap_symbol_table, require_mapped_symbol,
 };
 use crate::analysis::source::types::{
-    CommandResolutionAction, ExternalSchemaDescription, ExternalSourceDescription,
-    ResolvedSourceEntry, ResolvedSourcePayload,
+    CommandResolutionAction, ExternalInsertMode, ExternalSchemaDescription,
+    ExternalSourceDescription, ExternalViewDescription, ResolvedSourceEntry, ResolvedSourcePayload,
 };
 
 /// Imports validated external source, view, local relation, and command descriptions into a `PlanGraph`.
@@ -83,6 +84,290 @@ fn import_resolved_sources(
     Ok(())
 }
 
+fn import_resolved_table_source(
+    graph: &mut PlanGraph,
+    entry: &ResolvedSourceEntry,
+    description: &ExternalSourceDescription,
+) -> PlanResult<()> {
+    let Some(relation_id) = entry.relation else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    let (source_id, snapshot_id, schema) = import_external_source(graph, description)?;
+    let attributes = graph.allocate_attributes(schema.fields.as_slice())?;
+    let relation_schema = RelationSchema {
+        attributes,
+        metadata: schema.metadata,
+    };
+    let Some(relation) = graph.relation_mut(relation_id) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    let RelationKind::Scan(scan) = &mut relation.kind else {
+        return Err(PlanError::InvalidResponse {
+            origin: relation.origin,
+        });
+    };
+    if scan.site != entry.site {
+        return Err(PlanError::InvalidResponse {
+            origin: relation.origin,
+        });
+    }
+    scan.source = Deferred::Ready(source_id);
+    scan.snapshot = Deferred::Ready(snapshot_id);
+    relation.schema = Deferred::Ready(relation_schema);
+    Ok(())
+}
+
+fn require_view_scan_origin(
+    graph: &PlanGraph,
+    relation_id: RelationId,
+    site: SiteId,
+) -> PlanResult<Origin> {
+    let Some(relation) = graph.relation(relation_id) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    match &relation.kind {
+        RelationKind::Scan(scan) if scan.site == site => Ok(relation.origin),
+        _ => Err(PlanError::InvalidResponse {
+            origin: relation.origin,
+        }),
+    }
+}
+
+fn wrap_imported_view_alias(
+    graph: &mut PlanGraph,
+    view: &ExternalViewDescription,
+    imported_root: RelationId,
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    let Some(alias_sym) = view.alias else {
+        return Ok(imported_root);
+    };
+    let alias_text = view.fragment.require_symbol_owned(alias_sym, origin)?;
+    let mapped_alias = graph.intern_symbol_owned(alias_text)?;
+    let mapped_columns =
+        remap_view_column_names(graph, &view.fragment, view.column_names.as_slice(), origin)?;
+    graph.add_relation_detached(Relation::new(
+        RelationKind::SubqueryAlias(SubqueryAlias {
+            input: imported_root,
+            alias: mapped_alias,
+            qualifier: Vec::new(),
+            columns: mapped_columns,
+        }),
+        origin,
+    ))
+}
+
+fn import_resolved_view_source(
+    graph: &mut PlanGraph,
+    entry: &ResolvedSourceEntry,
+    view: &ExternalViewDescription,
+    view_replacements: &mut Vec<(RelationId, RelationId)>,
+) -> PlanResult<()> {
+    let Some(relation_id) = entry.relation else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    let origin = require_view_scan_origin(graph, relation_id, entry.site)?;
+    let imported_root = import_plan_graph_fragment(graph, &view.fragment, origin)?;
+    let wrapped = wrap_imported_view_alias(graph, view, imported_root, origin)?;
+    view_replacements.push((relation_id, wrapped));
+    Ok(())
+}
+
+fn import_resolved_schema_relation(
+    graph: &mut PlanGraph,
+    relation_id: RelationId,
+    description: &ExternalSchemaDescription,
+    schema: Schema,
+) -> PlanResult<()> {
+    let attributes = graph.allocate_attributes(schema.fields.as_slice())?;
+    let relation_schema = RelationSchema {
+        attributes,
+        metadata: schema.metadata,
+    };
+    let scan_site = scan_relation_site(graph, relation_id);
+    let ext_kind = match scan_site {
+        Some(_) => Some(graph.intern_symbol("TableFunction")?),
+        None => None,
+    };
+    let Some(relation) = graph.relation_mut(relation_id) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    if let (Some(site), Some(kind)) = (scan_site, ext_kind) {
+        relation.kind = RelationKind::Extension(RelationExtension {
+            site,
+            kind,
+            payload_id: 0,
+            inputs: Vec::new(),
+            effect: description.effects,
+        });
+    }
+    relation.schema = Deferred::Ready(relation_schema);
+    Ok(())
+}
+
+fn schema_description_needs_symbol_map(description: &ExternalSchemaDescription) -> bool {
+    let has_req_symbols = match &description.physical_requirements {
+        Some(req) => req.has_symbols(),
+        None => false,
+    };
+    let has_non_trivial_action = !matches!(
+        description.action,
+        CommandResolutionAction::Keep | CommandResolutionAction::Skip
+    );
+    !description.schema_bindings.is_empty()
+        || !description.dynamic_expressions.is_empty()
+        || description.insert_mode_override.is_some()
+        || has_req_symbols
+        || has_non_trivial_action
+}
+
+fn remap_schema_description_symbols(
+    graph: &mut PlanGraph,
+    description: &ExternalSchemaDescription,
+) -> PlanResult<Vec<SymbolId>> {
+    if schema_description_needs_symbol_map(description) {
+        remap_symbol_table(graph, &description.symbols)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn import_schema_description_bindings(
+    graph: &mut PlanGraph,
+    description: &ExternalSchemaDescription,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<SchemaBinding>> {
+    if description.schema_bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let type_map = remap_data_type_table(graph, description.data_types.as_slice(), symbol_map)?;
+    import_external_schema_bindings(
+        graph,
+        description.schema_bindings.as_slice(),
+        symbol_map,
+        type_map.as_slice(),
+    )
+}
+
+fn apply_schema_description_insert_mode(
+    graph: &mut PlanGraph,
+    command_id: CommandId,
+    mode_override: Option<&ExternalInsertMode>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<()> {
+    match mode_override {
+        Some(mode) => apply_external_insert_mode(graph, command_id, mode, symbol_map),
+        None => Ok(()),
+    }
+}
+
+fn remap_schema_description_requirements(
+    requirements: Option<&CommandPhysicalRequirements>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Option<CommandPhysicalRequirements>> {
+    match requirements {
+        Some(req) => Ok(Some(remap_physical_requirements(req, symbol_map)?)),
+        None => Ok(None),
+    }
+}
+
+fn is_command_rewrite_action(action: &CommandResolutionAction) -> bool {
+    matches!(
+        action,
+        CommandResolutionAction::RewriteCreateTableToPathInsert { .. }
+            | CommandResolutionAction::RewriteInsertToCreateTable { .. }
+    )
+}
+
+fn apply_resolved_command_schema_fields(
+    command: &mut Command,
+    description: &ExternalSchemaDescription,
+    schema: Schema,
+    bindings: Vec<SchemaBinding>,
+    imported_dynamic: Vec<DynamicExpression>,
+    imported_requirements: Option<CommandPhysicalRequirements>,
+) {
+    command.schema = Deferred::Ready(schema);
+    if let Some(result) = description.result {
+        command.result = Deferred::Ready(result);
+    }
+    command.schema_bindings = bindings;
+    append_dynamic_expressions(&mut command.dynamic_expressions, imported_dynamic);
+    command.defer_command_expressions = description.defer_command_expressions;
+    command.effects = Deferred::Ready(description.effects);
+    command.skipped =
+        description.skipped || matches!(description.action, CommandResolutionAction::Skip);
+    if let Some(exec_inputs) = &description.executable_inputs {
+        command.executable_inputs = Deferred::Ready(exec_inputs.clone());
+    }
+    command.requires_driver_handle = description.requires_driver_handle;
+    if let Some(req) = imported_requirements {
+        command.physical_requirements = req;
+    }
+}
+
+fn import_resolved_command_schema(
+    graph: &mut PlanGraph,
+    command_id: CommandId,
+    description: &ExternalSchemaDescription,
+    schema: Schema,
+) -> PlanResult<()> {
+    let symbol_map = remap_schema_description_symbols(graph, description)?;
+    let bindings = import_schema_description_bindings(graph, description, symbol_map.as_slice())?;
+    apply_command_resolution_action(
+        graph,
+        command_id,
+        &description.action,
+        symbol_map.as_slice(),
+    )?;
+    apply_schema_description_insert_mode(
+        graph,
+        command_id,
+        description.insert_mode_override.as_deref(),
+        symbol_map.as_slice(),
+    )?;
+    let imported_dynamic = import_external_dynamic_expressions(
+        graph,
+        description.dynamic_expressions.as_slice(),
+        symbol_map.as_slice(),
+    )?;
+    let imported_requirements = remap_schema_description_requirements(
+        description.physical_requirements.as_ref(),
+        symbol_map.as_slice(),
+    )?;
+    let Some(command) = graph.command_mut(command_id) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    if is_command_rewrite_action(&description.action) {
+        command.schema = Deferred::pending();
+        return Ok(());
+    }
+    apply_resolved_command_schema_fields(
+        command,
+        description,
+        schema,
+        bindings,
+        imported_dynamic,
+        imported_requirements,
+    );
+    if let Some(slot_defaults) = &description.insert_defaults {
+        apply_insert_default_fragments(graph, command_id, slot_defaults.as_slice())?;
+    }
+    Ok(())
+}
+
 fn import_resolved_source(
     graph: &mut PlanGraph,
     entry: &ResolvedSourceEntry,
@@ -90,203 +375,17 @@ fn import_resolved_source(
 ) -> PlanResult<()> {
     match &entry.payload {
         ResolvedSourcePayload::Table(description) => {
-            let Some(relation_id) = entry.relation else {
-                return Err(PlanError::InvalidResponse {
-                    origin: Origin::none(),
-                });
-            };
-            let (source_id, snapshot_id, schema) = import_external_source(graph, description)?;
-            let attributes = graph.allocate_attributes(schema.fields.as_slice())?;
-            let relation_schema = RelationSchema {
-                attributes,
-                metadata: schema.metadata,
-            };
-            let Some(relation) = graph.relation_mut(relation_id) else {
-                return Err(PlanError::InvalidResponse {
-                    origin: Origin::none(),
-                });
-            };
-            let RelationKind::Scan(scan) = &mut relation.kind else {
-                return Err(PlanError::InvalidResponse {
-                    origin: relation.origin,
-                });
-            };
-            if scan.site != entry.site {
-                return Err(PlanError::InvalidResponse {
-                    origin: relation.origin,
-                });
-            }
-            scan.source = Deferred::Ready(source_id);
-            scan.snapshot = Deferred::Ready(snapshot_id);
-            relation.schema = Deferred::Ready(relation_schema);
-            Ok(())
+            import_resolved_table_source(graph, entry, description)
         }
         ResolvedSourcePayload::View(view) => {
-            let Some(relation_id) = entry.relation else {
-                return Err(PlanError::InvalidResponse {
-                    origin: Origin::none(),
-                });
-            };
-            let origin = match graph.relation(relation_id) {
-                Some(relation) => match &relation.kind {
-                    RelationKind::Scan(scan) if scan.site == entry.site => relation.origin,
-                    _ => {
-                        return Err(PlanError::InvalidResponse {
-                            origin: relation.origin,
-                        });
-                    }
-                },
-                None => {
-                    return Err(PlanError::InvalidResponse {
-                        origin: Origin::none(),
-                    });
-                }
-            };
-            let imported_root = import_plan_graph_fragment(graph, &view.fragment, origin)?;
-            let wrapped = match view.alias {
-                Some(alias_sym) => {
-                    let alias_text = view.fragment.require_symbol_owned(alias_sym, origin)?;
-                    let mapped_alias = graph.intern_symbol_owned(alias_text)?;
-                    let mapped_columns = remap_view_column_names(
-                        graph,
-                        &view.fragment,
-                        view.column_names.as_slice(),
-                        origin,
-                    )?;
-                    graph.add_relation_detached(Relation::new(
-                        RelationKind::SubqueryAlias(SubqueryAlias {
-                            input: imported_root,
-                            alias: mapped_alias,
-                            qualifier: Vec::new(),
-                            columns: mapped_columns,
-                        }),
-                        origin,
-                    ))?
-                }
-                None => imported_root,
-            };
-            view_replacements.push((relation_id, wrapped));
-            Ok(())
+            import_resolved_view_source(graph, entry, view, view_replacements)
         }
         ResolvedSourcePayload::Schema(description) => {
             let schema = import_external_schema(graph, description)?;
             if let Some(relation_id) = entry.relation {
-                let attributes = graph.allocate_attributes(schema.fields.as_slice())?;
-                let relation_schema = RelationSchema {
-                    attributes,
-                    metadata: schema.metadata,
-                };
-                let scan_site = scan_relation_site(graph, relation_id);
-                let ext_kind = match scan_site {
-                    Some(_) => Some(graph.intern_symbol("TableFunction")?),
-                    None => None,
-                };
-                let Some(relation) = graph.relation_mut(relation_id) else {
-                    return Err(PlanError::InvalidResponse {
-                        origin: Origin::none(),
-                    });
-                };
-                if let (Some(site), Some(kind)) = (scan_site, ext_kind) {
-                    relation.kind = RelationKind::Extension(RelationExtension {
-                        site,
-                        kind,
-                        payload_id: 0,
-                        inputs: Vec::new(),
-                        effect: description.effects,
-                    });
-                }
-                relation.schema = Deferred::Ready(relation_schema);
-                Ok(())
+                import_resolved_schema_relation(graph, relation_id, description, schema)
             } else if let Some(command_id) = entry.command {
-                let has_req_symbols = match &description.physical_requirements {
-                    Some(req) => req.has_symbols(),
-                    None => false,
-                };
-                let needs_symbol_map = !description.schema_bindings.is_empty()
-                    || !description.dynamic_expressions.is_empty()
-                    || description.insert_mode_override.is_some()
-                    || has_req_symbols
-                    || !matches!(
-                        description.action,
-                        CommandResolutionAction::Keep | CommandResolutionAction::Skip
-                    );
-                let symbol_map = if needs_symbol_map {
-                    remap_symbol_table(graph, &description.symbols)?
-                } else {
-                    Vec::new()
-                };
-                let bindings = if !description.schema_bindings.is_empty() {
-                    let type_map = remap_data_type_table(
-                        graph,
-                        description.data_types.as_slice(),
-                        symbol_map.as_slice(),
-                    )?;
-                    import_external_schema_bindings(
-                        graph,
-                        description.schema_bindings.as_slice(),
-                        symbol_map.as_slice(),
-                        type_map.as_slice(),
-                    )?
-                } else {
-                    Vec::new()
-                };
-                apply_command_resolution_action(
-                    graph,
-                    command_id,
-                    &description.action,
-                    symbol_map.as_slice(),
-                )?;
-                if let Some(mode_override) = &description.insert_mode_override {
-                    apply_external_insert_mode(
-                        graph,
-                        command_id,
-                        mode_override,
-                        symbol_map.as_slice(),
-                    )?;
-                }
-                let imported_dynamic = import_external_dynamic_expressions(
-                    graph,
-                    description.dynamic_expressions.as_slice(),
-                    symbol_map.as_slice(),
-                )?;
-                let imported_requirements = match &description.physical_requirements {
-                    Some(req) => Some(remap_physical_requirements(req, symbol_map.as_slice())?),
-                    None => None,
-                };
-                let Some(command) = graph.command_mut(command_id) else {
-                    return Err(PlanError::InvalidResponse {
-                        origin: Origin::none(),
-                    });
-                };
-                if matches!(
-                    description.action,
-                    CommandResolutionAction::RewriteCreateTableToPathInsert { .. }
-                        | CommandResolutionAction::RewriteInsertToCreateTable { .. }
-                ) {
-                    command.schema = Deferred::pending();
-                    return Ok(());
-                }
-                command.schema = Deferred::Ready(schema);
-                if let Some(result) = description.result {
-                    command.result = Deferred::Ready(result);
-                }
-                command.schema_bindings = bindings;
-                append_dynamic_expressions(&mut command.dynamic_expressions, imported_dynamic);
-                command.defer_command_expressions = description.defer_command_expressions;
-                command.effects = Deferred::Ready(description.effects);
-                command.skipped = description.skipped
-                    || matches!(description.action, CommandResolutionAction::Skip);
-                if let Some(exec_inputs) = &description.executable_inputs {
-                    command.executable_inputs = Deferred::Ready(exec_inputs.clone());
-                }
-                command.requires_driver_handle = description.requires_driver_handle;
-                if let Some(req) = imported_requirements {
-                    command.physical_requirements = req;
-                }
-                if let Some(slot_defaults) = &description.insert_defaults {
-                    apply_insert_default_fragments(graph, command_id, slot_defaults.as_slice())?;
-                }
-                Ok(())
+                import_resolved_command_schema(graph, command_id, description, schema)
             } else {
                 Err(PlanError::InvalidResponse {
                     origin: Origin::none(),

@@ -781,18 +781,18 @@ def schedule.markers.PhysicalPlan.from_plan
     Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 83:4-91:5
     Visibility: public -/
 def schedule.markers.PhysicalPlan.try_from_imported_graph
-  (graph : sail_plan_core.graph.PlanGraph) :
+  (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result schedule.markers.PhysicalPlan
     sail_plan_core.error.PlanError)
   := do
-  let b ← sail_plan_core.graph.validate.PlanGraph.is_valid_storage graph
+  let b ← sail_plan_core.graph.validate.PlanGraph.is_valid_storage graph1
   if b
   then
-    let r ← sail_plan_core.boundary.check_dispatch_constraints graph
+    let r ← sail_plan_core.boundary.check_dispatch_constraints graph1
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
-      ok (core.result.Result.Ok { graph })
+      ok (core.result.Result.Ok { graph := graph1 })
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         schedule.markers.PhysicalPlan (core.convert.From.Blanket
@@ -832,15 +832,15 @@ def schedule.markers.PhysicalPlan.root_placement
 /-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::Plan<sail_plan_core::rule::Initial>}::from_validated_input]:
     Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 115:4-122:5 -/
 def schedule.markers.PlanInitial.from_validated_input
-  (graph : sail_plan_core.graph.PlanGraph) :
+  (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result (schedule.markers.Plan
     schedule.markers.InputValidatedMarker) sail_plan_core.error.PlanError)
   := do
-  let r ← sail_plan_core.boundary.check_input_boundary graph
+  let r ← sail_plan_core.boundary.check_input_boundary graph1
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
-    let r1 ← sail_plan_core.graph.compact.PlanGraph.compact graph
+    let r1 ← sail_plan_core.graph.compact.PlanGraph.compact graph1
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -887,8 +887,8 @@ def schedule.markers.Plan.apply_tracked
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let (graph, changed) := val
-    ok (core.result.Result.Ok ({ graph, marker := () }, changed))
+    let (graph1, changed) := val
+    ok (core.result.Result.Ok ({ graph := graph1, marker := () }, changed))
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
       ((schedule.markers.Plan (sail_plan_core.rule.After R M)) × Bool)
@@ -905,11 +905,11 @@ def schedule.markers.Plan.impl.graph
 /-- [sail_plan_engine::schedule::markers::is_final_command_analysis_metadata_only]:
     Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 459:0-492:1 -/
 def schedule.markers.is_final_command_analysis_metadata_only
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entry : sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry) :
   RustM Bool
   := do
-  let o ← sail_plan_core.graph.access.PlanGraph.command graph entry.command
+  let o ← sail_plan_core.graph.access.PlanGraph.command graph1 entry.command
   match o with
   | core.option.Option.None => ok false
   | core.option.Option.Some command =>
@@ -955,7 +955,7 @@ def schedule.markers.is_final_command_analysis_metadata_only
     Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 450:4-455:5 -/
 @[rust_loop_body]
 def schedule.markers.all_final_command_analyses_metadata_only_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice
   sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry)
   (i : Std.Usize) (ok1 : Bool) :
@@ -966,7 +966,7 @@ def schedule.markers.all_final_command_analyses_metadata_only_loop.body
   then
     let cae ← Slice.index_usize entries i
     let b ←
-      schedule.markers.is_final_command_analysis_metadata_only graph cae
+      schedule.markers.is_final_command_analysis_metadata_only graph1 cae
     let ok2 ← if b
                 then ok ok1
                 else ok false
@@ -978,7 +978,7 @@ def schedule.markers.all_final_command_analyses_metadata_only_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 450:4-455:5 -/
 @[rust_loop]
 def schedule.markers.all_final_command_analyses_metadata_only_loop
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice
   sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry)
   (i : Std.Usize) (ok1 : Bool) :
@@ -986,20 +986,20 @@ def schedule.markers.all_final_command_analyses_metadata_only_loop
   := do
   loop
     (fun (i1, ok2) =>
-      schedule.markers.all_final_command_analyses_metadata_only_loop.body graph
-      entries i1 ok2)
+      schedule.markers.all_final_command_analyses_metadata_only_loop.body
+      graph1 entries i1 ok2)
     (i, ok1)
 
 /-- [sail_plan_engine::schedule::markers::all_final_command_analyses_metadata_only]:
     Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 444:0-457:1 -/
 @[reducible]
 def schedule.markers.all_final_command_analyses_metadata_only
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice
   sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry) :
   RustM Bool
   := do
-  schedule.markers.all_final_command_analyses_metadata_only_loop graph entries
+  schedule.markers.all_final_command_analyses_metadata_only_loop graph1 entries
     0#usize true
 
 /-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::Plan<M>}::apply_final_command_analysis]:
@@ -2595,12 +2595,12 @@ def schedule.pipeline.transitions.StateHead.step_bind_columns
 /-- [sail_plan_engine::schedule::steps::checks::is_explain_root]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 87:0-95:1 -/
 def schedule.steps.checks.is_explain_root
-  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  let pr ← sail_plan_core.graph.access.PlanGraph.root graph
+  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  let pr ← sail_plan_core.graph.access.PlanGraph.root graph1
   match pr with
   | sail_plan_core.graph.PlanRoot.Relation _ => ok false
   | sail_plan_core.graph.PlanRoot.Command command_id =>
-    let o ← sail_plan_core.graph.access.PlanGraph.command graph command_id
+    let o ← sail_plan_core.graph.access.PlanGraph.command graph1 command_id
     match o with
     | core.option.Option.None => ok false
     | core.option.Option.Some command =>
@@ -2620,7 +2620,7 @@ def schedule.steps.checks.is_explain_root
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 159:4-171:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_command_prepare_requests_loop.body
-  (graph : sail_plan_core.graph.PlanGraph) (for_explain : Bool)
+  (graph1 : sail_plan_core.graph.PlanGraph) (for_explain : Bool)
   (iter : alloc.vec.into_iter.IntoIter
   schedule.steps.checks.PendingCommandPrepareItem)
   (pairs : alloc.vec.Vec (schedule.steps.checks.PendingCommandPrepareItem ×
@@ -2638,7 +2638,7 @@ def schedule.steps.requests.build_command_prepare_requests_loop.body
   | core.option.Option.None => ok (done (core.result.Result.Ok pairs))
   | core.option.Option.Some item =>
     let r ←
-      sail_plan_core.graph.builder.PlanGraph.extract_command_subgraph graph
+      sail_plan_core.graph.builder.PlanGraph.extract_command_subgraph graph1
         item.command
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -2667,7 +2667,7 @@ def schedule.steps.requests.build_command_prepare_requests_loop.body
 def schedule.steps.requests.build_command_prepare_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
   schedule.steps.checks.PendingCommandPrepareItem)
-  (graph : sail_plan_core.graph.PlanGraph) (for_explain : Bool)
+  (graph1 : sail_plan_core.graph.PlanGraph) (for_explain : Bool)
   (pairs : alloc.vec.Vec (schedule.steps.checks.PendingCommandPrepareItem ×
   runtime.messages.CommandPrepareRequest)) :
   RustM (core.result.Result (alloc.vec.Vec
@@ -2676,20 +2676,20 @@ def schedule.steps.requests.build_command_prepare_requests_loop
   := do
   loop
     (fun (iter1, pairs1) =>
-      schedule.steps.requests.build_command_prepare_requests_loop.body graph
+      schedule.steps.requests.build_command_prepare_requests_loop.body graph1
       for_explain iter1 pairs1)
     (iter, pairs)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_command_prepare_requests]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 153:0-171:1 -/
 def schedule.steps.requests.build_command_prepare_requests
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec schedule.steps.checks.PendingCommandPrepareItem) :
   RustM (core.result.Result (alloc.vec.Vec
     (schedule.steps.checks.PendingCommandPrepareItem ×
     runtime.messages.CommandPrepareRequest)) sail_plan_core.error.PlanError)
   := do
-  let for_explain ← schedule.steps.checks.is_explain_root graph
+  let for_explain ← schedule.steps.checks.is_explain_root graph1
   let i ← alloc.vec.Vec.len items
   let pairs ←
     alloc.vec.Vec.with_capacity
@@ -2698,21 +2698,21 @@ def schedule.steps.requests.build_command_prepare_requests
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       items
-  schedule.steps.requests.build_command_prepare_requests_loop iter graph
+  schedule.steps.requests.build_command_prepare_requests_loop iter graph1
     for_explain pairs
 
 /-- [sail_plan_engine::schedule::steps::checks::collect_pending_command_preparations]: loop body 0:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 69:4-83:5 -/
 @[rust_loop_body]
 def schedule.steps.checks.collect_pending_command_preparations_loop.body
-  (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
+  (graph1 : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
   (items : alloc.vec.Vec schedule.steps.checks.PendingCommandPrepareItem)
   (i : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec
     schedule.steps.checks.PendingCommandPrepareItem) × Std.Usize)
     (alloc.vec.Vec schedule.steps.checks.PendingCommandPrepareItem))
   := do
-  let s ← sail_plan_core.graph.access.PlanGraph.commands graph
+  let s ← sail_plan_core.graph.access.PlanGraph.commands graph1
   let i1 ← core.slice.Slice.len s
   if i < i1
   then
@@ -2748,7 +2748,7 @@ def schedule.steps.checks.collect_pending_command_preparations_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 69:4-83:5 -/
 @[rust_loop]
 def schedule.steps.checks.collect_pending_command_preparations_loop
-  (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
+  (graph1 : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
   (items : alloc.vec.Vec schedule.steps.checks.PendingCommandPrepareItem)
   (i : Std.Usize) :
   RustM (alloc.vec.Vec schedule.steps.checks.PendingCommandPrepareItem)
@@ -2756,21 +2756,21 @@ def schedule.steps.checks.collect_pending_command_preparations_loop
   loop
     (fun (items1, i1) =>
       schedule.steps.checks.collect_pending_command_preparations_loop.body
-      graph reachable items1 i1)
+      graph1 reachable items1 i1)
     (items, i)
 
 /-- [sail_plan_engine::schedule::steps::checks::collect_pending_command_preparations]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 63:0-85:1 -/
 def schedule.steps.checks.collect_pending_command_preparations
-  (graph : sail_plan_core.graph.PlanGraph) :
+  (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec schedule.steps.checks.PendingCommandPrepareItem)
   := do
   let reachable ←
     sail_plan_core.graph.compact.reachability.PlanGraph.reachable_commands
-      graph
+      graph1
   let items ←
     alloc.vec.Vec.new schedule.steps.checks.PendingCommandPrepareItem
-  schedule.steps.checks.collect_pending_command_preparations_loop graph
+  schedule.steps.checks.collect_pending_command_preparations_loop graph1
     reachable items 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_command_prepare_requests]: loop body 0:
@@ -2910,7 +2910,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_command_preparations
 /-- [sail_plan_engine::schedule::steps::requests::snapshot_version]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 667:0-681:1 -/
 def schedule.steps.requests.snapshot_version
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (candidate :
   sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate) :
   RustM (core.result.Result (core.option.Option alloc.string.String)
@@ -2920,7 +2920,7 @@ def schedule.steps.requests.snapshot_version
   | core.option.Option.None =>
     ok (core.result.Result.Ok core.option.Option.None)
   | core.option.Option.Some snapshot_id =>
-    let pr ← sail_plan_core.graph.access.PlanGraph.resources graph
+    let pr ← sail_plan_core.graph.access.PlanGraph.resources graph1
     let o ←
       sail_plan_core.graph.resources.store.PlanResources.snapshot pr
         candidate.source_id snapshot_id
@@ -2932,7 +2932,7 @@ def schedule.steps.requests.snapshot_version
     | core.option.Option.Some snapshot =>
       let o1 ← sail_plan_core.graph.origin.Origin.none
       let r ←
-        sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+        sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1
           snapshot.key.version o1
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
@@ -2946,13 +2946,13 @@ def schedule.steps.requests.snapshot_version
 /-- [sail_plan_engine::schedule::steps::checks::verify_scan_site]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 97:0-119:1 -/
 def schedule.steps.checks.verify_scan_site
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (candidate :
   sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate) :
   RustM (core.result.Result Unit sail_plan_core.error.PlanError)
   := do
   let o ←
-    sail_plan_core.graph.access.PlanGraph.relation graph
+    sail_plan_core.graph.access.PlanGraph.relation graph1
       candidate.scan_relation
   match o with
   | core.option.Option.None =>
@@ -3121,14 +3121,14 @@ def schedule.steps.requests.build_scan_read_request_loop
 /-- [sail_plan_engine::schedule::steps::requests::build_scan_read_request]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 623:0-665:1 -/
 def schedule.steps.requests.build_scan_read_request
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (candidate :
   sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate) :
   RustM (core.result.Result runtime.messages.ScanReadLookupRequest
     sail_plan_core.error.PlanError)
   := do
   let o ←
-    sail_plan_core.graph.access.PlanGraph.relation graph
+    sail_plan_core.graph.access.PlanGraph.relation graph1
       candidate.scan_relation
   match o with
   | core.option.Option.None =>
@@ -3142,28 +3142,30 @@ def schedule.steps.requests.build_scan_read_request
         scan_relation.origin))
     | sail_plan_core.graph.deferred.Deferred.Ready scan_schema =>
       let r ←
-        sail_plan_core.graph.access.PlanGraph.require_source graph
+        sail_plan_core.graph.access.PlanGraph.require_source graph1
           candidate.source_id scan_relation.origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         let r1 ←
-          sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+          sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1
             val.key.format scan_relation.origin
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
           let r2 ←
-            sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+            sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1
               val.key.identifier scan_relation.origin
           let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let r3 ← schedule.steps.requests.snapshot_version graph candidate
+            let r3 ←
+              schedule.steps.requests.snapshot_version graph1 candidate
             let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue val3 =>
-              let r4 ← schedule.steps.checks.verify_scan_site graph candidate
+              let r4 ←
+                schedule.steps.checks.verify_scan_site graph1 candidate
               let cf4 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
               match cf4 with
@@ -3197,7 +3199,7 @@ def schedule.steps.requests.build_scan_read_request
                     alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
                   let r5 ←
                     sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
-                      graph s (core.option.Option.Some rs) v
+                      graph1 s (core.option.Option.Some rs) v
                   let cf5 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
                   match cf5 with
@@ -3245,7 +3247,7 @@ def schedule.steps.requests.build_scan_read_request
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 127:4-132:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_scan_read_requests_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate)
   (pairs : alloc.vec.Vec
@@ -3265,7 +3267,7 @@ def schedule.steps.requests.build_scan_read_requests_loop.body
   match o with
   | core.option.Option.None => ok (done (core.result.Result.Ok pairs))
   | core.option.Option.Some candidate =>
-    let r ← schedule.steps.requests.build_scan_read_request graph candidate
+    let r ← schedule.steps.requests.build_scan_read_request graph1 candidate
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -3286,7 +3288,7 @@ def schedule.steps.requests.build_scan_read_requests_loop.body
 def schedule.steps.requests.build_scan_read_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (pairs : alloc.vec.Vec
   (sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate ×
   runtime.messages.ScanReadLookupRequest)) :
@@ -3296,14 +3298,14 @@ def schedule.steps.requests.build_scan_read_requests_loop
   := do
   loop
     (fun (iter1, pairs1) =>
-      schedule.steps.requests.build_scan_read_requests_loop.body graph iter1
+      schedule.steps.requests.build_scan_read_requests_loop.body graph1 iter1
       pairs1)
     (iter, pairs)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_scan_read_requests]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 122:0-132:1 -/
 def schedule.steps.requests.build_scan_read_requests
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (candidates : alloc.vec.Vec
   sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate) :
   RustM (core.result.Result (alloc.vec.Vec
@@ -3318,7 +3320,7 @@ def schedule.steps.requests.build_scan_read_requests
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       candidates
-  schedule.steps.requests.build_scan_read_requests_loop iter graph pairs
+  schedule.steps.requests.build_scan_read_requests_loop iter graph1 pairs
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_scan_read_requests]: loop body 0:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 263:4-273:1 -/
@@ -3768,7 +3770,7 @@ def schedule.steps.requests.build_prepared_arg_descriptors_loop.body
   then
     let (dt, b) ← Slice.index_usize argument_types index
     let argument_type ←
-      sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+      graph.data_type.DataType.Insts.CoreCloneClone.clone dt
     let (r, symbols1) ←
       sail_plan_core.graph.symbol.SymbolTable.intern symbols (toStr "arg")
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
@@ -3969,7 +3971,7 @@ def schedule.steps.requests.build_prepared_subquery_requests_loop
 /-- [sail_plan_engine::schedule::steps::requests::build_prepared_subquery_requests]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 82:0-105:1 -/
 def schedule.steps.requests.build_prepared_subquery_requests
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (specs : alloc.vec.Vec
   sail_plan_optimizer.logical.rewrite_subqueries.PreparedSystemCallSpec) :
   RustM (core.result.Result (alloc.vec.Vec
@@ -3977,7 +3979,7 @@ def schedule.steps.requests.build_prepared_subquery_requests
     runtime.messages.FunctionBindLookupRequest))
     sail_plan_core.error.PlanError)
   := do
-  let base_site ← sail_plan_core.graph.access.PlanGraph.next_site_id graph
+  let base_site ← sail_plan_core.graph.access.PlanGraph.next_site_id graph1
   let i ← alloc.vec.Vec.len specs
   let requests ←
     alloc.vec.Vec.with_capacity
@@ -4210,7 +4212,7 @@ def schedule.pipeline.transitions.StateHead.step_finish_or_optimize
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 139:4-151:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_command_analysis_requests_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter
   schedule.steps.checks.PendingCommandAnalysisItem)
   (pairs : alloc.vec.Vec (schedule.steps.checks.PendingCommandAnalysisItem ×
@@ -4228,7 +4230,7 @@ def schedule.steps.requests.build_command_analysis_requests_loop.body
   | core.option.Option.None => ok (done (core.result.Result.Ok pairs))
   | core.option.Option.Some item =>
     let r ←
-      sail_plan_core.graph.builder.PlanGraph.extract_command_subgraph graph
+      sail_plan_core.graph.builder.PlanGraph.extract_command_subgraph graph1
         item.command
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -4257,7 +4259,7 @@ def schedule.steps.requests.build_command_analysis_requests_loop.body
 def schedule.steps.requests.build_command_analysis_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
   schedule.steps.checks.PendingCommandAnalysisItem)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (pairs : alloc.vec.Vec (schedule.steps.checks.PendingCommandAnalysisItem ×
   runtime.messages.CommandAnalysisRequest)) :
   RustM (core.result.Result (alloc.vec.Vec
@@ -4266,14 +4268,14 @@ def schedule.steps.requests.build_command_analysis_requests_loop
   := do
   loop
     (fun (iter1, pairs1) =>
-      schedule.steps.requests.build_command_analysis_requests_loop.body graph
+      schedule.steps.requests.build_command_analysis_requests_loop.body graph1
       iter1 pairs1)
     (iter, pairs)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_command_analysis_requests]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 134:0-151:1 -/
 def schedule.steps.requests.build_command_analysis_requests
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec schedule.steps.checks.PendingCommandAnalysisItem) :
   RustM (core.result.Result (alloc.vec.Vec
     (schedule.steps.checks.PendingCommandAnalysisItem ×
@@ -4287,20 +4289,21 @@ def schedule.steps.requests.build_command_analysis_requests
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       items
-  schedule.steps.requests.build_command_analysis_requests_loop iter graph pairs
+  schedule.steps.requests.build_command_analysis_requests_loop iter graph1
+    pairs
 
 /-- [sail_plan_engine::schedule::steps::checks::collect_pending_command_analyses]: loop body 0:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 44:4-59:5 -/
 @[rust_loop_body]
 def schedule.steps.checks.collect_pending_command_analyses_loop.body
-  (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
+  (graph1 : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
   (items : alloc.vec.Vec schedule.steps.checks.PendingCommandAnalysisItem)
   (i : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec
     schedule.steps.checks.PendingCommandAnalysisItem) × Std.Usize)
     (alloc.vec.Vec schedule.steps.checks.PendingCommandAnalysisItem))
   := do
-  let s ← sail_plan_core.graph.access.PlanGraph.commands graph
+  let s ← sail_plan_core.graph.access.PlanGraph.commands graph1
   let i1 ← core.slice.Slice.len s
   if i < i1
   then
@@ -4343,29 +4346,29 @@ def schedule.steps.checks.collect_pending_command_analyses_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 44:4-59:5 -/
 @[rust_loop]
 def schedule.steps.checks.collect_pending_command_analyses_loop
-  (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
+  (graph1 : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
   (items : alloc.vec.Vec schedule.steps.checks.PendingCommandAnalysisItem)
   (i : Std.Usize) :
   RustM (alloc.vec.Vec schedule.steps.checks.PendingCommandAnalysisItem)
   := do
   loop
     (fun (items1, i1) =>
-      schedule.steps.checks.collect_pending_command_analyses_loop.body graph
+      schedule.steps.checks.collect_pending_command_analyses_loop.body graph1
       reachable items1 i1)
     (items, i)
 
 /-- [sail_plan_engine::schedule::steps::checks::collect_pending_command_analyses]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 38:0-61:1 -/
 def schedule.steps.checks.collect_pending_command_analyses
-  (graph : sail_plan_core.graph.PlanGraph) :
+  (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec schedule.steps.checks.PendingCommandAnalysisItem)
   := do
   let reachable ←
     sail_plan_core.graph.compact.reachability.PlanGraph.reachable_commands
-      graph
+      graph1
   let items ←
     alloc.vec.Vec.new schedule.steps.checks.PendingCommandAnalysisItem
-  schedule.steps.checks.collect_pending_command_analyses_loop graph reachable
+  schedule.steps.checks.collect_pending_command_analyses_loop graph1 reachable
     items 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_command_analysis_requests]: loop body 0:
@@ -4505,7 +4508,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_command_analysis
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 608:4-621:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.collect_order_by_fields_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpression)
   (origin : sail_plan_core.graph.origin.Origin)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
@@ -4522,7 +4525,7 @@ def schedule.steps.requests.collect_order_by_fields_loop.body
   then
     let soe ← Slice.index_usize orders i
     let o ←
-      sail_plan_core.graph.access.PlanGraph.expression graph soe.expression
+      sail_plan_core.graph.access.PlanGraph.expression graph1 soe.expression
     match o with
     | core.option.Option.None =>
       ok (done (core.result.Result.Err
@@ -4534,8 +4537,8 @@ def schedule.steps.requests.collect_order_by_fields_loop.body
           (sail_plan_core.error.PlanError.InvalidGraph sort_node.origin),
           tables))
       | sail_plan_core.graph.deferred.Deferred.Ready field =>
-        let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-        let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
+        let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
+        let s ← sail_plan_core.graph.access.PlanGraph.data_types graph1
         let (r, tables1) ←
           sail_plan_core.graph.expression.fragment.CompactTableBuilder.copy_field
             tables st s field
@@ -4558,7 +4561,7 @@ def schedule.steps.requests.collect_order_by_fields_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 608:4-621:1 -/
 @[rust_loop]
 def schedule.steps.requests.collect_order_by_fields_loop
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpression)
   (origin : sail_plan_core.graph.origin.Origin)
@@ -4569,14 +4572,14 @@ def schedule.steps.requests.collect_order_by_fields_loop
   := do
   loop
     (fun (tables1, out1, i1) =>
-      schedule.steps.requests.collect_order_by_fields_loop.body graph orders
+      schedule.steps.requests.collect_order_by_fields_loop.body graph1 orders
       origin tables1 out1 i1)
     (tables, out, i)
 
 /-- [sail_plan_engine::schedule::steps::requests::collect_order_by_fields]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 600:0-621:1 -/
 def schedule.steps.requests.collect_order_by_fields
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpression)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -4587,14 +4590,14 @@ def schedule.steps.requests.collect_order_by_fields
   let i ← core.slice.Slice.len orders
   let out ←
     alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
-  schedule.steps.requests.collect_order_by_fields_loop graph tables orders
+  schedule.steps.requests.collect_order_by_fields_loop graph1 tables orders
     origin out 0#usize
 
 /-- [sail_plan_engine::schedule::steps::requests::collect_lambda_param_names]: loop body 0:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 589:4-598:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.collect_lambda_param_names_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (parameters : Slice sail_plan_core.graph.expression.LambdaParameter)
   (origin : sail_plan_core.graph.origin.Origin)
   (names : alloc.vec.Vec alloc.string.String) (i : Std.Usize) :
@@ -4617,8 +4620,8 @@ def schedule.steps.requests.collect_lambda_param_names_loop.body
       ok (cont (names1, i2))
     | core.option.Option.Some symbol =>
       let r ←
-        sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph symbol
-          origin
+        sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1
+          symbol origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -4637,7 +4640,7 @@ def schedule.steps.requests.collect_lambda_param_names_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 589:4-598:1 -/
 @[rust_loop]
 def schedule.steps.requests.collect_lambda_param_names_loop
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (parameters : Slice sail_plan_core.graph.expression.LambdaParameter)
   (origin : sail_plan_core.graph.origin.Origin)
   (names : alloc.vec.Vec alloc.string.String) (i : Std.Usize) :
@@ -4646,14 +4649,14 @@ def schedule.steps.requests.collect_lambda_param_names_loop
   := do
   loop
     (fun (names1, i1) =>
-      schedule.steps.requests.collect_lambda_param_names_loop.body graph
+      schedule.steps.requests.collect_lambda_param_names_loop.body graph1
       parameters origin names1 i1)
     (names, i)
 
 /-- [sail_plan_engine::schedule::steps::requests::collect_lambda_param_names]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 582:0-598:1 -/
 def schedule.steps.requests.collect_lambda_param_names
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (parameters : Slice sail_plan_core.graph.expression.LambdaParameter)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM (core.result.Result (alloc.vec.Vec alloc.string.String)
@@ -4661,13 +4664,13 @@ def schedule.steps.requests.collect_lambda_param_names
   := do
   let i ← core.slice.Slice.len parameters
   let names ← alloc.vec.Vec.with_capacity alloc.string.String i
-  schedule.steps.requests.collect_lambda_param_names_loop graph parameters
+  schedule.steps.requests.collect_lambda_param_names_loop graph1 parameters
     origin names 0#usize
 
 /-- [sail_plan_engine::schedule::steps::requests::extract_lambda_param_names]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 568:0-580:1 -/
 def schedule.steps.requests.extract_lambda_param_names
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (argument_node : sail_plan_core.graph.expression.Expression) :
   RustM (core.result.Result (core.option.Option (alloc.vec.Vec
     alloc.string.String)) sail_plan_core.error.PlanError)
@@ -4704,7 +4707,7 @@ def schedule.steps.requests.extract_lambda_param_names
   | sail_plan_core.graph.expression.ExpressionKind.Lambda lambda =>
     let s ← alloc.vec.Vec.as_slice lambda.parameters
     let r ←
-      schedule.steps.requests.collect_lambda_param_names graph s
+      schedule.steps.requests.collect_lambda_param_names graph1 s
         argument_node.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -4754,12 +4757,12 @@ def schedule.steps.requests.extract_lambda_param_names
 /-- [sail_plan_engine::schedule::steps::checks::literal_bool_state]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 256:0-266:1 -/
 def schedule.steps.checks.literal_bool_state
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (expression_id : sail_plan_core.graph.id.ExpressionId) :
   RustM (core.option.Option (core.option.Option Bool))
   := do
   let o ←
-    sail_plan_core.graph.access.PlanGraph.expression graph expression_id
+    sail_plan_core.graph.access.PlanGraph.expression graph1 expression_id
   let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -4772,7 +4775,7 @@ def schedule.steps.checks.literal_bool_state
       | core.option.Option.None =>
         ok (core.option.Option.Some core.option.Option.None)
       | core.option.Option.Some value_id =>
-        let o2 ← sail_plan_core.graph.access.PlanGraph.value graph value_id
+        let o2 ← sail_plan_core.graph.access.PlanGraph.value graph1 value_id
         match o2 with
         | core.option.Option.None => ok core.option.Option.None
         | core.option.Option.Some v =>
@@ -4844,7 +4847,7 @@ def schedule.steps.checks.literal_bool_state
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 235:4-250:5 -/
 @[rust_loop_body]
 def schedule.steps.checks.push_live_searched_case_children_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -4863,7 +4866,7 @@ def schedule.steps.checks.push_live_searched_case_children_loop.body
       let (when_id, _) := p
       let (_, then_id) := p
       let stack1 ← alloc.vec.Vec.push stack when_id
-      let o ← schedule.steps.checks.literal_bool_state graph when_id
+      let o ← schedule.steps.checks.literal_bool_state graph1 when_id
       let (push_then, stop) ←
         match o with
         | core.option.Option.None => ok (true, false)
@@ -4886,7 +4889,7 @@ def schedule.steps.checks.push_live_searched_case_children_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 235:4-250:5 -/
 @[rust_loop]
 def schedule.steps.checks.push_live_searched_case_children_loop
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -4895,14 +4898,14 @@ def schedule.steps.checks.push_live_searched_case_children_loop
   := do
   loop
     (fun (stack1, always_matched1, i1) =>
-      schedule.steps.checks.push_live_searched_case_children_loop.body graph
+      schedule.steps.checks.push_live_searched_case_children_loop.body graph1
       when_then stack1 always_matched1 i1)
     (stack, always_matched, i)
 
 /-- [sail_plan_engine::schedule::steps::checks::push_live_searched_case_children]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 227:0-254:1 -/
 def schedule.steps.checks.push_live_searched_case_children
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (else_expression : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -4910,8 +4913,8 @@ def schedule.steps.checks.push_live_searched_case_children
   RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   := do
   let (stack1, always_matched) ←
-    schedule.steps.checks.push_live_searched_case_children_loop graph when_then
-      stack false 0#usize
+    schedule.steps.checks.push_live_searched_case_children_loop graph1
+      when_then stack false 0#usize
   if always_matched
   then ok stack1
   else
@@ -4922,7 +4925,7 @@ def schedule.steps.checks.push_live_searched_case_children
 /-- [sail_plan_engine::schedule::steps::checks::push_live_foldable_children]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 179:0-225:1 -/
 def schedule.steps.checks.push_live_foldable_children
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (expression : sail_plan_core.graph.expression.Expression)
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -4977,7 +4980,7 @@ def schedule.steps.checks.push_live_foldable_children
         stack
     | sail_plan_core.graph.expression.BinaryOperator.And =>
       let stack1 ← alloc.vec.Vec.push stack left
-      let o ← schedule.steps.checks.literal_bool_state graph left
+      let o ← schedule.steps.checks.literal_bool_state graph1 left
       let left_is_false ←
         match o with
         | core.option.Option.None => ok false
@@ -4992,7 +4995,7 @@ def schedule.steps.checks.push_live_foldable_children
       else alloc.vec.Vec.push stack1 right
     | sail_plan_core.graph.expression.BinaryOperator.Or =>
       let stack1 ← alloc.vec.Vec.push stack left
-      let o ← schedule.steps.checks.literal_bool_state graph left
+      let o ← schedule.steps.checks.literal_bool_state graph1 left
       let left_is_true ←
         match o with
         | core.option.Option.None => ok false
@@ -5043,7 +5046,7 @@ def schedule.steps.checks.push_live_foldable_children
     if b
     then
       let s ← alloc.vec.Vec.as_slice case.when_then
-      schedule.steps.checks.push_live_searched_case_children graph s
+      schedule.steps.checks.push_live_searched_case_children graph1 s
         case.else_expression stack
     else
       sail_plan_core.graph.expression.ops.Expression.push_children expression
@@ -5130,7 +5133,7 @@ def schedule.steps.checks.push_live_foldable_children
 /-- [sail_plan_engine::schedule::steps::checks::is_node_foldable_constant]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 144:0-177:1 -/
 def schedule.steps.checks.is_node_foldable_constant
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (expression : sail_plan_core.graph.expression.Expression) :
   RustM Bool
   := do
@@ -5231,7 +5234,7 @@ def schedule.steps.checks.is_node_foldable_constant
     match call.function with
     | sail_plan_core.graph.deferred.Deferred.Pending _ => ok false
     | sail_plan_core.graph.deferred.Deferred.Ready function_id =>
-      let pr ← sail_plan_core.graph.access.PlanGraph.resources graph
+      let pr ← sail_plan_core.graph.access.PlanGraph.resources graph1
       let o ←
         sail_plan_core.graph.resources.store.PlanResources.function pr
           function_id
@@ -5359,7 +5362,7 @@ def schedule.steps.checks.is_node_foldable_constant
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 124:4-142:1 -/
 @[rust_loop_body]
 def schedule.steps.checks.is_foldable_constant_candidate_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (visited : alloc.vec.Vec Bool) :
   RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
@@ -5385,16 +5388,16 @@ def schedule.steps.checks.is_foldable_constant_candidate_loop.body
             (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited
             index
         let o1 ←
-          sail_plan_core.graph.access.PlanGraph.expression graph expression_id
+          sail_plan_core.graph.access.PlanGraph.expression graph1 expression_id
         match o1 with
         | core.option.Option.None => ok (done false)
         | core.option.Option.Some expression =>
           let b1 ←
-            schedule.steps.checks.is_node_foldable_constant graph expression
+            schedule.steps.checks.is_node_foldable_constant graph1 expression
           if b1
           then
             let stack2 ←
-              schedule.steps.checks.push_live_foldable_children graph
+              schedule.steps.checks.push_live_foldable_children graph1
                 expression stack1
             let visited1 := index_mut_back true
             ok (cont (stack2, visited1))
@@ -5405,23 +5408,23 @@ def schedule.steps.checks.is_foldable_constant_candidate_loop.body
 @[rust_loop]
 def schedule.steps.checks.is_foldable_constant_candidate_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (graph : sail_plan_core.graph.PlanGraph) (visited : alloc.vec.Vec Bool) :
+  (graph1 : sail_plan_core.graph.PlanGraph) (visited : alloc.vec.Vec Bool) :
   RustM Bool
   := do
   loop
     (fun (stack1, visited1) =>
-      schedule.steps.checks.is_foldable_constant_candidate_loop.body graph
+      schedule.steps.checks.is_foldable_constant_candidate_loop.body graph1
       stack1 visited1)
     (stack, visited)
 
 /-- [sail_plan_engine::schedule::steps::checks::is_foldable_constant_candidate]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 121:0-142:1 -/
 def schedule.steps.checks.is_foldable_constant_candidate
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
   RustM Bool
   := do
-  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
+  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
   let visited ←
     alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
@@ -5429,12 +5432,12 @@ def schedule.steps.checks.is_foldable_constant_candidate
     lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
       sail_plan_core.graph.id.ExpressionId 1#usize))
   let ret ← alloc.slice.Slice.into_vec y
-  schedule.steps.checks.is_foldable_constant_candidate_loop ret graph visited
+  schedule.steps.checks.is_foldable_constant_candidate_loop ret graph1 visited
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_arg_value_parts]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 544:0-566:1 -/
 def schedule.steps.requests.build_function_arg_value_parts
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (argument_expression : sail_plan_core.graph.id.ExpressionId)
   (argument_kind : sail_plan_core.graph.expression.ExpressionKind) :
@@ -5449,7 +5452,7 @@ def schedule.steps.requests.build_function_arg_value_parts
   match o with
   | core.option.Option.None =>
     let b ←
-      schedule.steps.checks.is_foldable_constant_candidate graph
+      schedule.steps.checks.is_foldable_constant_candidate graph1
         argument_expression
     if b
     then
@@ -5458,16 +5461,16 @@ def schedule.steps.requests.build_function_arg_value_parts
       let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
       let r ←
         sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
-          graph s core.option.Option.None v
+          graph1 s core.option.Option.None v
       let fragment ← core.result.Result.ok r
       ok (core.result.Result.Ok (core.option.Option.None, fragment), tables)
     else
       ok (core.result.Result.Ok (core.option.Option.None,
         core.option.Option.None), tables)
   | core.option.Option.Some literal =>
-    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-    let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
-    let vs ← sail_plan_core.graph.access.PlanGraph.values graph
+    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
+    let s ← sail_plan_core.graph.access.PlanGraph.data_types graph1
+    let vs ← sail_plan_core.graph.access.PlanGraph.values graph1
     let (r, tables1) ←
       sail_plan_core.graph.expression.fragment.CompactTableBuilder.copy_typed_value
         tables st s vs literal
@@ -5488,7 +5491,7 @@ def schedule.steps.requests.build_function_arg_value_parts
 /-- [sail_plan_engine::schedule::steps::metadata::resolve_optional_symbol]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 68:0-77:1 -/
 def schedule.steps.metadata.resolve_optional_symbol
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (symbol : core.option.Option sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM (core.result.Result (core.option.Option alloc.string.String)
@@ -5499,7 +5502,7 @@ def schedule.steps.metadata.resolve_optional_symbol
     ok (core.result.Result.Ok core.option.Option.None)
   | core.option.Option.Some symbol1 =>
     let r ←
-      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph symbol1
+      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1 symbol1
         origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -5513,7 +5516,7 @@ def schedule.steps.metadata.resolve_optional_symbol
 /-- [sail_plan_engine::schedule::steps::requests::build_function_arg_descriptor]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 516:0-542:1 -/
 def schedule.steps.requests.build_function_arg_descriptor
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (argument : sail_plan_core.graph.expression.CallArgument)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -5522,7 +5525,7 @@ def schedule.steps.requests.build_function_arg_descriptor
     sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   := do
   let o ←
-    sail_plan_core.graph.access.PlanGraph.expression graph argument.expression
+    sail_plan_core.graph.access.PlanGraph.expression graph1 argument.expression
   match o with
   | core.option.Option.None =>
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
@@ -5533,8 +5536,8 @@ def schedule.steps.requests.build_function_arg_descriptor
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         argument_node.origin), tables)
     | sail_plan_core.graph.deferred.Deferred.Ready field =>
-      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-      let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
+      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
+      let s ← sail_plan_core.graph.access.PlanGraph.data_types graph1
       let (r, tables1) ←
         sail_plan_core.graph.expression.fragment.CompactTableBuilder.copy_field
           tables st s field
@@ -5542,19 +5545,19 @@ def schedule.steps.requests.build_function_arg_descriptor
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         let r1 ←
-          schedule.steps.metadata.resolve_optional_symbol graph argument.name
+          schedule.steps.metadata.resolve_optional_symbol graph1 argument.name
             origin
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
           let r2 ←
-            schedule.steps.requests.extract_lambda_param_names graph
+            schedule.steps.requests.extract_lambda_param_names graph1
               argument_node
           let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
             let (r3, tables2) ←
-              schedule.steps.requests.build_function_arg_value_parts graph
+              schedule.steps.requests.build_function_arg_value_parts graph1
                 tables1 argument.expression argument_node.kind
             let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
             match cf3 with
@@ -5600,7 +5603,7 @@ def schedule.steps.requests.build_function_arg_descriptor
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 504:4-514:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_function_arg_descriptors_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
   (origin : sail_plan_core.graph.origin.Origin)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
@@ -5619,7 +5622,7 @@ def schedule.steps.requests.build_function_arg_descriptors_loop.body
   then
     let ca ← Slice.index_usize arguments i
     let (r, tables1) ←
-      schedule.steps.requests.build_function_arg_descriptor graph tables ca
+      schedule.steps.requests.build_function_arg_descriptor graph1 tables ca
         origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -5639,7 +5642,7 @@ def schedule.steps.requests.build_function_arg_descriptors_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 504:4-514:1 -/
 @[rust_loop]
 def schedule.steps.requests.build_function_arg_descriptors_loop
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
   (origin : sail_plan_core.graph.origin.Origin)
@@ -5652,14 +5655,14 @@ def schedule.steps.requests.build_function_arg_descriptors_loop
   := do
   loop
     (fun (tables1, out1, i1) =>
-      schedule.steps.requests.build_function_arg_descriptors_loop.body graph
+      schedule.steps.requests.build_function_arg_descriptors_loop.body graph1
       arguments origin tables1 out1 i1)
     (tables, out, i)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_arg_descriptors]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 496:0-514:1 -/
 def schedule.steps.requests.build_function_arg_descriptors
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -5672,13 +5675,13 @@ def schedule.steps.requests.build_function_arg_descriptors
   let out ←
     alloc.vec.Vec.with_capacity runtime.messages.FunctionBindArgumentDescriptor
       i
-  schedule.steps.requests.build_function_arg_descriptors_loop graph tables
+  schedule.steps.requests.build_function_arg_descriptors_loop graph1 tables
     arguments origin out 0#usize
 
 /-- [sail_plan_engine::schedule::steps::requests::extract_call_bind_tables]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 470:0-494:1 -/
 def schedule.steps.requests.extract_call_bind_tables
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (expression : sail_plan_core.graph.id.ExpressionId) :
   RustM (core.result.Result (sail_plan_core.graph.origin.Origin ×
     sail_plan_core.graph.expression.fragment.CompactTableBuilder ×
@@ -5686,7 +5689,7 @@ def schedule.steps.requests.extract_call_bind_tables
     (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
     sail_plan_core.error.PlanError)
   := do
-  let o ← sail_plan_core.graph.access.PlanGraph.expression graph expression
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 expression
   match o with
   | core.option.Option.None =>
     let o1 ← sail_plan_core.graph.origin.Origin.none
@@ -5731,22 +5734,22 @@ def schedule.steps.requests.extract_call_bind_tables
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
         expression_node.origin))
     | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
-      let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
+      let s ← sail_plan_core.graph.access.PlanGraph.data_types graph1
       let i ← core.slice.Slice.len s
-      let vs ← sail_plan_core.graph.access.PlanGraph.values graph
+      let vs ← sail_plan_core.graph.access.PlanGraph.values graph1
       let i1 ← sail_plan_core.graph.value.ValueStore.len vs
       let tables ←
         sail_plan_core.graph.expression.fragment.CompactTableBuilder.new i i1
       let s1 ← alloc.vec.Vec.as_slice call.arguments
       let (r, tables1) ←
-        schedule.steps.requests.build_function_arg_descriptors graph tables s1
+        schedule.steps.requests.build_function_arg_descriptors graph1 tables s1
           expression_node.origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         let s2 ← alloc.vec.Vec.as_slice call.order_by
         let (r1, tables2) ←
-          schedule.steps.requests.collect_order_by_fields graph tables1 s2
+          schedule.steps.requests.collect_order_by_fields graph1 tables1 s2
             expression_node.origin
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
@@ -5832,7 +5835,7 @@ def schedule.steps.requests.extract_call_bind_tables
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 49:4-53:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.build_symbol_list_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
   (list : alloc.vec.Vec alloc.string.String) :
   RustM (ControlFlow ((core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -5846,7 +5849,7 @@ def schedule.steps.metadata.build_symbol_list_loop.body
   | core.option.Option.Some symbol =>
     let o1 ← sail_plan_core.graph.origin.Origin.none
     let r ←
-      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph symbol
+      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1 symbol
         o1
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -5865,20 +5868,20 @@ def schedule.steps.metadata.build_symbol_list_loop.body
 @[rust_loop]
 def schedule.steps.metadata.build_symbol_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (list : alloc.vec.Vec alloc.string.String) :
   RustM (core.result.Result (alloc.vec.Vec alloc.string.String)
     sail_plan_core.error.PlanError)
   := do
   loop
     (fun (iter1, list1) => schedule.steps.metadata.build_symbol_list_loop.body
-      graph iter1 list1)
+      graph1 iter1 list1)
     (iter, list)
 
 /-- [sail_plan_engine::schedule::steps::metadata::build_symbol_list]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 44:0-53:1 -/
 def schedule.steps.metadata.build_symbol_list
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (symbols : Slice sail_plan_core.graph.id.SymbolId) :
   RustM (core.result.Result (alloc.vec.Vec alloc.string.String)
     sail_plan_core.error.PlanError)
@@ -5888,12 +5891,12 @@ def schedule.steps.metadata.build_symbol_list
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       symbols
-  schedule.steps.metadata.build_symbol_list_loop iter graph list
+  schedule.steps.metadata.build_symbol_list_loop iter graph1 list
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_request]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 428:0-468:1 -/
 def schedule.steps.requests.build_function_request
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (item :
   sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionItem)
   (is_window : Bool) (is_generator : Bool) :
@@ -5901,7 +5904,7 @@ def schedule.steps.requests.build_function_request
     sail_plan_core.error.PlanError)
   := do
   let r ←
-    schedule.steps.requests.extract_call_bind_tables graph item.expression
+    schedule.steps.requests.extract_call_bind_tables graph1 item.expression
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -5910,7 +5913,7 @@ def schedule.steps.requests.build_function_request
       sail_plan_core.graph.expression.fragment.CompactTableBuilder.into_parts
         tables
     let s ← alloc.vec.Vec.as_slice item.syntax.name
-    let r1 ← schedule.steps.metadata.build_symbol_list graph s
+    let r1 ← schedule.steps.metadata.build_symbol_list graph1 s
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -5994,7 +5997,7 @@ def schedule.steps.requests.build_function_request
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 113:4-120:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_function_requests_with_queue_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (queue :
   sail_plan_analyzer.analysis.resolve_functions.queue.FunctionBindingQueue)
   (iter : alloc.vec.into_iter.IntoIter
@@ -6024,7 +6027,7 @@ def schedule.steps.requests.build_function_requests_with_queue_loop.body
       sail_plan_analyzer.analysis.resolve_functions.queue.FunctionBindingQueue.is_generator
         queue item.expression
     let r ←
-      schedule.steps.requests.build_function_request graph item is_window
+      schedule.steps.requests.build_function_request graph1 item is_window
         is_generator
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -6046,7 +6049,7 @@ def schedule.steps.requests.build_function_requests_with_queue_loop.body
 def schedule.steps.requests.build_function_requests_with_queue_loop
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionItem)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (queue :
   sail_plan_analyzer.analysis.resolve_functions.queue.FunctionBindingQueue)
   (requests : alloc.vec.Vec
@@ -6060,13 +6063,13 @@ def schedule.steps.requests.build_function_requests_with_queue_loop
   loop
     (fun (iter1, requests1) =>
       schedule.steps.requests.build_function_requests_with_queue_loop.body
-      graph queue iter1 requests1)
+      graph1 queue iter1 requests1)
     (iter, requests)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_requests_with_queue]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 107:0-120:1 -/
 def schedule.steps.requests.build_function_requests_with_queue
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (queue :
   sail_plan_analyzer.analysis.resolve_functions.queue.FunctionBindingQueue)
   (items : alloc.vec.Vec
@@ -6084,7 +6087,7 @@ def schedule.steps.requests.build_function_requests_with_queue
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       items
-  schedule.steps.requests.build_function_requests_with_queue_loop iter graph
+  schedule.steps.requests.build_function_requests_with_queue_loop iter graph1
     queue requests
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_function_requests]: loop body 0:
@@ -6243,7 +6246,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_ready_functions
 /-- [sail_plan_engine::schedule::steps::requests::build_function_discovery_request]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 356:0-370:1 -/
 def schedule.steps.requests.build_function_discovery_request
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (item :
   sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionDiscoveryItem)
   :
@@ -6251,7 +6254,7 @@ def schedule.steps.requests.build_function_discovery_request
     sail_plan_core.error.PlanError)
   := do
   let s ← alloc.vec.Vec.as_slice item.syntax.name
-  let r ← schedule.steps.metadata.build_symbol_list graph s
+  let r ← schedule.steps.metadata.build_symbol_list graph1 s
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -6275,7 +6278,7 @@ def schedule.steps.requests.build_function_discovery_request
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 75:4-80:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_function_discovery_requests_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionDiscoveryItem)
   (pairs : alloc.vec.Vec
@@ -6297,7 +6300,7 @@ def schedule.steps.requests.build_function_discovery_requests_loop.body
   | core.option.Option.None => ok (done (core.result.Result.Ok pairs))
   | core.option.Option.Some item =>
     let r ←
-      schedule.steps.requests.build_function_discovery_request graph item
+      schedule.steps.requests.build_function_discovery_request graph1 item
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -6318,7 +6321,7 @@ def schedule.steps.requests.build_function_discovery_requests_loop.body
 def schedule.steps.requests.build_function_discovery_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionDiscoveryItem)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (pairs : alloc.vec.Vec
   (sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionDiscoveryItem
   × runtime.messages.FunctionDiscoverLookupRequest)) :
@@ -6329,14 +6332,14 @@ def schedule.steps.requests.build_function_discovery_requests_loop
   := do
   loop
     (fun (iter1, pairs1) =>
-      schedule.steps.requests.build_function_discovery_requests_loop.body graph
-      iter1 pairs1)
+      schedule.steps.requests.build_function_discovery_requests_loop.body
+      graph1 iter1 pairs1)
     (iter, pairs)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_function_discovery_requests]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 70:0-80:1 -/
 def schedule.steps.requests.build_function_discovery_requests
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec
   sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionDiscoveryItem)
   :
@@ -6353,7 +6356,7 @@ def schedule.steps.requests.build_function_discovery_requests
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       items
-  schedule.steps.requests.build_function_discovery_requests_loop iter graph
+  schedule.steps.requests.build_function_discovery_requests_loop iter graph1
     pairs
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_discovery_requests]: loop body 0:
@@ -6509,7 +6512,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_desugared_discoveries
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 55:4-68:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_pivot_requests_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_analyzer.analysis.pivot.PendingPivotItem)
   (requests : alloc.vec.Vec (sail_plan_analyzer.analysis.pivot.PendingPivotItem
   × runtime.messages.PivotLookupRequest)) (i : Std.Usize) :
@@ -6530,7 +6533,7 @@ def schedule.steps.requests.build_pivot_requests_loop.body
       sail_plan_analyzer.analysis.pivot.PendingPivotItem.Insts.CoreCloneClone.clone
         ppi
     let r ←
-      sail_plan_core.graph.builder.PlanGraph.extract_relation_subgraph graph
+      sail_plan_core.graph.builder.PlanGraph.extract_relation_subgraph graph1
         item.relation
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -6558,7 +6561,7 @@ def schedule.steps.requests.build_pivot_requests_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 55:4-68:1 -/
 @[rust_loop]
 def schedule.steps.requests.build_pivot_requests_loop
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_analyzer.analysis.pivot.PendingPivotItem)
   (requests : alloc.vec.Vec (sail_plan_analyzer.analysis.pivot.PendingPivotItem
   × runtime.messages.PivotLookupRequest)) (i : Std.Usize) :
@@ -6568,14 +6571,14 @@ def schedule.steps.requests.build_pivot_requests_loop
   := do
   loop
     (fun (requests1, i1) =>
-      schedule.steps.requests.build_pivot_requests_loop.body graph items
+      schedule.steps.requests.build_pivot_requests_loop.body graph1 items
       requests1 i1)
     (requests, i)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_pivot_requests]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 49:0-68:1 -/
 def schedule.steps.requests.build_pivot_requests
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_analyzer.analysis.pivot.PendingPivotItem) :
   RustM (core.result.Result (alloc.vec.Vec
     (sail_plan_analyzer.analysis.pivot.PendingPivotItem ×
@@ -6586,7 +6589,7 @@ def schedule.steps.requests.build_pivot_requests
     alloc.vec.Vec.with_capacity
       (sail_plan_analyzer.analysis.pivot.PendingPivotItem ×
       runtime.messages.PivotLookupRequest) i
-  schedule.steps.requests.build_pivot_requests_loop graph items requests
+  schedule.steps.requests.build_pivot_requests_loop graph1 items requests
     0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_pivot_requests]: loop body 0:
@@ -6799,7 +6802,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_discoveries
 /-- [sail_plan_engine::schedule::steps::requests::build_snapshot_lookup_selector]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 325:0-354:1 -/
 def schedule.steps.requests.build_snapshot_lookup_selector
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (selector : sail_plan_core.graph.relation.scan.SnapshotSelector)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM (core.result.Result runtime.messages.SnapshotLookupSelector
@@ -6817,7 +6820,7 @@ def schedule.steps.requests.build_snapshot_lookup_selector
     let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
     let r ←
       sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
-        graph s core.option.Option.None v
+        graph1 s core.option.Option.None v
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -6839,7 +6842,7 @@ def schedule.steps.requests.build_snapshot_lookup_selector
     let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
     let r ←
       sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
-        graph s core.option.Option.None v
+        graph1 s core.option.Option.None v
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -6852,7 +6855,7 @@ def schedule.steps.requests.build_snapshot_lookup_selector
         sail_plan_core.error.PlanError) residual
   | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag symbol =>
     let r ←
-      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph symbol
+      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1 symbol
         origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -6868,7 +6871,7 @@ def schedule.steps.requests.build_snapshot_lookup_selector
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 111:4-118:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.copy_schema_metadata_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : core.slice.iter.Iter sail_plan_core.graph.metadata.MetadataEntry)
   (builder : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (out : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry) :
@@ -6886,7 +6889,7 @@ def schedule.steps.metadata.copy_schema_metadata_loop.body
   match o with
   | core.option.Option.None => ok (done (core.result.Result.Ok out, builder))
   | core.option.Option.Some entry =>
-    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
     let (r, builder1) ←
       sail_plan_core.graph.expression.fragment.CompactTableBuilder.copy_symbol
         builder st entry.key
@@ -6922,7 +6925,7 @@ def schedule.steps.metadata.copy_schema_metadata_loop.body
 def schedule.steps.metadata.copy_schema_metadata_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.metadata.MetadataEntry)
   (builder : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (out : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry) :
   RustM ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.metadata.MetadataEntry)
@@ -6931,7 +6934,7 @@ def schedule.steps.metadata.copy_schema_metadata_loop
   := do
   loop
     (fun (iter1, builder1, out1) =>
-      schedule.steps.metadata.copy_schema_metadata_loop.body graph iter1
+      schedule.steps.metadata.copy_schema_metadata_loop.body graph1 iter1
       builder1 out1)
     (iter, builder, out)
 
@@ -6939,7 +6942,7 @@ def schedule.steps.metadata.copy_schema_metadata_loop
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 105:0-118:1 -/
 def schedule.steps.metadata.copy_schema_metadata
   (builder : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice sail_plan_core.graph.metadata.MetadataEntry) :
   RustM ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.metadata.MetadataEntry)
@@ -6952,13 +6955,13 @@ def schedule.steps.metadata.copy_schema_metadata
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       entries
-  schedule.steps.metadata.copy_schema_metadata_loop iter builder graph out
+  schedule.steps.metadata.copy_schema_metadata_loop iter builder graph1 out
 
 /-- [sail_plan_engine::schedule::steps::metadata::copy_schema_fields]: loop body 0:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 99:4-103:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.copy_schema_fields_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
   (builder : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
   (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) :
@@ -6975,8 +6978,8 @@ def schedule.steps.metadata.copy_schema_fields_loop.body
   match o with
   | core.option.Option.None => ok (done (core.result.Result.Ok out, builder))
   | core.option.Option.Some field =>
-    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-    let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
+    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
+    let s ← sail_plan_core.graph.access.PlanGraph.data_types graph1
     let (r, builder1) ←
       sail_plan_core.graph.expression.fragment.CompactTableBuilder.copy_field
         builder st s field
@@ -6998,7 +7001,7 @@ def schedule.steps.metadata.copy_schema_fields_loop.body
 def schedule.steps.metadata.copy_schema_fields_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
   (builder : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) :
   RustM ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
@@ -7006,15 +7009,15 @@ def schedule.steps.metadata.copy_schema_fields_loop
   := do
   loop
     (fun (iter1, builder1, out1) =>
-      schedule.steps.metadata.copy_schema_fields_loop.body graph iter1 builder1
-      out1)
+      schedule.steps.metadata.copy_schema_fields_loop.body graph1 iter1
+      builder1 out1)
     (iter, builder, out)
 
 /-- [sail_plan_engine::schedule::steps::metadata::copy_schema_fields]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 93:0-103:1 -/
 def schedule.steps.metadata.copy_schema_fields
   (builder : sail_plan_core.graph.expression.fragment.CompactTableBuilder)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (fields : Slice sail_plan_core.graph.data_type.Field) :
   RustM ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
@@ -7026,31 +7029,31 @@ def schedule.steps.metadata.copy_schema_fields
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       fields
-  schedule.steps.metadata.copy_schema_fields_loop iter builder graph out
+  schedule.steps.metadata.copy_schema_fields_loop iter builder graph1 out
 
 /-- [sail_plan_engine::schedule::steps::metadata::build_source_schema_descriptor]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 14:0-30:1 -/
 def schedule.steps.metadata.build_source_schema_descriptor
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.Schema) :
   RustM (core.result.Result runtime.messages.SourceSchemaDescriptor
     sail_plan_core.error.PlanError)
   := do
-  let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
+  let s ← sail_plan_core.graph.access.PlanGraph.data_types graph1
   let i ← core.slice.Slice.len s
-  let vs ← sail_plan_core.graph.access.PlanGraph.values graph
+  let vs ← sail_plan_core.graph.access.PlanGraph.values graph1
   let i1 ← sail_plan_core.graph.value.ValueStore.len vs
   let builder ←
     sail_plan_core.graph.expression.fragment.CompactTableBuilder.new i i1
   let s1 ← alloc.vec.Vec.as_slice schema.fields
   let (r, builder1) ←
-    schedule.steps.metadata.copy_schema_fields builder graph s1
+    schedule.steps.metadata.copy_schema_fields builder graph1 s1
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let s2 ← alloc.vec.Vec.as_slice schema.metadata.entries
     let (r1, builder2) ←
-      schedule.steps.metadata.copy_schema_metadata builder1 graph s2
+      schedule.steps.metadata.copy_schema_metadata builder1 graph1 s2
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -7075,7 +7078,7 @@ def schedule.steps.metadata.build_source_schema_descriptor
 /-- [sail_plan_engine::schedule::steps::requests::build_optional_source_schema_descriptor]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 315:0-323:1 -/
 def schedule.steps.requests.build_optional_source_schema_descriptor
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (schema : core.option.Option sail_plan_core.graph.data_type.Schema) :
   RustM (core.result.Result (core.option.Option
     runtime.messages.SourceSchemaDescriptor) sail_plan_core.error.PlanError)
@@ -7085,7 +7088,7 @@ def schedule.steps.requests.build_optional_source_schema_descriptor
     ok (core.result.Result.Ok core.option.Option.None)
   | core.option.Option.Some schema1 =>
     let r ←
-      schedule.steps.metadata.build_source_schema_descriptor graph schema1
+      schedule.steps.metadata.build_source_schema_descriptor graph1 schema1
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -7099,7 +7102,7 @@ def schedule.steps.requests.build_optional_source_schema_descriptor
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 60:4-66:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.build_options_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.scan.SourceOption)
   (built : alloc.vec.Vec runtime.messages.DecodedSourceOption) :
   RustM (ControlFlow ((core.slice.iter.Iter
@@ -7114,13 +7117,13 @@ def schedule.steps.metadata.build_options_loop.body
   | core.option.Option.Some option =>
     let o1 ← sail_plan_core.graph.origin.Origin.none
     let r ←
-      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1
         option.key o1
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+        sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1
           option.value o1
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -7147,20 +7150,20 @@ def schedule.steps.metadata.build_options_loop.body
 @[rust_loop]
 def schedule.steps.metadata.build_options_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.scan.SourceOption)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (built : alloc.vec.Vec runtime.messages.DecodedSourceOption) :
   RustM (core.result.Result (alloc.vec.Vec
     runtime.messages.DecodedSourceOption) sail_plan_core.error.PlanError)
   := do
   loop
     (fun (iter1, built1) => schedule.steps.metadata.build_options_loop.body
-      graph iter1 built1)
+      graph1 iter1 built1)
     (iter, built)
 
 /-- [sail_plan_engine::schedule::steps::metadata::build_options]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 55:0-66:1 -/
 def schedule.steps.metadata.build_options
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (options : Slice sail_plan_core.graph.relation.scan.SourceOption) :
   RustM (core.result.Result (alloc.vec.Vec
     runtime.messages.DecodedSourceOption) sail_plan_core.error.PlanError)
@@ -7171,13 +7174,13 @@ def schedule.steps.metadata.build_options
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       options
-  schedule.steps.metadata.build_options_loop iter graph built
+  schedule.steps.metadata.build_options_loop iter graph1 built
 
 /-- [sail_plan_engine::schedule::steps::requests::build_source_lookup_syntax]: loop body 0:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 287:12-313:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_source_lookup_syntax_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.id.RelationId)
   («name» : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
   (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -7200,7 +7203,7 @@ def schedule.steps.requests.build_source_lookup_syntax_loop.body
         sail_plan_core.graph.expression.CallArgument) arguments i
     let root_ids1 ← alloc.vec.Vec.push root_ids ca.expression
     let r ←
-      schedule.steps.metadata.resolve_optional_symbol graph ca.name origin
+      schedule.steps.metadata.resolve_optional_symbol graph1 ca.name origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -7224,18 +7227,18 @@ def schedule.steps.requests.build_source_lookup_syntax_loop.body
         let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
         let r ←
           sail_plan_core.graph.expression.fragment.PlanGraph.extract_expression_fragment
-            graph s core.option.Option.None v
+            graph1 s core.option.Option.None v
         match r with
         | core.result.Result.Ok fragment =>
           ok (core.option.Option.Some fragment)
         | core.result.Result.Err _ => ok core.option.Option.None
     let s ← alloc.vec.Vec.as_slice «name»
-    let r ← schedule.steps.metadata.build_symbol_list graph s
+    let r ← schedule.steps.metadata.build_symbol_list graph1 s
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let s1 ← alloc.vec.Vec.as_slice options
-      let r1 ← schedule.steps.metadata.build_options graph s1
+      let r1 ← schedule.steps.metadata.build_options graph1 s1
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -7259,7 +7262,7 @@ def schedule.steps.requests.build_source_lookup_syntax_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 287:12-313:1 -/
 @[rust_loop]
 def schedule.steps.requests.build_source_lookup_syntax_loop
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.id.RelationId)
   («name» : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
   (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -7273,14 +7276,14 @@ def schedule.steps.requests.build_source_lookup_syntax_loop
   := do
   loop
     (fun (argument_names1, root_ids1, i1) =>
-      schedule.steps.requests.build_source_lookup_syntax_loop.body graph
+      schedule.steps.requests.build_source_lookup_syntax_loop.body graph1
       relation «name» arguments options origin argument_names1 root_ids1 i1)
     (argument_names, root_ids, i)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_source_lookup_syntax]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 250:0-313:1 -/
 def schedule.steps.requests.build_source_lookup_syntax
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.id.RelationId)
   («syntax» : sail_plan_core.graph.relation.scan.SourceSyntax)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -7291,12 +7294,12 @@ def schedule.steps.requests.build_source_lookup_syntax
   | sail_plan_core.graph.relation.scan.SourceSyntax.NamedTable «name» options
     =>
     let s ← alloc.vec.Vec.as_slice «name»
-    let r ← schedule.steps.metadata.build_symbol_list graph s
+    let r ← schedule.steps.metadata.build_symbol_list graph1 s
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let s1 ← alloc.vec.Vec.as_slice options
-      let r1 ← schedule.steps.metadata.build_options graph s1
+      let r1 ← schedule.steps.metadata.build_options graph1 s1
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -7313,23 +7316,23 @@ def schedule.steps.requests.build_source_lookup_syntax
   | sail_plan_core.graph.relation.scan.SourceSyntax.DataSource format schema
     paths options _ is_streaming =>
     let r ←
-      schedule.steps.metadata.resolve_optional_symbol graph format origin
+      schedule.steps.metadata.resolve_optional_symbol graph1 format origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        schedule.steps.requests.build_optional_source_schema_descriptor graph
+        schedule.steps.requests.build_optional_source_schema_descriptor graph1
           schema
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let s ← alloc.vec.Vec.as_slice paths
-        let r2 ← schedule.steps.metadata.build_symbol_list graph s
+        let r2 ← schedule.steps.metadata.build_symbol_list graph1 s
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           let s1 ← alloc.vec.Vec.as_slice options
-          let r3 ← schedule.steps.metadata.build_options graph s1
+          let r3 ← schedule.steps.metadata.build_options graph1 s1
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -7359,11 +7362,11 @@ def schedule.steps.requests.build_source_lookup_syntax
       alloc.vec.Vec.with_capacity (core.option.Option alloc.string.String) i
     let root_ids ←
       alloc.vec.Vec.with_capacity sail_plan_core.graph.id.ExpressionId i
-    schedule.steps.requests.build_source_lookup_syntax_loop graph relation
+    schedule.steps.requests.build_source_lookup_syntax_loop graph1 relation
       «name» arguments options origin argument_names root_ids 0#usize
   | sail_plan_core.graph.relation.scan.SourceSyntax.DynamicTable _ options =>
     let s ← alloc.vec.Vec.as_slice options
-    let r ← schedule.steps.metadata.build_options graph s
+    let r ← schedule.steps.metadata.build_options graph1 s
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -7377,11 +7380,11 @@ def schedule.steps.requests.build_source_lookup_syntax
 /-- [sail_plan_engine::schedule::steps::metadata::command_origin]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 86:0-91:1 -/
 def schedule.steps.metadata.command_origin
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (command_id : sail_plan_core.graph.id.CommandId) :
   RustM sail_plan_core.graph.origin.Origin
   := do
-  let o ← sail_plan_core.graph.access.PlanGraph.command graph command_id
+  let o ← sail_plan_core.graph.access.PlanGraph.command graph1 command_id
   match o with
   | core.option.Option.None => sail_plan_core.graph.origin.Origin.none
   | core.option.Option.Some command => ok command.origin
@@ -7389,11 +7392,11 @@ def schedule.steps.metadata.command_origin
 /-- [sail_plan_engine::schedule::steps::metadata::relation_origin]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 79:0-84:1 -/
 def schedule.steps.metadata.relation_origin
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (relation_id : sail_plan_core.graph.id.RelationId) :
   RustM sail_plan_core.graph.origin.Origin
   := do
-  let o ← sail_plan_core.graph.access.PlanGraph.relation graph relation_id
+  let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 relation_id
   match o with
   | core.option.Option.None => sail_plan_core.graph.origin.Origin.none
   | core.option.Option.Some relation => ok relation.origin
@@ -7413,7 +7416,7 @@ def schedule.steps.metadata.starts_with_underscore
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 142:4-150:1 -/
 @[rust_loop_body]
 def schedule.steps.metadata.collect_qualifier_metadata_parts_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
   (parts : alloc.vec.Vec alloc.string.String) (has_underscore : Bool) :
   RustM (ControlFlow ((core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -7426,7 +7429,7 @@ def schedule.steps.metadata.collect_qualifier_metadata_parts_loop.body
   | core.option.Option.None =>
     ok (done (core.option.Option.Some (parts, has_underscore)))
   | core.option.Option.Some qualifier_symbol =>
-    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
     let o1 ← sail_plan_core.graph.symbol.SymbolTable.get st qualifier_symbol
     let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
     match cf with
@@ -7449,20 +7452,20 @@ def schedule.steps.metadata.collect_qualifier_metadata_parts_loop.body
 @[rust_loop]
 def schedule.steps.metadata.collect_qualifier_metadata_parts_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (parts : alloc.vec.Vec alloc.string.String) (has_underscore : Bool) :
   RustM (core.option.Option ((alloc.vec.Vec alloc.string.String) × Bool))
   := do
   loop
     (fun (iter1, parts1, has_underscore1) =>
-      schedule.steps.metadata.collect_qualifier_metadata_parts_loop.body graph
+      schedule.steps.metadata.collect_qualifier_metadata_parts_loop.body graph1
       iter1 parts1 has_underscore1)
     (iter, parts, has_underscore)
 
 /-- [sail_plan_engine::schedule::steps::metadata::collect_qualifier_metadata_parts]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 136:0-150:1 -/
 def schedule.steps.metadata.collect_qualifier_metadata_parts
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId) :
   RustM (core.option.Option ((alloc.vec.Vec alloc.string.String) × Bool))
   := do
@@ -7472,23 +7475,23 @@ def schedule.steps.metadata.collect_qualifier_metadata_parts
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       qualifier
-  schedule.steps.metadata.collect_qualifier_metadata_parts_loop iter graph
+  schedule.steps.metadata.collect_qualifier_metadata_parts_loop iter graph1
     parts false
 
 /-- [sail_plan_engine::schedule::steps::metadata::extract_metadata_column_parts]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 120:0-134:1 -/
 def schedule.steps.metadata.extract_metadata_column_parts
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (column : sail_plan_core.graph.expression.UnresolvedColumn) :
   RustM (core.option.Option (alloc.vec.Vec alloc.string.String))
   := do
   let s ← alloc.vec.Vec.as_slice column.qualifier
-  let o ← schedule.steps.metadata.collect_qualifier_metadata_parts graph s
+  let o ← schedule.steps.metadata.collect_qualifier_metadata_parts graph1 s
   let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (parts, qualifier_is_metadata) := val
-    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
     let o1 ← sail_plan_core.graph.symbol.SymbolTable.get st column.name
     let cf1 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
     match cf1 with
@@ -7519,7 +7522,7 @@ def schedule.steps.metadata.extract_metadata_column_parts
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 34:4-40:5 -/
 @[rust_loop_body]
 def schedule.steps.metadata.collect_metadata_column_references_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.Expression)
   (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) :
   RustM (ControlFlow ((core.slice.iter.Iter
@@ -7539,7 +7542,7 @@ def schedule.steps.metadata.collect_metadata_column_references_loop.body
       match cr with
       | sail_plan_core.graph.expression.ColumnReference.Unresolved column =>
         let o1 ←
-          schedule.steps.metadata.extract_metadata_column_parts graph column
+          schedule.steps.metadata.extract_metadata_column_parts graph1 column
         match o1 with
         | core.option.Option.None => ok (cont (iter1, out))
         | core.option.Option.Some parts =>
@@ -7617,34 +7620,34 @@ def schedule.steps.metadata.collect_metadata_column_references_loop.body
 @[rust_loop]
 def schedule.steps.metadata.collect_metadata_column_references_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.Expression)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (out : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)) :
   RustM (alloc.vec.Vec (alloc.vec.Vec alloc.string.String))
   := do
   loop
     (fun (iter1, out1) =>
       schedule.steps.metadata.collect_metadata_column_references_loop.body
-      graph iter1 out1)
+      graph1 iter1 out1)
     (iter, out)
 
 /-- [sail_plan_engine::schedule::steps::metadata::collect_metadata_column_references]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/metadata.rs', lines 32:0-42:1 -/
 def schedule.steps.metadata.collect_metadata_column_references
-  (graph : sail_plan_core.graph.PlanGraph) :
+  (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec (alloc.vec.Vec alloc.string.String))
   := do
   let out ← alloc.vec.Vec.new (alloc.vec.Vec alloc.string.String)
-  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
+  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       s
-  schedule.steps.metadata.collect_metadata_column_references_loop iter graph
+  schedule.steps.metadata.collect_metadata_column_references_loop iter graph1
     out
 
 /-- [sail_plan_engine::schedule::steps::requests::build_source_request]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 173:0-248:1 -/
 def schedule.steps.requests.build_source_request
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_analyzer.analysis.source.types.PendingSourceItem) :
   RustM (core.result.Result runtime.messages.SourceLookupRequest
     sail_plan_core.error.PlanError)
@@ -7652,21 +7655,21 @@ def schedule.steps.requests.build_source_request
   match item with
   | sail_plan_analyzer.analysis.source.types.PendingSourceItem.Scan relation
     site «syntax» selector use_temp_view_schema_stub =>
-    let origin ← schedule.steps.metadata.relation_origin graph relation
+    let origin ← schedule.steps.metadata.relation_origin graph1 relation
     let r ←
-      schedule.steps.requests.build_source_lookup_syntax graph relation
+      schedule.steps.requests.build_source_lookup_syntax graph1 relation
         «syntax» origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        schedule.steps.requests.build_snapshot_lookup_selector graph selector
+        schedule.steps.requests.build_snapshot_lookup_selector graph1 selector
           origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let metadata_references ←
-          schedule.steps.metadata.collect_metadata_column_references graph
+          schedule.steps.metadata.collect_metadata_column_references graph1
         ok (core.result.Result.Ok
           {
             site,
@@ -7686,9 +7689,9 @@ def schedule.steps.requests.build_source_request
         sail_plan_core.error.PlanError) residual
   | sail_plan_analyzer.analysis.source.types.PendingSourceItem.LocalRelation
     relation site binding_id =>
-    let origin ← schedule.steps.metadata.relation_origin graph relation
+    let origin ← schedule.steps.metadata.relation_origin graph1 relation
     let r ←
-      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1
         binding_id origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -7709,9 +7712,9 @@ def schedule.steps.requests.build_source_request
         sail_plan_core.error.PlanError) residual
   | sail_plan_analyzer.analysis.source.types.PendingSourceItem.Extension
     relation site kind payload_id =>
-    let origin ← schedule.steps.metadata.relation_origin graph relation
+    let origin ← schedule.steps.metadata.relation_origin graph1 relation
     let r ←
-      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph kind
+      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph1 kind
         origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -7736,9 +7739,9 @@ def schedule.steps.requests.build_source_request
         sail_plan_core.error.PlanError) residual
   | sail_plan_analyzer.analysis.source.types.PendingSourceItem.Command command
     site =>
-    let origin ← schedule.steps.metadata.command_origin graph command
+    let origin ← schedule.steps.metadata.command_origin graph1 command
     let r ←
-      sail_plan_core.graph.builder.PlanGraph.extract_command_subgraph graph
+      sail_plan_core.graph.builder.PlanGraph.extract_command_subgraph graph1
         command
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -7762,7 +7765,7 @@ def schedule.steps.requests.build_source_request
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 42:4-47:1 -/
 @[rust_loop_body]
 def schedule.steps.requests.build_source_requests_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_analyzer.analysis.source.types.PendingSourceItem)
   (requests : alloc.vec.Vec
@@ -7780,7 +7783,7 @@ def schedule.steps.requests.build_source_requests_loop.body
   match o with
   | core.option.Option.None => ok (done (core.result.Result.Ok requests))
   | core.option.Option.Some item =>
-    let r ← schedule.steps.requests.build_source_request graph item
+    let r ← schedule.steps.requests.build_source_request graph1 item
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -7801,7 +7804,7 @@ def schedule.steps.requests.build_source_requests_loop.body
 def schedule.steps.requests.build_source_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_analyzer.analysis.source.types.PendingSourceItem)
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (requests : alloc.vec.Vec
   (sail_plan_analyzer.analysis.source.types.PendingSourceItem ×
   runtime.messages.SourceLookupRequest)) :
@@ -7811,14 +7814,14 @@ def schedule.steps.requests.build_source_requests_loop
   := do
   loop
     (fun (iter1, requests1) =>
-      schedule.steps.requests.build_source_requests_loop.body graph iter1
+      schedule.steps.requests.build_source_requests_loop.body graph1 iter1
       requests1)
     (iter, requests)
 
 /-- [sail_plan_engine::schedule::steps::requests::build_source_requests]:
     Source: 'crates/sail-plan-engine/src/schedule/steps/requests.rs', lines 37:0-47:1 -/
 def schedule.steps.requests.build_source_requests
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec
   sail_plan_analyzer.analysis.source.types.PendingSourceItem) :
   RustM (core.result.Result (alloc.vec.Vec
@@ -7833,7 +7836,7 @@ def schedule.steps.requests.build_source_requests
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       items
-  schedule.steps.requests.build_source_requests_loop iter graph requests
+  schedule.steps.requests.build_source_requests_loop iter graph1 requests
 
 /-- [sail_plan_engine::schedule::pipeline::requests::enqueue_source_requests]: loop body 0:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 31:4-41:1 -/
@@ -8811,7 +8814,7 @@ def schedule.pipeline.cancel
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 725:4-734:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice
   sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry)
   (i : Std.Usize) :
@@ -8821,7 +8824,7 @@ def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop.body
   if i < i1
   then
     let cae ← Slice.index_usize entries i
-    let o ← sail_plan_core.graph.access.PlanGraph.command graph cae.command
+    let o ← sail_plan_core.graph.access.PlanGraph.command graph1 cae.command
     match o with
     | core.option.Option.None => let i2 ← i + 1#usize
                                  ok (cont i2)
@@ -8836,7 +8839,7 @@ def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 725:4-734:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice
   sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry)
   (i : Std.Usize) :
@@ -8845,25 +8848,25 @@ def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop
   loop
     (fun i1 =>
       schedule.pipeline.transitions.has_command_analysis_round_overflow_loop.body
-      graph entries i1)
+      graph1 entries i1)
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_round_overflow]:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 720:0-734:1 -/
 @[reducible]
 def schedule.pipeline.transitions.has_command_analysis_round_overflow
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice
   sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry) :
   RustM Bool
   := do
-  schedule.pipeline.transitions.has_command_analysis_round_overflow_loop graph
+  schedule.pipeline.transitions.has_command_analysis_round_overflow_loop graph1
     entries 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_single_command_analysis_make_progress]:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 697:0-718:1 -/
 def schedule.pipeline.transitions.did_single_command_analysis_make_progress
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entry : sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry) :
   RustM Bool
   := do
@@ -8900,7 +8903,7 @@ def schedule.pipeline.transitions.did_single_command_analysis_make_progress
               | core.option.Option.None => ok false
               | core.option.Option.Some new_defer =>
                 let o ←
-                  sail_plan_core.graph.access.PlanGraph.command graph
+                  sail_plan_core.graph.access.PlanGraph.command graph1
                     entry.command
                 match o with
                 | core.option.Option.None => ok false
@@ -8915,7 +8918,7 @@ def schedule.pipeline.transitions.did_single_command_analysis_make_progress
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 688:4-695:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.did_command_analysis_make_progress_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice
   sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry)
   (i : Std.Usize) :
@@ -8927,7 +8930,7 @@ def schedule.pipeline.transitions.did_command_analysis_make_progress_loop.body
     let cae ← Slice.index_usize entries i
     let b ←
       schedule.pipeline.transitions.did_single_command_analysis_make_progress
-        graph cae
+        graph1 cae
     if b
     then ok (done true)
     else let i2 ← i + 1#usize
@@ -8938,7 +8941,7 @@ def schedule.pipeline.transitions.did_command_analysis_make_progress_loop.body
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 688:4-695:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.did_command_analysis_make_progress_loop
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice
   sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry)
   (i : Std.Usize) :
@@ -8947,19 +8950,19 @@ def schedule.pipeline.transitions.did_command_analysis_make_progress_loop
   loop
     (fun i1 =>
       schedule.pipeline.transitions.did_command_analysis_make_progress_loop.body
-      graph entries i1)
+      graph1 entries i1)
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_command_analysis_make_progress]:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 686:0-695:1 -/
 @[reducible]
 def schedule.pipeline.transitions.did_command_analysis_make_progress
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (entries : Slice
   sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry) :
   RustM Bool
   := do
-  schedule.pipeline.transitions.did_command_analysis_make_progress_loop graph
+  schedule.pipeline.transitions.did_command_analysis_make_progress_loop graph1
     entries 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_extra_inputs]: loop body 0:
@@ -9147,7 +9150,7 @@ def schedule.pipeline.transitions.bound_batch_may_compact
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 331:4-346:1 -/
 @[rust_loop_body]
 def schedule.pipeline.requests.decode_command_prepare_responses_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (batch : runtime.state.ResponseBatch)
   (iter : alloc.vec.into_iter.IntoIter (schedule.pipeline.state.PendingWait
   schedule.steps.checks.PendingCommandPrepareItem))
@@ -9191,7 +9194,8 @@ def schedule.pipeline.requests.decode_command_prepare_responses_loop.body
           (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
       | runtime.messages.ResponsePayload.CommandPrepared prepared =>
         let o1 ←
-          sail_plan_core.graph.access.PlanGraph.command graph wait.item.command
+          sail_plan_core.graph.access.PlanGraph.command graph1
+            wait.item.command
         let b ← core.option.Option.is_none o1
         if b
         then
@@ -9215,7 +9219,7 @@ def schedule.pipeline.requests.decode_command_prepare_responses_loop.body
 def schedule.pipeline.requests.decode_command_prepare_responses_loop
   (iter : alloc.vec.into_iter.IntoIter (schedule.pipeline.state.PendingWait
   schedule.steps.checks.PendingCommandPrepareItem))
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (batch : runtime.state.ResponseBatch)
   (updates : alloc.vec.Vec (sail_plan_core.graph.id.CommandId ×
   runtime.messages.CommandPrepareResponse)) :
@@ -9226,13 +9230,13 @@ def schedule.pipeline.requests.decode_command_prepare_responses_loop
   loop
     (fun (iter1, updates1) =>
       schedule.pipeline.requests.decode_command_prepare_responses_loop.body
-      graph batch iter1 updates1)
+      graph1 batch iter1 updates1)
     (iter, updates)
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_command_prepare_responses]:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline/requests.rs', lines 325:0-346:1 -/
 def schedule.pipeline.requests.decode_command_prepare_responses
-  (graph : sail_plan_core.graph.PlanGraph)
+  (graph1 : sail_plan_core.graph.PlanGraph)
   (waits : alloc.vec.Vec (schedule.pipeline.state.PendingWait
   schedule.steps.checks.PendingCommandPrepareItem))
   (batch : runtime.state.ResponseBatch) :
@@ -9247,7 +9251,7 @@ def schedule.pipeline.requests.decode_command_prepare_responses
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       waits
-  schedule.pipeline.requests.decode_command_prepare_responses_loop iter graph
+  schedule.pipeline.requests.decode_command_prepare_responses_loop iter graph1
     batch updates
 
 /-- [sail_plan_engine::schedule::pipeline::requests::decode_scan_read_responses]: loop body 0:
@@ -9413,7 +9417,7 @@ def schedule.pipeline.requests.decode_prepared_subquery_responses_loop.body
           (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
       | runtime.messages.ResponsePayload.FunctionBound binding =>
         let efb ←
-          sail_plan_core.graph.resources.ExternalFunctionBinding.Insts.CoreCloneClone.clone
+          graph.resources.ExternalFunctionBinding.Insts.CoreCloneClone.clone
             binding
         let bindings1 ←
           alloc.vec.Vec.push bindings
@@ -9516,10 +9520,10 @@ def schedule.pipeline.requests.decode_command_analysis_responses_loop.body
       | runtime.messages.ResponsePayload.FunctionBound _ =>
         ok (done (core.result.Result.Err
           (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
-      | runtime.messages.ResponsePayload.CommandAnalyzed analysis =>
+      | runtime.messages.ResponsePayload.CommandAnalyzed analysis1 =>
         let eca ←
-          sail_plan_analyzer.analysis.source.types.ExternalCommandAnalysis.Insts.CoreCloneClone.clone
-            analysis
+          analysis.source.types.ExternalCommandAnalysis.Insts.CoreCloneClone.clone
+            analysis1
         let entries1 ←
           alloc.vec.Vec.push entries
             ({
@@ -9620,7 +9624,7 @@ def schedule.pipeline.requests.decode_function_responses_loop.body
           (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
       | runtime.messages.ResponsePayload.FunctionBound binding =>
         let efb ←
-          sail_plan_core.graph.resources.ExternalFunctionBinding.Insts.CoreCloneClone.clone
+          graph.resources.ExternalFunctionBinding.Insts.CoreCloneClone.clone
             binding
         let bound1 ←
           alloc.vec.Vec.push bound
@@ -9720,7 +9724,7 @@ def schedule.pipeline.requests.decode_pivot_responses_loop.body
           (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
       | runtime.messages.ResponsePayload.PivotResolved resolution =>
         let epr ←
-          sail_plan_analyzer.analysis.pivot.ExternalPivotResolution.Insts.CoreCloneClone.clone
+          analysis.pivot.ExternalPivotResolution.Insts.CoreCloneClone.clone
             resolution
         let resolved1 ←
           alloc.vec.Vec.push resolved

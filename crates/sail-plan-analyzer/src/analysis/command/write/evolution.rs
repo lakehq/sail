@@ -135,6 +135,106 @@ fn evolve_field_list_at(
     }
 }
 
+fn as_struct_fields(data_type: &DataType) -> Option<&[Field]> {
+    match data_type {
+        DataType::Struct { fields } => Some(fields.as_slice()),
+        _ => None,
+    }
+}
+
+fn as_list_item(data_type: &DataType) -> Option<&Field> {
+    match data_type {
+        DataType::List { item } => Some(item),
+        _ => None,
+    }
+}
+
+fn evolve_struct_data_type(
+    graph: &mut PlanGraph,
+    target_id: DataTypeId,
+    target_fields: &[Field],
+    proposed_fields: &[Field],
+    case_sensitive: bool,
+    allow_type_widening: bool,
+    remaining_depth: u32,
+) -> PlanResult<Result<(DataTypeId, bool), SchemaEvolutionError>> {
+    match evolve_field_list(
+        graph,
+        target_fields,
+        proposed_fields,
+        case_sensitive,
+        allow_type_widening,
+        remaining_depth - 1,
+    )? {
+        Ok(evolved) => {
+            if evolved.changed {
+                let updated_type_id = graph.add_data_type(DataType::Struct {
+                    fields: evolved.fields,
+                })?;
+                Ok(Ok((updated_type_id, true)))
+            } else {
+                Ok(Ok((target_id, false)))
+            }
+        }
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+fn evolve_list_data_type(
+    graph: &mut PlanGraph,
+    field_name: SymbolId,
+    target_id: DataTypeId,
+    target_item: &Field,
+    proposed_item: &Field,
+    case_sensitive: bool,
+    allow_type_widening: bool,
+    remaining_depth: u32,
+) -> PlanResult<Result<(DataTypeId, bool), SchemaEvolutionError>> {
+    match evolve_data_type(
+        graph,
+        field_name,
+        target_item.data_type,
+        proposed_item.data_type,
+        case_sensitive,
+        allow_type_widening,
+        remaining_depth - 1,
+    )? {
+        Ok((updated_item_type, elem_changed)) => {
+            let nullable = target_item.nullable || proposed_item.nullable;
+            if elem_changed || nullable != target_item.nullable {
+                let mut updated = target_item.clone();
+                updated.data_type = updated_item_type;
+                updated.nullable = nullable;
+                let updated_type_id = graph.add_data_type(DataType::List { item: updated })?;
+                Ok(Ok((updated_type_id, true)))
+            } else {
+                Ok(Ok((target_id, false)))
+            }
+        }
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+fn evolve_primitive_data_type(
+    graph: &mut PlanGraph,
+    field_name: SymbolId,
+    target_id: DataTypeId,
+    proposed_id: DataTypeId,
+    target_ty: &DataType,
+    proposed_ty: &DataType,
+    allow_type_widening: bool,
+) -> PlanResult<Result<(DataTypeId, bool), SchemaEvolutionError>> {
+    if allow_type_widening && let Some(widened) = widen_primitive_type(target_ty, proposed_ty) {
+        let widened_type_id = graph.add_data_type(widened)?;
+        return Ok(Ok((widened_type_id, widened_type_id != target_id)));
+    }
+    Ok(Err(SchemaEvolutionError::IncompatibleType {
+        field_name,
+        target: target_id,
+        proposed: proposed_id,
+    }))
+}
+
 fn evolve_data_type(
     graph: &mut PlanGraph,
     field_name: SymbolId,
@@ -163,120 +263,124 @@ fn evolve_data_type(
     if target_ty == proposed_ty {
         return Ok(Ok((target_id, false)));
     }
-    match (target_ty, proposed_ty) {
-        (
-            DataType::Struct {
-                fields: target_fields,
-            },
-            DataType::Struct {
-                fields: proposed_fields,
-            },
-        ) => match evolve_field_list(
+    if let (Some(target_fields), Some(proposed_fields)) =
+        (as_struct_fields(&target_ty), as_struct_fields(&proposed_ty))
+    {
+        return evolve_struct_data_type(
             graph,
-            target_fields.as_slice(),
-            proposed_fields.as_slice(),
+            target_id,
+            target_fields,
+            proposed_fields,
             case_sensitive,
             allow_type_widening,
-            remaining_depth - 1,
-        )? {
-            Ok(evolved) => {
-                if evolved.changed {
-                    let updated_type_id = graph.add_data_type(DataType::Struct {
-                        fields: evolved.fields,
-                    })?;
-                    Ok(Ok((updated_type_id, true)))
-                } else {
-                    Ok(Ok((target_id, false)))
-                }
-            }
-            Err(err) => Ok(Err(err)),
-        },
-        (DataType::List { item: t_item }, DataType::List { item: p_item }) => {
-            match evolve_data_type(
-                graph,
-                field_name,
-                t_item.data_type,
-                p_item.data_type,
-                case_sensitive,
-                allow_type_widening,
-                remaining_depth - 1,
-            )? {
-                Ok((updated_item_type, elem_changed)) => {
-                    let nullable = t_item.nullable || p_item.nullable;
-                    if elem_changed || nullable != t_item.nullable {
-                        let mut updated = t_item;
-                        updated.data_type = updated_item_type;
-                        updated.nullable = nullable;
-                        let updated_type_id =
-                            graph.add_data_type(DataType::List { item: updated })?;
-                        Ok(Ok((updated_type_id, true)))
-                    } else {
-                        Ok(Ok((target_id, false)))
-                    }
-                }
-                Err(err) => Ok(Err(err)),
-            }
-        }
-        (t_other, p_other) => {
-            if allow_type_widening && let Some(widened) = widen_primitive_type(&t_other, &p_other) {
-                let widened_type_id = graph.add_data_type(widened)?;
-                return Ok(Ok((widened_type_id, widened_type_id != target_id)));
-            }
-            Ok(Err(SchemaEvolutionError::IncompatibleType {
-                field_name,
-                target: target_id,
-                proposed: proposed_id,
-            }))
-        }
+            remaining_depth,
+        );
+    }
+    if let (Some(t_item), Some(p_item)) = (as_list_item(&target_ty), as_list_item(&proposed_ty)) {
+        return evolve_list_data_type(
+            graph,
+            field_name,
+            target_id,
+            t_item,
+            p_item,
+            case_sensitive,
+            allow_type_widening,
+            remaining_depth,
+        );
+    }
+    evolve_primitive_data_type(
+        graph,
+        field_name,
+        target_id,
+        proposed_id,
+        &target_ty,
+        &proposed_ty,
+        allow_type_widening,
+    )
+}
+
+fn signed_integer_rank(data_type: &DataType) -> Option<u8> {
+    match data_type {
+        DataType::Int8 => Some(1),
+        DataType::Int16 => Some(2),
+        DataType::Int32 => Some(3),
+        DataType::Int64 => Some(4),
+        _ => None,
+    }
+}
+
+fn is_float32_type(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Float32)
+}
+
+fn is_float64_type(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Float64)
+}
+
+fn decimal128_precision_scale(data_type: &DataType) -> Option<(u8, i8)> {
+    match data_type {
+        DataType::Decimal128 { precision, scale } => Some((*precision, *scale)),
+        _ => None,
+    }
+}
+
+fn widen_decimal128_pair(
+    target_precision: u8,
+    target_scale: i8,
+    proposed_precision: u8,
+    proposed_scale: i8,
+) -> Option<DataType> {
+    let max_scale = if target_scale >= proposed_scale {
+        target_scale
+    } else {
+        proposed_scale
+    };
+    let target_int_digits = (target_precision as i16) - (target_scale as i16);
+    let proposed_int_digits = (proposed_precision as i16) - (proposed_scale as i16);
+    let max_int_digits = if target_int_digits >= proposed_int_digits {
+        target_int_digits
+    } else {
+        proposed_int_digits
+    };
+    let needed_precision = max_int_digits + (max_scale as i16);
+    #[expect(clippy::manual_range_contains)]
+    if needed_precision <= 38 && needed_precision >= 1 {
+        Some(DataType::Decimal128 {
+            precision: needed_precision as u8,
+            scale: max_scale,
+        })
+    } else {
+        None
+    }
+}
+
+fn is_narrow_signed_int_rank(rank: Option<u8>) -> bool {
+    match rank {
+        Some(r) => r <= 3,
+        None => false,
     }
 }
 
 fn widen_primitive_type(target: &DataType, proposed: &DataType) -> Option<DataType> {
-    match (target, proposed) {
-        (DataType::Int8, DataType::Int16) => Some(DataType::Int16),
-        (DataType::Int8 | DataType::Int16, DataType::Int32) => Some(DataType::Int32),
-        (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Int64) => {
-            Some(DataType::Int64)
+    let target_int = signed_integer_rank(target);
+    let proposed_int = signed_integer_rank(proposed);
+    if let (Some(t_rank), Some(p_rank)) = (target_int, proposed_int) {
+        if p_rank > t_rank {
+            return Some(proposed.clone());
         }
-        (DataType::Float32, DataType::Float64) => Some(DataType::Float64),
-        (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Float64) => {
-            Some(DataType::Float64)
-        }
-        (
-            DataType::Decimal128 {
-                precision: target_precision,
-                scale: target_scale,
-            },
-            DataType::Decimal128 {
-                precision: proposed_precision,
-                scale: proposed_scale,
-            },
-        ) => {
-            let max_scale = if *target_scale >= *proposed_scale {
-                *target_scale
-            } else {
-                *proposed_scale
-            };
-            let target_int_digits = (*target_precision as i16) - (*target_scale as i16);
-            let proposed_int_digits = (*proposed_precision as i16) - (*proposed_scale as i16);
-            let max_int_digits = if target_int_digits >= proposed_int_digits {
-                target_int_digits
-            } else {
-                proposed_int_digits
-            };
-            let needed_precision = max_int_digits + (max_scale as i16);
-            #[expect(clippy::manual_range_contains)]
-            if needed_precision <= 38 && needed_precision >= 1 {
-                Some(DataType::Decimal128 {
-                    precision: needed_precision as u8,
-                    scale: max_scale,
-                })
-            } else {
-                None
-            }
-        }
-        _ => None,
+        return None;
     }
+    let can_widen_to_float64 = is_float64_type(proposed)
+        && (is_float32_type(target) || is_narrow_signed_int_rank(target_int));
+    if can_widen_to_float64 {
+        return Some(DataType::Float64);
+    }
+    let target_dec = decimal128_precision_scale(target);
+    let proposed_dec = decimal128_precision_scale(proposed);
+    if let (Some((tp, ts)), Some((pp, ps))) = (target_dec, proposed_dec) {
+        return widen_decimal128_pair(tp, ts, pp, ps);
+    }
+    None
 }
 
 fn find_field_index_by_name(

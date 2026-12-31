@@ -13631,37 +13631,6 @@ def graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata.eq
     graph.metadata.MetadataEntry.Insts.CoreCmpPartialEqMetadataEntry
     self.entries other.entries
 
-/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::DataTypeId> for sail_plan_core::graph::id::DataTypeId}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 27:0-30:1
-    Visibility: public -/
-def graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-  (self : graph.id.DataTypeId) (other : graph.id.DataTypeId) : RustM Bool := do
-  ok (self = other)
-
-/-- [sail_plan_core::graph::data_type::{impl core::cmp::PartialEq<sail_plan_core::graph::data_type::Field> for sail_plan_core::graph::data_type::Field}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 213:16-213:25
-    Visibility: public -/
-def graph.data_type.Field.Insts.CoreCmpPartialEqField.eq
-  (self : graph.data_type.Field) (other : graph.data_type.Field) :
-  RustM Bool
-  := do
-  if self.nullable = other.nullable
-  then
-    let b ←
-      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name other.name
-    if b
-    then
-      let b1 ←
-        graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq self.data_type
-          other.data_type
-      if b1
-      then
-        graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata.eq self.metadata
-          other.metadata
-      else ok false
-    else ok false
-  else ok false
-
 /-- [sail_plan_core::graph::data_type::{impl core::cmp::PartialEq<sail_plan_core::graph::data_type::Attribute> for sail_plan_core::graph::data_type::Attribute}::eq]:
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 261:16-261:25
     Visibility: public -/
@@ -13937,6 +13906,13 @@ def constraint.typing.are_schema_fields_matching
     | core.option.Option.Some indices =>
       constraint.typing.are_projected_schema_fields_matching relation_schema
         source_schema indices
+
+/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::DataTypeId> for sail_plan_core::graph::id::DataTypeId}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 27:0-30:1
+    Visibility: public -/
+def graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
+  (self : graph.id.DataTypeId) (other : graph.id.DataTypeId) : RustM Bool := do
+  ok (self = other)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::expression_field]:
     Source: 'crates/sail-plan-core/src/graph/access.rs', lines 177:4-180:5
@@ -24225,134 +24201,6 @@ def rewrite.relation.require_mapped_relation
       ok (core.result.Result.Err (error.PlanError.InvalidIndex origin))
     | core.option.Option.Some mapped_id => ok (core.result.Result.Ok mapped_id)
 
-/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::ValueId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 32:0-35:1
-    Visibility: public -/
-def graph.id.ValueId.Insts.CoreCloneClone.clone
-  (self : graph.id.ValueId) : RustM graph.id.ValueId := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::ValueId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 32:0-35:1 -/
-@[reducible]
-impl_def graph.id.ValueId.Insts.CoreCloneClone : core.clone.Clone
-  graph.id.ValueId := {
-  clone := graph.id.ValueId.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.id.ValueId.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::value::{impl core::clone::Clone for sail_plan_core::graph::value::Value}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 10:9-10:14
-    Visibility: public -/
-def graph.value.Value.Insts.CoreCloneClone.clone
-  (self : graph.value.Value) : RustM graph.value.Value := do
-  match self with
-  | graph.value.Value.Boolean __self_0 =>
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Boolean b)
-  | graph.value.Value.Int8 __self_0 =>
-    let i ← core.I8.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Int8 i)
-  | graph.value.Value.Int16 __self_0 =>
-    let i ← core.I16.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Int16 i)
-  | graph.value.Value.Int32 __self_0 =>
-    let i ← core.I32.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Int32 i)
-  | graph.value.Value.Int64 __self_0 =>
-    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Int64 i)
-  | graph.value.Value.UInt8 __self_0 =>
-    let i ← core.U8.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.UInt8 i)
-  | graph.value.Value.UInt16 __self_0 =>
-    let i ← core.U16.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.UInt16 i)
-  | graph.value.Value.UInt32 __self_0 =>
-    let i ← core.U32.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.UInt32 i)
-  | graph.value.Value.UInt64 __self_0 =>
-    let i ← core.U64.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.UInt64 i)
-  | graph.value.Value.Float16Bits __self_0 =>
-    let i ← core.U16.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Float16Bits i)
-  | graph.value.Value.Float32Bits __self_0 =>
-    let i ← core.U32.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Float32Bits i)
-  | graph.value.Value.Float64Bits __self_0 =>
-    let i ← core.U64.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Float64Bits i)
-  | graph.value.Value.Decimal128 __self_0 =>
-    let i ← core.I128.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Decimal128 i)
-  | graph.value.Value.Decimal256 __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone core.U8.Insts.CoreCloneClone
-        __self_0
-    ok (graph.value.Value.Decimal256 v)
-  | graph.value.Value.Utf8 __self_0 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Utf8 si)
-  | graph.value.Value.Binary __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone core.U8.Insts.CoreCloneClone
-        __self_0
-    ok (graph.value.Value.Binary v)
-  | graph.value.Value.Date32 __self_0 =>
-    let i ← core.I32.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Date32 i)
-  | graph.value.Value.Date64 __self_0 =>
-    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Date64 i)
-  | graph.value.Value.Time32 __self_0 =>
-    let i ← core.I32.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Time32 i)
-  | graph.value.Value.Time64 __self_0 =>
-    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Time64 i)
-  | graph.value.Value.Timestamp __self_0 =>
-    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Timestamp i)
-  | graph.value.Value.Duration __self_0 =>
-    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.Duration i)
-  | graph.value.Value.IntervalYearMonth __self_0 =>
-    let i ← core.I32.Insts.CoreCloneClone.clone __self_0
-    ok (graph.value.Value.IntervalYearMonth i)
-  | graph.value.Value.IntervalDayTime __self_0 __self_1 =>
-    let i ← core.I32.Insts.CoreCloneClone.clone __self_0
-    let i1 ← core.I32.Insts.CoreCloneClone.clone __self_1
-    ok (graph.value.Value.IntervalDayTime i i1)
-  | graph.value.Value.IntervalMonthDayNano __self_0 __self_1 __self_2 =>
-    let i ← core.I32.Insts.CoreCloneClone.clone __self_0
-    let i1 ← core.I32.Insts.CoreCloneClone.clone __self_1
-    let i2 ← core.I64.Insts.CoreCloneClone.clone __self_2
-    ok (graph.value.Value.IntervalMonthDayNano i i1 i2)
-  | graph.value.Value.List __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        (core.option.Option.Insts.CoreCloneClone
-        graph.id.ValueId.Insts.CoreCloneClone) __self_0
-    ok (graph.value.Value.List v)
-  | graph.value.Value.Struct __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        (core.option.Option.Insts.CoreCloneClone
-        graph.id.ValueId.Insts.CoreCloneClone) __self_0
-    ok (graph.value.Value.Struct v)
-  | graph.value.Value.Map __self_0 __self_1 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        (core.option.Option.Insts.CoreCloneClone
-        graph.id.ValueId.Insts.CoreCloneClone) __self_0
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        (core.option.Option.Insts.CoreCloneClone
-        graph.id.ValueId.Insts.CoreCloneClone) __self_1
-    ok (graph.value.Value.Map v v1)
-
 /-- Trait implementation: [sail_plan_core::graph::value::{impl core::clone::Clone for sail_plan_core::graph::value::Value}]
     Source: 'crates/sail-plan-core/src/graph/value.rs', lines 10:9-10:14 -/
 @[reducible]
@@ -24532,146 +24380,6 @@ def graph.resources.PlanResources.Insts.CoreCloneClone.clone
       graph.resources.SnapshotDefinition.Insts.CoreCloneClone self.snapshots
   ok { sources := v, functions := v1, snapshots := v2 }
 
-/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::UnionField}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 45:20-45:25
-    Visibility: public -/
-def graph.data_type.UnionField.Insts.CoreCloneClone.clone
-  (self : graph.data_type.UnionField) : RustM graph.data_type.UnionField := do
-  let i ← core.I8.Insts.CoreCloneClone.clone self.tag
-  let f ← graph.data_type.Field.Insts.CoreCloneClone.clone self.field
-  ok { tag := i, field := f }
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::UnionField}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 45:20-45:25 -/
-@[reducible]
-impl_def graph.data_type.UnionField.Insts.CoreCloneClone : core.clone.Clone
-  graph.data_type.UnionField := {
-  clone := graph.data_type.UnionField.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.data_type.UnionField.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::UnionMode}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 37:9-37:14
-    Visibility: public -/
-def graph.data_type.UnionMode.Insts.CoreCloneClone.clone
-  (self : graph.data_type.UnionMode) : RustM graph.data_type.UnionMode := do
-  ok self
-
-/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::IntervalUnit}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 28:9-28:14
-    Visibility: public -/
-def graph.data_type.IntervalUnit.Insts.CoreCloneClone.clone
-  (self : graph.data_type.IntervalUnit) :
-  RustM graph.data_type.IntervalUnit
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::TimestampZone}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 19:9-19:14
-    Visibility: public -/
-def graph.data_type.TimestampZone.Insts.CoreCloneClone.clone
-  (self : graph.data_type.TimestampZone) :
-  RustM graph.data_type.TimestampZone
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::TimeUnit}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 9:9-9:14
-    Visibility: public -/
-def graph.data_type.TimeUnit.Insts.CoreCloneClone.clone
-  (self : graph.data_type.TimeUnit) : RustM graph.data_type.TimeUnit := do
-  ok self
-
-/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::DataType}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 53:9-53:14
-    Visibility: public -/
-def graph.data_type.DataType.Insts.CoreCloneClone.clone
-  (self : graph.data_type.DataType) : RustM graph.data_type.DataType := do
-  match self with
-  | graph.data_type.DataType.Null => ok graph.data_type.DataType.Null
-  | graph.data_type.DataType.Boolean => ok graph.data_type.DataType.Boolean
-  | graph.data_type.DataType.Int8 => ok graph.data_type.DataType.Int8
-  | graph.data_type.DataType.Int16 => ok graph.data_type.DataType.Int16
-  | graph.data_type.DataType.Int32 => ok graph.data_type.DataType.Int32
-  | graph.data_type.DataType.Int64 => ok graph.data_type.DataType.Int64
-  | graph.data_type.DataType.UInt8 => ok graph.data_type.DataType.UInt8
-  | graph.data_type.DataType.UInt16 => ok graph.data_type.DataType.UInt16
-  | graph.data_type.DataType.UInt32 => ok graph.data_type.DataType.UInt32
-  | graph.data_type.DataType.UInt64 => ok graph.data_type.DataType.UInt64
-  | graph.data_type.DataType.Float16 => ok graph.data_type.DataType.Float16
-  | graph.data_type.DataType.Float32 => ok graph.data_type.DataType.Float32
-  | graph.data_type.DataType.Float64 => ok graph.data_type.DataType.Float64
-  | graph.data_type.DataType.Decimal128 __self_0 __self_1 =>
-    let i ← core.U8.Insts.CoreCloneClone.clone __self_0
-    let i1 ← core.I8.Insts.CoreCloneClone.clone __self_1
-    ok (graph.data_type.DataType.Decimal128 i i1)
-  | graph.data_type.DataType.Decimal256 __self_0 __self_1 =>
-    let i ← core.U8.Insts.CoreCloneClone.clone __self_0
-    let i1 ← core.I8.Insts.CoreCloneClone.clone __self_1
-    ok (graph.data_type.DataType.Decimal256 i i1)
-  | graph.data_type.DataType.Utf8 => ok graph.data_type.DataType.Utf8
-  | graph.data_type.DataType.LargeUtf8 => ok graph.data_type.DataType.LargeUtf8
-  | graph.data_type.DataType.Utf8View => ok graph.data_type.DataType.Utf8View
-  | graph.data_type.DataType.Binary => ok graph.data_type.DataType.Binary
-  | graph.data_type.DataType.LargeBinary =>
-    ok graph.data_type.DataType.LargeBinary
-  | graph.data_type.DataType.BinaryView =>
-    ok graph.data_type.DataType.BinaryView
-  | graph.data_type.DataType.FixedSizeBinary __self_0 =>
-    let i ← core.I32.Insts.CoreCloneClone.clone __self_0
-    ok (graph.data_type.DataType.FixedSizeBinary i)
-  | graph.data_type.DataType.Date32 => ok graph.data_type.DataType.Date32
-  | graph.data_type.DataType.Date64 => ok graph.data_type.DataType.Date64
-  | graph.data_type.DataType.Time32 __self_0 =>
-    let tu ← graph.data_type.TimeUnit.Insts.CoreCloneClone.clone __self_0
-    ok (graph.data_type.DataType.Time32 tu)
-  | graph.data_type.DataType.Time64 __self_0 =>
-    let tu ← graph.data_type.TimeUnit.Insts.CoreCloneClone.clone __self_0
-    ok (graph.data_type.DataType.Time64 tu)
-  | graph.data_type.DataType.Timestamp __self_0 __self_1 =>
-    let tu ← graph.data_type.TimeUnit.Insts.CoreCloneClone.clone __self_0
-    let tz ←
-      graph.data_type.TimestampZone.Insts.CoreCloneClone.clone __self_1
-    ok (graph.data_type.DataType.Timestamp tu tz)
-  | graph.data_type.DataType.Duration __self_0 =>
-    let tu ← graph.data_type.TimeUnit.Insts.CoreCloneClone.clone __self_0
-    ok (graph.data_type.DataType.Duration tu)
-  | graph.data_type.DataType.Interval __self_0 =>
-    let iu ← graph.data_type.IntervalUnit.Insts.CoreCloneClone.clone __self_0
-    ok (graph.data_type.DataType.Interval iu)
-  | graph.data_type.DataType.List __self_0 =>
-    let f ← graph.data_type.Field.Insts.CoreCloneClone.clone __self_0
-    ok (graph.data_type.DataType.List f)
-  | graph.data_type.DataType.LargeList __self_0 =>
-    let f ← graph.data_type.Field.Insts.CoreCloneClone.clone __self_0
-    ok (graph.data_type.DataType.LargeList f)
-  | graph.data_type.DataType.FixedSizeList __self_0 __self_1 =>
-    let f ← graph.data_type.Field.Insts.CoreCloneClone.clone __self_0
-    let i ← core.I32.Insts.CoreCloneClone.clone __self_1
-    ok (graph.data_type.DataType.FixedSizeList f i)
-  | graph.data_type.DataType.Struct __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.data_type.Field.Insts.CoreCloneClone __self_0
-    ok (graph.data_type.DataType.Struct v)
-  | graph.data_type.DataType.Map __self_0 __self_1 __self_2 __self_3 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    let f ← graph.data_type.Field.Insts.CoreCloneClone.clone __self_1
-    let f1 ← graph.data_type.Field.Insts.CoreCloneClone.clone __self_2
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_3
-    ok (graph.data_type.DataType.Map si f f1 b)
-  | graph.data_type.DataType.Union __self_0 __self_1 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.data_type.UnionField.Insts.CoreCloneClone __self_0
-    let um ← graph.data_type.UnionMode.Insts.CoreCloneClone.clone __self_1
-    ok (graph.data_type.DataType.Union v um)
-  | graph.data_type.DataType.Dictionary __self_0 __self_1 =>
-    let dti ← graph.id.DataTypeId.Insts.CoreCloneClone.clone __self_0
-    let dti1 ← graph.id.DataTypeId.Insts.CoreCloneClone.clone __self_1
-    ok (graph.data_type.DataType.Dictionary dti dti1)
-
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::DataType}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 53:9-53:14 -/
 @[reducible]
@@ -24705,58 +24413,6 @@ def graph.context.PlanningOptions.Insts.CoreCloneClone.clone
       enable_filter_pushdown := b1,
       enable_projection_pruning := b2,
       max_optimization_rounds := i2
-    }
-
-/-- [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::StoreAssignmentPolicy}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 6:9-6:14
-    Visibility: public -/
-def graph.context.StoreAssignmentPolicy.Insts.CoreCloneClone.clone
-  (self : graph.context.StoreAssignmentPolicy) :
-  RustM graph.context.StoreAssignmentPolicy
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::SemanticOptions}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 16:9-16:14
-    Visibility: public -/
-def graph.context.SemanticOptions.Insts.CoreCloneClone.clone
-  (self : graph.context.SemanticOptions) :
-  RustM graph.context.SemanticOptions
-  := do
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.case_sensitive
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.ansi_mode
-  let sap ←
-    graph.context.StoreAssignmentPolicy.Insts.CoreCloneClone.clone
-      self.store_assignment_policy
-  let i ←
-    core.I64.Insts.CoreCloneClone.clone self.operation_timestamp_microseconds
-  let s ←
-    alloc.string.String.Insts.CoreCloneClone.clone self.session_timezone
-  let b2 ←
-    core.Bool.Insts.CoreCloneClone.clone self.default_timestamp_type_ntz
-  let b3 ← core.Bool.Insts.CoreCloneClone.clone self.group_by_aliases
-  let b4 ← core.Bool.Insts.CoreCloneClone.clone self.group_by_ordinal
-  let b5 ←
-    core.Bool.Insts.CoreCloneClone.clone self.map_key_dedup_policy_last_win
-  let b6 ← core.Bool.Insts.CoreCloneClone.clone self.legacy_size_of_null
-  let b7 ←
-    core.Bool.Insts.CoreCloneClone.clone self.json_generator_ignore_null_fields
-  let b8 ←
-    core.Bool.Insts.CoreCloneClone.clone self.legacy_allow_parameterless_count
-  ok
-    {
-      case_sensitive := b,
-      ansi_mode := b1,
-      store_assignment_policy := sap,
-      operation_timestamp_microseconds := i,
-      session_timezone := s,
-      default_timestamp_type_ntz := b2,
-      group_by_aliases := b3,
-      group_by_ordinal := b4,
-      map_key_dedup_policy_last_win := b5,
-      legacy_size_of_null := b6,
-      json_generator_ignore_null_fields := b7,
-      legacy_allow_parameterless_count := b8
     }
 
 /-- [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::PlanContext}::clone]:
@@ -25463,64 +25119,6 @@ def graph.command.write.target.SinkTarget.Insts.CoreCloneClone.clone
   := do
   ok self
 
-/-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandOption}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 128:9-128:14
-    Visibility: public -/
-def graph.command.CommandOption.Insts.CoreCloneClone.clone
-  (self : graph.command.CommandOption) :
-  RustM graph.command.CommandOption
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandOption}]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 128:9-128:14 -/
-@[reducible]
-impl_def graph.command.CommandOption.Insts.CoreCloneClone : core.clone.Clone
-  graph.command.CommandOption := {
-  clone := graph.command.CommandOption.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.CommandOption.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableRowFormat}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 96:9-96:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.definition.TableRowFormat.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.definition.TableRowFormat) :
-  RustM graph.command.catalog.table.definition.TableRowFormat
-  := do
-  match self with
-  | graph.command.catalog.table.definition.TableRowFormat.Serde __self_0
-    __self_1 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.command.CommandOption.Insts.CoreCloneClone __self_1
-    ok (graph.command.catalog.table.definition.TableRowFormat.Serde si v)
-  | graph.command.catalog.table.definition.TableRowFormat.Delimited __self_0
-    __self_1 __self_2 __self_3 __self_4 __self_5 =>
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let o1 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    let o2 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_2
-    let o3 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_3
-    let o4 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_4
-    let o5 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_5
-    ok (graph.command.catalog.table.definition.TableRowFormat.Delimited o o1 o2
-      o3 o4 o5)
-
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableRowFormat}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 96:9-96:14 -/
 @[reducible]
@@ -25687,148 +25285,6 @@ def graph.command.write.insert.InsertMode.Insts.CoreCloneClone.clone
       graph.command.write.insert.ReplaceUsing.Insts.CoreCloneClone.clone
         __self_0
     ok (graph.command.write.insert.InsertMode.ReplaceUsing ru)
-
-/-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::WriteSortColumn}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 145:9-145:14
-    Visibility: public -/
-def graph.command.WriteSortColumn.Insts.CoreCloneClone.clone
-  (self : graph.command.WriteSortColumn) :
-  RustM graph.command.WriteSortColumn
-  := do
-  let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone self.column
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.ascending
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.nulls_first
-  ok { column := cp, ascending := b, nulls_first := b1 }
-
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::WriteSortColumn}]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 145:9-145:14 -/
-@[reducible]
-impl_def graph.command.WriteSortColumn.Insts.CoreCloneClone : core.clone.Clone
-  graph.command.WriteSortColumn := {
-  clone := graph.command.WriteSortColumn.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.WriteSortColumn.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::BucketBy}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 114:9-114:14
-    Visibility: public -/
-def graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.definition.BucketBy) :
-  RustM graph.command.catalog.table.definition.BucketBy
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.bucket_column_names
-  let i ← core.U32.Insts.CoreCloneClone.clone self.num_buckets
-  ok { bucket_column_names := v, num_buckets := i }
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::BucketBy}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 114:9-114:14 -/
-@[reducible]
-impl_def graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.catalog.table.definition.BucketBy := {
-  clone :=
-    graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::PartitionTransform}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 15:9-15:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.definition.PartitionTransform) :
-  RustM graph.command.catalog.table.definition.PartitionTransform
-  := do
-  match self with
-  | graph.command.catalog.table.definition.PartitionTransform.Identity __self_0
-    =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.definition.PartitionTransform.Identity cp)
-  | graph.command.catalog.table.definition.PartitionTransform.Year __self_0 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.definition.PartitionTransform.Year cp)
-  | graph.command.catalog.table.definition.PartitionTransform.Month __self_0 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.definition.PartitionTransform.Month cp)
-  | graph.command.catalog.table.definition.PartitionTransform.Day __self_0 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.definition.PartitionTransform.Day cp)
-  | graph.command.catalog.table.definition.PartitionTransform.Hour __self_0 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.definition.PartitionTransform.Hour cp)
-  | graph.command.catalog.table.definition.PartitionTransform.Bucket __self_0
-    __self_1 =>
-    let i ← core.U32.Insts.CoreCloneClone.clone __self_0
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_1
-    ok (graph.command.catalog.table.definition.PartitionTransform.Bucket i cp)
-  | graph.command.catalog.table.definition.PartitionTransform.Truncate __self_0
-    __self_1 =>
-    let i ← core.U32.Insts.CoreCloneClone.clone __self_0
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_1
-    ok (graph.command.catalog.table.definition.PartitionTransform.Truncate i
-      cp)
-  | graph.command.catalog.table.definition.PartitionTransform.Unsupported
-    __self_0 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.definition.PartitionTransform.Unsupported
-      si)
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::PartitionTransform}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 15:9-15:14 -/
-@[reducible]
-impl_def
-  graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone
-  : core.clone.Clone graph.command.catalog.table.definition.PartitionTransform
-  := {
-  clone :=
-    graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::write::input::{impl core::clone::Clone for sail_plan_core::graph::command::write::input::WriteOptions}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/input.rs', lines 40:9-40:14
-    Visibility: public -/
-def graph.command.write.input.WriteOptions.Insts.CoreCloneClone.clone
-  (self : graph.command.write.input.WriteOptions) :
-  RustM graph.command.write.input.WriteOptions
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.CommandOption.Insts.CoreCloneClone self.options
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.WriteSortColumn.Insts.CoreCloneClone self.sort_columns
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone
-      self.partitioning_columns
-  let v3 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.clustering_columns
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone
-      self.bucket_by
-  let v4 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.CommandOption.Insts.CoreCloneClone self.table_properties
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.provider
-  ok
-    {
-      options := v,
-      sort_columns := v1,
-      partitioning_columns := v2,
-      clustering_columns := v3,
-      bucket_by := o,
-      table_properties := v4,
-      provider := o1
-    }
 
 /-- [sail_plan_core::graph::command::write::input::{impl core::clone::Clone for sail_plan_core::graph::command::write::input::ColumnMapping}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/write/input.rs', lines 22:9-22:14
@@ -26264,102 +25720,6 @@ def graph.command.streaming.StreamingCommand.remap_relations
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
       graph.command.streaming.StreamingCommand (core.convert.From.Blanket
       error.PlanError) residual
-
-/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::Checkpoint}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 47:9-47:14
-    Visibility: public -/
-def graph.command.session.Checkpoint.Insts.CoreCloneClone.clone
-  (self : graph.command.session.Checkpoint) :
-  RustM graph.command.session.Checkpoint
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::ResetVariable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 40:9-40:14
-    Visibility: public -/
-def graph.command.session.ResetVariable.Insts.CoreCloneClone.clone
-  (self : graph.command.session.ResetVariable) :
-  RustM graph.command.session.ResetVariable
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetVariable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 33:9-33:14
-    Visibility: public -/
-def graph.command.session.SetVariable.Insts.CoreCloneClone.clone
-  (self : graph.command.session.SetVariable) :
-  RustM graph.command.session.SetVariable
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetCurrentNamespace}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 27:9-27:14
-    Visibility: public -/
-def graph.command.session.SetCurrentNamespace.Insts.CoreCloneClone.clone
-  (self : graph.command.session.SetCurrentNamespace) :
-  RustM graph.command.session.SetCurrentNamespace
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.name
-  ok { «name» := on }
-
-/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetCurrentDatabase}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 21:9-21:14
-    Visibility: public -/
-def graph.command.session.SetCurrentDatabase.Insts.CoreCloneClone.clone
-  (self : graph.command.session.SetCurrentDatabase) :
-  RustM graph.command.session.SetCurrentDatabase
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.database
-  ok { database := on }
-
-/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetCurrentCatalog}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 15:9-15:14
-    Visibility: public -/
-def graph.command.session.SetCurrentCatalog.Insts.CoreCloneClone.clone
-  (self : graph.command.session.SetCurrentCatalog) :
-  RustM graph.command.session.SetCurrentCatalog
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SessionCommand}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 55:9-55:14
-    Visibility: public -/
-def graph.command.session.SessionCommand.Insts.CoreCloneClone.clone
-  (self : graph.command.session.SessionCommand) :
-  RustM graph.command.session.SessionCommand
-  := do
-  match self with
-  | graph.command.session.SessionCommand.CurrentCatalog =>
-    ok graph.command.session.SessionCommand.CurrentCatalog
-  | graph.command.session.SessionCommand.CurrentDatabase =>
-    ok graph.command.session.SessionCommand.CurrentDatabase
-  | graph.command.session.SessionCommand.SetCurrentCatalog __self_0 =>
-    let scc ←
-      graph.command.session.SetCurrentCatalog.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.session.SessionCommand.SetCurrentCatalog scc)
-  | graph.command.session.SessionCommand.SetCurrentDatabase __self_0 =>
-    let scd ←
-      graph.command.session.SetCurrentDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.session.SessionCommand.SetCurrentDatabase scd)
-  | graph.command.session.SessionCommand.SetCurrentNamespace __self_0 =>
-    let scn ←
-      graph.command.session.SetCurrentNamespace.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.session.SessionCommand.SetCurrentNamespace scn)
-  | graph.command.session.SessionCommand.SetVariable __self_0 =>
-    let sv ←
-      graph.command.session.SetVariable.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.session.SessionCommand.SetVariable sv)
-  | graph.command.session.SessionCommand.ResetVariable __self_0 =>
-    let rv ←
-      graph.command.session.ResetVariable.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.session.SessionCommand.ResetVariable rv)
-  | graph.command.session.SessionCommand.Checkpoint __self_0 =>
-    let c ←
-      graph.command.session.Checkpoint.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.session.SessionCommand.Checkpoint c)
 
 /-- [sail_plan_core::graph::command::session::{sail_plan_core::graph::command::session::SessionCommand}::remap_relations]:
     Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 89:4-107:5 -/
@@ -26816,6 +26176,25 @@ def graph.command.display.DisplayCommand.remap_relations
         graph.command.display.DisplayCommand (core.convert.From.Blanket
         error.PlanError) residual
 
+/-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandOption}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 128:9-128:14
+    Visibility: public -/
+def graph.command.CommandOption.Insts.CoreCloneClone.clone
+  (self : graph.command.CommandOption) :
+  RustM graph.command.CommandOption
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandOption}]
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 128:9-128:14 -/
+@[reducible]
+impl_def graph.command.CommandOption.Insts.CoreCloneClone : core.clone.Clone
+  graph.command.CommandOption := {
+  clone := graph.command.CommandOption.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.CommandOption.Insts.CoreCloneClone
+}
+
 /-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::ViewColumnDefinition}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 15:9-15:14
     Visibility: public -/
@@ -27052,66 +26431,6 @@ def graph.command.catalog.table.DropTable.Insts.CoreCloneClone.clone
   let b1 ← core.Bool.Insts.CoreCloneClone.clone self.purge
   ok { table := on, if_exists := b, purge := b1 }
 
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableColumnIdentity}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 38:9-38:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.definition.TableColumnIdentity.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.definition.TableColumnIdentity) :
-  RustM graph.command.catalog.table.definition.TableColumnIdentity
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableColumnIdentity}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 38:9-38:14 -/
-@[reducible]
-impl_def
-  graph.command.catalog.table.definition.TableColumnIdentity.Insts.CoreCloneClone
-  : core.clone.Clone graph.command.catalog.table.definition.TableColumnIdentity
-  := {
-  clone :=
-    graph.command.catalog.table.definition.TableColumnIdentity.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.definition.TableColumnIdentity.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableColumnDefinition}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 47:9-47:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.definition.TableColumnDefinition.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.definition.TableColumnDefinition) :
-  RustM graph.command.catalog.table.definition.TableColumnDefinition
-  := do
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.name
-  let dti ← graph.id.DataTypeId.Insts.CoreCloneClone.clone self.data_type
-  let m ← graph.metadata.Metadata.Insts.CoreCloneClone.clone self.metadata
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.nullable
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.comment
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.default_sql
-  let o2 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.generated_always_as
-  let o3 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.TableColumnIdentity.Insts.CoreCloneClone
-      self.identity
-  ok
-    {
-      «name» := si,
-      data_type := dti,
-      metadata := m,
-      nullable := b,
-      comment := o,
-      default_sql := o1,
-      generated_always_as := o2,
-      identity := o3
-    }
-
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableColumnDefinition}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 47:9-47:14 -/
 @[reducible]
@@ -27238,149 +26557,6 @@ def graph.command.catalog.table.ShowTables.Insts.CoreCloneClone.clone
     core.option.Option.Insts.CoreCloneClone.clone
       graph.id.SymbolId.Insts.CoreCloneClone self.pattern
   ok { database := o, pattern := o1 }
-
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableConstraint}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 69:9-69:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.definition.TableConstraint) :
-  RustM graph.command.catalog.table.definition.TableConstraint
-  := do
-  match self with
-  | graph.command.catalog.table.definition.TableConstraint.Unique __self_0
-    __self_1 =>
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.command.catalog.table.definition.TableConstraint.Unique o v)
-  | graph.command.catalog.table.definition.TableConstraint.PrimaryKey __self_0
-    __self_1 =>
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.command.catalog.table.definition.TableConstraint.PrimaryKey o v)
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableConstraint}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 69:9-69:14 -/
-@[reducible]
-impl_def
-  graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.catalog.table.definition.TableConstraint := {
-  clone :=
-    graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::PartitionColumn}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 61:9-61:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.definition.PartitionColumn) :
-  RustM graph.command.catalog.table.definition.PartitionColumn
-  := do
-  match self with
-  | graph.command.catalog.table.definition.PartitionColumn.Transform __self_0
-    =>
-    let pt ←
-      graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.table.definition.PartitionColumn.Transform pt)
-  | graph.command.catalog.table.definition.PartitionColumn.Definition __self_0
-    =>
-    let tcd ←
-      graph.command.catalog.table.definition.TableColumnDefinition.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.table.definition.PartitionColumn.Definition tcd)
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::PartitionColumn}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 61:9-61:14 -/
-@[reducible]
-impl_def
-  graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.catalog.table.definition.PartitionColumn := {
-  clone :=
-    graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableDefinition}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 123:9-123:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.definition.TableDefinition) :
-  RustM graph.command.catalog.table.definition.TableDefinition
-  := do
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.external
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.TableColumnDefinition.Insts.CoreCloneClone
-      self.columns
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.comment
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone
-      self.constraints
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.location
-  let o2 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.TableFileFormat.Insts.CoreCloneClone
-      self.file_format
-  let o3 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.TableRowFormat.Insts.CoreCloneClone
-      self.row_format
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone
-      self.partition_by
-  let v3 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.WriteSortColumn.Insts.CoreCloneClone self.sort_by
-  let o4 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone
-      self.bucket_by
-  let o5 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.command.ColumnPath.Insts.CoreCloneClone) self.cluster_by
-  let v4 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.CommandOption.Insts.CoreCloneClone self.options
-  let v5 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.CommandOption.Insts.CoreCloneClone self.properties
-  ok
-    {
-      external := b,
-      columns := v,
-      comment := o,
-      constraints := v1,
-      location := o1,
-      file_format := o2,
-      row_format := o3,
-      partition_by := v2,
-      sort_by := v3,
-      bucket_by := o4,
-      cluster_by := o5,
-      options := v4,
-      properties := v5
-    }
 
 /-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::TableLike}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 34:9-34:14
@@ -27528,278 +26704,6 @@ def graph.command.catalog.table.clone.CloneTable.remap_expressions
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           graph.command.catalog.table.clone.CloneTable
           (core.convert.From.Blanket error.PlanError) residual
-
-/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::ExpressionId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 22:0-25:1
-    Visibility: public -/
-def graph.id.ExpressionId.Insts.CoreCloneClone.clone
-  (self : graph.id.ExpressionId) : RustM graph.id.ExpressionId := do
-  ok self
-
-/-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandSortOrder}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 136:9-136:14
-    Visibility: public -/
-def graph.command.CommandSortOrder.Insts.CoreCloneClone.clone
-  (self : graph.command.CommandSortOrder) :
-  RustM graph.command.CommandSortOrder
-  := do
-  let pt ←
-    graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone.clone
-      self.field
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.ascending
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.nulls_first
-  ok { field := pt, ascending := b, nulls_first := b1 }
-
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandSortOrder}]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 136:9-136:14 -/
-@[reducible]
-impl_def graph.command.CommandSortOrder.Insts.CoreCloneClone : core.clone.Clone
-  graph.command.CommandSortOrder := {
-  clone := graph.command.CommandSortOrder.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.CommandSortOrder.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::ColumnPosition}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 60:9-60:14
-    Visibility: public -/
-def graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.alter.ColumnPosition) :
-  RustM graph.command.catalog.table.alter.ColumnPosition
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::ColumnPosition}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 60:9-60:14 -/
-@[reducible]
-impl_def graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone
-  : core.clone.Clone graph.command.catalog.table.alter.ColumnPosition := {
-  clone :=
-    graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::ColumnChange}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 68:9-68:14
-    Visibility: public -/
-def graph.command.catalog.table.alter.ColumnChange.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.alter.ColumnChange) :
-  RustM graph.command.catalog.table.alter.ColumnChange
-  := do
-  match self with
-  | graph.command.catalog.table.alter.ColumnChange.Add __self_0 __self_1
-    __self_2 __self_3 __self_4 __self_5 __self_6 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let dti ← graph.id.DataTypeId.Insts.CoreCloneClone.clone __self_1
-    let m ← graph.metadata.Metadata.Insts.CoreCloneClone.clone __self_2
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_3
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_4
-    let o1 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_5
-    let o2 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone
-        __self_6
-    ok (graph.command.catalog.table.alter.ColumnChange.Add cp dti m b o o1 o2)
-  | graph.command.catalog.table.alter.ColumnChange.Rename __self_0 __self_1 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_1
-    ok (graph.command.catalog.table.alter.ColumnChange.Rename cp si)
-  | graph.command.catalog.table.alter.ColumnChange.UpdateType __self_0 __self_1
-    __self_2 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let dti ← graph.id.DataTypeId.Insts.CoreCloneClone.clone __self_1
-    let m ← graph.metadata.Metadata.Insts.CoreCloneClone.clone __self_2
-    ok (graph.command.catalog.table.alter.ColumnChange.UpdateType cp dti m)
-  | graph.command.catalog.table.alter.ColumnChange.UpdateComment __self_0
-    __self_1 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.command.catalog.table.alter.ColumnChange.UpdateComment cp o)
-  | graph.command.catalog.table.alter.ColumnChange.UpdateNullability __self_0
-    __self_1 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_1
-    ok (graph.command.catalog.table.alter.ColumnChange.UpdateNullability cp b)
-  | graph.command.catalog.table.alter.ColumnChange.UpdatePosition __self_0
-    __self_1 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let cp1 ←
-      graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone.clone
-        __self_1
-    ok (graph.command.catalog.table.alter.ColumnChange.UpdatePosition cp cp1)
-  | graph.command.catalog.table.alter.ColumnChange.UpdateDefault __self_0
-    __self_1 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.command.catalog.table.alter.ColumnChange.UpdateDefault cp o)
-  | graph.command.catalog.table.alter.ColumnChange.Drop __self_0 __self_1 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_1
-    ok (graph.command.catalog.table.alter.ColumnChange.Drop cp b)
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::ColumnChange}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 68:9-68:14 -/
-@[reducible]
-impl_def graph.command.catalog.table.alter.ColumnChange.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.catalog.table.alter.ColumnChange := {
-  clone :=
-    graph.command.catalog.table.alter.ColumnChange.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.alter.ColumnChange.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::SnapshotReferenceOperation}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 40:9-40:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.alter.SnapshotReferenceOperation.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.alter.SnapshotReferenceOperation) :
-  RustM graph.command.catalog.table.alter.SnapshotReferenceOperation
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::AlterTableOperation}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 112:9-112:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.alter.AlterTableOperation.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.alter.AlterTableOperation) :
-  RustM graph.command.catalog.table.alter.AlterTableOperation
-  := do
-  match self with
-  |
-    graph.command.catalog.table.alter.AlterTableOperation.AlterSnapshotReference
-    __self_0 =>
-    let sro ←
-      graph.command.catalog.table.alter.SnapshotReferenceOperation.Insts.CoreCloneClone.clone
-        __self_0
-    ok
-      (graph.command.catalog.table.alter.AlterTableOperation.AlterSnapshotReference
-      sro)
-  | graph.command.catalog.table.alter.AlterTableOperation.AlterIdentifierFields
-    __self_0 __self_1 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.command.ColumnPath.Insts.CoreCloneClone __self_0
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_1
-    ok
-      (graph.command.catalog.table.alter.AlterTableOperation.AlterIdentifierFields
-      v b)
-  | graph.command.catalog.table.alter.AlterTableOperation.AlterPartitionSpec
-    __self_0 __self_1 =>
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone (BuiltinClone
-        (graph.command.catalog.table.definition.PartitionTransform ×
-        (core.option.Option graph.id.SymbolId))) __self_0
-    let o1 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone
-        __self_1
-    ok
-      (graph.command.catalog.table.alter.AlterTableOperation.AlterPartitionSpec
-      o o1)
-  | graph.command.catalog.table.alter.AlterTableOperation.SetWriteOrder
-    __self_0 __self_1 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.command.CommandSortOrder.Insts.CoreCloneClone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.command.catalog.table.alter.AlterTableOperation.SetWriteOrder v
-      o)
-  | graph.command.catalog.table.alter.AlterTableOperation.SetLocation __self_0
-    =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.alter.AlterTableOperation.SetLocation si)
-  | graph.command.catalog.table.alter.AlterTableOperation.RenameTable __self_0
-    =>
-    let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.alter.AlterTableOperation.RenameTable on)
-  | graph.command.catalog.table.alter.AlterTableOperation.Unknown =>
-    ok graph.command.catalog.table.alter.AlterTableOperation.Unknown
-  | graph.command.catalog.table.alter.AlterTableOperation.ReplaceColumns
-    __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.command.catalog.table.alter.ColumnChange.Insts.CoreCloneClone
-        __self_0
-    ok (graph.command.catalog.table.alter.AlterTableOperation.ReplaceColumns v)
-  | graph.command.catalog.table.alter.AlterTableOperation.AlterColumns __self_0
-    =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.command.catalog.table.alter.ColumnChange.Insts.CoreCloneClone
-        __self_0
-    ok (graph.command.catalog.table.alter.AlterTableOperation.AlterColumns v)
-  | graph.command.catalog.table.alter.AlterTableOperation.SetTableProperties
-    __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.command.CommandOption.Insts.CoreCloneClone __self_0
-    ok
-      (graph.command.catalog.table.alter.AlterTableOperation.SetTableProperties
-      v)
-  | graph.command.catalog.table.alter.AlterTableOperation.UnsetTableProperties
-    __self_0 __self_1 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_1
-    ok
-      (graph.command.catalog.table.alter.AlterTableOperation.UnsetTableProperties
-      v b)
-  | graph.command.catalog.table.alter.AlterTableOperation.AlterColumnType
-    __self_0 __self_1 __self_2 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let dti ← graph.id.DataTypeId.Insts.CoreCloneClone.clone __self_1
-    let m ← graph.metadata.Metadata.Insts.CoreCloneClone.clone __self_2
-    ok (graph.command.catalog.table.alter.AlterTableOperation.AlterColumnType
-      cp dti m)
-  | graph.command.catalog.table.alter.AlterTableOperation.AlterColumnDefault
-    __self_0 __self_1 =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok
-      (graph.command.catalog.table.alter.AlterTableOperation.AlterColumnDefault
-      cp o)
-  | graph.command.catalog.table.alter.AlterTableOperation.SyncIdentity __self_0
-    =>
-    let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.alter.AlterTableOperation.SyncIdentity cp)
-  | graph.command.catalog.table.alter.AlterTableOperation.DropCheckConstraint
-    __self_0 __self_1 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_1
-    ok
-      (graph.command.catalog.table.alter.AlterTableOperation.DropCheckConstraint
-      si b)
-  | graph.command.catalog.table.alter.AlterTableOperation.AddCheckConstraint
-    __self_0 __self_1 __self_2 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_1
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_2
-    ok
-      (graph.command.catalog.table.alter.AlterTableOperation.AddCheckConstraint
-      si ei o)
-  | graph.command.catalog.table.alter.AlterTableOperation.ClusterBy __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.command.ColumnPath.Insts.CoreCloneClone __self_0
-    ok (graph.command.catalog.table.alter.AlterTableOperation.ClusterBy v)
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::{sail_plan_core::graph::command::catalog::table::alter::AlterTable}::remap_expressions]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 203:4-240:5 -/
@@ -34022,6 +32926,13 @@ def graph.compact.compact_expressions_slice
   graph.compact.compact_expressions_slice_loop iter reachable
     context.expression_map context.relation_map compacted
 
+/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::ExpressionId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 22:0-25:1
+    Visibility: public -/
+def graph.id.ExpressionId.Insts.CoreCloneClone.clone
+  (self : graph.id.ExpressionId) : RustM graph.id.ExpressionId := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::ExpressionId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 22:0-25:1 -/
 @[reducible]
@@ -35306,495 +34217,6 @@ impl_def graph.command.catalog.function.DropFunction.Insts.CoreCloneClone :
     graph.command.catalog.function.DropFunction.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::DropTemporaryView}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 78:9-78:14
-    Visibility: public -/
-def graph.command.catalog.view.DropTemporaryView.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.DropTemporaryView) :
-  RustM graph.command.catalog.view.DropTemporaryView
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::CreateTemporaryView}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 65:9-65:14
-    Visibility: public -/
-def graph.command.catalog.view.CreateTemporaryView.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.CreateTemporaryView) :
-  RustM graph.command.catalog.view.CreateTemporaryView
-  := do
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.view
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_global
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.command.catalog.view.ViewColumnDefinition.Insts.CoreCloneClone)
-      self.columns
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.if_not_exists
-  let b2 ← core.Bool.Insts.CoreCloneClone.clone self.replace
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.comment
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.CommandOption.Insts.CoreCloneClone self.properties
-  ok
-    {
-      view := si,
-      is_global := b,
-      input := ri,
-      columns := o,
-      if_not_exists := b1,
-      replace := b2,
-      comment := o1,
-      properties := v
-    }
-
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::CreateView}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 37:9-37:14
-    Visibility: public -/
-def graph.command.catalog.view.CreateView.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.CreateView) :
-  RustM graph.command.catalog.view.CreateView
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.view
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.definition_sql
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.command.catalog.view.ViewColumnDefinition.Insts.CoreCloneClone)
-      self.columns
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_not_exists
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.replace
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.comment
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.CommandOption.Insts.CoreCloneClone self.properties
-  ok
-    {
-      view := on,
-      definition_sql := si,
-      input := ri,
-      columns := o,
-      if_not_exists := b,
-      replace := b1,
-      comment := o1,
-      properties := v
-    }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeQuery}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 100:9-100:14
-    Visibility: public -/
-def graph.command.catalog.table.DescribeQuery.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.DescribeQuery) :
-  RustM graph.command.catalog.table.DescribeQuery
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 91:9-91:14
-    Visibility: public -/
-def graph.command.catalog.table.DescribeTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.DescribeTable) :
-  RustM graph.command.catalog.table.DescribeTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.extended
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
-      self.partition
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.ColumnPath.Insts.CoreCloneClone self.column
-  ok { table := on, extended := b, partition := v, column := o }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowPartitions}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 70:9-70:14
-    Visibility: public -/
-def graph.command.catalog.table.ShowPartitions.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.ShowPartitions) :
-  RustM graph.command.catalog.table.ShowPartitions
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
-      self.partition
-  ok { table := on, partition := v }
-
-/-- [sail_plan_core::graph::command::write::input::{impl core::clone::Clone for sail_plan_core::graph::command::write::input::WriteInput}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/input.rs', lines 65:9-65:14
-    Visibility: public -/
-def graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone
-  (self : graph.command.write.input.WriteInput) :
-  RustM graph.command.write.input.WriteInput
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.relation
-  let cm ←
-    graph.command.write.input.ColumnMapping.Insts.CoreCloneClone.clone
-      self.mapping
-  let wo ←
-    graph.command.write.input.WriteOptions.Insts.CoreCloneClone.clone
-      self.options
-  ok { relation := ri, mapping := cm, options := wo }
-
-/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::TableContents}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 41:9-41:14
-    Visibility: public -/
-def graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.create.TableContents) :
-  RustM graph.command.catalog.table.create.TableContents
-  := do
-  match self with
-  | graph.command.catalog.table.create.TableContents.Empty =>
-    ok graph.command.catalog.table.create.TableContents.Empty
-  | graph.command.catalog.table.create.TableContents.Like __self_0 =>
-    let tl ←
-      graph.command.catalog.table.create.TableLike.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.table.create.TableContents.Like tl)
-  | graph.command.catalog.table.create.TableContents.Query __self_0 =>
-    let wi ←
-      graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.create.TableContents.Query wi)
-
-/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::CreateTableMode}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 15:9-15:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.create.CreateTableMode) :
-  RustM graph.command.catalog.table.create.CreateTableMode
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::CreateTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 51:9-51:14
-    Visibility: public -/
-def graph.command.catalog.table.create.CreateTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.create.CreateTable) :
-  RustM graph.command.catalog.table.create.CreateTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.name
-  let td ←
-    graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
-      self.definition
-  let ctm ←
-    graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
-      self.mode
-  let tc ←
-    graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone.clone
-      self.contents
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.empty_result
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.allow_format_path_write
-  ok
-    {
-      «name» := on,
-      definition := td,
-      mode := ctm,
-      contents := tc,
-      empty_result := b,
-      allow_format_path_write := b1
-    }
-
-/-- [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::TableTemporal}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 15:9-15:14
-    Visibility: public -/
-def graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.clone.TableTemporal) :
-  RustM graph.command.catalog.table.clone.TableTemporal
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::TableTemporal}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 15:9-15:14 -/
-@[reducible]
-impl_def graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.catalog.table.clone.TableTemporal := {
-  clone :=
-    graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::CloneTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 22:9-22:14
-    Visibility: public -/
-def graph.command.catalog.table.clone.CloneTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.clone.CloneTable) :
-  RustM graph.command.catalog.table.clone.CloneTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let on1 ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.source
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone
-      self.temporal
-  let ctm ←
-    graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
-      self.mode
-  let td ←
-    graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
-      self.definition
-  ok
-    { table := on, source := on1, temporal := o, mode := ctm, definition := td
-    }
-
-/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::AlterTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 176:9-176:14
-    Visibility: public -/
-def graph.command.catalog.table.alter.AlterTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.alter.AlterTable) :
-  RustM graph.command.catalog.table.alter.AlterTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
-  let ato ←
-    graph.command.catalog.table.alter.AlterTableOperation.Insts.CoreCloneClone.clone
-      self.operation
-  ok { table := on, if_exists := b, operation := ato }
-
-/-- [sail_plan_core::graph::command::catalog::namespace::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::namespace::ListCatalogs}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/namespace.rs', lines 12:9-12:14
-    Visibility: public -/
-def graph.command.catalog.namespace.ListCatalogs.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.namespace.ListCatalogs) :
-  RustM graph.command.catalog.namespace.ListCatalogs
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::CatalogCommand}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 37:9-37:14
-    Visibility: public -/
-def graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.CatalogCommand) :
-  RustM graph.command.catalog.CatalogCommand
-  := do
-  match self with
-  | graph.command.catalog.CatalogCommand.ListCatalogs __self_0 =>
-    let lc ←
-      graph.command.catalog.namespace.ListCatalogs.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListCatalogs lc)
-  | graph.command.catalog.CatalogCommand.CreateCatalog __self_0 =>
-    let cc ←
-      graph.command.catalog.namespace.CreateCatalog.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateCatalog cc)
-  | graph.command.catalog.CatalogCommand.DescribeCatalog __self_0 =>
-    let dc ←
-      graph.command.catalog.namespace.DescribeCatalog.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeCatalog dc)
-  | graph.command.catalog.CatalogCommand.CommentOnCatalog __self_0 =>
-    let coc ←
-      graph.command.catalog.namespace.CommentOnCatalog.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CommentOnCatalog coc)
-  | graph.command.catalog.CatalogCommand.ListDatabases __self_0 =>
-    let ld ←
-      graph.command.catalog.namespace.ListDatabases.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListDatabases ld)
-  | graph.command.catalog.CatalogCommand.GetDatabase __self_0 =>
-    let gd ←
-      graph.command.catalog.namespace.GetDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.GetDatabase gd)
-  | graph.command.catalog.CatalogCommand.DatabaseExists __self_0 =>
-    let de ←
-      graph.command.catalog.namespace.DatabaseExists.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DatabaseExists de)
-  | graph.command.catalog.CatalogCommand.CreateDatabase __self_0 =>
-    let cd ←
-      graph.command.catalog.namespace.CreateDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateDatabase cd)
-  | graph.command.catalog.CatalogCommand.AlterDatabase __self_0 =>
-    let ad ←
-      graph.command.catalog.namespace.AlterDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.AlterDatabase ad)
-  | graph.command.catalog.CatalogCommand.DropDatabase __self_0 =>
-    let dd ←
-      graph.command.catalog.namespace.DropDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DropDatabase dd)
-  | graph.command.catalog.CatalogCommand.DescribeDatabase __self_0 =>
-    let dd ←
-      graph.command.catalog.namespace.DescribeDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeDatabase dd)
-  | graph.command.catalog.CatalogCommand.CommentOnDatabase __self_0 =>
-    let cod ←
-      graph.command.catalog.namespace.CommentOnDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CommentOnDatabase cod)
-  | graph.command.catalog.CatalogCommand.ShowTables __self_0 =>
-    let st ←
-      graph.command.catalog.table.ShowTables.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowTables st)
-  | graph.command.catalog.CatalogCommand.ShowTableExtended __self_0 =>
-    let ste ←
-      graph.command.catalog.table.ShowTableExtended.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowTableExtended ste)
-  | graph.command.catalog.CatalogCommand.ListTables __self_0 =>
-    let lt ←
-      graph.command.catalog.table.ListTables.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListTables lt)
-  | graph.command.catalog.CatalogCommand.GetTable __self_0 =>
-    let gt ←
-      graph.command.catalog.table.GetTable.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.GetTable gt)
-  | graph.command.catalog.CatalogCommand.TableExists __self_0 =>
-    let te ←
-      graph.command.catalog.table.TableExists.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.TableExists te)
-  | graph.command.catalog.CatalogCommand.ListColumns __self_0 =>
-    let lc ←
-      graph.command.catalog.table.ListColumns.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListColumns lc)
-  | graph.command.catalog.CatalogCommand.ShowPartitions __self_0 =>
-    let sp ←
-      graph.command.catalog.table.ShowPartitions.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowPartitions sp)
-  | graph.command.catalog.CatalogCommand.ShowTableProperties __self_0 =>
-    let stp ←
-      graph.command.catalog.table.ShowTableProperties.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowTableProperties stp)
-  | graph.command.catalog.CatalogCommand.ShowCreateTable __self_0 =>
-    let sct ←
-      graph.command.catalog.table.ShowCreateTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowCreateTable sct)
-  | graph.command.catalog.CatalogCommand.DescribeTable __self_0 =>
-    let dt ←
-      graph.command.catalog.table.DescribeTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeTable dt)
-  | graph.command.catalog.CatalogCommand.DescribeQuery __self_0 =>
-    let dq ←
-      graph.command.catalog.table.DescribeQuery.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeQuery dq)
-  | graph.command.catalog.CatalogCommand.CreateTable __self_0 =>
-    let ct ←
-      graph.command.catalog.table.create.CreateTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateTable ct)
-  | graph.command.catalog.CatalogCommand.CloneTable __self_0 =>
-    let ct ←
-      graph.command.catalog.table.clone.CloneTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CloneTable ct)
-  | graph.command.catalog.CatalogCommand.ConvertTable __self_0 =>
-    let ct ←
-      graph.command.catalog.table.ConvertTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ConvertTable ct)
-  | graph.command.catalog.CatalogCommand.DropTable __self_0 =>
-    let dt ←
-      graph.command.catalog.table.DropTable.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.DropTable dt)
-  | graph.command.catalog.CatalogCommand.AlterTable __self_0 =>
-    let «at» ←
-      graph.command.catalog.table.alter.AlterTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.AlterTable «at»)
-  | graph.command.catalog.CatalogCommand.CommentOnTable __self_0 =>
-    let cot ←
-      graph.command.catalog.table.CommentOnTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CommentOnTable cot)
-  | graph.command.catalog.CatalogCommand.CommentOnColumn __self_0 =>
-    let coc ←
-      graph.command.catalog.table.CommentOnColumn.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CommentOnColumn coc)
-  | graph.command.catalog.CatalogCommand.ListViews __self_0 =>
-    let lv ←
-      graph.command.catalog.view.ListViews.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.ListViews lv)
-  | graph.command.catalog.CatalogCommand.CreateView __self_0 =>
-    let cv ←
-      graph.command.catalog.view.CreateView.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateView cv)
-  | graph.command.catalog.CatalogCommand.DropView __self_0 =>
-    let dv ←
-      graph.command.catalog.view.DropView.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.DropView dv)
-  | graph.command.catalog.CatalogCommand.AlterView __self_0 =>
-    let av ←
-      graph.command.catalog.view.AlterView.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.AlterView av)
-  | graph.command.catalog.CatalogCommand.CreateTemporaryView __self_0 =>
-    let ctv ←
-      graph.command.catalog.view.CreateTemporaryView.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateTemporaryView ctv)
-  | graph.command.catalog.CatalogCommand.DropTemporaryView __self_0 =>
-    let dtv ←
-      graph.command.catalog.view.DropTemporaryView.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DropTemporaryView dtv)
-  | graph.command.catalog.CatalogCommand.ShowFunctions __self_0 =>
-    let sf ←
-      graph.command.catalog.function.ShowFunctions.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowFunctions sf)
-  | graph.command.catalog.CatalogCommand.ListFunctions __self_0 =>
-    let lf ←
-      graph.command.catalog.function.ListFunctions.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListFunctions lf)
-  | graph.command.catalog.CatalogCommand.GetFunction __self_0 =>
-    let gf ←
-      graph.command.catalog.function.GetFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.GetFunction gf)
-  | graph.command.catalog.CatalogCommand.FunctionExists __self_0 =>
-    let fe ←
-      graph.command.catalog.function.FunctionExists.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.FunctionExists fe)
-  | graph.command.catalog.CatalogCommand.DescribeFunction __self_0 =>
-    let df ←
-      graph.command.catalog.function.DescribeFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeFunction df)
-  | graph.command.catalog.CatalogCommand.RegisterFunction __self_0 =>
-    let rf ←
-      graph.command.catalog.function.RegisterFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.RegisterFunction rf)
-  | graph.command.catalog.CatalogCommand.RegisterTableFunction __self_0 =>
-    let rtf ←
-      graph.command.catalog.function.RegisterTableFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.RegisterTableFunction rtf)
-  | graph.command.catalog.CatalogCommand.RefreshFunction __self_0 =>
-    let rf ←
-      graph.command.catalog.function.RefreshFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.RefreshFunction rf)
-  | graph.command.catalog.CatalogCommand.DropFunction __self_0 =>
-    let df ←
-      graph.command.catalog.function.DropFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DropFunction df)
-
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::CatalogCommand}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 37:9-37:14 -/
 @[reducible]
@@ -35804,6 +34226,15 @@ impl_def graph.command.catalog.CatalogCommand.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.CatalogCommand.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::catalog::namespace::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::namespace::ListCatalogs}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/namespace.rs', lines 12:9-12:14
+    Visibility: public -/
+def graph.command.catalog.namespace.ListCatalogs.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.namespace.ListCatalogs) :
+  RustM graph.command.catalog.namespace.ListCatalogs
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::namespace::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::namespace::ListCatalogs}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/namespace.rs', lines 12:9-12:14 -/
@@ -36503,6 +34934,16 @@ impl_def
     graph.command.catalog.table.alter.SnapshotReferenceCreateMode.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::SnapshotReferenceOperation}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 40:9-40:14
+    Visibility: public -/
+def
+  graph.command.catalog.table.alter.SnapshotReferenceOperation.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.alter.SnapshotReferenceOperation) :
+  RustM graph.command.catalog.table.alter.SnapshotReferenceOperation
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::SnapshotReferenceOperation}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 40:9-40:14 -/
 @[reducible]
@@ -36514,6 +34955,37 @@ impl_def
     graph.command.catalog.table.alter.SnapshotReferenceOperation.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.table.alter.SnapshotReferenceOperation.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::ColumnPosition}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 60:9-60:14
+    Visibility: public -/
+def graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.alter.ColumnPosition) :
+  RustM graph.command.catalog.table.alter.ColumnPosition
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::ColumnPosition}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 60:9-60:14 -/
+@[reducible]
+impl_def graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone
+  : core.clone.Clone graph.command.catalog.table.alter.ColumnPosition := {
+  clone :=
+    graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.alter.ColumnPosition.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::ColumnChange}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 68:9-68:14 -/
+@[reducible]
+impl_def graph.command.catalog.table.alter.ColumnChange.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.catalog.table.alter.ColumnChange := {
+  clone :=
+    graph.command.catalog.table.alter.ColumnChange.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.alter.ColumnChange.Insts.CoreCloneClone
 }
 
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::AlterTableOperation}]
@@ -36528,6 +35000,20 @@ impl_def
     graph.command.catalog.table.alter.AlterTableOperation.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::AlterTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 176:9-176:14
+    Visibility: public -/
+def graph.command.catalog.table.alter.AlterTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.alter.AlterTable) :
+  RustM graph.command.catalog.table.alter.AlterTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
+  let ato ←
+    graph.command.catalog.table.alter.AlterTableOperation.Insts.CoreCloneClone.clone
+      self.operation
+  ok { table := on, if_exists := b, operation := ato }
+
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::AlterTable}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 176:9-176:14 -/
 @[reducible]
@@ -36538,6 +35024,59 @@ impl_def graph.command.catalog.table.alter.AlterTable.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.table.alter.AlterTable.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::TableTemporal}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 15:9-15:14
+    Visibility: public -/
+def graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.clone.TableTemporal) :
+  RustM graph.command.catalog.table.clone.TableTemporal
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::TableTemporal}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 15:9-15:14 -/
+@[reducible]
+impl_def graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.catalog.table.clone.TableTemporal := {
+  clone :=
+    graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::CreateTableMode}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 15:9-15:14
+    Visibility: public -/
+def
+  graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.create.CreateTableMode) :
+  RustM graph.command.catalog.table.create.CreateTableMode
+  := do
+  ok self
+
+/-- [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::CloneTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 22:9-22:14
+    Visibility: public -/
+def graph.command.catalog.table.clone.CloneTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.clone.CloneTable) :
+  RustM graph.command.catalog.table.clone.CloneTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let on1 ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.source
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone
+      self.temporal
+  let ctm ←
+    graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
+      self.mode
+  let td ←
+    graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
+      self.definition
+  ok
+    { table := on, source := on1, temporal := o, mode := ctm, definition := td
+    }
 
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::CloneTable}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 22:9-22:14 -/
@@ -36588,6 +35127,42 @@ impl_def graph.command.catalog.table.create.TableLike.Insts.CoreCloneClone :
     graph.command.catalog.table.create.TableLike.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::write::input::{impl core::clone::Clone for sail_plan_core::graph::command::write::input::WriteInput}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/input.rs', lines 65:9-65:14
+    Visibility: public -/
+def graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone
+  (self : graph.command.write.input.WriteInput) :
+  RustM graph.command.write.input.WriteInput
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.relation
+  let cm ←
+    graph.command.write.input.ColumnMapping.Insts.CoreCloneClone.clone
+      self.mapping
+  let wo ←
+    graph.command.write.input.WriteOptions.Insts.CoreCloneClone.clone
+      self.options
+  ok { relation := ri, mapping := cm, options := wo }
+
+/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::TableContents}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 41:9-41:14
+    Visibility: public -/
+def graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.create.TableContents) :
+  RustM graph.command.catalog.table.create.TableContents
+  := do
+  match self with
+  | graph.command.catalog.table.create.TableContents.Empty =>
+    ok graph.command.catalog.table.create.TableContents.Empty
+  | graph.command.catalog.table.create.TableContents.Like __self_0 =>
+    let tl ←
+      graph.command.catalog.table.create.TableLike.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.table.create.TableContents.Like tl)
+  | graph.command.catalog.table.create.TableContents.Query __self_0 =>
+    let wi ←
+      graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.catalog.table.create.TableContents.Query wi)
+
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::TableContents}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 41:9-41:14 -/
 @[reducible]
@@ -36598,6 +35173,35 @@ impl_def graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::CreateTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 51:9-51:14
+    Visibility: public -/
+def graph.command.catalog.table.create.CreateTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.create.CreateTable) :
+  RustM graph.command.catalog.table.create.CreateTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.name
+  let td ←
+    graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
+      self.definition
+  let ctm ←
+    graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
+      self.mode
+  let tc ←
+    graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone.clone
+      self.contents
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.empty_result
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.allow_format_path_write
+  ok
+    {
+      «name» := on,
+      definition := td,
+      mode := ctm,
+      contents := tc,
+      empty_result := b,
+      allow_format_path_write := b1
+    }
 
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::CreateTable}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 51:9-51:14 -/
@@ -36610,6 +35214,140 @@ impl_def graph.command.catalog.table.create.CreateTable.Insts.CoreCloneClone :
     graph.command.catalog.table.create.CreateTable.Insts.CoreCloneClone
 }
 
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::PartitionTransform}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 15:9-15:14 -/
+@[reducible]
+impl_def
+  graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone
+  : core.clone.Clone graph.command.catalog.table.definition.PartitionTransform
+  := {
+  clone :=
+    graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableColumnIdentity}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 38:9-38:14
+    Visibility: public -/
+def
+  graph.command.catalog.table.definition.TableColumnIdentity.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.definition.TableColumnIdentity) :
+  RustM graph.command.catalog.table.definition.TableColumnIdentity
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableColumnIdentity}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 38:9-38:14 -/
+@[reducible]
+impl_def
+  graph.command.catalog.table.definition.TableColumnIdentity.Insts.CoreCloneClone
+  : core.clone.Clone graph.command.catalog.table.definition.TableColumnIdentity
+  := {
+  clone :=
+    graph.command.catalog.table.definition.TableColumnIdentity.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.definition.TableColumnIdentity.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::PartitionColumn}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 61:9-61:14
+    Visibility: public -/
+def
+  graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.definition.PartitionColumn) :
+  RustM graph.command.catalog.table.definition.PartitionColumn
+  := do
+  match self with
+  | graph.command.catalog.table.definition.PartitionColumn.Transform __self_0
+    =>
+    let pt ←
+      graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.table.definition.PartitionColumn.Transform pt)
+  | graph.command.catalog.table.definition.PartitionColumn.Definition __self_0
+    =>
+    let tcd ←
+      graph.command.catalog.table.definition.TableColumnDefinition.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.table.definition.PartitionColumn.Definition tcd)
+
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::PartitionColumn}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 61:9-61:14 -/
+@[reducible]
+impl_def
+  graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.catalog.table.definition.PartitionColumn := {
+  clone :=
+    graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableConstraint}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 69:9-69:14
+    Visibility: public -/
+def
+  graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.definition.TableConstraint) :
+  RustM graph.command.catalog.table.definition.TableConstraint
+  := do
+  match self with
+  | graph.command.catalog.table.definition.TableConstraint.Unique __self_0
+    __self_1 =>
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_0
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_1
+    ok (graph.command.catalog.table.definition.TableConstraint.Unique o v)
+  | graph.command.catalog.table.definition.TableConstraint.PrimaryKey __self_0
+    __self_1 =>
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_0
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_1
+    ok (graph.command.catalog.table.definition.TableConstraint.PrimaryKey o v)
+
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableConstraint}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 69:9-69:14 -/
+@[reducible]
+impl_def
+  graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.catalog.table.definition.TableConstraint := {
+  clone :=
+    graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::BucketBy}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 114:9-114:14
+    Visibility: public -/
+def graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.definition.BucketBy) :
+  RustM graph.command.catalog.table.definition.BucketBy
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.bucket_column_names
+  let i ← core.U32.Insts.CoreCloneClone.clone self.num_buckets
+  ok { bucket_column_names := v, num_buckets := i }
+
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::BucketBy}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 114:9-114:14 -/
+@[reducible]
+impl_def graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.catalog.table.definition.BucketBy := {
+  clone :=
+    graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.definition.BucketBy.Insts.CoreCloneClone
+}
+
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableDefinition}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 123:9-123:14 -/
 @[reducible]
@@ -36620,69 +35358,6 @@ impl_def
     graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::default::Default for sail_plan_core::graph::command::catalog::table::definition::TableDefinition}::default]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 123:16-123:23
-    Visibility: public -/
-def
-  graph.command.catalog.table.definition.TableDefinition.Insts.CoreDefaultDefault.default
-  : RustM graph.command.catalog.table.definition.TableDefinition := do
-  let b ← core.Bool.Insts.CoreDefaultDefault.default
-  let v ←
-    alloc.vec.Vec.Insts.CoreDefaultDefault.default
-      graph.command.catalog.table.definition.TableColumnDefinition
-  let o ←
-    core.option.Option.Insts.CoreDefaultDefault.default graph.id.SymbolId
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreDefaultDefault.default
-      graph.command.catalog.table.definition.TableConstraint
-  let o1 ←
-    core.option.Option.Insts.CoreDefaultDefault.default
-      graph.command.catalog.table.definition.TableFileFormat
-  let o2 ←
-    core.option.Option.Insts.CoreDefaultDefault.default
-      graph.command.catalog.table.definition.TableRowFormat
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreDefaultDefault.default
-      graph.command.catalog.table.definition.PartitionColumn
-  let v3 ←
-    alloc.vec.Vec.Insts.CoreDefaultDefault.default
-      graph.command.WriteSortColumn
-  let o3 ←
-    core.option.Option.Insts.CoreDefaultDefault.default
-      graph.command.catalog.table.definition.BucketBy
-  let o4 ←
-    core.option.Option.Insts.CoreDefaultDefault.default (alloc.vec.Vec
-      graph.command.ColumnPath)
-  let v4 ←
-    alloc.vec.Vec.Insts.CoreDefaultDefault.default graph.command.CommandOption
-  ok
-    {
-      external := b,
-      columns := v,
-      comment := o,
-      constraints := v1,
-      location := o,
-      file_format := o1,
-      row_format := o2,
-      partition_by := v2,
-      sort_by := v3,
-      bucket_by := o3,
-      cluster_by := o4,
-      options := v4,
-      properties := v4
-    }
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::default::Default for sail_plan_core::graph::command::catalog::table::definition::TableDefinition}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 123:16-123:23 -/
-@[reducible]
-def
-  graph.command.catalog.table.definition.TableDefinition.Insts.CoreDefaultDefault
-  : core.default.Default graph.command.catalog.table.definition.TableDefinition
-  := {
-  default :=
-    graph.command.catalog.table.definition.TableDefinition.Insts.CoreDefaultDefault.default
 }
 
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowTables}]
@@ -36746,6 +35421,20 @@ impl_def graph.command.catalog.table.ListColumns.Insts.CoreCloneClone :
     graph.command.catalog.table.ListColumns.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowPartitions}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 70:9-70:14
+    Visibility: public -/
+def graph.command.catalog.table.ShowPartitions.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.ShowPartitions) :
+  RustM graph.command.catalog.table.ShowPartitions
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
+      self.partition
+  ok { table := on, partition := v }
+
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowPartitions}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 70:9-70:14 -/
 @[reducible]
@@ -36779,6 +35468,24 @@ impl_def graph.command.catalog.table.ShowCreateTable.Insts.CoreCloneClone :
     graph.command.catalog.table.ShowCreateTable.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 91:9-91:14
+    Visibility: public -/
+def graph.command.catalog.table.DescribeTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.DescribeTable) :
+  RustM graph.command.catalog.table.DescribeTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.extended
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
+      self.partition
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.command.ColumnPath.Insts.CoreCloneClone self.column
+  ok { table := on, extended := b, partition := v, column := o }
+
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeTable}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 91:9-91:14 -/
 @[reducible]
@@ -36788,6 +35495,15 @@ impl_def graph.command.catalog.table.DescribeTable.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.table.DescribeTable.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeQuery}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 100:9-100:14
+    Visibility: public -/
+def graph.command.catalog.table.DescribeQuery.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.DescribeQuery) :
+  RustM graph.command.catalog.table.DescribeQuery
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeQuery}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 100:9-100:14 -/
@@ -36902,6 +35618,15 @@ impl_def graph.command.catalog.view.CreateTemporaryView.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.view.CreateTemporaryView.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::DropTemporaryView}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 78:9-78:14
+    Visibility: public -/
+def graph.command.catalog.view.DropTemporaryView.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.view.DropTemporaryView) :
+  RustM graph.command.catalog.view.DropTemporaryView
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::DropTemporaryView}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 78:9-78:14 -/
@@ -37459,6 +36184,52 @@ def graph.command.ColumnPath.len
   (self : graph.command.ColumnPath) : RustM Std.Usize := do
   alloc.vec.Vec.len self
 
+/-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandSortOrder}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 136:9-136:14
+    Visibility: public -/
+def graph.command.CommandSortOrder.Insts.CoreCloneClone.clone
+  (self : graph.command.CommandSortOrder) :
+  RustM graph.command.CommandSortOrder
+  := do
+  let pt ←
+    graph.command.catalog.table.definition.PartitionTransform.Insts.CoreCloneClone.clone
+      self.field
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.ascending
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.nulls_first
+  ok { field := pt, ascending := b, nulls_first := b1 }
+
+/-- Trait implementation: [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandSortOrder}]
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 136:9-136:14 -/
+@[reducible]
+impl_def graph.command.CommandSortOrder.Insts.CoreCloneClone : core.clone.Clone
+  graph.command.CommandSortOrder := {
+  clone := graph.command.CommandSortOrder.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.CommandSortOrder.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::WriteSortColumn}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 145:9-145:14
+    Visibility: public -/
+def graph.command.WriteSortColumn.Insts.CoreCloneClone.clone
+  (self : graph.command.WriteSortColumn) :
+  RustM graph.command.WriteSortColumn
+  := do
+  let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone self.column
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.ascending
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.nulls_first
+  ok { column := cp, ascending := b, nulls_first := b1 }
+
+/-- Trait implementation: [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::WriteSortColumn}]
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 145:9-145:14 -/
+@[reducible]
+impl_def graph.command.WriteSortColumn.Insts.CoreCloneClone : core.clone.Clone
+  graph.command.WriteSortColumn := {
+  clone := graph.command.WriteSortColumn.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.WriteSortColumn.Insts.CoreCloneClone
+}
+
 /-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandResultCardinality}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 154:9-154:14
     Visibility: public -/
@@ -37589,483 +36360,6 @@ def graph.command.CommandResultContract.dynamic
       skipped_production := graph.command.CommandResultProduction.Empty
     }
 
-/-- [sail_plan_core::graph::command::write::target::{impl core::clone::Clone for sail_plan_core::graph::command::write::target::TargetRelation}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/target.rs', lines 68:9-68:14
-    Visibility: public -/
-def graph.command.write.target.TargetRelation.Insts.CoreCloneClone.clone
-  (self : graph.command.write.target.TargetRelation) :
-  RustM graph.command.write.target.TargetRelation
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.name
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.alias
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.relation
-  ok { «name» := on, «alias» := o, relation := ri }
-
-/-- [sail_plan_core::graph::command::write::assignment::{impl core::clone::Clone for sail_plan_core::graph::command::write::assignment::Assignment}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/assignment.rs', lines 14:9-14:14
-    Visibility: public -/
-def graph.command.write.assignment.Assignment.Insts.CoreCloneClone.clone
-  (self : graph.command.write.assignment.Assignment) :
-  RustM graph.command.write.assignment.Assignment
-  := do
-  let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone self.column
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.value
-  ok { column := cp, value := ei }
-
-/-- Trait implementation: [sail_plan_core::graph::command::write::assignment::{impl core::clone::Clone for sail_plan_core::graph::command::write::assignment::Assignment}]
-    Source: 'crates/sail-plan-core/src/graph/command/write/assignment.rs', lines 14:9-14:14 -/
-@[reducible]
-impl_def graph.command.write.assignment.Assignment.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.write.assignment.Assignment := {
-  clone := graph.command.write.assignment.Assignment.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.write.assignment.Assignment.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::write::update::{impl core::clone::Clone for sail_plan_core::graph::command::write::update::Update}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/update.rs', lines 19:9-19:14
-    Visibility: public -/
-def graph.command.write.update.Update.Insts.CoreCloneClone.clone
-  (self : graph.command.write.update.Update) :
-  RustM graph.command.write.update.Update
-  := do
-  let tr ←
-    graph.command.write.target.TargetRelation.Insts.CoreCloneClone.clone
-      self.target
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.condition
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.condition_source
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.write.assignment.Assignment.Insts.CoreCloneClone
-      self.assignments
-  ok { target := tr, condition := o, condition_source := o1, assignments := v }
-
-/-- [sail_plan_core::graph::command::write::truncate::{impl core::clone::Clone for sail_plan_core::graph::command::write::truncate::Truncate}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/truncate.rs', lines 17:9-17:14
-    Visibility: public -/
-def graph.command.write.truncate.Truncate.Insts.CoreCloneClone.clone
-  (self : graph.command.write.truncate.Truncate) :
-  RustM graph.command.write.truncate.Truncate
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
-      self.partition
-  ok { table := on, partition := v }
-
-/-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeActionKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 33:9-33:14
-    Visibility: public -/
-def graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone.clone
-  (self : graph.command.write.merge.MergeActionKind) :
-  RustM graph.command.write.merge.MergeActionKind
-  := do
-  match self with
-  | graph.command.write.merge.MergeActionKind.Delete =>
-    ok graph.command.write.merge.MergeActionKind.Delete
-  | graph.command.write.merge.MergeActionKind.UpdateAll =>
-    ok graph.command.write.merge.MergeActionKind.UpdateAll
-  | graph.command.write.merge.MergeActionKind.UpdateSet __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.command.write.assignment.Assignment.Insts.CoreCloneClone __self_0
-    ok (graph.command.write.merge.MergeActionKind.UpdateSet v)
-  | graph.command.write.merge.MergeActionKind.InsertAll =>
-    ok graph.command.write.merge.MergeActionKind.InsertAll
-  | graph.command.write.merge.MergeActionKind.InsertColumns __self_0 __self_1
-    =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.command.ColumnPath.Insts.CoreCloneClone __self_0
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_1
-    ok (graph.command.write.merge.MergeActionKind.InsertColumns v v1)
-
-/-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClauseKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 24:9-24:14
-    Visibility: public -/
-def graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone.clone
-  (self : graph.command.write.merge.MergeClauseKind) :
-  RustM graph.command.write.merge.MergeClauseKind
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClause}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 47:9-47:14
-    Visibility: public -/
-def graph.command.write.merge.MergeClause.Insts.CoreCloneClone.clone
-  (self : graph.command.write.merge.MergeClause) :
-  RustM graph.command.write.merge.MergeClause
-  := do
-  let mck ←
-    graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone.clone
-      self.kind
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.condition
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.condition_source
-  let mak ←
-    graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone.clone
-      self.action
-  ok { kind := mck, condition := o, condition_source := o1, action := mak }
-
-/-- Trait implementation: [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClause}]
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 47:9-47:14 -/
-@[reducible]
-impl_def graph.command.write.merge.MergeClause.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.write.merge.MergeClause := {
-  clone := graph.command.write.merge.MergeClause.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.write.merge.MergeClause.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::Merge}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 57:9-57:14
-    Visibility: public -/
-def graph.command.write.merge.Merge.Insts.CoreCloneClone.clone
-  (self : graph.command.write.merge.Merge) :
-  RustM graph.command.write.merge.Merge
-  := do
-  let tr ←
-    graph.command.write.target.TargetRelation.Insts.CoreCloneClone.clone
-      self.target
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.source
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.source_alias
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.condition
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.condition_source
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.write.merge.MergeClause.Insts.CoreCloneClone self.clauses
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.schema_evolution
-  let o2 ←
-    core.option.Option.Insts.CoreCloneClone.clone core.U32.Insts.CoreCloneClone
-      self.target_schema_binding
-  ok
-    {
-      target := tr,
-      source := ri,
-      source_alias := o,
-      condition := ei,
-      condition_source := o1,
-      clauses := v,
-      schema_evolution := b,
-      target_schema_binding := o2
-    }
-
-/-- [sail_plan_core::graph::command::write::load::{impl core::clone::Clone for sail_plan_core::graph::command::write::load::Load}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/load.rs', lines 17:9-17:14
-    Visibility: public -/
-def graph.command.write.load.Load.Insts.CoreCloneClone.clone
-  (self : graph.command.write.load.Load) :
-  RustM graph.command.write.load.Load
-  := do
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.local
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.location
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.target
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.overwrite
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
-      self.partition
-  ok
-    {
-      «local» := b,
-      location := si,
-      target := on,
-      overwrite := b1,
-      partition := v
-    }
-
-/-- [sail_plan_core::graph::command::write::partition::{impl core::clone::Clone for sail_plan_core::graph::command::write::partition::PartitionSpec}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/partition.rs', lines 23:9-23:14
-    Visibility: public -/
-def graph.command.write.partition.PartitionSpec.Insts.CoreCloneClone.clone
-  (self : graph.command.write.partition.PartitionSpec) :
-  RustM graph.command.write.partition.PartitionSpec
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
-      self.items
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_not_exists
-  ok { items := v, if_not_exists := b }
-
-/-- [sail_plan_core::graph::command::write::insert::{impl core::clone::Clone for sail_plan_core::graph::command::write::insert::WriteExistencePolicy}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 64:9-64:14
-    Visibility: public -/
-def graph.command.write.insert.WriteExistencePolicy.Insts.CoreCloneClone.clone
-  (self : graph.command.write.insert.WriteExistencePolicy) :
-  RustM graph.command.write.insert.WriteExistencePolicy
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::write::insert::{impl core::clone::Clone for sail_plan_core::graph::command::write::insert::Insert}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 84:9-84:14
-    Visibility: public -/
-def graph.command.write.insert.Insert.Insts.CoreCloneClone.clone
-  (self : graph.command.write.insert.Insert) :
-  RustM graph.command.write.insert.Insert
-  := do
-  let wt ←
-    graph.command.write.target.WriteTarget.Insts.CoreCloneClone.clone
-      self.target
-  let wi ←
-    graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone self.input
-  let im ←
-    graph.command.write.insert.InsertMode.Insts.CoreCloneClone.clone self.mode
-  let ps ←
-    graph.command.write.partition.PartitionSpec.Insts.CoreCloneClone.clone
-      self.partition
-  let wep ←
-    graph.command.write.insert.WriteExistencePolicy.Insts.CoreCloneClone.clone
-      self.existence
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_sql_insert
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.resolve_format_path
-  ok
-    {
-      target := wt,
-      input := wi,
-      mode := im,
-      partition := ps,
-      existence := wep,
-      is_sql_insert := b,
-      resolve_format_path := b1
-    }
-
-/-- [sail_plan_core::graph::command::write::delete::{impl core::clone::Clone for sail_plan_core::graph::command::write::delete::Delete}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/delete.rs', lines 16:9-16:14
-    Visibility: public -/
-def graph.command.write.delete.Delete.Insts.CoreCloneClone.clone
-  (self : graph.command.write.delete.Delete) :
-  RustM graph.command.write.delete.Delete
-  := do
-  let tr ←
-    graph.command.write.target.TargetRelation.Insts.CoreCloneClone.clone
-      self.target
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.condition
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.condition_source
-  ok { target := tr, condition := o, condition_source := o1 }
-
-/-- [sail_plan_core::graph::command::write::{impl core::clone::Clone for sail_plan_core::graph::command::write::WriteCommand}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 41:9-41:14
-    Visibility: public -/
-def graph.command.write.WriteCommand.Insts.CoreCloneClone.clone
-  (self : graph.command.write.WriteCommand) :
-  RustM graph.command.write.WriteCommand
-  := do
-  match self with
-  | graph.command.write.WriteCommand.Insert __self_0 =>
-    let i ←
-      graph.command.write.insert.Insert.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.write.WriteCommand.Insert i)
-  | graph.command.write.WriteCommand.Delete __self_0 =>
-    let d ←
-      graph.command.write.delete.Delete.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.write.WriteCommand.Delete d)
-  | graph.command.write.WriteCommand.Update __self_0 =>
-    let u ←
-      graph.command.write.update.Update.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.write.WriteCommand.Update u)
-  | graph.command.write.WriteCommand.Merge __self_0 =>
-    let m ←
-      graph.command.write.merge.Merge.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.write.WriteCommand.Merge m)
-  | graph.command.write.WriteCommand.Truncate __self_0 =>
-    let t ←
-      graph.command.write.truncate.Truncate.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.write.WriteCommand.Truncate t)
-  | graph.command.write.WriteCommand.Load __self_0 =>
-    let l ← graph.command.write.load.Load.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.write.WriteCommand.Load l)
-
-/-- [sail_plan_core::graph::command::streaming::{impl core::clone::Clone for sail_plan_core::graph::command::streaming::OutputMode}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/streaming.rs', lines 17:9-17:14
-    Visibility: public -/
-def graph.command.streaming.OutputMode.Insts.CoreCloneClone.clone
-  (self : graph.command.streaming.OutputMode) :
-  RustM graph.command.streaming.OutputMode
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::command::streaming::{impl core::clone::Clone for sail_plan_core::graph::command::streaming::OutputMode}]
-    Source: 'crates/sail-plan-core/src/graph/command/streaming.rs', lines 17:9-17:14 -/
-@[reducible]
-impl_def graph.command.streaming.OutputMode.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.streaming.OutputMode := {
-  clone := graph.command.streaming.OutputMode.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.streaming.OutputMode.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::streaming::{impl core::clone::Clone for sail_plan_core::graph::command::streaming::StartStream}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/streaming.rs', lines 35:9-35:14
-    Visibility: public -/
-def graph.command.streaming.StartStream.Insts.CoreCloneClone.clone
-  (self : graph.command.streaming.StartStream) :
-  RustM graph.command.streaming.StartStream
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let ss ←
-    graph.command.streaming.StreamingSink.Insts.CoreCloneClone.clone self.sink
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.format
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.streaming.OutputMode.Insts.CoreCloneClone self.output_mode
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.query_name
-  let wo ←
-    graph.command.write.input.WriteOptions.Insts.CoreCloneClone.clone
-      self.options
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.partitioning_columns
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.clustering_columns
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.has_foreach_writer
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.has_foreach_batch
-  ok
-    {
-      input := ri,
-      sink := ss,
-      format := si,
-      output_mode := o,
-      query_name := o1,
-      options := wo,
-      partitioning_columns := v,
-      clustering_columns := v1,
-      has_foreach_writer := b,
-      has_foreach_batch := b1
-    }
-
-/-- [sail_plan_core::graph::command::streaming::{impl core::clone::Clone for sail_plan_core::graph::command::streaming::StreamingCommand}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/streaming.rs', lines 51:9-51:14
-    Visibility: public -/
-def graph.command.streaming.StreamingCommand.Insts.CoreCloneClone.clone
-  (self : graph.command.streaming.StreamingCommand) :
-  RustM graph.command.streaming.StreamingCommand
-  := do
-  let ⟨ __self_0 ⟩ := self
-  let ss ←
-    graph.command.streaming.StartStream.Insts.CoreCloneClone.clone __self_0
-  ok (graph.command.streaming.StreamingCommand.Start ss)
-
-/-- [sail_plan_core::graph::command::procedure::{impl core::clone::Clone for sail_plan_core::graph::command::procedure::CallTableProcedure}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/procedure.rs', lines 31:9-31:14
-    Visibility: public -/
-def graph.command.procedure.CallTableProcedure.Insts.CoreCloneClone.clone
-  (self : graph.command.procedure.CallTableProcedure) :
-  RustM graph.command.procedure.CallTableProcedure
-  := do
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.format
-  let si1 ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.procedure
-  let pt ←
-    graph.command.procedure.ProcedureTarget.Insts.CoreCloneClone.clone
-      self.target
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
-      × graph.id.ExpressionId)) self.arguments
-  ok { format := si, procedure := si1, target := pt, arguments := v }
-
-/-- [sail_plan_core::graph::command::procedure::{impl core::clone::Clone for sail_plan_core::graph::command::procedure::CallProcedure}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/procedure.rs', lines 23:9-23:14
-    Visibility: public -/
-def graph.command.procedure.CallProcedure.Insts.CoreCloneClone.clone
-  (self : graph.command.procedure.CallProcedure) :
-  RustM graph.command.procedure.CallProcedure
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.procedure
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.arguments
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
-      × graph.id.ExpressionId)) self.named_arguments
-  ok { procedure := on, arguments := v, named_arguments := v1 }
-
-/-- [sail_plan_core::graph::command::procedure::{impl core::clone::Clone for sail_plan_core::graph::command::procedure::ProcedureCommand}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/procedure.rs', lines 41:9-41:14
-    Visibility: public -/
-def graph.command.procedure.ProcedureCommand.Insts.CoreCloneClone.clone
-  (self : graph.command.procedure.ProcedureCommand) :
-  RustM graph.command.procedure.ProcedureCommand
-  := do
-  match self with
-  | graph.command.procedure.ProcedureCommand.CallProcedure __self_0 =>
-    let cp ←
-      graph.command.procedure.CallProcedure.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.procedure.ProcedureCommand.CallProcedure cp)
-  | graph.command.procedure.ProcedureCommand.CallTableProcedure __self_0 =>
-    let ctp ←
-      graph.command.procedure.CallTableProcedure.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.procedure.ProcedureCommand.CallTableProcedure ctp)
-
-/-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 234:9-234:14
-    Visibility: public -/
-def graph.command.CommandKind.Insts.CoreCloneClone.clone
-  (self : graph.command.CommandKind) : RustM graph.command.CommandKind := do
-  match self with
-  | graph.command.CommandKind.Catalog __self_0 =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.CommandKind.Catalog cc)
-  | graph.command.CommandKind.Write __self_0 =>
-    let wc ←
-      graph.command.write.WriteCommand.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.CommandKind.Write wc)
-  | graph.command.CommandKind.Maintenance __self_0 =>
-    let mc ←
-      graph.command.maintenance.MaintenanceCommand.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.CommandKind.Maintenance mc)
-  | graph.command.CommandKind.Cache __self_0 =>
-    let cc ←
-      graph.command.cache.CacheCommand.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.CommandKind.Cache cc)
-  | graph.command.CommandKind.Session __self_0 =>
-    let sc ←
-      graph.command.session.SessionCommand.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.CommandKind.Session sc)
-  | graph.command.CommandKind.Procedure __self_0 =>
-    let pc ←
-      graph.command.procedure.ProcedureCommand.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.CommandKind.Procedure pc)
-  | graph.command.CommandKind.Streaming __self_0 =>
-    let sc ←
-      graph.command.streaming.StreamingCommand.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.CommandKind.Streaming sc)
-  | graph.command.CommandKind.Display __self_0 =>
-    let dc ←
-      graph.command.display.DisplayCommand.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.CommandKind.Display dc)
-  | graph.command.CommandKind.Explain __self_0 =>
-    let e ← graph.command.explain.Explain.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.CommandKind.Explain e)
-  | graph.command.CommandKind.Noop => ok graph.command.CommandKind.Noop
-
 /-- Trait implementation: [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandKind}]
     Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 234:9-234:14 -/
 @[reducible]
@@ -38075,186 +36369,6 @@ impl_def graph.command.CommandKind.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.command.CommandKind.Insts.CoreCloneClone
 }
-
-/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::TaskPlacement}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 41:9-41:14
-    Visibility: public -/
-def graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone.clone
-  (self : graph.relation.exchange.TaskPlacement) :
-  RustM graph.relation.exchange.TaskPlacement
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::TaskPlacement}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 41:9-41:14 -/
-@[reducible]
-impl_def graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.exchange.TaskPlacement := {
-  clone := graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::origin::{impl core::clone::Clone for sail_plan_core::graph::origin::Origin}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/origin.rs', lines 6:9-6:14
-    Visibility: public -/
-def graph.origin.Origin.Insts.CoreCloneClone.clone
-  (self : graph.origin.Origin) : RustM graph.origin.Origin := do
-  ok self
-
-/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SiteId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 47:0-50:1
-    Visibility: public -/
-def graph.id.SiteId.Insts.CoreCloneClone.clone
-  (self : graph.id.SiteId) : RustM graph.id.SiteId := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SiteId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 47:0-50:1 -/
-@[reducible]
-impl_def graph.id.SiteId.Insts.CoreCloneClone : core.clone.Clone
-  graph.id.SiteId := {
-  clone := graph.id.SiteId.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.id.SiteId.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpressionStatus}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 168:9-168:14
-    Visibility: public -/
-def graph.command.scope.DynamicExpressionStatus.Insts.CoreCloneClone.clone
-  (self : graph.command.scope.DynamicExpressionStatus) :
-  RustM graph.command.scope.DynamicExpressionStatus
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpressionRole}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 149:9-149:14
-    Visibility: public -/
-def graph.command.scope.DynamicExpressionRole.Insts.CoreCloneClone.clone
-  (self : graph.command.scope.DynamicExpressionRole) :
-  RustM graph.command.scope.DynamicExpressionRole
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::ExpressionUseContext}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 85:9-85:14
-    Visibility: public -/
-def graph.command.scope.ExpressionUseContext.Insts.CoreCloneClone.clone
-  (self : graph.command.scope.ExpressionUseContext) :
-  RustM graph.command.scope.ExpressionUseContext
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 178:9-178:14
-    Visibility: public -/
-def graph.command.scope.DynamicExpression.Insts.CoreCloneClone.clone
-  (self : graph.command.scope.DynamicExpression) :
-  RustM graph.command.scope.DynamicExpression
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  let der ←
-    graph.command.scope.DynamicExpressionRole.Insts.CoreCloneClone.clone
-      self.role
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.label
-  let es ←
-    graph.command.scope.ExpressionScope.Insts.CoreCloneClone.clone self.scope
-  let euc ←
-    graph.command.scope.ExpressionUseContext.Insts.CoreCloneClone.clone
-      self.context
-  let des ←
-    graph.command.scope.DynamicExpressionStatus.Insts.CoreCloneClone.clone
-      self.status
-  ok
-    {
-      expression := ei,
-      role := der,
-      label := o,
-      scope := es,
-      context := euc,
-      status := des
-    }
-
-/-- Trait implementation: [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpression}]
-    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 178:9-178:14 -/
-@[reducible]
-impl_def graph.command.scope.DynamicExpression.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.scope.DynamicExpression := {
-  clone := graph.command.scope.DynamicExpression.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.scope.DynamicExpression.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::Command}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 251:9-251:14
-    Visibility: public -/
-def graph.command.Command.Insts.CoreCloneClone.clone
-  (self : graph.command.Command) : RustM graph.command.Command := do
-  let ck ← graph.command.CommandKind.Insts.CoreCloneClone.clone self.kind
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SiteId.Insts.CoreCloneClone self.site
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.data_type.Schema.Insts.CoreCloneClone (BuiltinClone Unit)
-      self.schema
-  let d1 ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.command.CommandResultContract.Insts.CoreCloneClone (BuiltinClone
-      Unit) self.result
-  let d2 ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.command.effect.CommandEffects.Insts.CoreCloneClone (BuiltinClone
-      Unit) self.effects
-  let d3 ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone (BuiltinClone
-      Unit) self.placement
-  let d4 ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.id.RelationId.Insts.CoreCloneClone) (BuiltinClone Unit)
-      self.executable_inputs
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.scope.SchemaBinding.Insts.CoreCloneClone
-      self.schema_bindings
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.scope.DynamicExpression.Insts.CoreCloneClone
-      self.dynamic_expressions
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.skipped
-  let b1 ←
-    core.Bool.Insts.CoreCloneClone.clone self.defer_command_expressions
-  let i ← core.U8.Insts.CoreCloneClone.clone self.analysis_round
-  let b2 ← core.Bool.Insts.CoreCloneClone.clone self.analysis_complete
-  let b3 ← core.Bool.Insts.CoreCloneClone.clone self.requires_driver_handle
-  let cpr ←
-    graph.command.effect.CommandPhysicalRequirements.Insts.CoreCloneClone.clone
-      self.physical_requirements
-  let o1 ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
-  ok
-    {
-      kind := ck,
-      site := o,
-      schema := d,
-      result := d1,
-      effects := d2,
-      placement := d3,
-      executable_inputs := d4,
-      schema_bindings := v,
-      dynamic_expressions := v1,
-      skipped := b,
-      defer_command_expressions := b1,
-      analysis_round := i,
-      analysis_complete := b2,
-      requires_driver_handle := b3,
-      physical_requirements := cpr,
-      origin := o1
-    }
 
 /-- Trait implementation: [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::Command}]
     Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 251:9-251:14 -/
@@ -38600,6 +36714,57 @@ def graph.command.ops.Command.push_executable_relations
   | graph.deferred.Deferred.Ready inputs =>
     graph.command.ops.Command.push_executable_relations_loop1 out inputs
       0#usize
+
+/-- [sail_plan_core::graph::command::procedure::{impl core::clone::Clone for sail_plan_core::graph::command::procedure::CallTableProcedure}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/procedure.rs', lines 31:9-31:14
+    Visibility: public -/
+def graph.command.procedure.CallTableProcedure.Insts.CoreCloneClone.clone
+  (self : graph.command.procedure.CallTableProcedure) :
+  RustM graph.command.procedure.CallTableProcedure
+  := do
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.format
+  let si1 ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.procedure
+  let pt ←
+    graph.command.procedure.ProcedureTarget.Insts.CoreCloneClone.clone
+      self.target
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
+      × graph.id.ExpressionId)) self.arguments
+  ok { format := si, procedure := si1, target := pt, arguments := v }
+
+/-- [sail_plan_core::graph::command::procedure::{impl core::clone::Clone for sail_plan_core::graph::command::procedure::CallProcedure}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/procedure.rs', lines 23:9-23:14
+    Visibility: public -/
+def graph.command.procedure.CallProcedure.Insts.CoreCloneClone.clone
+  (self : graph.command.procedure.CallProcedure) :
+  RustM graph.command.procedure.CallProcedure
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.procedure
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.arguments
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
+      × graph.id.ExpressionId)) self.named_arguments
+  ok { procedure := on, arguments := v, named_arguments := v1 }
+
+/-- [sail_plan_core::graph::command::procedure::{impl core::clone::Clone for sail_plan_core::graph::command::procedure::ProcedureCommand}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/procedure.rs', lines 41:9-41:14
+    Visibility: public -/
+def graph.command.procedure.ProcedureCommand.Insts.CoreCloneClone.clone
+  (self : graph.command.procedure.ProcedureCommand) :
+  RustM graph.command.procedure.ProcedureCommand
+  := do
+  match self with
+  | graph.command.procedure.ProcedureCommand.CallProcedure __self_0 =>
+    let cp ←
+      graph.command.procedure.CallProcedure.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.procedure.ProcedureCommand.CallProcedure cp)
+  | graph.command.procedure.ProcedureCommand.CallTableProcedure __self_0 =>
+    let ctp ←
+      graph.command.procedure.CallTableProcedure.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.procedure.ProcedureCommand.CallTableProcedure ctp)
 
 /-- [sail_plan_core::graph::command::ops::{sail_plan_core::graph::command::CommandKind}::remap_relations]:
     Source: 'crates/sail-plan-core/src/graph/command/ops.rs', lines 583:4-620:5
@@ -39620,6 +37785,15 @@ def graph.command.scope.ExpressionScope.relations
   let ret ← alloc.slice.Slice.into_vec y
   ok { inputs := ret }
 
+/-- [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::ExpressionUseContext}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 85:9-85:14
+    Visibility: public -/
+def graph.command.scope.ExpressionUseContext.Insts.CoreCloneClone.clone
+  (self : graph.command.scope.ExpressionUseContext) :
+  RustM graph.command.scope.ExpressionUseContext
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::ExpressionUseContext}]
     Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 85:9-85:14 -/
 @[reducible]
@@ -39669,6 +37843,15 @@ impl_def graph.command.scope.ScopedExpression.Insts.CoreCloneClone :
     graph.command.scope.ScopedExpression.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpressionRole}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 149:9-149:14
+    Visibility: public -/
+def graph.command.scope.DynamicExpressionRole.Insts.CoreCloneClone.clone
+  (self : graph.command.scope.DynamicExpressionRole) :
+  RustM graph.command.scope.DynamicExpressionRole
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpressionRole}]
     Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 149:9-149:14 -/
 @[reducible]
@@ -39678,6 +37861,15 @@ impl_def graph.command.scope.DynamicExpressionRole.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.scope.DynamicExpressionRole.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpressionStatus}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 168:9-168:14
+    Visibility: public -/
+def graph.command.scope.DynamicExpressionStatus.Insts.CoreCloneClone.clone
+  (self : graph.command.scope.DynamicExpressionStatus) :
+  RustM graph.command.scope.DynamicExpressionStatus
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpressionStatus}]
     Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 168:9-168:14 -/
@@ -39690,6 +37882,57 @@ impl_def graph.command.scope.DynamicExpressionStatus.Insts.CoreCloneClone :
     graph.command.scope.DynamicExpressionStatus.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 178:9-178:14
+    Visibility: public -/
+def graph.command.scope.DynamicExpression.Insts.CoreCloneClone.clone
+  (self : graph.command.scope.DynamicExpression) :
+  RustM graph.command.scope.DynamicExpression
+  := do
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  let der ←
+    graph.command.scope.DynamicExpressionRole.Insts.CoreCloneClone.clone
+      self.role
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.label
+  let es ←
+    graph.command.scope.ExpressionScope.Insts.CoreCloneClone.clone self.scope
+  let euc ←
+    graph.command.scope.ExpressionUseContext.Insts.CoreCloneClone.clone
+      self.context
+  let des ←
+    graph.command.scope.DynamicExpressionStatus.Insts.CoreCloneClone.clone
+      self.status
+  ok
+    {
+      expression := ei,
+      role := der,
+      label := o,
+      scope := es,
+      context := euc,
+      status := des
+    }
+
+/-- Trait implementation: [sail_plan_core::graph::command::scope::{impl core::clone::Clone for sail_plan_core::graph::command::scope::DynamicExpression}]
+    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 178:9-178:14 -/
+@[reducible]
+impl_def graph.command.scope.DynamicExpression.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.scope.DynamicExpression := {
+  clone := graph.command.scope.DynamicExpression.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.scope.DynamicExpression.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetCurrentCatalog}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 15:9-15:14
+    Visibility: public -/
+def graph.command.session.SetCurrentCatalog.Insts.CoreCloneClone.clone
+  (self : graph.command.session.SetCurrentCatalog) :
+  RustM graph.command.session.SetCurrentCatalog
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetCurrentCatalog}]
     Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 15:9-15:14 -/
 @[reducible]
@@ -39699,6 +37942,16 @@ impl_def graph.command.session.SetCurrentCatalog.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.session.SetCurrentCatalog.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetCurrentDatabase}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 21:9-21:14
+    Visibility: public -/
+def graph.command.session.SetCurrentDatabase.Insts.CoreCloneClone.clone
+  (self : graph.command.session.SetCurrentDatabase) :
+  RustM graph.command.session.SetCurrentDatabase
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.database
+  ok { database := on }
 
 /-- Trait implementation: [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetCurrentDatabase}]
     Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 21:9-21:14 -/
@@ -39710,6 +37963,16 @@ impl_def graph.command.session.SetCurrentDatabase.Insts.CoreCloneClone :
     graph.command.session.SetCurrentDatabase.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetCurrentNamespace}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 27:9-27:14
+    Visibility: public -/
+def graph.command.session.SetCurrentNamespace.Insts.CoreCloneClone.clone
+  (self : graph.command.session.SetCurrentNamespace) :
+  RustM graph.command.session.SetCurrentNamespace
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.name
+  ok { «name» := on }
+
 /-- Trait implementation: [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetCurrentNamespace}]
     Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 27:9-27:14 -/
 @[reducible]
@@ -39719,6 +37982,15 @@ impl_def graph.command.session.SetCurrentNamespace.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.session.SetCurrentNamespace.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetVariable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 33:9-33:14
+    Visibility: public -/
+def graph.command.session.SetVariable.Insts.CoreCloneClone.clone
+  (self : graph.command.session.SetVariable) :
+  RustM graph.command.session.SetVariable
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::SetVariable}]
     Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 33:9-33:14 -/
@@ -39730,6 +38002,15 @@ impl_def graph.command.session.SetVariable.Insts.CoreCloneClone :
     graph.command.session.SetVariable.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::ResetVariable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 40:9-40:14
+    Visibility: public -/
+def graph.command.session.ResetVariable.Insts.CoreCloneClone.clone
+  (self : graph.command.session.ResetVariable) :
+  RustM graph.command.session.ResetVariable
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::ResetVariable}]
     Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 40:9-40:14 -/
 @[reducible]
@@ -39739,6 +38020,15 @@ impl_def graph.command.session.ResetVariable.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.session.ResetVariable.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::Checkpoint}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 47:9-47:14
+    Visibility: public -/
+def graph.command.session.Checkpoint.Insts.CoreCloneClone.clone
+  (self : graph.command.session.Checkpoint) :
+  RustM graph.command.session.Checkpoint
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::command::session::{impl core::clone::Clone for sail_plan_core::graph::command::session::Checkpoint}]
     Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 47:9-47:14 -/
@@ -39758,6 +38048,25 @@ impl_def graph.command.session.SessionCommand.Insts.CoreCloneClone :
   clone := graph.command.session.SessionCommand.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.command.session.SessionCommand.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::streaming::{impl core::clone::Clone for sail_plan_core::graph::command::streaming::OutputMode}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/streaming.rs', lines 17:9-17:14
+    Visibility: public -/
+def graph.command.streaming.OutputMode.Insts.CoreCloneClone.clone
+  (self : graph.command.streaming.OutputMode) :
+  RustM graph.command.streaming.OutputMode
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::command::streaming::{impl core::clone::Clone for sail_plan_core::graph::command::streaming::OutputMode}]
+    Source: 'crates/sail-plan-core/src/graph/command/streaming.rs', lines 17:9-17:14 -/
+@[reducible]
+impl_def graph.command.streaming.OutputMode.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.streaming.OutputMode := {
+  clone := graph.command.streaming.OutputMode.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.streaming.OutputMode.Insts.CoreCloneClone
 }
 
 /-- Trait implementation: [sail_plan_core::graph::command::streaming::{impl core::clone::Clone for sail_plan_core::graph::command::streaming::StreamingSink}]
@@ -39780,6 +38089,18 @@ impl_def graph.command.streaming.StartStream.Insts.CoreCloneClone :
     graph.command.streaming.StartStream.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::streaming::{impl core::clone::Clone for sail_plan_core::graph::command::streaming::StreamingCommand}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/streaming.rs', lines 51:9-51:14
+    Visibility: public -/
+def graph.command.streaming.StreamingCommand.Insts.CoreCloneClone.clone
+  (self : graph.command.streaming.StreamingCommand) :
+  RustM graph.command.streaming.StreamingCommand
+  := do
+  let ⟨ __self_0 ⟩ := self
+  let ss ←
+    graph.command.streaming.StartStream.Insts.CoreCloneClone.clone __self_0
+  ok (graph.command.streaming.StreamingCommand.Start ss)
+
 /-- Trait implementation: [sail_plan_core::graph::command::streaming::{impl core::clone::Clone for sail_plan_core::graph::command::streaming::StreamingCommand}]
     Source: 'crates/sail-plan-core/src/graph/command/streaming.rs', lines 51:9-51:14 -/
 @[reducible]
@@ -39789,6 +38110,59 @@ impl_def graph.command.streaming.StreamingCommand.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.streaming.StreamingCommand.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::write::assignment::{impl core::clone::Clone for sail_plan_core::graph::command::write::assignment::Assignment}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/assignment.rs', lines 14:9-14:14
+    Visibility: public -/
+def graph.command.write.assignment.Assignment.Insts.CoreCloneClone.clone
+  (self : graph.command.write.assignment.Assignment) :
+  RustM graph.command.write.assignment.Assignment
+  := do
+  let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone self.column
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.value
+  ok { column := cp, value := ei }
+
+/-- Trait implementation: [sail_plan_core::graph::command::write::assignment::{impl core::clone::Clone for sail_plan_core::graph::command::write::assignment::Assignment}]
+    Source: 'crates/sail-plan-core/src/graph/command/write/assignment.rs', lines 14:9-14:14 -/
+@[reducible]
+impl_def graph.command.write.assignment.Assignment.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.write.assignment.Assignment := {
+  clone := graph.command.write.assignment.Assignment.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.write.assignment.Assignment.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::write::target::{impl core::clone::Clone for sail_plan_core::graph::command::write::target::TargetRelation}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/target.rs', lines 68:9-68:14
+    Visibility: public -/
+def graph.command.write.target.TargetRelation.Insts.CoreCloneClone.clone
+  (self : graph.command.write.target.TargetRelation) :
+  RustM graph.command.write.target.TargetRelation
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.name
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.alias
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.relation
+  ok { «name» := on, «alias» := o, relation := ri }
+
+/-- [sail_plan_core::graph::command::write::delete::{impl core::clone::Clone for sail_plan_core::graph::command::write::delete::Delete}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/delete.rs', lines 16:9-16:14
+    Visibility: public -/
+def graph.command.write.delete.Delete.Insts.CoreCloneClone.clone
+  (self : graph.command.write.delete.Delete) :
+  RustM graph.command.write.delete.Delete
+  := do
+  let tr ←
+    graph.command.write.target.TargetRelation.Insts.CoreCloneClone.clone
+      self.target
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.condition
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.condition_source
+  ok { target := tr, condition := o, condition_source := o1 }
 
 /-- Trait implementation: [sail_plan_core::graph::command::write::delete::{impl core::clone::Clone for sail_plan_core::graph::command::write::delete::Delete}]
     Source: 'crates/sail-plan-core/src/graph/command/write/delete.rs', lines 16:9-16:14 -/
@@ -39818,45 +38192,6 @@ impl_def graph.command.write.input.WriteOptions.Insts.CoreCloneClone :
   clone := graph.command.write.input.WriteOptions.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.command.write.input.WriteOptions.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::write::input::{impl core::default::Default for sail_plan_core::graph::command::write::input::WriteOptions}::default]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/input.rs', lines 40:16-40:23
-    Visibility: public -/
-def graph.command.write.input.WriteOptions.Insts.CoreDefaultDefault.default
-  : RustM graph.command.write.input.WriteOptions := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreDefaultDefault.default graph.command.CommandOption
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreDefaultDefault.default
-      graph.command.WriteSortColumn
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreDefaultDefault.default
-      graph.command.catalog.table.definition.PartitionTransform
-  let v3 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default graph.id.SymbolId
-  let o ←
-    core.option.Option.Insts.CoreDefaultDefault.default
-      graph.command.catalog.table.definition.BucketBy
-  let o1 ←
-    core.option.Option.Insts.CoreDefaultDefault.default graph.id.SymbolId
-  ok
-    {
-      options := v,
-      sort_columns := v1,
-      partitioning_columns := v2,
-      clustering_columns := v3,
-      bucket_by := o,
-      table_properties := v,
-      provider := o1
-    }
-
-/-- Trait implementation: [sail_plan_core::graph::command::write::input::{impl core::default::Default for sail_plan_core::graph::command::write::input::WriteOptions}]
-    Source: 'crates/sail-plan-core/src/graph/command/write/input.rs', lines 40:16-40:23 -/
-@[reducible]
-def graph.command.write.input.WriteOptions.Insts.CoreDefaultDefault :
-  core.default.Default graph.command.write.input.WriteOptions := {
-  default :=
-    graph.command.write.input.WriteOptions.Insts.CoreDefaultDefault.default
 }
 
 /-- Trait implementation: [sail_plan_core::graph::command::write::input::{impl core::clone::Clone for sail_plan_core::graph::command::write::input::WriteInput}]
@@ -39928,6 +38263,15 @@ impl_def graph.command.write.insert.WriteSaveMode.Insts.CoreCloneClone :
     graph.command.write.insert.WriteSaveMode.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::write::insert::{impl core::clone::Clone for sail_plan_core::graph::command::write::insert::WriteExistencePolicy}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 64:9-64:14
+    Visibility: public -/
+def graph.command.write.insert.WriteExistencePolicy.Insts.CoreCloneClone.clone
+  (self : graph.command.write.insert.WriteExistencePolicy) :
+  RustM graph.command.write.insert.WriteExistencePolicy
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::command::write::insert::{impl core::clone::Clone for sail_plan_core::graph::command::write::insert::WriteExistencePolicy}]
     Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 64:9-64:14 -/
 @[reducible]
@@ -39939,6 +38283,53 @@ impl_def graph.command.write.insert.WriteExistencePolicy.Insts.CoreCloneClone :
     graph.command.write.insert.WriteExistencePolicy.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::write::partition::{impl core::clone::Clone for sail_plan_core::graph::command::write::partition::PartitionSpec}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/partition.rs', lines 23:9-23:14
+    Visibility: public -/
+def graph.command.write.partition.PartitionSpec.Insts.CoreCloneClone.clone
+  (self : graph.command.write.partition.PartitionSpec) :
+  RustM graph.command.write.partition.PartitionSpec
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
+      self.items
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_not_exists
+  ok { items := v, if_not_exists := b }
+
+/-- [sail_plan_core::graph::command::write::insert::{impl core::clone::Clone for sail_plan_core::graph::command::write::insert::Insert}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 84:9-84:14
+    Visibility: public -/
+def graph.command.write.insert.Insert.Insts.CoreCloneClone.clone
+  (self : graph.command.write.insert.Insert) :
+  RustM graph.command.write.insert.Insert
+  := do
+  let wt ←
+    graph.command.write.target.WriteTarget.Insts.CoreCloneClone.clone
+      self.target
+  let wi ←
+    graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone self.input
+  let im ←
+    graph.command.write.insert.InsertMode.Insts.CoreCloneClone.clone self.mode
+  let ps ←
+    graph.command.write.partition.PartitionSpec.Insts.CoreCloneClone.clone
+      self.partition
+  let wep ←
+    graph.command.write.insert.WriteExistencePolicy.Insts.CoreCloneClone.clone
+      self.existence
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_sql_insert
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.resolve_format_path
+  ok
+    {
+      target := wt,
+      input := wi,
+      mode := im,
+      partition := ps,
+      existence := wep,
+      is_sql_insert := b,
+      resolve_format_path := b1
+    }
+
 /-- Trait implementation: [sail_plan_core::graph::command::write::insert::{impl core::clone::Clone for sail_plan_core::graph::command::write::insert::Insert}]
     Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 84:9-84:14 -/
 @[reducible]
@@ -39948,6 +38339,30 @@ impl_def graph.command.write.insert.Insert.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.write.insert.Insert.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::write::load::{impl core::clone::Clone for sail_plan_core::graph::command::write::load::Load}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/load.rs', lines 17:9-17:14
+    Visibility: public -/
+def graph.command.write.load.Load.Insts.CoreCloneClone.clone
+  (self : graph.command.write.load.Load) :
+  RustM graph.command.write.load.Load
+  := do
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.local
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.location
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.target
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.overwrite
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
+      self.partition
+  ok
+    {
+      «local» := b,
+      location := si,
+      target := on,
+      overwrite := b1,
+      partition := v
+    }
 
 /-- Trait implementation: [sail_plan_core::graph::command::write::load::{impl core::clone::Clone for sail_plan_core::graph::command::write::load::Load}]
     Source: 'crates/sail-plan-core/src/graph/command/write/load.rs', lines 17:9-17:14 -/
@@ -39959,6 +38374,15 @@ impl_def graph.command.write.load.Load.Insts.CoreCloneClone : core.clone.Clone
     graph.command.write.load.Load.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClauseKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 24:9-24:14
+    Visibility: public -/
+def graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone.clone
+  (self : graph.command.write.merge.MergeClauseKind) :
+  RustM graph.command.write.merge.MergeClauseKind
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClauseKind}]
     Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 24:9-24:14 -/
 @[reducible]
@@ -39968,6 +38392,35 @@ impl_def graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeActionKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 33:9-33:14
+    Visibility: public -/
+def graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone.clone
+  (self : graph.command.write.merge.MergeActionKind) :
+  RustM graph.command.write.merge.MergeActionKind
+  := do
+  match self with
+  | graph.command.write.merge.MergeActionKind.Delete =>
+    ok graph.command.write.merge.MergeActionKind.Delete
+  | graph.command.write.merge.MergeActionKind.UpdateAll =>
+    ok graph.command.write.merge.MergeActionKind.UpdateAll
+  | graph.command.write.merge.MergeActionKind.UpdateSet __self_0 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.command.write.assignment.Assignment.Insts.CoreCloneClone __self_0
+    ok (graph.command.write.merge.MergeActionKind.UpdateSet v)
+  | graph.command.write.merge.MergeActionKind.InsertAll =>
+    ok graph.command.write.merge.MergeActionKind.InsertAll
+  | graph.command.write.merge.MergeActionKind.InsertColumns __self_0 __self_1
+    =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.command.ColumnPath.Insts.CoreCloneClone __self_0
+    let v1 ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.ExpressionId.Insts.CoreCloneClone __self_1
+    ok (graph.command.write.merge.MergeActionKind.InsertColumns v v1)
 
 /-- Trait implementation: [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeActionKind}]
     Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 33:9-33:14 -/
@@ -39979,6 +38432,37 @@ impl_def graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone :
     graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClause}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 47:9-47:14
+    Visibility: public -/
+def graph.command.write.merge.MergeClause.Insts.CoreCloneClone.clone
+  (self : graph.command.write.merge.MergeClause) :
+  RustM graph.command.write.merge.MergeClause
+  := do
+  let mck ←
+    graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone.clone
+      self.kind
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.condition
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.condition_source
+  let mak ←
+    graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone.clone
+      self.action
+  ok { kind := mck, condition := o, condition_source := o1, action := mak }
+
+/-- Trait implementation: [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClause}]
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 47:9-47:14 -/
+@[reducible]
+impl_def graph.command.write.merge.MergeClause.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.write.merge.MergeClause := {
+  clone := graph.command.write.merge.MergeClause.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.write.merge.MergeClause.Insts.CoreCloneClone
+}
+
 /-- Trait implementation: [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::Merge}]
     Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 57:9-57:14 -/
 @[reducible]
@@ -39988,6 +38472,74 @@ impl_def graph.command.write.merge.Merge.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.write.merge.Merge.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::write::update::{impl core::clone::Clone for sail_plan_core::graph::command::write::update::Update}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/update.rs', lines 19:9-19:14
+    Visibility: public -/
+def graph.command.write.update.Update.Insts.CoreCloneClone.clone
+  (self : graph.command.write.update.Update) :
+  RustM graph.command.write.update.Update
+  := do
+  let tr ←
+    graph.command.write.target.TargetRelation.Insts.CoreCloneClone.clone
+      self.target
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.condition
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.condition_source
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.write.assignment.Assignment.Insts.CoreCloneClone
+      self.assignments
+  ok { target := tr, condition := o, condition_source := o1, assignments := v }
+
+/-- [sail_plan_core::graph::command::write::truncate::{impl core::clone::Clone for sail_plan_core::graph::command::write::truncate::Truncate}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/truncate.rs', lines 17:9-17:14
+    Visibility: public -/
+def graph.command.write.truncate.Truncate.Insts.CoreCloneClone.clone
+  (self : graph.command.write.truncate.Truncate) :
+  RustM graph.command.write.truncate.Truncate
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
+      self.partition
+  ok { table := on, partition := v }
+
+/-- [sail_plan_core::graph::command::write::{impl core::clone::Clone for sail_plan_core::graph::command::write::WriteCommand}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 41:9-41:14
+    Visibility: public -/
+def graph.command.write.WriteCommand.Insts.CoreCloneClone.clone
+  (self : graph.command.write.WriteCommand) :
+  RustM graph.command.write.WriteCommand
+  := do
+  match self with
+  | graph.command.write.WriteCommand.Insert __self_0 =>
+    let i ←
+      graph.command.write.insert.Insert.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.write.WriteCommand.Insert i)
+  | graph.command.write.WriteCommand.Delete __self_0 =>
+    let d ←
+      graph.command.write.delete.Delete.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.write.WriteCommand.Delete d)
+  | graph.command.write.WriteCommand.Update __self_0 =>
+    let u ←
+      graph.command.write.update.Update.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.write.WriteCommand.Update u)
+  | graph.command.write.WriteCommand.Merge __self_0 =>
+    let m ←
+      graph.command.write.merge.Merge.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.write.WriteCommand.Merge m)
+  | graph.command.write.WriteCommand.Truncate __self_0 =>
+    let t ←
+      graph.command.write.truncate.Truncate.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.write.WriteCommand.Truncate t)
+  | graph.command.write.WriteCommand.Load __self_0 =>
+    let l ← graph.command.write.load.Load.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.write.WriteCommand.Load l)
 
 /-- Trait implementation: [sail_plan_core::graph::command::write::{impl core::clone::Clone for sail_plan_core::graph::command::write::WriteCommand}]
     Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 41:9-41:14 -/
@@ -40106,2119 +38658,6 @@ def graph.compact.PlanGraph.compact
   RustM (core.result.Result graph.PlanGraph error.PlanError)
   := do
   graph.compact.PlanGraph.compact_from_root self self.root
-
-/-- [sail_plan_core::graph::relation::window::{impl core::clone::Clone for sail_plan_core::graph::relation::window::WindowItem}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/window.rs', lines 8:9-8:14
-    Visibility: public -/
-def graph.relation.window.WindowItem.Insts.CoreCloneClone.clone
-  (self : graph.relation.window.WindowItem) :
-  RustM graph.relation.window.WindowItem
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.alias
-  ok { expression := ei, «alias» := si }
-
-/-- Trait implementation: [sail_plan_core::graph::relation::window::{impl core::clone::Clone for sail_plan_core::graph::relation::window::WindowItem}]
-    Source: 'crates/sail-plan-core/src/graph/relation/window.rs', lines 8:9-8:14 -/
-@[reducible]
-impl_def graph.relation.window.WindowItem.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.window.WindowItem := {
-  clone := graph.relation.window.WindowItem.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.window.WindowItem.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::window::{impl core::clone::Clone for sail_plan_core::graph::relation::window::WindowRelation}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/window.rs', lines 16:9-16:14
-    Visibility: public -/
-def graph.relation.window.WindowRelation.Insts.CoreCloneClone.clone
-  (self : graph.relation.window.WindowRelation) :
-  RustM graph.relation.window.WindowRelation
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.relation.window.WindowItem.Insts.CoreCloneClone self.items
-  ok { input := ri, items := v }
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::TableSampleMethod}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 122:9-122:14
-    Visibility: public -/
-def graph.relation.surface.TableSampleMethod.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.TableSampleMethod) :
-  RustM graph.relation.surface.TableSampleMethod
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::UnpivotValueSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 102:9-102:14
-    Visibility: public -/
-def graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.UnpivotValueSyntax) :
-  RustM graph.relation.surface.UnpivotValueSyntax
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.columns
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.alias
-  ok { columns := v, «alias» := o }
-
-/-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::UnpivotValueSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 102:9-102:14 -/
-@[reducible]
-impl_def graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.surface.UnpivotValueSyntax := {
-  clone := graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::UnpivotSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 110:9-110:14
-    Visibility: public -/
-def graph.relation.surface.UnpivotSyntax.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.UnpivotSyntax) :
-  RustM graph.relation.surface.UnpivotSyntax
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.id.ExpressionId.Insts.CoreCloneClone) self.ids
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone)
-      self.values
-  let si ←
-    graph.id.SymbolId.Insts.CoreCloneClone.clone self.variable_column_name
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.value_column_names
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.include_nulls
-  ok
-    {
-      input := ri,
-      ids := o,
-      values := o1,
-      variable_column_name := si,
-      value_column_names := v,
-      include_nulls := b
-    }
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PivotValueSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 63:9-63:14
-    Visibility: public -/
-def graph.relation.surface.PivotValueSyntax.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.PivotValueSyntax) :
-  RustM graph.relation.surface.PivotValueSyntax
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.values
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.alias
-  ok { values := v, «alias» := o }
-
-/-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PivotValueSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 63:9-63:14 -/
-@[reducible]
-impl_def graph.relation.surface.PivotValueSyntax.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.surface.PivotValueSyntax := {
-  clone := graph.relation.surface.PivotValueSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.surface.PivotValueSyntax.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PivotSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 89:9-89:14
-    Visibility: public -/
-def graph.relation.surface.PivotSyntax.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.PivotSyntax) :
-  RustM graph.relation.surface.PivotSyntax
-  := do
-  let si ← graph.id.SiteId.Insts.CoreCloneClone.clone self.site
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.id.ExpressionId.Insts.CoreCloneClone) self.grouping
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.aggregate
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.columns
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.relation.surface.PivotValueSyntax.Insts.CoreCloneClone self.values
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.relation.surface.ResolvedPivotData.Insts.CoreCloneClone
-      (BuiltinClone Unit) self.resolved
-  ok
-    {
-      site := si,
-      input := ri,
-      grouping := o,
-      aggregate := v,
-      columns := v1,
-      values := v2,
-      resolved := d
-    }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 336:9-336:14
-    Visibility: public -/
-def graph.expression.CallArgument.Insts.CoreCloneClone.clone
-  (self : graph.expression.CallArgument) :
-  RustM graph.expression.CallArgument
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.name
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  ok { «name» := o, expression := ei }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 336:9-336:14 -/
-@[reducible]
-impl_def graph.expression.CallArgument.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.CallArgument := {
-  clone := graph.expression.CallArgument.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.CallArgument.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::SurfaceRelationOp}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 147:9-147:14
-    Visibility: public -/
-def graph.relation.surface.SurfaceRelationOp.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.SurfaceRelationOp) :
-  RustM graph.relation.surface.SurfaceRelationOp
-  := do
-  match self with
-  | graph.relation.surface.SurfaceRelationOp.ToDf __self_0 __self_1 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.relation.surface.SurfaceRelationOp.ToDf ri v)
-  | graph.relation.surface.SurfaceRelationOp.WithColumnsRenamed __self_0
-    __self_1 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
-        × graph.id.SymbolId)) __self_1
-    ok (graph.relation.surface.SurfaceRelationOp.WithColumnsRenamed ri v)
-  | graph.relation.surface.SurfaceRelationOp.Drop __self_0 __self_1 __self_2 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_1
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_2
-    ok (graph.relation.surface.SurfaceRelationOp.Drop ri v v1)
-  | graph.relation.surface.SurfaceRelationOp.WithColumns __self_0 __self_1 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_1
-    ok (graph.relation.surface.SurfaceRelationOp.WithColumns ri v)
-  | graph.relation.surface.SurfaceRelationOp.ToSchema __self_0 __self_1 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let s ← graph.data_type.Schema.Insts.CoreCloneClone.clone __self_1
-    ok (graph.relation.surface.SurfaceRelationOp.ToSchema ri s)
-  | graph.relation.surface.SurfaceRelationOp.FillNa __self_0 __self_1 __self_2
-    =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_2
-    ok (graph.relation.surface.SurfaceRelationOp.FillNa ri v v1)
-  | graph.relation.surface.SurfaceRelationOp.DropNa __self_0 __self_1 __self_2
-    =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        core.U32.Insts.CoreCloneClone __self_2
-    ok (graph.relation.surface.SurfaceRelationOp.DropNa ri v o)
-  | graph.relation.surface.SurfaceRelationOp.Replace __self_0 __self_1 __self_2
-    =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.relation.surface.ValueReplacement.Insts.CoreCloneClone __self_2
-    ok (graph.relation.surface.SurfaceRelationOp.Replace ri v v1)
-  | graph.relation.surface.SurfaceRelationOp.Pivot __self_0 =>
-    let ps ←
-      graph.relation.surface.PivotSyntax.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.surface.SurfaceRelationOp.Pivot ps)
-  | graph.relation.surface.SurfaceRelationOp.Unpivot __self_0 =>
-    let us ←
-      graph.relation.surface.UnpivotSyntax.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.surface.SurfaceRelationOp.Unpivot us)
-  | graph.relation.surface.SurfaceRelationOp.TableSample __self_0 __self_1
-    __self_2 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let tsm ←
-      graph.relation.surface.TableSampleMethod.Insts.CoreCloneClone.clone
-        __self_1
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        core.I64.Insts.CoreCloneClone __self_2
-    ok (graph.relation.surface.SurfaceRelationOp.TableSample ri tsm o)
-  | graph.relation.surface.SurfaceRelationOp.StatSummary __self_0 __self_1 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.relation.surface.SurfaceRelationOp.StatSummary ri v)
-  | graph.relation.surface.SurfaceRelationOp.StatDescribe __self_0 __self_1 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.relation.surface.SurfaceRelationOp.StatDescribe ri v)
-  | graph.relation.surface.SurfaceRelationOp.StatCrosstab __self_0 __self_1
-    __self_2 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_1
-    let si1 ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_2
-    ok (graph.relation.surface.SurfaceRelationOp.StatCrosstab ri si si1)
-  | graph.relation.surface.SurfaceRelationOp.StatCov __self_0 __self_1 __self_2
-    =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_1
-    let si1 ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_2
-    ok (graph.relation.surface.SurfaceRelationOp.StatCov ri si si1)
-  | graph.relation.surface.SurfaceRelationOp.StatCorr __self_0 __self_1
-    __self_2 __self_3 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_1
-    let si1 ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_2
-    let si2 ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_3
-    ok (graph.relation.surface.SurfaceRelationOp.StatCorr ri si si1 si2)
-  | graph.relation.surface.SurfaceRelationOp.StatSampleBy __self_0 __self_1
-    __self_2 __self_3 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_1
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.relation.surface.SampleFraction.Insts.CoreCloneClone __self_2
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        core.I64.Insts.CoreCloneClone __self_3
-    ok (graph.relation.surface.SurfaceRelationOp.StatSampleBy ri ei v o)
-  | graph.relation.surface.SurfaceRelationOp.LateralView __self_0 __self_1
-    __self_2 __self_3 __self_4 __self_5 =>
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.RelationId.Insts.CoreCloneClone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.expression.CallArgument.Insts.CoreCloneClone __self_2
-    let v2 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_3
-    let o1 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        (alloc.vec.Vec.Insts.CoreCloneClone
-        graph.id.SymbolId.Insts.CoreCloneClone) __self_4
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_5
-    ok (graph.relation.surface.SurfaceRelationOp.LateralView o v v1 v2 o1 b)
-  | graph.relation.surface.SurfaceRelationOp.Deduplicate __self_0 __self_1
-    __self_2 __self_3 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_2
-    let b1 ← core.Bool.Insts.CoreCloneClone.clone __self_3
-    ok (graph.relation.surface.SurfaceRelationOp.Deduplicate ri v b b1)
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::Hint}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 54:9-54:14
-    Visibility: public -/
-def graph.relation.surface.Hint.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.Hint) :
-  RustM graph.relation.surface.Hint
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.name
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.parameters
-  ok { input := ri, «name» := si, parameters := v }
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PlanIdScope}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 46:9-46:14
-    Visibility: public -/
-def graph.relation.surface.PlanIdScope.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.PlanIdScope) :
-  RustM graph.relation.surface.PlanIdScope
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::NamedWindows}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 38:9-38:14
-    Visibility: public -/
-def graph.relation.surface.NamedWindows.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.NamedWindows) :
-  RustM graph.relation.surface.NamedWindows
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
-      × graph.expression.WindowSpec)) self.windows
-  ok { input := ri, windows := v }
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::WithParameters}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 29:9-29:14
-    Visibility: public -/
-def graph.relation.surface.WithParameters.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.WithParameters) :
-  RustM graph.relation.surface.WithParameters
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.positional
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
-      × graph.id.ExpressionId)) self.named
-  ok { input := ri, positional := v, named := v1 }
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::WithRelations}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 21:9-21:14
-    Visibility: public -/
-def graph.relation.surface.WithRelations.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.WithRelations) :
-  RustM graph.relation.surface.WithRelations
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.root
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone ((core.option.Option
-      Std.I64) × graph.id.RelationId)) self.references
-  ok { root := ri, references := v }
-
-/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::WithCtes}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 12:9-12:14
-    Visibility: public -/
-def graph.relation.surface.WithCtes.Insts.CoreCloneClone.clone
-  (self : graph.relation.surface.WithCtes) :
-  RustM graph.relation.surface.WithCtes
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.recursive
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
-      × graph.id.RelationId)) self.ctes
-  ok { input := ri, recursive := b, ctes := v }
-
-/-- [sail_plan_core::graph::relation::sort::{impl core::clone::Clone for sail_plan_core::graph::relation::sort::Tail}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/sort.rs', lines 30:9-30:14
-    Visibility: public -/
-def graph.relation.sort.Tail.Insts.CoreCloneClone.clone
-  (self : graph.relation.sort.Tail) : RustM graph.relation.sort.Tail := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.limit
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone core.U64.Insts.CoreCloneClone
-      self.resolved_limit
-  ok { input := ri, limit := ei, resolved_limit := o }
-
-/-- [sail_plan_core::graph::relation::sort::{impl core::clone::Clone for sail_plan_core::graph::relation::sort::Limit}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/sort.rs', lines 19:9-19:14
-    Visibility: public -/
-def graph.relation.sort.Limit.Insts.CoreCloneClone.clone
-  (self : graph.relation.sort.Limit) : RustM graph.relation.sort.Limit := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.skip
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.fetch
-  let o2 ←
-    core.option.Option.Insts.CoreCloneClone.clone core.U64.Insts.CoreCloneClone
-      self.resolved_skip
-  let o3 ←
-    core.option.Option.Insts.CoreCloneClone.clone core.U64.Insts.CoreCloneClone
-      self.resolved_fetch
-  ok
-    {
-      input := ri,
-      skip := o,
-      fetch := o1,
-      resolved_skip := o2,
-      resolved_fetch := o3
-    }
-
-/-- [sail_plan_core::graph::relation::sort::{impl core::clone::Clone for sail_plan_core::graph::relation::sort::Sort}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/sort.rs', lines 9:9-9:14
-    Visibility: public -/
-def graph.relation.sort.Sort.Insts.CoreCloneClone.clone
-  (self : graph.relation.sort.Sort) : RustM graph.relation.sort.Sort := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.SortOrderExpression.Insts.CoreCloneClone self.order
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_global
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone core.U64.Insts.CoreCloneClone
-      self.fetch
-  ok { input := ri, order := v, is_global := b, fetch := o }
-
-/-- [sail_plan_core::graph::relation::set::{impl core::clone::Clone for sail_plan_core::graph::relation::set::SetOperation}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/set.rs', lines 15:9-15:14
-    Visibility: public -/
-def graph.relation.set.SetOperation.Insts.CoreCloneClone.clone
-  (self : graph.relation.set.SetOperation) :
-  RustM graph.relation.set.SetOperation
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::PushedFilter}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 58:9-58:14
-    Visibility: public -/
-def graph.relation.scan.PushedFilter.Insts.CoreCloneClone.clone
-  (self : graph.relation.scan.PushedFilter) :
-  RustM graph.relation.scan.PushedFilter
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::PushedFilter}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 58:9-58:14 -/
-@[reducible]
-impl_def graph.relation.scan.PushedFilter.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.scan.PushedFilter := {
-  clone := graph.relation.scan.PushedFilter.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.scan.PushedFilter.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::ScanRead}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 66:9-66:14
-    Visibility: public -/
-def graph.relation.scan.ScanRead.Insts.CoreCloneClone.clone
-  (self : graph.relation.scan.ScanRead) :
-  RustM graph.relation.scan.ScanRead
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone core.U32.Insts.CoreCloneClone)
-      self.projection
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.relation.scan.PushedFilter.Insts.CoreCloneClone self.pushed_filters
-  let i ← core.U32.Insts.CoreCloneClone.clone self.partition_count
-  ok { projection := o, pushed_filters := v, partition_count := i }
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::ScanRead}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 66:9-66:14 -/
-@[reducible]
-impl_def graph.relation.scan.ScanRead.Insts.CoreCloneClone : core.clone.Clone
-  graph.relation.scan.ScanRead := {
-  clone := graph.relation.scan.ScanRead.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.scan.ScanRead.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::SnapshotSelector}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 46:9-46:14
-    Visibility: public -/
-def graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone.clone
-  (self : graph.relation.scan.SnapshotSelector) :
-  RustM graph.relation.scan.SnapshotSelector
-  := do
-  match self with
-  | graph.relation.scan.SnapshotSelector.Latest =>
-    ok graph.relation.scan.SnapshotSelector.Latest
-  | graph.relation.scan.SnapshotSelector.Version __self_0 =>
-    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.scan.SnapshotSelector.Version i)
-  | graph.relation.scan.SnapshotSelector.VersionExpression __self_0 =>
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.scan.SnapshotSelector.VersionExpression ei)
-  | graph.relation.scan.SnapshotSelector.TimestampMicroseconds __self_0 =>
-    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.scan.SnapshotSelector.TimestampMicroseconds i)
-  | graph.relation.scan.SnapshotSelector.TimestampExpression __self_0 =>
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.scan.SnapshotSelector.TimestampExpression ei)
-  | graph.relation.scan.SnapshotSelector.BranchOrTag __self_0 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.scan.SnapshotSelector.BranchOrTag si)
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::SnapshotSelector}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 46:9-46:14 -/
-@[reducible]
-impl_def graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.scan.SnapshotSelector := {
-  clone := graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::SourceSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 19:9-19:14
-    Visibility: public -/
-def graph.relation.scan.SourceSyntax.Insts.CoreCloneClone.clone
-  (self : graph.relation.scan.SourceSyntax) :
-  RustM graph.relation.scan.SourceSyntax
-  := do
-  match self with
-  | graph.relation.scan.SourceSyntax.NamedTable __self_0 __self_1 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.relation.scan.SourceOption.Insts.CoreCloneClone __self_1
-    ok (graph.relation.scan.SourceSyntax.NamedTable v v1)
-  | graph.relation.scan.SourceSyntax.DataSource __self_0 __self_1 __self_2
-    __self_3 __self_4 __self_5 =>
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let o1 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.data_type.Schema.Insts.CoreCloneClone __self_1
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_2
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.relation.scan.SourceOption.Insts.CoreCloneClone __self_3
-    let v2 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_4
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_5
-    ok (graph.relation.scan.SourceSyntax.DataSource o o1 v v1 v2 b)
-  | graph.relation.scan.SourceSyntax.TableFunction __self_0 __self_1 __self_2
-    =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.expression.CallArgument.Insts.CoreCloneClone __self_1
-    let v2 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.relation.scan.SourceOption.Insts.CoreCloneClone __self_2
-    ok (graph.relation.scan.SourceSyntax.TableFunction v v1 v2)
-  | graph.relation.scan.SourceSyntax.DynamicTable __self_0 __self_1 =>
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.relation.scan.SourceOption.Insts.CoreCloneClone __self_1
-    ok (graph.relation.scan.SourceSyntax.DynamicTable ei v)
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::SourceSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 19:9-19:14 -/
-@[reducible]
-impl_def graph.relation.scan.SourceSyntax.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.scan.SourceSyntax := {
-  clone := graph.relation.scan.SourceSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.scan.SourceSyntax.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SnapshotId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 72:0-75:1
-    Visibility: public -/
-def graph.id.SnapshotId.Insts.CoreCloneClone.clone
-  (self : graph.id.SnapshotId) : RustM graph.id.SnapshotId := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SnapshotId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 72:0-75:1 -/
-@[reducible]
-impl_def graph.id.SnapshotId.Insts.CoreCloneClone : core.clone.Clone
-  graph.id.SnapshotId := {
-  clone := graph.id.SnapshotId.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.id.SnapshotId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SourceId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 67:0-70:1 -/
-@[reducible]
-impl_def graph.id.SourceId.Insts.CoreCloneClone : core.clone.Clone
-  graph.id.SourceId := {
-  clone := graph.id.SourceId.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.id.SourceId.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::Scan}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 78:9-78:14
-    Visibility: public -/
-def graph.relation.scan.Scan.Insts.CoreCloneClone.clone
-  (self : graph.relation.scan.Scan) : RustM graph.relation.scan.Scan := do
-  let si ← graph.id.SiteId.Insts.CoreCloneClone.clone self.site
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.id.SourceId.Insts.CoreCloneClone
-      graph.relation.scan.SourceSyntax.Insts.CoreCloneClone self.source
-  let d1 ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      (core.option.Option.Insts.CoreCloneClone
-      graph.id.SnapshotId.Insts.CoreCloneClone)
-      graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone self.snapshot
-  let d2 ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.relation.scan.ScanRead.Insts.CoreCloneClone (BuiltinClone Unit)
-      self.read
-  ok { site := si, source := d, snapshot := d1, read := d2 }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardReplaceColumn}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 480:9-480:14
-    Visibility: public -/
-def graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone.clone
-  (self : graph.expression.WildcardReplaceColumn) :
-  RustM graph.expression.WildcardReplaceColumn
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardReplaceColumn}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 480:9-480:14 -/
-@[reducible]
-impl_def graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.WildcardReplaceColumn := {
-  clone := graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardOptions}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 489:9-489:14
-    Visibility: public -/
-def graph.expression.WildcardOptions.Insts.CoreCloneClone.clone
-  (self : graph.expression.WildcardOptions) :
-  RustM graph.expression.WildcardOptions
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.ilike_pattern
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.id.SymbolId.Insts.CoreCloneClone) self.exclude_columns
-  let o2 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.id.SymbolId.Insts.CoreCloneClone) self.except_columns
-  let o3 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone)
-      self.replace_columns
-  let o4 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone (BuiltinClone (graph.id.SymbolId ×
-      graph.id.SymbolId))) self.rename_columns
-  ok
-    {
-      ilike_pattern := o,
-      exclude_columns := o1,
-      except_columns := o2,
-      replace_columns := o3,
-      rename_columns := o4
-    }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 500:9-500:14
-    Visibility: public -/
-def graph.expression.SelectItem.Insts.CoreCloneClone.clone
-  (self : graph.expression.SelectItem) :
-  RustM graph.expression.SelectItem
-  := do
-  match self with
-  | graph.expression.SelectItem.Expression __self_0 __self_1 __self_2 =>
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    let o1 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.metadata.Metadata.Insts.CoreCloneClone __self_2
-    ok (graph.expression.SelectItem.Expression ei o o1)
-  | graph.expression.SelectItem.Wildcard __self_0 __self_1 __self_2 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        core.I64.Insts.CoreCloneClone __self_1
-    let wo ←
-      graph.expression.WildcardOptions.Insts.CoreCloneClone.clone __self_2
-    ok (graph.expression.SelectItem.Wildcard v o wo)
-  | graph.expression.SelectItem.Regex __self_0 __self_1 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        core.I64.Insts.CoreCloneClone __self_1
-    ok (graph.expression.SelectItem.Regex si o)
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 500:9-500:14 -/
-@[reducible]
-impl_def graph.expression.SelectItem.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.SelectItem := {
-  clone := graph.expression.SelectItem.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.SelectItem.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::project::{impl core::clone::Clone for sail_plan_core::graph::relation::project::Project}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/project.rs', lines 9:9-9:14
-    Visibility: public -/
-def graph.relation.project.Project.Insts.CoreCloneClone.clone
-  (self : graph.relation.project.Project) :
-  RustM graph.relation.project.Project
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.SelectItem.Insts.CoreCloneClone self.items
-  ok { input := ri, items := v }
-
-/-- [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::SubqueryAlias}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 59:9-59:14
-    Visibility: public -/
-def graph.relation.SubqueryAlias.Insts.CoreCloneClone.clone
-  (self : graph.relation.SubqueryAlias) :
-  RustM graph.relation.SubqueryAlias
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.alias
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.qualifier
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.columns
-  ok { input := ri, «alias» := si, qualifier := v, columns := v1 }
-
-/-- [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::Empty}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 52:9-52:14
-    Visibility: public -/
-def graph.relation.Empty.Insts.CoreCloneClone.clone
-  (self : graph.relation.Empty) : RustM graph.relation.Empty := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::RelationExtension}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 110:9-110:14
-    Visibility: public -/
-def graph.relation.misc.RelationExtension.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.RelationExtension) :
-  RustM graph.relation.misc.RelationExtension
-  := do
-  let si ← graph.id.SiteId.Insts.CoreCloneClone.clone self.site
-  let si1 ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.kind
-  let i ← core.U32.Insts.CoreCloneClone.clone self.payload_id
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.RelationId.Insts.CoreCloneClone self.inputs
-  let ce ←
-    graph.command.effect.CommandEffects.Insts.CoreCloneClone.clone self.effect
-  ok { site := si, kind := si1, payload_id := i, inputs := v, effect := ce }
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::SchemaPivot}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 100:9-100:14
-    Visibility: public -/
-def graph.relation.misc.SchemaPivot.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.SchemaPivot) :
-  RustM graph.relation.misc.SchemaPivot
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.names
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.values
-  ok { input := ri, names := v, values := v1 }
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::SeededRandom}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 91:9-91:14
-    Visibility: public -/
-def graph.relation.misc.SeededRandom.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.SeededRandom) :
-  RustM graph.relation.misc.SeededRandom
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::SparkPartitionId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 83:9-83:14
-    Visibility: public -/
-def graph.relation.misc.SparkPartitionId.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.SparkPartitionId) :
-  RustM graph.relation.misc.SparkPartitionId
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::MonotonicId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 75:9-75:14
-    Visibility: public -/
-def graph.relation.misc.MonotonicId.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.MonotonicId) :
-  RustM graph.relation.misc.MonotonicId
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Sample}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 63:9-63:14
-    Visibility: public -/
-def graph.relation.misc.Sample.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.Sample) : RustM graph.relation.misc.Sample := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::RepartitionKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 45:9-45:14
-    Visibility: public -/
-def graph.relation.misc.RepartitionKind.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.RepartitionKind) :
-  RustM graph.relation.misc.RepartitionKind
-  := do
-  match self with
-  | graph.relation.misc.RepartitionKind.RoundRobin =>
-    ok graph.relation.misc.RepartitionKind.RoundRobin
-  | graph.relation.misc.RepartitionKind.Coalesce =>
-    ok graph.relation.misc.RepartitionKind.Coalesce
-  | graph.relation.misc.RepartitionKind.Hash __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
-    ok (graph.relation.misc.RepartitionKind.Hash v)
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Repartition}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 54:9-54:14
-    Visibility: public -/
-def graph.relation.misc.Repartition.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.Repartition) :
-  RustM graph.relation.misc.Repartition
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let rk ←
-    graph.relation.misc.RepartitionKind.Insts.CoreCloneClone.clone self.kind
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone core.U32.Insts.CoreCloneClone
-      self.num_partitions
-  ok { input := ri, kind := rk, num_partitions := o }
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Generate}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 34:9-34:14
-    Visibility: public -/
-def graph.relation.misc.Generate.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.Generate) :
-  RustM graph.relation.misc.Generate
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.generator
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.outer
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.qualifier
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.column_names
-  ok
-    {
-      input := ri,
-      generator := ei,
-      outer := b,
-      qualifier := o,
-      column_names := v
-    }
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::LocalRelation}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 26:9-26:14
-    Visibility: public -/
-def graph.relation.misc.LocalRelation.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.LocalRelation) :
-  RustM graph.relation.misc.LocalRelation
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Range}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 16:9-16:14
-    Visibility: public -/
-def graph.relation.misc.Range.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.Range) : RustM graph.relation.misc.Range := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Values}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 9:9-9:14
-    Visibility: public -/
-def graph.relation.misc.Values.Insts.CoreCloneClone.clone
-  (self : graph.relation.misc.Values) : RustM graph.relation.misc.Values := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.id.ExpressionId.Insts.CoreCloneClone) self.rows
-  ok { rows := v }
-
-/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 9:9-9:14
-    Visibility: public -/
-def graph.relation.join.JoinKind.Insts.CoreCloneClone.clone
-  (self : graph.relation.join.JoinKind) :
-  RustM graph.relation.join.JoinKind
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::LateralJoin}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 83:9-83:14
-    Visibility: public -/
-def graph.relation.join.LateralJoin.Insts.CoreCloneClone.clone
-  (self : graph.relation.join.LateralJoin) :
-  RustM graph.relation.join.LateralJoin
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.left
-  let ri1 ← graph.id.RelationId.Insts.CoreCloneClone.clone self.right
-  let jk ← graph.relation.join.JoinKind.Insts.CoreCloneClone.clone self.kind
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.condition
-  ok { left := ri, right := ri1, kind := jk, condition := o }
-
-/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinStrategy}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 62:9-62:14
-    Visibility: public -/
-def graph.relation.join.JoinStrategy.Insts.CoreCloneClone.clone
-  (self : graph.relation.join.JoinStrategy) :
-  RustM graph.relation.join.JoinStrategy
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinStrategy}]
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 62:9-62:14 -/
-@[reducible]
-impl_def graph.relation.join.JoinStrategy.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.join.JoinStrategy := {
-  clone := graph.relation.join.JoinStrategy.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.join.JoinStrategy.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinDataType}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 54:9-54:14
-    Visibility: public -/
-def graph.relation.join.JoinDataType.Insts.CoreCloneClone.clone
-  (self : graph.relation.join.JoinDataType) :
-  RustM graph.relation.join.JoinDataType
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinDataType}]
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 54:9-54:14 -/
-@[reducible]
-impl_def graph.relation.join.JoinDataType.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.join.JoinDataType := {
-  clone := graph.relation.join.JoinDataType.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.join.JoinDataType.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinKeyPair}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 36:9-36:14
-    Visibility: public -/
-def graph.relation.join.JoinKeyPair.Insts.CoreCloneClone.clone
-  (self : graph.relation.join.JoinKeyPair) :
-  RustM graph.relation.join.JoinKeyPair
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinKeyPair}]
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 36:9-36:14 -/
-@[reducible]
-impl_def graph.relation.join.JoinKeyPair.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.join.JoinKeyPair := {
-  clone := graph.relation.join.JoinKeyPair.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.join.JoinKeyPair.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinCondition}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 45:9-45:14
-    Visibility: public -/
-def graph.relation.join.JoinCondition.Insts.CoreCloneClone.clone
-  (self : graph.relation.join.JoinCondition) :
-  RustM graph.relation.join.JoinCondition
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.relation.join.JoinKeyPair.Insts.CoreCloneClone self.equi_keys
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.filter
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.null_aware
-  ok { equi_keys := v, filter := o, null_aware := b }
-
-/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinCondition}]
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 45:9-45:14 -/
-@[reducible]
-impl_def graph.relation.join.JoinCondition.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.join.JoinCondition := {
-  clone := graph.relation.join.JoinCondition.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.join.JoinCondition.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinCriteriaSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 26:9-26:14
-    Visibility: public -/
-def graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone.clone
-  (self : graph.relation.join.JoinCriteriaSyntax) :
-  RustM graph.relation.join.JoinCriteriaSyntax
-  := do
-  match self with
-  | graph.relation.join.JoinCriteriaSyntax.Natural =>
-    ok graph.relation.join.JoinCriteriaSyntax.Natural
-  | graph.relation.join.JoinCriteriaSyntax.On __self_0 =>
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.join.JoinCriteriaSyntax.On ei)
-  | graph.relation.join.JoinCriteriaSyntax.Using __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    ok (graph.relation.join.JoinCriteriaSyntax.Using v)
-  | graph.relation.join.JoinCriteriaSyntax.None =>
-    ok graph.relation.join.JoinCriteriaSyntax.None
-
-/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinCriteriaSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 26:9-26:14 -/
-@[reducible]
-impl_def graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.join.JoinCriteriaSyntax := {
-  clone := graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::Join}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 71:9-71:14
-    Visibility: public -/
-def graph.relation.join.Join.Insts.CoreCloneClone.clone
-  (self : graph.relation.join.Join) : RustM graph.relation.join.Join := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.left
-  let ri1 ← graph.id.RelationId.Insts.CoreCloneClone.clone self.right
-  let jk ← graph.relation.join.JoinKind.Insts.CoreCloneClone.clone self.kind
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.relation.join.JoinCondition.Insts.CoreCloneClone
-      graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone
-      self.condition
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.relation.join.JoinDataType.Insts.CoreCloneClone self.join_data_type
-  let d1 ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.relation.join.JoinStrategy.Insts.CoreCloneClone (BuiltinClone Unit)
-      self.strategy
-  ok
-    {
-      left := ri,
-      right := ri1,
-      kind := jk,
-      condition := d,
-      join_data_type := o,
-      strategy := d1
-    }
-
-/-- [sail_plan_core::graph::relation::filter::{impl core::clone::Clone for sail_plan_core::graph::relation::filter::Filter}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/filter.rs', lines 6:9-6:14
-    Visibility: public -/
-def graph.relation.filter.Filter.Insts.CoreCloneClone.clone
-  (self : graph.relation.filter.Filter) :
-  RustM graph.relation.filter.Filter
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeRead}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 59:9-59:14
-    Visibility: public -/
-def graph.relation.exchange.ExchangeRead.Insts.CoreCloneClone.clone
-  (self : graph.relation.exchange.ExchangeRead) :
-  RustM graph.relation.exchange.ExchangeRead
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeOutputMode}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 22:9-22:14
-    Visibility: public -/
-def graph.relation.exchange.ExchangeOutputMode.Insts.CoreCloneClone.clone
-  (self : graph.relation.exchange.ExchangeOutputMode) :
-  RustM graph.relation.exchange.ExchangeOutputMode
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeDistribution}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 8:9-8:14
-    Visibility: public -/
-def graph.relation.exchange.ExchangeDistribution.Insts.CoreCloneClone.clone
-  (self : graph.relation.exchange.ExchangeDistribution) :
-  RustM graph.relation.exchange.ExchangeDistribution
-  := do
-  match self with
-  | graph.relation.exchange.ExchangeDistribution.Single =>
-    ok graph.relation.exchange.ExchangeDistribution.Single
-  | graph.relation.exchange.ExchangeDistribution.RoundRobin __self_0 =>
-    let i ← core.U32.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.exchange.ExchangeDistribution.RoundRobin i)
-  | graph.relation.exchange.ExchangeDistribution.Hash __self_0 __self_1 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
-    let i ← core.U32.Insts.CoreCloneClone.clone __self_1
-    ok (graph.relation.exchange.ExchangeDistribution.Hash v i)
-
-/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeWrite}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 49:9-49:14
-    Visibility: public -/
-def graph.relation.exchange.ExchangeWrite.Insts.CoreCloneClone.clone
-  (self : graph.relation.exchange.ExchangeWrite) :
-  RustM graph.relation.exchange.ExchangeWrite
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let ed ←
-    graph.relation.exchange.ExchangeDistribution.Insts.CoreCloneClone.clone
-      self.distribution
-  let eom ←
-    graph.relation.exchange.ExchangeOutputMode.Insts.CoreCloneClone.clone
-      self.mode
-  let tp ←
-    graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone.clone
-      self.placement
-  ok { input := ri, distribution := ed, mode := eom, placement := tp }
-
-/-- [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::Distinct}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 59:9-59:14
-    Visibility: public -/
-def graph.relation.aggregate.Distinct.Insts.CoreCloneClone.clone
-  (self : graph.relation.aggregate.Distinct) :
-  RustM graph.relation.aggregate.Distinct
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.id.ExpressionId.Insts.CoreCloneClone) self.on_expressions
-  ok { input := ri, on_expressions := o }
-
-/-- [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::AggregateSlotMapping}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 28:9-28:14
-    Visibility: public -/
-def graph.relation.aggregate.AggregateSlotMapping.Insts.CoreCloneClone.clone
-  (self : graph.relation.aggregate.AggregateSlotMapping) :
-  RustM graph.relation.aggregate.AggregateSlotMapping
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.flat_group_expressions
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone core.Bool.Insts.CoreCloneClone)
-      self.grouping_set_masks
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.has_grouping_sets
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      (core.option.Option.Insts.CoreCloneClone
-      (alloc.vec.Vec.Insts.CoreCloneClone core.U32.Insts.CoreCloneClone))
-      self.grouping_function_argument_slots
-  let v3 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.relation.aggregate.AggregateOutputSlot.Insts.CoreCloneClone
-      self.output_slots
-  ok
-    {
-      flat_group_expressions := v,
-      grouping_set_masks := v1,
-      has_grouping_sets := b,
-      grouping_function_argument_slots := v2,
-      output_slots := v3
-    }
-
-/-- Trait implementation: [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::AggregateSlotMapping}]
-    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 28:9-28:14 -/
-@[reducible]
-impl_def graph.relation.aggregate.AggregateSlotMapping.Insts.CoreCloneClone :
-  core.clone.Clone graph.relation.aggregate.AggregateSlotMapping := {
-  clone :=
-    graph.relation.aggregate.AggregateSlotMapping.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.aggregate.AggregateSlotMapping.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::AggregateMode}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 8:9-8:14
-    Visibility: public -/
-def graph.relation.aggregate.AggregateMode.Insts.CoreCloneClone.clone
-  (self : graph.relation.aggregate.AggregateMode) :
-  RustM graph.relation.aggregate.AggregateMode
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::Aggregate}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 45:9-45:14
-    Visibility: public -/
-def graph.relation.aggregate.Aggregate.Insts.CoreCloneClone.clone
-  (self : graph.relation.aggregate.Aggregate) :
-  RustM graph.relation.aggregate.Aggregate
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.grouping
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.aggregates
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      (core.option.Option.Insts.CoreCloneClone
-      graph.id.SymbolId.Insts.CoreCloneClone) self.aggregate_aliases
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.having
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.with_grouping_expressions
-  let am ←
-    graph.relation.aggregate.AggregateMode.Insts.CoreCloneClone.clone self.mode
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.relation.aggregate.AggregateSlotMapping.Insts.CoreCloneClone
-      self.slot_mapping
-  ok
-    {
-      input := ri,
-      grouping := v,
-      aggregates := v1,
-      aggregate_aliases := v2,
-      having := o,
-      with_grouping_expressions := b,
-      mode := am,
-      slot_mapping := o1
-    }
-
-/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FragmentInputId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 82:0-85:1
-    Visibility: public -/
-def graph.id.FragmentInputId.Insts.CoreCloneClone.clone
-  (self : graph.id.FragmentInputId) : RustM graph.id.FragmentInputId := do
-  ok self
-
-/-- [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::RelationKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 69:9-69:14
-    Visibility: public -/
-def graph.relation.RelationKind.Insts.CoreCloneClone.clone
-  (self : graph.relation.RelationKind) :
-  RustM graph.relation.RelationKind
-  := do
-  match self with
-  | graph.relation.RelationKind.Scan __self_0 =>
-    let s ← graph.relation.scan.Scan.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Scan s)
-  | graph.relation.RelationKind.Project __self_0 =>
-    let p ←
-      graph.relation.project.Project.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Project p)
-  | graph.relation.RelationKind.Filter __self_0 =>
-    let f ← graph.relation.filter.Filter.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Filter f)
-  | graph.relation.RelationKind.Join __self_0 =>
-    let j ← graph.relation.join.Join.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Join j)
-  | graph.relation.RelationKind.Aggregate __self_0 =>
-    let a ←
-      graph.relation.aggregate.Aggregate.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Aggregate a)
-  | graph.relation.RelationKind.Window __self_0 =>
-    let wr ←
-      graph.relation.window.WindowRelation.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Window wr)
-  | graph.relation.RelationKind.Sort __self_0 =>
-    let s ← graph.relation.sort.Sort.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Sort s)
-  | graph.relation.RelationKind.Limit __self_0 =>
-    let l ← graph.relation.sort.Limit.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Limit l)
-  | graph.relation.RelationKind.Distinct __self_0 =>
-    let d ←
-      graph.relation.aggregate.Distinct.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Distinct d)
-  | graph.relation.RelationKind.SetOperation __self_0 =>
-    let so ←
-      graph.relation.set.SetOperation.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.SetOperation so)
-  | graph.relation.RelationKind.Values __self_0 =>
-    let v ← graph.relation.misc.Values.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Values v)
-  | graph.relation.RelationKind.Range __self_0 =>
-    let r ← graph.relation.misc.Range.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Range r)
-  | graph.relation.RelationKind.LocalRelation __self_0 =>
-    let lr ←
-      graph.relation.misc.LocalRelation.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.LocalRelation lr)
-  | graph.relation.RelationKind.Empty __self_0 =>
-    let e ← graph.relation.Empty.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Empty e)
-  | graph.relation.RelationKind.Generate __self_0 =>
-    let g ← graph.relation.misc.Generate.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Generate g)
-  | graph.relation.RelationKind.LateralJoin __self_0 =>
-    let lj ←
-      graph.relation.join.LateralJoin.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.LateralJoin lj)
-  | graph.relation.RelationKind.Repartition __self_0 =>
-    let r ←
-      graph.relation.misc.Repartition.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Repartition r)
-  | graph.relation.RelationKind.Sample __self_0 =>
-    let s ← graph.relation.misc.Sample.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Sample s)
-  | graph.relation.RelationKind.Tail __self_0 =>
-    let t ← graph.relation.sort.Tail.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Tail t)
-  | graph.relation.RelationKind.MonotonicId __self_0 =>
-    let mi ←
-      graph.relation.misc.MonotonicId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.MonotonicId mi)
-  | graph.relation.RelationKind.SparkPartitionId __self_0 =>
-    let spi ←
-      graph.relation.misc.SparkPartitionId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.SparkPartitionId spi)
-  | graph.relation.RelationKind.SeededRandom __self_0 =>
-    let sr ←
-      graph.relation.misc.SeededRandom.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.SeededRandom sr)
-  | graph.relation.RelationKind.SchemaPivot __self_0 =>
-    let sp ←
-      graph.relation.misc.SchemaPivot.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.SchemaPivot sp)
-  | graph.relation.RelationKind.Extension __self_0 =>
-    let re ←
-      graph.relation.misc.RelationExtension.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Extension re)
-  | graph.relation.RelationKind.ExchangeWrite __self_0 =>
-    let ew ←
-      graph.relation.exchange.ExchangeWrite.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.ExchangeWrite ew)
-  | graph.relation.RelationKind.ExchangeRead __self_0 =>
-    let er ←
-      graph.relation.exchange.ExchangeRead.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.ExchangeRead er)
-  | graph.relation.RelationKind.FragmentInput __self_0 =>
-    let fii ← graph.id.FragmentInputId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.FragmentInput fii)
-  | graph.relation.RelationKind.SubqueryAlias __self_0 =>
-    let sa ← graph.relation.SubqueryAlias.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.SubqueryAlias sa)
-  | graph.relation.RelationKind.WithCtes __self_0 =>
-    let wc ←
-      graph.relation.surface.WithCtes.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.WithCtes wc)
-  | graph.relation.RelationKind.WithRelations __self_0 =>
-    let wr ←
-      graph.relation.surface.WithRelations.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.WithRelations wr)
-  | graph.relation.RelationKind.WithParameters __self_0 =>
-    let wp ←
-      graph.relation.surface.WithParameters.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.WithParameters wp)
-  | graph.relation.RelationKind.NamedWindows __self_0 =>
-    let nw ←
-      graph.relation.surface.NamedWindows.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.NamedWindows nw)
-  | graph.relation.RelationKind.PlanIdScope __self_0 =>
-    let pis ←
-      graph.relation.surface.PlanIdScope.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.PlanIdScope pis)
-  | graph.relation.RelationKind.Hint __self_0 =>
-    let h ← graph.relation.surface.Hint.Insts.CoreCloneClone.clone __self_0
-    ok (graph.relation.RelationKind.Hint h)
-  | graph.relation.RelationKind.SurfaceOp __self_0 =>
-    let sro ←
-      graph.relation.surface.SurfaceRelationOp.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.relation.RelationKind.SurfaceOp sro)
-
-/-- [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::Relation}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 113:9-113:14
-    Visibility: public -/
-def graph.relation.Relation.Insts.CoreCloneClone.clone
-  (self : graph.relation.Relation) : RustM graph.relation.Relation := do
-  let rk ← graph.relation.RelationKind.Insts.CoreCloneClone.clone self.kind
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone Unit)
-      self.schema
-  let o ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
-  ok { kind := rk, schema := d, origin := o }
-
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::Relation}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 113:9-113:14 -/
-@[reducible]
-impl_def graph.relation.Relation.Insts.CoreCloneClone : core.clone.Clone
-  graph.relation.Relation := {
-  clone := graph.relation.Relation.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.relation.Relation.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanRoot}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 112:9-112:14
-    Visibility: public -/
-def graph.PlanRoot.Insts.CoreCloneClone.clone
-  (self : graph.PlanRoot) : RustM graph.PlanRoot := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::LambdaId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 62:0-65:1 -/
-@[reducible]
-impl_def graph.id.LambdaId.Insts.CoreCloneClone : core.clone.Clone
-  graph.id.LambdaId := {
-  clone := graph.id.LambdaId.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.id.LambdaId.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::TemporalLiteralKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 469:9-469:14
-    Visibility: public -/
-def graph.expression.TemporalLiteralKind.Insts.CoreCloneClone.clone
-  (self : graph.expression.TemporalLiteralKind) :
-  RustM graph.expression.TemporalLiteralKind
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SubqueryRefKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 460:9-460:14
-    Visibility: public -/
-def graph.expression.SubqueryRefKind.Insts.CoreCloneClone.clone
-  (self : graph.expression.SubqueryRefKind) :
-  RustM graph.expression.SubqueryRefKind
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LambdaExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 452:9-452:14
-    Visibility: public -/
-def graph.expression.LambdaExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.LambdaExpression) :
-  RustM graph.expression.LambdaExpression
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.LambdaParameter.Insts.CoreCloneClone self.parameters
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.body
-  ok { parameters := v, body := ei }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GroupingSetExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 434:9-434:14
-    Visibility: public -/
-def graph.expression.GroupingSetExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.GroupingSetExpression) :
-  RustM graph.expression.GroupingSetExpression
-  := do
-  match self with
-  | graph.expression.GroupingSetExpression.Rollup __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
-    ok (graph.expression.GroupingSetExpression.Rollup v)
-  | graph.expression.GroupingSetExpression.Cube __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
-    ok (graph.expression.GroupingSetExpression.Cube v)
-  | graph.expression.GroupingSetExpression.GroupingSets __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        (alloc.vec.Vec.Insts.CoreCloneClone
-        graph.id.ExpressionId.Insts.CoreCloneClone) __self_0
-    ok (graph.expression.GroupingSetExpression.GroupingSets v)
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UpdateFields}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 425:9-425:14
-    Visibility: public -/
-def graph.expression.UpdateFields.Insts.CoreCloneClone.clone
-  (self : graph.expression.UpdateFields) :
-  RustM graph.expression.UpdateFields
-  := do
-  let ei ←
-    graph.id.ExpressionId.Insts.CoreCloneClone.clone self.struct_expression
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.field_path
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.value_expression
-  ok { struct_expression := ei, field_path := v, value_expression := o }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GetStructField}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 416:9-416:14
-    Visibility: public -/
-def graph.expression.GetStructField.Insts.CoreCloneClone.clone
-  (self : graph.expression.GetStructField) :
-  RustM graph.expression.GetStructField
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LikeExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 404:9-404:14
-    Visibility: public -/
-def graph.expression.LikeExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.LikeExpression) :
-  RustM graph.expression.LikeExpression
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::InListExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 395:9-395:14
-    Visibility: public -/
-def graph.expression.InListExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.InListExpression) :
-  RustM graph.expression.InListExpression
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.list
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.negated
-  ok { expression := ei, list := v, negated := b }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CaseExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 386:9-386:14
-    Visibility: public -/
-def graph.expression.CaseExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.CaseExpression) :
-  RustM graph.expression.CaseExpression
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.operand
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone
-      (graph.id.ExpressionId × graph.id.ExpressionId)) self.when_then
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.else_expression
-  ok { operand := o, when_then := v, else_expression := o1 }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BetweenSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 376:9-376:14
-    Visibility: public -/
-def graph.expression.BetweenSyntax.Insts.CoreCloneClone.clone
-  (self : graph.expression.BetweenSyntax) :
-  RustM graph.expression.BetweenSyntax
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::MultiAliasSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 367:9-367:14
-    Visibility: public -/
-def graph.expression.MultiAliasSyntax.Insts.CoreCloneClone.clone
-  (self : graph.expression.MultiAliasSyntax) :
-  RustM graph.expression.MultiAliasSyntax
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.names
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.metadata.Metadata.Insts.CoreCloneClone self.metadata
-  ok { expression := ei, names := v, metadata := o }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::AliasSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 358:9-358:14
-    Visibility: public -/
-def graph.expression.AliasSyntax.Insts.CoreCloneClone.clone
-  (self : graph.expression.AliasSyntax) :
-  RustM graph.expression.AliasSyntax
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.name
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.metadata.Metadata.Insts.CoreCloneClone self.metadata
-  ok { expression := ei, «name» := si, metadata := o }
-
-/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FunctionId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 77:0-80:1
-    Visibility: public -/
-def graph.id.FunctionId.Insts.CoreCloneClone.clone
-  (self : graph.id.FunctionId) : RustM graph.id.FunctionId := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FunctionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 77:0-80:1 -/
-@[reducible]
-impl_def graph.id.FunctionId.Insts.CoreCloneClone : core.clone.Clone
-  graph.id.FunctionId := {
-  clone := graph.id.FunctionId.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.id.FunctionId.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionInvocationCapabilities}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 247:9-247:14
-    Visibility: public -/
-def graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone.clone
-  (self : graph.expression.FunctionInvocationCapabilities) :
-  RustM graph.expression.FunctionInvocationCapabilities
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionInvocationCapabilities}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 247:9-247:14 -/
-@[reducible]
-impl_def graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.FunctionInvocationCapabilities := {
-  clone :=
-    graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 286:20-286:25
-    Visibility: public -/
-def graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
-  (self : graph.expression.FunctionSyntax) :
-  RustM graph.expression.FunctionSyntax
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.name
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone core.U32.Insts.CoreCloneClone
-      self.inline_id
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.inline_is_aggregate
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.is_distinct
-  let b2 ← core.Bool.Insts.CoreCloneClone.clone self.is_user_defined
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      core.Bool.Insts.CoreCloneClone self.is_internal
-  let o2 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      core.Bool.Insts.CoreCloneClone self.ignore_nulls
-  let o3 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.filter
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.SortOrderExpression.Insts.CoreCloneClone self.order_by
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone
-      (BuiltinClone Unit) self.capabilities
-  ok
-    {
-      «name» := v,
-      inline_id := o,
-      inline_is_aggregate := b,
-      is_distinct := b1,
-      is_user_defined := b2,
-      is_internal := o1,
-      ignore_nulls := o2,
-      filter := o3,
-      order_by := v1,
-      capabilities := d
-    }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 286:20-286:25 -/
-@[reducible]
-impl_def graph.expression.FunctionSyntax.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.FunctionSyntax := {
-  clone := graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.FunctionSyntax.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionCall}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 344:9-344:14
-    Visibility: public -/
-def graph.expression.FunctionCall.Insts.CoreCloneClone.clone
-  (self : graph.expression.FunctionCall) :
-  RustM graph.expression.FunctionCall
-  := do
-  let si ← graph.id.SiteId.Insts.CoreCloneClone.clone self.site
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.id.FunctionId.Insts.CoreCloneClone
-      graph.expression.FunctionSyntax.Insts.CoreCloneClone self.function
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.CallArgument.Insts.CoreCloneClone self.arguments
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      (core.option.Option.Insts.CoreCloneClone
-      graph.value.TypedValue.Insts.CoreCloneClone) self.argument_constants
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_distinct
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      core.Bool.Insts.CoreCloneClone self.ignore_nulls
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.filter
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.SortOrderExpression.Insts.CoreCloneClone self.order_by
-  ok
-    {
-      site := si,
-      function := d,
-      arguments := v,
-      argument_constants := v1,
-      is_distinct := b,
-      ignore_nulls := o,
-      filter := o1,
-      order_by := v2
-    }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrame}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 189:9-189:14
-    Visibility: public -/
-def graph.expression.WindowFrame.Insts.CoreCloneClone.clone
-  (self : graph.expression.WindowFrame) :
-  RustM graph.expression.WindowFrame
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrame}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 189:9-189:14 -/
-@[reducible]
-impl_def graph.expression.WindowFrame.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.WindowFrame := {
-  clone := graph.expression.WindowFrame.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.WindowFrame.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowSpec}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 198:9-198:14
-    Visibility: public -/
-def graph.expression.WindowSpec.Insts.CoreCloneClone.clone
-  (self : graph.expression.WindowSpec) :
-  RustM graph.expression.WindowSpec
-  := do
-  match self with
-  | graph.expression.WindowSpec.Named __self_0 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.WindowSpec.Named si)
-  | graph.expression.WindowSpec.Inline __self_0 __self_1 __self_2 __self_3 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
-    let v1 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_1
-    let v2 ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.expression.SortOrderExpression.Insts.CoreCloneClone __self_2
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.expression.WindowFrame.Insts.CoreCloneClone __self_3
-    ok (graph.expression.WindowSpec.Inline v v1 v2 o)
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 211:9-211:14
-    Visibility: public -/
-def graph.expression.WindowExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.WindowExpression) :
-  RustM graph.expression.WindowExpression
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.function
-  let ws ← graph.expression.WindowSpec.Insts.CoreCloneClone.clone self.spec
-  ok { function := ei, spec := ws }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 148:9-148:14
-    Visibility: public -/
-def graph.expression.CastExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.CastExpression) :
-  RustM graph.expression.CastExpression
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperator}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 70:9-70:14
-    Visibility: public -/
-def graph.expression.BinaryOperator.Insts.CoreCloneClone.clone
-  (self : graph.expression.BinaryOperator) :
-  RustM graph.expression.BinaryOperator
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnaryOperator}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 53:9-53:14
-    Visibility: public -/
-def graph.expression.UnaryOperator.Insts.CoreCloneClone.clone
-  (self : graph.expression.UnaryOperator) :
-  RustM graph.expression.UnaryOperator
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 556:9-556:14
-    Visibility: public -/
-def graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
-  (self : graph.expression.ExpressionKind) :
-  RustM graph.expression.ExpressionKind
-  := do
-  match self with
-  | graph.expression.ExpressionKind.Literal __self_0 =>
-    let tv ← graph.value.TypedValue.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Literal tv)
-  | graph.expression.ExpressionKind.Column __self_0 =>
-    let cr ←
-      graph.expression.ColumnReference.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Column cr)
-  | graph.expression.ExpressionKind.OuterReference __self_0 =>
-    let ai ← graph.id.AttributeId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.OuterReference ai)
-  | graph.expression.ExpressionKind.Unary __self_0 __self_1 =>
-    let uo ←
-      graph.expression.UnaryOperator.Insts.CoreCloneClone.clone __self_0
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_1
-    ok (graph.expression.ExpressionKind.Unary uo ei)
-  | graph.expression.ExpressionKind.Binary __self_0 __self_1 __self_2 =>
-    let bo ←
-      graph.expression.BinaryOperator.Insts.CoreCloneClone.clone __self_0
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_1
-    let ei1 ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_2
-    ok (graph.expression.ExpressionKind.Binary bo ei ei1)
-  | graph.expression.ExpressionKind.Cast __self_0 =>
-    let ce ←
-      graph.expression.CastExpression.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Cast ce)
-  | graph.expression.ExpressionKind.Case __self_0 =>
-    let ce ←
-      graph.expression.CaseExpression.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Case ce)
-  | graph.expression.ExpressionKind.InList __self_0 =>
-    let ile ←
-      graph.expression.InListExpression.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.InList ile)
-  | graph.expression.ExpressionKind.Like __self_0 =>
-    let le ←
-      graph.expression.LikeExpression.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Like le)
-  | graph.expression.ExpressionKind.GetStructField __self_0 =>
-    let gsf ←
-      graph.expression.GetStructField.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.GetStructField gsf)
-  | graph.expression.ExpressionKind.ExtractValue __self_0 __self_1 =>
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    let ei1 ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_1
-    ok (graph.expression.ExpressionKind.ExtractValue ei ei1)
-  | graph.expression.ExpressionKind.UpdateFields __self_0 =>
-    let uf ←
-      graph.expression.UpdateFields.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.UpdateFields uf)
-  | graph.expression.ExpressionKind.FunctionCall __self_0 =>
-    let fc ←
-      graph.expression.FunctionCall.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.FunctionCall fc)
-  | graph.expression.ExpressionKind.Window __self_0 =>
-    let we ←
-      graph.expression.WindowExpression.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Window we)
-  | graph.expression.ExpressionKind.Lambda __self_0 =>
-    let le ←
-      graph.expression.LambdaExpression.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Lambda le)
-  | graph.expression.ExpressionKind.LambdaVariable __self_0 __self_1 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.LambdaId.Insts.CoreCloneClone __self_1
-    ok (graph.expression.ExpressionKind.LambdaVariable v o)
-  | graph.expression.ExpressionKind.GroupingSet __self_0 =>
-    let gse ←
-      graph.expression.GroupingSetExpression.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.expression.ExpressionKind.GroupingSet gse)
-  | graph.expression.ExpressionKind.ScalarSubquery __self_0 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.ScalarSubquery ri)
-  | graph.expression.ExpressionKind.Exists __self_0 __self_1 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_1
-    ok (graph.expression.ExpressionKind.Exists ri b)
-  | graph.expression.ExpressionKind.InSubquery __self_0 __self_1 __self_2 =>
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_1
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_2
-    ok (graph.expression.ExpressionKind.InSubquery ei ri b)
-  | graph.expression.ExpressionKind.Wildcard __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    ok (graph.expression.ExpressionKind.Wildcard v)
-  | graph.expression.ExpressionKind.TableArgument __self_0 =>
-    let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.TableArgument ri)
-  | graph.expression.ExpressionKind.ArgumentSlot __self_0 =>
-    let i ← core.U32.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.ArgumentSlot i)
-  | graph.expression.ExpressionKind.Alias __self_0 =>
-    let «as» ←
-      graph.expression.AliasSyntax.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Alias «as»)
-  | graph.expression.ExpressionKind.MultiAlias __self_0 =>
-    let mas ←
-      graph.expression.MultiAliasSyntax.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.MultiAlias mas)
-  | graph.expression.ExpressionKind.Between __self_0 =>
-    let bs ←
-      graph.expression.BetweenSyntax.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Between bs)
-  | graph.expression.ExpressionKind.SubqueryRef __self_0 __self_1 __self_2
-    __self_3 =>
-    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
-    let srk ←
-      graph.expression.SubqueryRefKind.Insts.CoreCloneClone.clone __self_1
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_2
-    let b ← core.Bool.Insts.CoreCloneClone.clone __self_3
-    ok (graph.expression.ExpressionKind.SubqueryRef i srk v b)
-  | graph.expression.ExpressionKind.UnresolvedRegex __self_0 __self_1 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        core.I64.Insts.CoreCloneClone __self_1
-    ok (graph.expression.ExpressionKind.UnresolvedRegex si o)
-  | graph.expression.ExpressionKind.Placeholder __self_0 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.Placeholder si)
-  | graph.expression.ExpressionKind.DefaultColumnValue =>
-    ok graph.expression.ExpressionKind.DefaultColumnValue
-  | graph.expression.ExpressionKind.IdentifierClause __self_0 =>
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.IdentifierClause ei)
-  | graph.expression.ExpressionKind.UnresolvedTemporal __self_0 __self_1 =>
-    let tlk ←
-      graph.expression.TemporalLiteralKind.Insts.CoreCloneClone.clone __self_0
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_1
-    ok (graph.expression.ExpressionKind.UnresolvedTemporal tlk si)
-  | graph.expression.ExpressionKind.SortOrder __self_0 =>
-    let soe ←
-      graph.expression.SortOrderExpression.Insts.CoreCloneClone.clone __self_0
-    ok (graph.expression.ExpressionKind.SortOrder soe)
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 520:9-520:14
-    Visibility: public -/
-def graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
-  (self : graph.expression.ExpressionProperties) :
-  RustM graph.expression.ExpressionProperties
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 520:9-520:14 -/
-@[reducible]
-impl_def graph.expression.ExpressionProperties.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.ExpressionProperties := {
-  clone := graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.ExpressionProperties.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 639:9-639:14
-    Visibility: public -/
-def graph.expression.Expression.Insts.CoreCloneClone.clone
-  (self : graph.expression.Expression) :
-  RustM graph.expression.Expression
-  := do
-  let ek ←
-    graph.expression.ExpressionKind.Insts.CoreCloneClone.clone self.kind
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit) 
-      self.field
-  let d1 ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.expression.ExpressionProperties.Insts.CoreCloneClone (BuiltinClone
-      Unit) self.properties
-  let o ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
-  ok { kind := ek, field := d, properties := d1, origin := o }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 639:9-639:14 -/
-@[reducible]
-impl_def graph.expression.Expression.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.Expression := {
-  clone := graph.expression.Expression.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.Expression.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 120:9-120:14
-    Visibility: public -/
-def graph.PlanGraph.Insts.CoreCloneClone.clone
-  (self : graph.PlanGraph) : RustM graph.PlanGraph := do
-  let pr ← graph.PlanRoot.Insts.CoreCloneClone.clone self.root
-  let pc ← graph.context.PlanContext.Insts.CoreCloneClone.clone self.context
-  let st ← graph.symbol.SymbolTable.Insts.CoreCloneClone.clone self.symbols
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.data_type.DataType.Insts.CoreCloneClone self.data_types
-  let vs ← graph.value.ValueStore.Insts.CoreCloneClone.clone self.values
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.Expression.Insts.CoreCloneClone self.expressions
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.relation.Relation.Insts.CoreCloneClone self.relations
-  let v3 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.Command.Insts.CoreCloneClone self.commands
-  let pr1 ←
-    graph.resources.PlanResources.Insts.CoreCloneClone.clone self.resources
-  let i ← core.U32.Insts.CoreCloneClone.clone self.next_attribute_id
-  let i1 ← core.U32.Insts.CoreCloneClone.clone self.next_site_id
-  ok
-    {
-      root := pr,
-      context := pc,
-      symbols := st,
-      data_types := v,
-      values := vs,
-      expressions := v1,
-      relations := v2,
-      commands := v3,
-      resources := pr1,
-      next_attribute_id := i,
-      next_site_id := i1
-    }
 
 /-- [sail_plan_core::graph::compact::remap_all_commands]: loop body 0:
     Source: 'crates/sail-plan-core/src/graph/compact/mod.rs', lines 417:4-419:5 -/
@@ -43404,7 +39843,7 @@ def graph.compare.determinism.expression_is_safe_to_share
   graph.compare.determinism.expression_is_safe_to_share_loop ret graph1 visited
 
 /-- [sail_plan_core::graph::compare::expression::push_compare_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 421:4-424:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 424:4-427:5 -/
 @[rust_loop_body]
 def graph.compare.expression.push_compare_pairs_loop.body
   (pairs : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -43424,7 +39863,7 @@ def graph.compare.expression.push_compare_pairs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::expression::push_compare_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 421:4-424:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 424:4-427:5 -/
 @[rust_loop]
 def graph.compare.expression.push_compare_pairs_loop
   (pairs : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -43439,7 +39878,7 @@ def graph.compare.expression.push_compare_pairs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::expression::push_compare_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 416:0-425:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 419:0-428:1 -/
 @[reducible]
 def graph.compare.expression.push_compare_pairs
   (pairs : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -43451,7 +39890,7 @@ def graph.compare.expression.push_compare_pairs
   graph.compare.expression.push_compare_pairs_loop pairs stack 0#usize
 
 /-- [sail_plan_core::graph::compare::expression::push_sort_order_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 658:4-666:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 661:4-669:1 -/
 @[rust_loop_body]
 def graph.compare.expression.push_sort_order_pairs_loop.body
   (left : Slice graph.expression.SortOrderExpression)
@@ -43480,7 +39919,7 @@ def graph.compare.expression.push_sort_order_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_core::graph::compare::expression::push_sort_order_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 658:4-666:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 661:4-669:1 -/
 @[rust_loop]
 def graph.compare.expression.push_sort_order_pairs_loop
   (left : Slice graph.expression.SortOrderExpression)
@@ -43497,7 +39936,7 @@ def graph.compare.expression.push_sort_order_pairs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::expression::push_sort_order_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 649:0-666:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 652:0-669:1 -/
 def graph.compare.expression.push_sort_order_pairs
   (left : Slice graph.expression.SortOrderExpression)
   (right : Slice graph.expression.SortOrderExpression)
@@ -43513,100 +39952,6 @@ def graph.compare.expression.push_sort_order_pairs
     graph.compare.expression.push_sort_order_pairs_loop left right stack
       0#usize
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ExpressionId> for sail_plan_core::graph::id::ExpressionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 22:0-25:1 -/
-@[reducible]
-impl_def graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId :
-  core.cmp.PartialEq graph.id.ExpressionId graph.id.ExpressionId := {
-  eq := graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameBoundary> for sail_plan_core::graph::expression::WindowFrameBoundary}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 177:22-177:31
-    Visibility: public -/
-def
-  graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
-  (self : graph.expression.WindowFrameBoundary)
-  (other : graph.expression.WindowFrameBoundary) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
-    | graph.expression.WindowFrameBoundary.CurrentRow => ok true
-    | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
-    | graph.expression.WindowFrameBoundary.Preceding __self_0 =>
-      match other with
-      | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
-      | graph.expression.WindowFrameBoundary.CurrentRow => ok true
-      | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
-      | graph.expression.WindowFrameBoundary.Preceding __arg1_0 =>
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
-          __arg1_0
-      | graph.expression.WindowFrameBoundary.Following _ => ok true
-      | graph.expression.WindowFrameBoundary.Value _ => ok true
-    | graph.expression.WindowFrameBoundary.Following __self_0 =>
-      match other with
-      | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
-      | graph.expression.WindowFrameBoundary.CurrentRow => ok true
-      | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
-      | graph.expression.WindowFrameBoundary.Preceding _ => ok true
-      | graph.expression.WindowFrameBoundary.Following __arg1_0 =>
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
-          __arg1_0
-      | graph.expression.WindowFrameBoundary.Value _ => ok true
-    | graph.expression.WindowFrameBoundary.Value __self_0 =>
-      match other with
-      | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
-      | graph.expression.WindowFrameBoundary.CurrentRow => ok true
-      | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
-      | graph.expression.WindowFrameBoundary.Preceding _ => ok true
-      | graph.expression.WindowFrameBoundary.Following _ => ok true
-      | graph.expression.WindowFrameBoundary.Value __arg1_0 =>
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
-          __arg1_0
-  else ok false
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameKind> for sail_plan_core::graph::expression::WindowFrameKind}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 169:22-169:31
-    Visibility: public -/
-def graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind.eq
-  (self : graph.expression.WindowFrameKind)
-  (other : graph.expression.WindowFrameKind) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrame> for sail_plan_core::graph::expression::WindowFrame}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 189:22-189:31
-    Visibility: public -/
-def graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame.eq
-  (self : graph.expression.WindowFrame) (other : graph.expression.WindowFrame)
-  :
-  RustM Bool
-  := do
-  let b ←
-    graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind.eq
-      self.kind other.kind
-  if b
-  then
-    let b1 ←
-      graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
-        self.lower other.lower
-    if b1
-    then
-      graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
-        self.upper other.upper
-    else ok false
-  else ok false
-
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrame> for sail_plan_core::graph::expression::WindowFrame}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 189:22-189:31 -/
 @[reducible]
@@ -43619,7 +39964,7 @@ impl_def graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame :
 }
 
 /-- [sail_plan_core::graph::compare::expression::compare_optional_window_frame]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 630:0-632:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 633:0-635:1 -/
 def graph.compare.expression.compare_optional_window_frame
   (left : core.option.Option graph.expression.WindowFrame)
   (right : core.option.Option graph.expression.WindowFrame) :
@@ -43629,7 +39974,7 @@ def graph.compare.expression.compare_optional_window_frame
     graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame left right
 
 /-- [sail_plan_core::graph::compare::expression::compare_window_spec]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 616:12-619:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 619:12-622:13 -/
 @[rust_loop_body]
 def graph.compare.expression.compare_window_spec_loop0.body
   (left_cluster : alloc.vec.Vec graph.id.ExpressionId)
@@ -43657,7 +40002,7 @@ def graph.compare.expression.compare_window_spec_loop0.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::expression::compare_window_spec]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 616:12-619:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 619:12-622:13 -/
 @[rust_loop]
 def graph.compare.expression.compare_window_spec_loop0
   (left_cluster : alloc.vec.Vec graph.id.ExpressionId)
@@ -43673,7 +40018,7 @@ def graph.compare.expression.compare_window_spec_loop0
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::expression::compare_window_spec]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 621:12-624:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 624:12-627:13 -/
 @[rust_loop_body]
 def graph.compare.expression.compare_window_spec_loop1.body
   (left_partition : alloc.vec.Vec graph.id.ExpressionId)
@@ -43701,7 +40046,7 @@ def graph.compare.expression.compare_window_spec_loop1.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::expression::compare_window_spec]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 621:12-624:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 624:12-627:13 -/
 @[rust_loop]
 def graph.compare.expression.compare_window_spec_loop1
   (left_partition : alloc.vec.Vec graph.id.ExpressionId)
@@ -43717,7 +40062,7 @@ def graph.compare.expression.compare_window_spec_loop1
     (stack, j)
 
 /-- [sail_plan_core::graph::compare::expression::compare_window_spec]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 584:0-628:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 587:0-631:1 -/
 def graph.compare.expression.compare_window_spec
   (left : graph.expression.WindowSpec) (right : graph.expression.WindowSpec)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -43773,7 +40118,7 @@ def graph.compare.expression.compare_window_spec
             else ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::expression::compare_window_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 569:0-582:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 572:0-585:1 -/
 def graph.compare.expression.compare_window_right
   (left : graph.expression.WindowExpression)
   (right : graph.expression.ExpressionKind)
@@ -43824,7 +40169,7 @@ def graph.compare.expression.compare_window_right
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::expression::compare_extract_value_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 551:0-567:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 554:0-570:1 -/
 def graph.compare.expression.compare_extract_value_right
   (left_child : graph.id.ExpressionId)
   (left_extraction : graph.id.ExpressionId)
@@ -43874,7 +40219,7 @@ def graph.compare.expression.compare_extract_value_right
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::expression::compare_like_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 531:0-549:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 534:0-552:1 -/
 def graph.compare.expression.compare_like_right
   (left : graph.expression.LikeExpression)
   (right : graph.expression.ExpressionKind)
@@ -43940,7 +40285,7 @@ def graph.compare.expression.compare_like_right
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::expression::compare_in_list_right]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 524:4-527:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 527:4-530:5 -/
 @[rust_loop_body]
 def graph.compare.expression.compare_in_list_right_loop.body
   (v : alloc.vec.Vec graph.id.ExpressionId)
@@ -43968,7 +40313,7 @@ def graph.compare.expression.compare_in_list_right_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::expression::compare_in_list_right]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 524:4-527:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 527:4-530:5 -/
 @[rust_loop]
 def graph.compare.expression.compare_in_list_right_loop
   (v : alloc.vec.Vec graph.id.ExpressionId)
@@ -43982,7 +40327,7 @@ def graph.compare.expression.compare_in_list_right_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::expression::compare_in_list_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 511:0-529:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 514:0-532:1 -/
 def graph.compare.expression.compare_in_list_right
   (left : graph.expression.InListExpression)
   (right : graph.expression.ExpressionKind)
@@ -44040,7 +40385,7 @@ def graph.compare.expression.compare_in_list_right
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::expression::push_optional_expression_pair]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 634:0-647:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 637:0-650:1 -/
 def graph.compare.expression.push_optional_expression_pair
   (left : core.option.Option graph.id.ExpressionId)
   (right : core.option.Option graph.id.ExpressionId)
@@ -44061,7 +40406,7 @@ def graph.compare.expression.push_optional_expression_pair
       ok (true, stack1)
 
 /-- [sail_plan_core::graph::compare::expression::compare_case_right]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 503:4-507:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 506:4-510:5 -/
 @[rust_loop_body]
 def graph.compare.expression.compare_case_right_loop.body
   (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -44090,7 +40435,7 @@ def graph.compare.expression.compare_case_right_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::expression::compare_case_right]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 503:4-507:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 506:4-510:5 -/
 @[rust_loop]
 def graph.compare.expression.compare_case_right_loop
   (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -44105,7 +40450,7 @@ def graph.compare.expression.compare_case_right_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::expression::compare_case_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 485:0-509:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 488:0-512:1 -/
 def graph.compare.expression.compare_case_right
   (left : graph.expression.CaseExpression)
   (right : graph.expression.ExpressionKind)
@@ -44170,7 +40515,7 @@ def graph.compare.expression.compare_case_right
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::expression::compare_cast_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 470:0-483:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 473:0-486:1 -/
 def graph.compare.expression.compare_cast_right
   (left : graph.expression.CastExpression)
   (right : graph.expression.ExpressionKind)
@@ -44238,7 +40583,7 @@ impl_def graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator :
 }
 
 /-- [sail_plan_core::graph::compare::expression::compare_binary_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 447:0-468:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 450:0-471:1 -/
 def graph.compare.expression.compare_binary_right
   (left_operator : graph.expression.BinaryOperator)
   (left_first : graph.id.ExpressionId) (left_second : graph.id.ExpressionId)
@@ -44305,7 +40650,7 @@ impl_def graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator :
 }
 
 /-- [sail_plan_core::graph::compare::expression::compare_unary_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 427:0-445:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 430:0-448:1 -/
 def graph.compare.expression.compare_unary_right
   (left_operator : graph.expression.UnaryOperator)
   (left_expression : graph.id.ExpressionId)
@@ -44407,7 +40752,7 @@ def graph.symbol.SymbolTable.matches
       else core.str.Str.eq_ignore_ascii_case left_text right_text
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::symbol_slices_match]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 402:8-413:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 405:8-416:5 -/
 @[rust_loop_body]
 def
   graph.compare.expression.ExpressionCompareContext.symbol_slices_match_loop.body
@@ -44429,7 +40774,7 @@ def
   else ok (done true)
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::symbol_slices_match]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 402:8-413:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 405:8-416:5 -/
 @[rust_loop]
 def graph.compare.expression.ExpressionCompareContext.symbol_slices_match_loop
   (pg : graph.PlanGraph) (left : Slice graph.id.SymbolId)
@@ -44443,7 +40788,7 @@ def graph.compare.expression.ExpressionCompareContext.symbol_slices_match_loop
     i
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::symbol_slices_match]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 392:4-413:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 395:4-416:5 -/
 def graph.compare.expression.ExpressionCompareContext.symbol_slices_match
   (self : graph.compare.expression.ExpressionCompareContext)
   (left : Slice graph.id.SymbolId) (right : Slice graph.id.SymbolId)
@@ -44459,7 +40804,7 @@ def graph.compare.expression.ExpressionCompareContext.symbol_slices_match
       self.graph left right case_sensitive 0#usize
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::compare_lambda_variable_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 368:4-390:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 371:4-393:5 -/
 def
   graph.compare.expression.ExpressionCompareContext.compare_lambda_variable_right
   (self : graph.compare.expression.ExpressionCompareContext)
@@ -44535,7 +40880,7 @@ def
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::optional_symbol_matches]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 353:4-366:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 356:4-369:5 -/
 def graph.compare.expression.ExpressionCompareContext.optional_symbol_matches
   (self : graph.compare.expression.ExpressionCompareContext)
   (left : core.option.Option graph.id.SymbolId)
@@ -44565,11 +40910,11 @@ def graph.compare.expression.ExpressionCompareContext.optional_symbol_matches
           right_symbol
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::push_call_argument_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 343:8-351:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 346:8-354:5 -/
 @[rust_loop_body]
 def
   graph.compare.expression.ExpressionCompareContext.push_call_argument_pairs_loop.body
-  (pg : graph.PlanGraph) (ecp : graph.compare.ExpressionComparePolicy)
+  (ecp : graph.compare.ExpressionComparePolicy) (pg : graph.PlanGraph)
   (left_arguments : Slice graph.expression.CallArgument)
   (right_arguments : Slice graph.expression.CallArgument)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -44585,7 +40930,7 @@ def
     let ca1 ← Slice.index_usize right_arguments i
     let b ←
       graph.compare.expression.ExpressionCompareContext.optional_symbol_matches
-        { graph := pg, policy := ecp } ca.name ca1.name
+        { policy := ecp, graph := pg } ca.name ca1.name
     if b
     then
       let stack1 ← alloc.vec.Vec.push stack (ca.expression, ca1.expression)
@@ -44595,11 +40940,11 @@ def
   else ok (done (true, stack))
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::push_call_argument_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 343:8-351:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 346:8-354:5 -/
 @[rust_loop]
 def
   graph.compare.expression.ExpressionCompareContext.push_call_argument_pairs_loop
-  (pg : graph.PlanGraph) (ecp : graph.compare.ExpressionComparePolicy)
+  (ecp : graph.compare.ExpressionComparePolicy) (pg : graph.PlanGraph)
   (left_arguments : Slice graph.expression.CallArgument)
   (right_arguments : Slice graph.expression.CallArgument)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -44610,11 +40955,11 @@ def
   loop
     (fun (stack1, i1) =>
       graph.compare.expression.ExpressionCompareContext.push_call_argument_pairs_loop.body
-      pg ecp left_arguments right_arguments stack1 i1)
+      ecp pg left_arguments right_arguments stack1 i1)
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::push_call_argument_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 333:4-351:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 336:4-354:5 -/
 def graph.compare.expression.ExpressionCompareContext.push_call_argument_pairs
   (self : graph.compare.expression.ExpressionCompareContext)
   (left_arguments : Slice graph.expression.CallArgument)
@@ -44629,7 +40974,7 @@ def graph.compare.expression.ExpressionCompareContext.push_call_argument_pairs
   then ok (false, stack)
   else
     graph.compare.expression.ExpressionCompareContext.push_call_argument_pairs_loop
-      self.graph self.policy left_arguments right_arguments stack 0#usize
+      self.policy self.graph left_arguments right_arguments stack 0#usize
 
 /-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionKind> for sail_plan_core::graph::resources::FunctionKind}::eq]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 131:22-131:31
@@ -44711,7 +41056,7 @@ def graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq
   ok (self = other)
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::function_definitions_match]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 310:4-331:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 313:4-334:5 -/
 def
   graph.compare.expression.ExpressionCompareContext.function_definitions_match
   (self : graph.compare.expression.ExpressionCompareContext)
@@ -44767,7 +41112,7 @@ def
         else ok false
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::compare_function_targets]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 288:4-308:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 291:4-311:5 -/
 def graph.compare.expression.ExpressionCompareContext.compare_function_targets
   (self : graph.compare.expression.ExpressionCompareContext)
   (left : graph.expression.FunctionCall)
@@ -44822,7 +41167,7 @@ def graph.compare.expression.ExpressionCompareContext.compare_function_targets
         self left_id right_id
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::compare_function_call_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 260:4-286:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 263:4-289:5 -/
 def
   graph.compare.expression.ExpressionCompareContext.compare_function_call_right
   (self : graph.compare.expression.ExpressionCompareContext)
@@ -44912,7 +41257,7 @@ def
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::compare_get_struct_field_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 235:4-258:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 238:4-261:5 -/
 def
   graph.compare.expression.ExpressionCompareContext.compare_get_struct_field_right
   (self : graph.compare.expression.ExpressionCompareContext)
@@ -44977,125 +41322,6 @@ def
   | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnresolvedColumn> for sail_plan_core::graph::expression::UnresolvedColumn}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 30:9-30:18
-    Visibility: public -/
-def graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
-  (self : graph.expression.UnresolvedColumn)
-  (other : graph.expression.UnresolvedColumn) :
-  RustM Bool
-  := do
-  if self.is_metadata_column = other.is_metadata_column
-  then
-    let b ←
-      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.qualifier
-        other.qualifier
-    if b
-    then
-      let b1 ←
-        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name
-          other.name
-      if b1
-      then
-        let b2 ←
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            core.I64.Insts.CoreCmpPartialEqI64 self.plan_id other.plan_id
-        if b2
-        then
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            core.Usize.Insts.CoreCmpPartialEqUsize self.resolved_index
-            other.resolved_index
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnresolvedColumn> for sail_plan_core::graph::expression::UnresolvedColumn}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 30:9-30:18 -/
-@[reducible]
-impl_def
-  graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn :
-  core.cmp.PartialEq graph.expression.UnresolvedColumn
-  graph.expression.UnresolvedColumn := {
-  eq :=
-    graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn
-}
-
-/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::InputIndex> for sail_plan_core::graph::id::InputIndex}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 87:0-90:1
-    Visibility: public -/
-def graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex.eq
-  (self : graph.id.InputIndex) (other : graph.id.InputIndex) : RustM Bool := do
-  ok (self = other)
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InputSlot> for sail_plan_core::graph::expression::InputSlot}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 22:22-22:31
-    Visibility: public -/
-def graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
-  (self : graph.expression.InputSlot) (other : graph.expression.InputSlot) :
-  RustM Bool
-  := do
-  if self.position = other.position
-  then
-    graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex.eq self.input
-      other.input
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InputSlot> for sail_plan_core::graph::expression::InputSlot}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 22:22-22:31 -/
-@[reducible]
-impl_def graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot :
-  core.cmp.PartialEq graph.expression.InputSlot graph.expression.InputSlot := {
-  eq := graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ColumnReference> for sail_plan_core::graph::expression::ColumnReference}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 41:9-41:18
-    Visibility: public -/
-def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
-  (self : graph.expression.ColumnReference)
-  (other : graph.expression.ColumnReference) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | graph.expression.ColumnReference.Unresolved __self_0 =>
-      match other with
-      | graph.expression.ColumnReference.Unresolved __arg1_0 =>
-        graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
-          __self_0 __arg1_0
-      | graph.expression.ColumnReference.Resolved _ => fail panic
-      | graph.expression.ColumnReference.Bound _ _ => fail panic
-    | graph.expression.ColumnReference.Resolved __self_0 =>
-      match other with
-      | graph.expression.ColumnReference.Unresolved _ => fail panic
-      | graph.expression.ColumnReference.Resolved __arg1_0 =>
-        graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId.eq __self_0
-          __arg1_0
-      | graph.expression.ColumnReference.Bound _ _ => fail panic
-    | graph.expression.ColumnReference.Bound __self_0 __self_1 =>
-      match other with
-      | graph.expression.ColumnReference.Unresolved _ => fail panic
-      | graph.expression.ColumnReference.Resolved _ => fail panic
-      | graph.expression.ColumnReference.Bound __arg1_0 __arg1_1 =>
-        let b ←
-          graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId.eq __self_0
-            __arg1_0
-        if b
-        then
-          graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
-            __self_1 __arg1_1
-        else ok false
-  else ok false
-
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ColumnReference> for sail_plan_core::graph::expression::ColumnReference}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 41:9-41:18 -/
 @[reducible]
@@ -45109,7 +41335,7 @@ impl_def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
 }
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::compare_unresolved_columns]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 203:4-233:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 206:4-236:5 -/
 def
   graph.compare.expression.ExpressionCompareContext.compare_unresolved_columns
   (self : graph.compare.expression.ExpressionCompareContext)
@@ -45189,7 +41415,7 @@ def
   else ok false
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::compare_column_syntax]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 184:4-201:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 187:4-204:5 -/
 def graph.compare.expression.ExpressionCompareContext.compare_column_syntax
   (self : graph.compare.expression.ExpressionCompareContext)
   (left : graph.expression.ColumnReference)
@@ -45212,7 +41438,7 @@ def graph.compare.expression.ExpressionCompareContext.compare_column_syntax
       left right
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::compare_column_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 170:4-182:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 173:4-185:5 -/
 def graph.compare.expression.ExpressionCompareContext.compare_column_right
   (self : graph.compare.expression.ExpressionCompareContext)
   (left : graph.expression.ColumnReference)
@@ -45275,7 +41501,7 @@ impl_def graph.value.Value.Insts.CoreCmpPartialEqValue : core.cmp.PartialEq
 }
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::compare_literal_right]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 154:4-168:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 157:4-171:5 -/
 def graph.compare.expression.ExpressionCompareContext.compare_literal_right
   (self : graph.compare.expression.ExpressionCompareContext)
   (left : graph.value.TypedValue) (right : graph.expression.ExpressionKind) :
@@ -45338,7 +41564,7 @@ def graph.compare.expression.ExpressionCompareContext.compare_literal_right
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::compare::expression::{sail_plan_core::graph::compare::expression::ExpressionCompareContext<'a>}::compare_expression_kinds]:
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 102:4-152:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 105:4-155:5 -/
 def graph.compare.expression.ExpressionCompareContext.compare_expression_kinds
   (self : graph.compare.expression.ExpressionCompareContext)
   (left : graph.expression.ExpressionKind)
@@ -45555,7 +41781,7 @@ def graph.compare.expression.expressions_equal_loop.body
                     graph.id.ExpressionId)
                 let (b2, child_pairs1) ←
                   graph.compare.expression.ExpressionCompareContext.compare_expression_kinds
-                    { graph := graph1, policy } left_expression.kind
+                    { policy, graph := graph1 } left_expression.kind
                     right_expression.kind child_pairs
                 if b2
                 then
@@ -45681,6 +41907,15 @@ impl_def graph.compare.ExpressionComparePolicy.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.compare.ExpressionComparePolicy.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::StoreAssignmentPolicy}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 6:9-6:14
+    Visibility: public -/
+def graph.context.StoreAssignmentPolicy.Insts.CoreCloneClone.clone
+  (self : graph.context.StoreAssignmentPolicy) :
+  RustM graph.context.StoreAssignmentPolicy
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::StoreAssignmentPolicy}]
     Source: 'crates/sail-plan-core/src/graph/context.rs', lines 6:9-6:14 -/
@@ -45815,6 +42050,13 @@ def graph.context.PlanContext.Insts.CoreDefaultDefault : core.default.Default
   default := graph.context.PlanContext.Insts.CoreDefaultDefault.default
 }
 
+/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::TimeUnit}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 9:9-9:14
+    Visibility: public -/
+def graph.data_type.TimeUnit.Insts.CoreCloneClone.clone
+  (self : graph.data_type.TimeUnit) : RustM graph.data_type.TimeUnit := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::TimeUnit}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 9:9-9:14 -/
 @[reducible]
@@ -45845,6 +42087,15 @@ impl_def graph.data_type.TimeUnit.Insts.CoreCmpPartialEqTimeUnit :
   ne := core.cmp.PartialEq.ne.default
     graph.data_type.TimeUnit.Insts.CoreCmpPartialEqTimeUnit
 }
+
+/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::TimestampZone}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 19:9-19:14
+    Visibility: public -/
+def graph.data_type.TimestampZone.Insts.CoreCloneClone.clone
+  (self : graph.data_type.TimestampZone) :
+  RustM graph.data_type.TimestampZone
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::TimestampZone}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 19:9-19:14 -/
@@ -45890,6 +42141,15 @@ impl_def graph.data_type.TimestampZone.Insts.CoreCmpPartialEqTimestampZone :
     graph.data_type.TimestampZone.Insts.CoreCmpPartialEqTimestampZone
 }
 
+/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::IntervalUnit}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 28:9-28:14
+    Visibility: public -/
+def graph.data_type.IntervalUnit.Insts.CoreCloneClone.clone
+  (self : graph.data_type.IntervalUnit) :
+  RustM graph.data_type.IntervalUnit
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::IntervalUnit}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 28:9-28:14 -/
 @[reducible]
@@ -45922,6 +42182,13 @@ impl_def graph.data_type.IntervalUnit.Insts.CoreCmpPartialEqIntervalUnit :
   ne := core.cmp.PartialEq.ne.default
     graph.data_type.IntervalUnit.Insts.CoreCmpPartialEqIntervalUnit
 }
+
+/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::UnionMode}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 37:9-37:14
+    Visibility: public -/
+def graph.data_type.UnionMode.Insts.CoreCloneClone.clone
+  (self : graph.data_type.UnionMode) : RustM graph.data_type.UnionMode := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::UnionMode}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 37:9-37:14 -/
@@ -45974,6 +42241,25 @@ impl_def graph.data_type.UnionField.Insts.CoreCmpPartialEqUnionField :
   eq := graph.data_type.UnionField.Insts.CoreCmpPartialEqUnionField.eq
   ne := core.cmp.PartialEq.ne.default
     graph.data_type.UnionField.Insts.CoreCmpPartialEqUnionField
+}
+
+/-- [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::UnionField}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 45:20-45:25
+    Visibility: public -/
+def graph.data_type.UnionField.Insts.CoreCloneClone.clone
+  (self : graph.data_type.UnionField) : RustM graph.data_type.UnionField := do
+  let i ← core.I8.Insts.CoreCloneClone.clone self.tag
+  let f ← graph.data_type.Field.Insts.CoreCloneClone.clone self.field
+  ok { tag := i, field := f }
+
+/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::UnionField}]
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 45:20-45:25 -/
+@[reducible]
+impl_def graph.data_type.UnionField.Insts.CoreCloneClone : core.clone.Clone
+  graph.data_type.UnionField := {
+  clone := graph.data_type.UnionField.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.data_type.UnionField.Insts.CoreCloneClone
 }
 
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::PartialEq<sail_plan_core::graph::data_type::DataType> for sail_plan_core::graph::data_type::DataType}]
@@ -46676,6 +42962,23 @@ impl_def
     graph.expression.fragment.extract.FragmentExtractContext.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FunctionId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 77:0-80:1
+    Visibility: public -/
+def graph.id.FunctionId.Insts.CoreCloneClone.clone
+  (self : graph.id.FunctionId) : RustM graph.id.FunctionId := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FunctionId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 77:0-80:1 -/
+@[reducible]
+impl_def graph.id.FunctionId.Insts.CoreCloneClone : core.clone.Clone
+  graph.id.FunctionId := {
+  clone := graph.id.FunctionId.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.id.FunctionId.Insts.CoreCloneClone
+}
+
 /-- [sail_plan_core::graph::expression::fragment::remap::map_expression_id]:
     Source: 'crates/sail-plan-core/src/graph/expression/fragment/remap.rs', lines 227:0-236:1 -/
 def graph.expression.fragment.remap.map_expression_id
@@ -46755,6 +43058,23 @@ def graph.expression.fragment.remap.map_expression_slice
   let out ← alloc.vec.Vec.with_capacity graph.id.ExpressionId i
   graph.expression.fragment.remap.map_expression_slice_loop expression_map ids
     origin out 0#usize
+
+/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::ValueId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 32:0-35:1
+    Visibility: public -/
+def graph.id.ValueId.Insts.CoreCloneClone.clone
+  (self : graph.id.ValueId) : RustM graph.id.ValueId := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::ValueId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 32:0-35:1 -/
+@[reducible]
+impl_def graph.id.ValueId.Insts.CoreCloneClone : core.clone.Clone
+  graph.id.ValueId := {
+  clone := graph.id.ValueId.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.id.ValueId.Insts.CoreCloneClone
+}
 
 /-- [sail_plan_core::graph::expression::fragment::{sail_plan_core::graph::expression::fragment::CompactTableBuilder}::new]:
     Source: 'crates/sail-plan-core/src/graph/expression/fragment/mod.rs', lines 104:4-112:5
@@ -48793,7 +45113,7 @@ def graph.expression.fragment.ExpressionFragment.validate
   graph.expression.fragment.validate.validate_fragment self
 
 /-- [sail_plan_core::graph::expression::fragment::extract::extract_fragment_output_metadata]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 656:0-671:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 659:0-674:1 -/
 def graph.expression.fragment.extract.extract_fragment_output_metadata
   (expressions : Slice graph.expression.Expression)
   (mapped_roots : Slice graph.id.ExpressionId) :
@@ -50851,7 +47171,7 @@ def graph.expression.fragment.CompactTableBuilder.copy_typed_value
     ok (r1, self1)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_optional_typed_value_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 673:0-687:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 676:0-690:1 -/
 def graph.expression.fragment.extract.copy_optional_typed_value_into_fragment
   (graph1 : graph.PlanGraph)
   (tables : graph.expression.fragment.CompactTableBuilder)
@@ -50879,7 +47199,7 @@ def graph.expression.fragment.extract.copy_optional_typed_value_into_fragment
       ok (r1, tables1)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_optional_typed_values_into_fragment]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 696:4-703:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 699:4-706:1 -/
 @[rust_loop_body]
 def
   graph.expression.fragment.extract.copy_optional_typed_values_into_fragment_loop.body
@@ -50916,7 +47236,7 @@ def
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_optional_typed_values_into_fragment]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 696:4-703:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 699:4-706:1 -/
 @[rust_loop]
 def
   graph.expression.fragment.extract.copy_optional_typed_values_into_fragment_loop
@@ -50936,7 +47256,7 @@ def
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_optional_typed_values_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 689:0-703:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 692:0-706:1 -/
 def graph.expression.fragment.extract.copy_optional_typed_values_into_fragment
   (graph1 : graph.PlanGraph)
   (tables : graph.expression.fragment.CompactTableBuilder)
@@ -50952,7 +47272,7 @@ def graph.expression.fragment.extract.copy_optional_typed_values_into_fragment
     graph1 tables values out 0#usize
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_symbol_slice]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 557:4-562:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 560:4-565:1 -/
 @[rust_loop_body]
 def graph.expression.fragment.extract.copy_symbol_slice_loop.body
   (src : graph.symbol.SymbolTable) (symbols : Slice graph.id.SymbolId)
@@ -50984,7 +47304,7 @@ def graph.expression.fragment.extract.copy_symbol_slice_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_symbol_slice]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 557:4-562:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 560:4-565:1 -/
 @[rust_loop]
 def graph.expression.fragment.extract.copy_symbol_slice_loop
   (src : graph.symbol.SymbolTable)
@@ -51001,7 +47321,7 @@ def graph.expression.fragment.extract.copy_symbol_slice_loop
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_symbol_slice]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 550:0-562:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 553:0-565:1 -/
 def graph.expression.fragment.extract.copy_symbol_slice
   (src : graph.symbol.SymbolTable)
   (tables : graph.expression.fragment.CompactTableBuilder)
@@ -51015,7 +47335,7 @@ def graph.expression.fragment.extract.copy_symbol_slice
     out 0#usize
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_lambda_parameters_into_fragment]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 612:4-630:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 615:4-633:1 -/
 @[rust_loop_body]
 def
   graph.expression.fragment.extract.copy_lambda_parameters_into_fragment_loop.body
@@ -51096,7 +47416,7 @@ def
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_lambda_parameters_into_fragment]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 612:4-630:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 615:4-633:1 -/
 @[rust_loop]
 def graph.expression.fragment.extract.copy_lambda_parameters_into_fragment_loop
   (graph1 : graph.PlanGraph)
@@ -51113,7 +47433,7 @@ def graph.expression.fragment.extract.copy_lambda_parameters_into_fragment_loop
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_lambda_parameters_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 605:0-630:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 608:0-633:1 -/
 def graph.expression.fragment.extract.copy_lambda_parameters_into_fragment
   (graph1 : graph.PlanGraph)
   (tables : graph.expression.fragment.CompactTableBuilder)
@@ -51127,7 +47447,7 @@ def graph.expression.fragment.extract.copy_lambda_parameters_into_fragment
     graph1 tables parameters out 0#usize
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_function_id]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 564:0-603:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 567:0-606:1 -/
 def graph.expression.fragment.extract.copy_function_id
   (graph1 : graph.PlanGraph) (id : graph.id.FunctionId)
   (state : graph.expression.fragment.extract.FragmentExtractState) :
@@ -51200,11 +47520,11 @@ def graph.expression.fragment.extract.copy_function_id
       ok (core.result.Result.Ok mapped, state)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::{sail_plan_core::graph::expression::fragment::extract::FragmentExtractContext<'a>}::copy_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 426:8-439:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 429:8-442:5 -/
 @[rust_loop_body]
 def
   graph.expression.fragment.extract.FragmentExtractContext.copy_call_arguments_loop.body
-  (pg : graph.PlanGraph) (s : Slice (core.option.Option graph.id.ExpressionId))
+  (s : Slice (core.option.Option graph.id.ExpressionId)) (pg : graph.PlanGraph)
   (arguments : Slice graph.expression.CallArgument)
   (origin : graph.origin.Origin)
   (tables : graph.expression.fragment.CompactTableBuilder)
@@ -51272,11 +47592,11 @@ def
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expression::fragment::extract::{sail_plan_core::graph::expression::fragment::extract::FragmentExtractContext<'a>}::copy_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 426:8-439:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 429:8-442:5 -/
 @[rust_loop]
 def
   graph.expression.fragment.extract.FragmentExtractContext.copy_call_arguments_loop
-  (pg : graph.PlanGraph) (s : Slice (core.option.Option graph.id.ExpressionId))
+  (s : Slice (core.option.Option graph.id.ExpressionId)) (pg : graph.PlanGraph)
   (arguments : Slice graph.expression.CallArgument)
   (origin : graph.origin.Origin)
   (tables : graph.expression.fragment.CompactTableBuilder)
@@ -51287,11 +47607,11 @@ def
   loop
     (fun (tables1, out1, i1) =>
       graph.expression.fragment.extract.FragmentExtractContext.copy_call_arguments_loop.body
-      pg s arguments origin tables1 out1 i1)
+      s pg arguments origin tables1 out1 i1)
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::{sail_plan_core::graph::expression::fragment::extract::FragmentExtractContext<'a>}::copy_call_arguments]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 418:4-439:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 421:4-442:5 -/
 def
   graph.expression.fragment.extract.FragmentExtractContext.copy_call_arguments
   (self : graph.expression.fragment.extract.FragmentExtractContext)
@@ -51304,10 +47624,10 @@ def
   let i ← core.slice.Slice.len arguments
   let out ← alloc.vec.Vec.with_capacity graph.expression.CallArgument i
   graph.expression.fragment.extract.FragmentExtractContext.copy_call_arguments_loop
-    self.graph self.expression_map arguments origin tables out 0#usize
+    self.expression_map self.graph arguments origin tables out 0#usize
 
 /-- [sail_plan_core::graph::expression::fragment::extract::{sail_plan_core::graph::expression::fragment::extract::FragmentExtractContext<'a>}::copy_expression_kind]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 115:4-416:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 118:4-419:5 -/
 def
   graph.expression.fragment.extract.FragmentExtractContext.copy_expression_kind
   (self : graph.expression.fragment.extract.FragmentExtractContext)
@@ -52341,7 +48661,7 @@ def
       ok (r1, state)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::{sail_plan_core::graph::expression::fragment::extract::FragmentExtractContext<'a>}::copy_expression]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 92:4-113:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 95:4-116:5 -/
 def graph.expression.fragment.extract.FragmentExtractContext.copy_expression
   (self : graph.expression.fragment.extract.FragmentExtractContext)
   (expression : graph.expression.Expression)
@@ -52403,7 +48723,7 @@ def graph.expression.fragment.extract.FragmentExtractContext.copy_expression
       ok (r1, { state with tables := ctb })
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_reachable_expressions_into_fragment]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 640:4-654:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 643:4-657:1 -/
 @[rust_loop_body]
 def
   graph.expression.fragment.extract.copy_reachable_expressions_into_fragment_loop.body
@@ -52443,6 +48763,7 @@ def
         let (r, state1) ←
           graph.expression.fragment.extract.FragmentExtractContext.copy_expression
             {
+              expression_map := s,
               graph :=
                 {
                   root := pr,
@@ -52456,8 +48777,7 @@ def
                   resources := pr1,
                   next_attribute_id := i,
                   next_site_id := i1
-                },
-              expression_map := s
+                }
             } e state
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
@@ -52488,7 +48808,7 @@ def
   else ok (done (core.result.Result.Ok (expressions, expression_map), state))
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_reachable_expressions_into_fragment]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 640:4-654:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 643:4-657:1 -/
 @[rust_loop]
 def
   graph.expression.fragment.extract.copy_reachable_expressions_into_fragment_loop
@@ -52515,7 +48835,7 @@ def
     (state, expression_map, expressions, i2)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_reachable_expressions_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 632:0-654:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 635:0-657:1 -/
 def graph.expression.fragment.extract.copy_reachable_expressions_into_fragment
   (graph1 : graph.PlanGraph) (reachable_expressions : Slice Bool)
   (state : graph.expression.fragment.extract.FragmentExtractState) :
@@ -52535,7 +48855,7 @@ def graph.expression.fragment.extract.copy_reachable_expressions_into_fragment
     expression_map expressions 0#usize
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_field_slice]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 543:4-548:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 546:4-551:1 -/
 @[rust_loop_body]
 def graph.expression.fragment.extract.copy_field_slice_loop.body
   (graph1 : graph.PlanGraph) (fields : Slice graph.data_type.Field)
@@ -52569,7 +48889,7 @@ def graph.expression.fragment.extract.copy_field_slice_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_field_slice]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 543:4-548:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 546:4-551:1 -/
 @[rust_loop]
 def graph.expression.fragment.extract.copy_field_slice_loop
   (graph1 : graph.PlanGraph)
@@ -52586,7 +48906,7 @@ def graph.expression.fragment.extract.copy_field_slice_loop
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_field_slice]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 536:0-548:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 539:0-551:1 -/
 def graph.expression.fragment.extract.copy_field_slice
   (graph1 : graph.PlanGraph)
   (tables : graph.expression.fragment.CompactTableBuilder)
@@ -52600,7 +48920,7 @@ def graph.expression.fragment.extract.copy_field_slice
     out 0#usize
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_relation_schema]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 517:4-534:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 520:4-537:1 -/
 @[rust_loop_body]
 def graph.expression.fragment.extract.copy_relation_schema_loop.body
   (graph1 : graph.PlanGraph) (v : alloc.vec.Vec graph.data_type.Attribute)
@@ -52653,7 +48973,7 @@ def graph.expression.fragment.extract.copy_relation_schema_loop.body
       ok (done (r1, { tables with symbols := st }))
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_relation_schema]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 517:4-534:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 520:4-537:1 -/
 @[rust_loop]
 def graph.expression.fragment.extract.copy_relation_schema_loop
   (graph1 : graph.PlanGraph)
@@ -52670,7 +48990,7 @@ def graph.expression.fragment.extract.copy_relation_schema_loop
     (tables, attributes, i)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::copy_relation_schema]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 510:0-534:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 513:0-537:1 -/
 def graph.expression.fragment.extract.copy_relation_schema
   (graph1 : graph.PlanGraph)
   (tables : graph.expression.fragment.CompactTableBuilder)
@@ -52684,7 +49004,7 @@ def graph.expression.fragment.extract.copy_relation_schema
     schema.attributes schema.metadata attributes 0#usize
 
 /-- [sail_plan_core::graph::expression::fragment::extract::is_disallowed_in_expression_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 498:0-508:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 501:0-511:1 -/
 def graph.expression.fragment.extract.is_disallowed_in_expression_fragment
   (kind : graph.expression.ExpressionKind) : RustM Bool := do
   match kind with
@@ -52723,7 +49043,7 @@ def graph.expression.fragment.extract.is_disallowed_in_expression_fragment
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::expression::fragment::extract::visit_fragment_expression]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 461:0-484:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 464:0-487:1 -/
 def graph.expression.fragment.extract.visit_fragment_expression
   (graph1 : graph.PlanGraph) (id : graph.id.ExpressionId)
   (reachable : Slice Bool) (stack : alloc.vec.Vec graph.id.ExpressionId) :
@@ -52760,7 +49080,7 @@ def graph.expression.fragment.extract.visit_fragment_expression
         ok (core.result.Result.Ok (), reachable1, stack1)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::collect_initial_fragment_stack]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 448:4-459:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 451:4-462:1 -/
 @[rust_loop_body]
 def graph.expression.fragment.extract.collect_initial_fragment_stack_loop.body
   (expression_count : Std.Usize) (roots : Slice graph.id.ExpressionId)
@@ -52784,7 +49104,7 @@ def graph.expression.fragment.extract.collect_initial_fragment_stack_loop.body
   else ok (done (core.result.Result.Ok stack))
 
 /-- [sail_plan_core::graph::expression::fragment::extract::collect_initial_fragment_stack]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 448:4-459:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 451:4-462:1 -/
 @[rust_loop]
 def graph.expression.fragment.extract.collect_initial_fragment_stack_loop
   (expression_count : Std.Usize) (roots : Slice graph.id.ExpressionId)
@@ -52799,7 +49119,7 @@ def graph.expression.fragment.extract.collect_initial_fragment_stack_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::collect_initial_fragment_stack]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 442:0-459:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 445:0-462:1 -/
 def graph.expression.fragment.extract.collect_initial_fragment_stack
   (expression_count : Std.Usize) (roots : Slice graph.id.ExpressionId) :
   RustM (core.result.Result (alloc.vec.Vec graph.id.ExpressionId)
@@ -52811,7 +49131,7 @@ def graph.expression.fragment.extract.collect_initial_fragment_stack
     expression_count roots stack 0#usize
 
 /-- [sail_plan_core::graph::expression::fragment::extract::collect_reachable_fragment_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 492:4-496:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 495:4-499:1 -/
 @[rust_loop_body]
 def
   graph.expression.fragment.extract.collect_reachable_fragment_expressions_loop.body
@@ -52860,7 +49180,7 @@ def
       ok (done r1)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::collect_reachable_fragment_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 492:4-496:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 495:4-499:1 -/
 @[rust_loop]
 def
   graph.expression.fragment.extract.collect_reachable_fragment_expressions_loop
@@ -52881,7 +49201,7 @@ def
     (stack, reachable)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::collect_reachable_fragment_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 486:0-496:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 489:0-499:1 -/
 def graph.expression.fragment.extract.collect_reachable_fragment_expressions
   (graph1 : graph.PlanGraph) (roots : Slice graph.id.ExpressionId) :
   RustM (core.result.Result (alloc.vec.Vec Bool) error.PlanError)
@@ -52903,7 +49223,7 @@ def graph.expression.fragment.extract.collect_reachable_fragment_expressions
       (alloc.vec.Vec Bool) (core.convert.From.Blanket error.PlanError) residual
 
 /-- [sail_plan_core::graph::expression::fragment::extract::extract_expression_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 41:0-89:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 44:0-92:1 -/
 def graph.expression.fragment.extract.extract_expression_fragment
   (graph1 : graph.PlanGraph) (roots : Slice graph.id.ExpressionId)
   (input_schema : core.option.Option graph.data_type.RelationSchema)
@@ -56528,53 +52848,6 @@ def graph.expression.fragment.import.import_external_function_binding
             (core.convert.From.Blanket error.PlanError) residual
         ok (r1, graph2)
 
-/-- [sail_plan_core::graph::expression::fragment::{impl core::clone::Clone for sail_plan_core::graph::expression::fragment::ExpressionFragment}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/mod.rs', lines 35:9-35:14
-    Visibility: public -/
-def graph.expression.fragment.ExpressionFragment.Insts.CoreCloneClone.clone
-  (self : graph.expression.fragment.ExpressionFragment) :
-  RustM graph.expression.fragment.ExpressionFragment
-  := do
-  let pc ← graph.context.PlanContext.Insts.CoreCloneClone.clone self.context
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.data_type.RelationSchema.Insts.CoreCloneClone self.input_schema
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.data_type.Field.Insts.CoreCloneClone self.parameters
-  let st ← graph.symbol.SymbolTable.Insts.CoreCloneClone.clone self.symbols
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.data_type.DataType.Insts.CoreCloneClone self.data_types
-  let vs ← graph.value.ValueStore.Insts.CoreCloneClone.clone self.values
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.Expression.Insts.CoreCloneClone self.expressions
-  let v3 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.resources.FunctionDefinition.Insts.CoreCloneClone self.functions
-  let v4 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.roots
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.data_type.Field.Insts.CoreCloneClone self.output_field
-  let o2 ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
-  ok
-    {
-      context := pc,
-      input_schema := o,
-      parameters := v,
-      symbols := st,
-      data_types := v1,
-      values := vs,
-      expressions := v2,
-      functions := v3,
-      roots := v4,
-      output_field := o1,
-      origin := o2
-    }
-
 /-- Trait implementation: [sail_plan_core::graph::expression::fragment::{impl core::clone::Clone for sail_plan_core::graph::expression::fragment::ExpressionFragment}]
     Source: 'crates/sail-plan-core/src/graph/expression/fragment/mod.rs', lines 35:9-35:14 -/
 @[reducible]
@@ -56584,6 +52857,62 @@ impl_def graph.expression.fragment.ExpressionFragment.Insts.CoreCloneClone :
     graph.expression.fragment.ExpressionFragment.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.fragment.ExpressionFragment.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::origin::{impl core::clone::Clone for sail_plan_core::graph::origin::Origin}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/origin.rs', lines 6:9-6:14
+    Visibility: public -/
+def graph.origin.Origin.Insts.CoreCloneClone.clone
+  (self : graph.origin.Origin) : RustM graph.origin.Origin := do
+  ok self
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 520:9-520:14
+    Visibility: public -/
+def graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
+  (self : graph.expression.ExpressionProperties) :
+  RustM graph.expression.ExpressionProperties
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 520:9-520:14 -/
+@[reducible]
+impl_def graph.expression.ExpressionProperties.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.ExpressionProperties := {
+  clone := graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.ExpressionProperties.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 639:9-639:14
+    Visibility: public -/
+def graph.expression.Expression.Insts.CoreCloneClone.clone
+  (self : graph.expression.Expression) :
+  RustM graph.expression.Expression
+  := do
+  let ek ←
+    graph.expression.ExpressionKind.Insts.CoreCloneClone.clone self.kind
+  let d ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit) 
+      self.field
+  let d1 ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.expression.ExpressionProperties.Insts.CoreCloneClone (BuiltinClone
+      Unit) self.properties
+  let o ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
+  ok { kind := ek, field := d, properties := d1, origin := o }
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 639:9-639:14 -/
+@[reducible]
+impl_def graph.expression.Expression.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.Expression := {
+  clone := graph.expression.Expression.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.Expression.Insts.CoreCloneClone
 }
 
 /-- [sail_plan_core::graph::expression::fragment::expression_next_site_id]:
@@ -56954,6 +53283,49 @@ impl_def graph.expression.InputSlot.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.InputSlot.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::InputIndex> for sail_plan_core::graph::id::InputIndex}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 87:0-90:1
+    Visibility: public -/
+def graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex.eq
+  (self : graph.id.InputIndex) (other : graph.id.InputIndex) : RustM Bool := do
+  ok (self = other)
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InputSlot> for sail_plan_core::graph::expression::InputSlot}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 22:22-22:31
+    Visibility: public -/
+def graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
+  (self : graph.expression.InputSlot) (other : graph.expression.InputSlot) :
+  RustM Bool
+  := do
+  if self.position = other.position
+  then
+    graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex.eq self.input
+      other.input
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InputSlot> for sail_plan_core::graph::expression::InputSlot}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 22:22-22:31 -/
+@[reducible]
+impl_def graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot :
+  core.cmp.PartialEq graph.expression.InputSlot graph.expression.InputSlot := {
+  eq := graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnresolvedColumn> for sail_plan_core::graph::expression::UnresolvedColumn}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 30:9-30:18 -/
+@[reducible]
+impl_def
+  graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn :
+  core.cmp.PartialEq graph.expression.UnresolvedColumn
+  graph.expression.UnresolvedColumn := {
+  eq :=
+    graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn
+}
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnresolvedColumn}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 30:20-30:25 -/
 @[reducible]
@@ -56974,6 +53346,15 @@ impl_def graph.expression.ColumnReference.Insts.CoreCloneClone :
     graph.expression.ColumnReference.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnaryOperator}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 53:9-53:14
+    Visibility: public -/
+def graph.expression.UnaryOperator.Insts.CoreCloneClone.clone
+  (self : graph.expression.UnaryOperator) :
+  RustM graph.expression.UnaryOperator
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnaryOperator}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 53:9-53:14 -/
 @[reducible]
@@ -56983,6 +53364,15 @@ impl_def graph.expression.UnaryOperator.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.UnaryOperator.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperator}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 70:9-70:14
+    Visibility: public -/
+def graph.expression.BinaryOperator.Insts.CoreCloneClone.clone
+  (self : graph.expression.BinaryOperator) :
+  RustM graph.expression.BinaryOperator
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperator}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 70:9-70:14 -/
@@ -57032,6 +53422,15 @@ impl_def graph.expression.CastNaming.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.CastNaming.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 148:9-148:14
+    Visibility: public -/
+def graph.expression.CastExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.CastExpression) :
+  RustM graph.expression.CastExpression
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastExpression}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 148:9-148:14 -/
 @[reducible]
@@ -57040,43 +53439,6 @@ impl_def graph.expression.CastExpression.Insts.CoreCloneClone :
   clone := graph.expression.CastExpression.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.CastExpression.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SortOrderExpression> for sail_plan_core::graph::expression::SortOrderExpression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 158:22-158:31
-    Visibility: public -/
-def
-  graph.expression.SortOrderExpression.Insts.CoreCmpPartialEqSortOrderExpression.eq
-  (self : graph.expression.SortOrderExpression)
-  (other : graph.expression.SortOrderExpression) :
-  RustM Bool
-  := do
-  if self.ascending = other.ascending
-  then
-    if self.nulls_first = other.nulls_first
-    then
-      if self.explicit_direction = other.explicit_direction
-      then
-        if self.explicit_nulls = other.explicit_nulls
-        then
-          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-            self.expression other.expression
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SortOrderExpression> for sail_plan_core::graph::expression::SortOrderExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 158:22-158:31 -/
-@[reducible]
-impl_def
-  graph.expression.SortOrderExpression.Insts.CoreCmpPartialEqSortOrderExpression
-  : core.cmp.PartialEq graph.expression.SortOrderExpression
-  graph.expression.SortOrderExpression := {
-  eq :=
-    graph.expression.SortOrderExpression.Insts.CoreCmpPartialEqSortOrderExpression.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.SortOrderExpression.Insts.CoreCmpPartialEqSortOrderExpression
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameKind}::clone]:
@@ -57097,6 +53459,18 @@ impl_def graph.expression.WindowFrameKind.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.WindowFrameKind.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameKind> for sail_plan_core::graph::expression::WindowFrameKind}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 169:22-169:31
+    Visibility: public -/
+def graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind.eq
+  (self : graph.expression.WindowFrameKind)
+  (other : graph.expression.WindowFrameKind) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameKind> for sail_plan_core::graph::expression::WindowFrameKind}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 169:22-169:31 -/
@@ -57142,6 +53516,51 @@ impl_def
     graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrame}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 189:9-189:14
+    Visibility: public -/
+def graph.expression.WindowFrame.Insts.CoreCloneClone.clone
+  (self : graph.expression.WindowFrame) :
+  RustM graph.expression.WindowFrame
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrame}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 189:9-189:14 -/
+@[reducible]
+impl_def graph.expression.WindowFrame.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.WindowFrame := {
+  clone := graph.expression.WindowFrame.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.WindowFrame.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowSpec}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 198:9-198:14
+    Visibility: public -/
+def graph.expression.WindowSpec.Insts.CoreCloneClone.clone
+  (self : graph.expression.WindowSpec) :
+  RustM graph.expression.WindowSpec
+  := do
+  match self with
+  | graph.expression.WindowSpec.Named __self_0 =>
+    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
+    ok (graph.expression.WindowSpec.Named si)
+  | graph.expression.WindowSpec.Inline __self_0 __self_1 __self_2 __self_3 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
+    let v1 ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.ExpressionId.Insts.CoreCloneClone __self_1
+    let v2 ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.expression.SortOrderExpression.Insts.CoreCloneClone __self_2
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        graph.expression.WindowFrame.Insts.CoreCloneClone __self_3
+    ok (graph.expression.WindowSpec.Inline v v1 v2 o)
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowSpec}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 198:9-198:14 -/
 @[reducible]
@@ -57151,6 +53570,17 @@ impl_def graph.expression.WindowSpec.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.WindowSpec.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 211:9-211:14
+    Visibility: public -/
+def graph.expression.WindowExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.WindowExpression) :
+  RustM graph.expression.WindowExpression
+  := do
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.function
+  let ws ← graph.expression.WindowSpec.Insts.CoreCloneClone.clone self.spec
+  ok { function := ei, spec := ws }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowExpression}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 211:9-211:14 -/
@@ -57213,100 +53643,24 @@ impl_def graph.expression.HigherOrderSignature.Insts.CoreCloneClone :
     graph.expression.HigherOrderSignature.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::HigherOrderSignature> for sail_plan_core::graph::expression::HigherOrderSignature}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 233:22-233:31
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionInvocationCapabilities}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 247:9-247:14
     Visibility: public -/
-def
-  graph.expression.HigherOrderSignature.Insts.CoreCmpPartialEqHigherOrderSignature.eq
-  (self : graph.expression.HigherOrderSignature)
-  (other : graph.expression.HigherOrderSignature) :
-  RustM Bool
+def graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone.clone
+  (self : graph.expression.FunctionInvocationCapabilities) :
+  RustM graph.expression.FunctionInvocationCapabilities
   := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
+  ok self
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::HigherOrderSignature> for sail_plan_core::graph::expression::HigherOrderSignature}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 233:22-233:31 -/
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionInvocationCapabilities}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 247:9-247:14 -/
 @[reducible]
-impl_def
-  graph.expression.HigherOrderSignature.Insts.CoreCmpPartialEqHigherOrderSignature
-  : core.cmp.PartialEq graph.expression.HigherOrderSignature
-  graph.expression.HigherOrderSignature := {
-  eq :=
-    graph.expression.HigherOrderSignature.Insts.CoreCmpPartialEqHigherOrderSignature.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.HigherOrderSignature.Insts.CoreCmpPartialEqHigherOrderSignature
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionInvocationCapabilities> for sail_plan_core::graph::expression::FunctionInvocationCapabilities}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 247:22-247:31
-    Visibility: public -/
-def
-  graph.expression.FunctionInvocationCapabilities.Insts.CoreCmpPartialEqFunctionInvocationCapabilities.eq
-  (self : graph.expression.FunctionInvocationCapabilities)
-  (other : graph.expression.FunctionInvocationCapabilities) :
-  RustM Bool
-  := do
-  if self.is_scalar = other.is_scalar
-  then
-    if self.is_aggregate = other.is_aggregate
-    then
-      if self.is_window = other.is_window
-      then
-        if self.aggregate_as_window = other.aggregate_as_window
-        then
-          if self.is_generator = other.is_generator
-          then
-            if self.is_outer_generator = other.is_outer_generator
-            then
-              if self.is_volatile = other.is_volatile
-              then
-                if self.foldable_at_plan_time = other.foldable_at_plan_time
-                then
-                  if self.produces_map = other.produces_map
-                  then
-                    if self.preserves_child_map_shape =
-                      other.preserves_child_map_shape
-                    then
-                      let b ←
-                        graph.expression.GeneratorOutputShape.Insts.CoreCmpPartialEqGeneratorOutputShape.eq
-                          self.generator_shape other.generator_shape
-                      if b
-                      then
-                        let b1 ←
-                          graph.expression.HigherOrderSignature.Insts.CoreCmpPartialEqHigherOrderSignature.eq
-                            self.higher_order_signature
-                            other.higher_order_signature
-                        if b1
-                        then
-                          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                            core.U32.Insts.CoreCmpPartialEqU32
-                            self.target_handle other.target_handle
-                        else ok false
-                      else ok false
-                    else ok false
-                  else ok false
-                else ok false
-              else ok false
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionInvocationCapabilities> for sail_plan_core::graph::expression::FunctionInvocationCapabilities}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 247:22-247:31 -/
-@[reducible]
-impl_def
-  graph.expression.FunctionInvocationCapabilities.Insts.CoreCmpPartialEqFunctionInvocationCapabilities
-  : core.cmp.PartialEq graph.expression.FunctionInvocationCapabilities
-  graph.expression.FunctionInvocationCapabilities := {
-  eq :=
-    graph.expression.FunctionInvocationCapabilities.Insts.CoreCmpPartialEqFunctionInvocationCapabilities.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.FunctionInvocationCapabilities.Insts.CoreCmpPartialEqFunctionInvocationCapabilities
+impl_def graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.FunctionInvocationCapabilities := {
+  clone :=
+    graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone
 }
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::FunctionInvocationCapabilities}::unknown]:
@@ -57331,78 +53685,14 @@ def graph.expression.FunctionInvocationCapabilities.unknown
       target_handle := core.option.Option.None
     }
 
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionSyntax> for sail_plan_core::graph::expression::FunctionSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 286:9-286:18
-    Visibility: public -/
-def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
-  (self : graph.expression.FunctionSyntax)
-  (other : graph.expression.FunctionSyntax) :
-  RustM Bool
-  := do
-  if self.inline_is_aggregate = other.inline_is_aggregate
-  then
-    if self.is_distinct = other.is_distinct
-    then
-      if self.is_user_defined = other.is_user_defined
-      then
-        let b ←
-          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-            graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.name
-            other.name
-        if b
-        then
-          let b1 ←
-            core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              core.U32.Insts.CoreCmpPartialEqU32 self.inline_id other.inline_id
-          if b1
-          then
-            let b2 ←
-              core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                core.Bool.Insts.CoreCmpPartialEqBool self.is_internal
-                other.is_internal
-            if b2
-            then
-              let b3 ←
-                core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                  core.Bool.Insts.CoreCmpPartialEqBool self.ignore_nulls
-                  other.ignore_nulls
-              if b3
-              then
-                let b4 ←
-                  core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-                    self.filter other.filter
-                if b4
-                then
-                  let b5 ←
-                    alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-                      graph.expression.SortOrderExpression.Insts.CoreCmpPartialEqSortOrderExpression
-                      self.order_by other.order_by
-                  if b5
-                  then
-                    graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
-                      graph.expression.FunctionInvocationCapabilities.Insts.CoreCmpPartialEqFunctionInvocationCapabilities
-                      core.Tuple.Insts.CoreCmpPartialEqTuple self.capabilities
-                      other.capabilities
-                  else ok false
-                else ok false
-              else ok false
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionSyntax> for sail_plan_core::graph::expression::FunctionSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 286:9-286:18 -/
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 286:9-286:14 -/
 @[reducible]
-impl_def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax :
-  core.cmp.PartialEq graph.expression.FunctionSyntax
-  graph.expression.FunctionSyntax := {
-  eq := graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax
+impl_def graph.expression.FunctionSyntax.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.FunctionSyntax := {
+  clone := graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.FunctionSyntax.Insts.CoreCloneClone
 }
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::FunctionSyntax}::simple]:
@@ -57459,6 +53749,29 @@ def graph.expression.FunctionSyntax.system
       capabilities := d
     }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 336:9-336:14
+    Visibility: public -/
+def graph.expression.CallArgument.Insts.CoreCloneClone.clone
+  (self : graph.expression.CallArgument) :
+  RustM graph.expression.CallArgument
+  := do
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.name
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  ok { «name» := o, expression := ei }
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 336:9-336:14 -/
+@[reducible]
+impl_def graph.expression.CallArgument.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.CallArgument := {
+  clone := graph.expression.CallArgument.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.CallArgument.Insts.CoreCloneClone
+}
+
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CallArgument> for sail_plan_core::graph::expression::CallArgument}::eq]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 336:16-336:25
     Visibility: public -/
@@ -57497,6 +53810,20 @@ impl_def graph.expression.FunctionCall.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.FunctionCall.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::AliasSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 358:9-358:14
+    Visibility: public -/
+def graph.expression.AliasSyntax.Insts.CoreCloneClone.clone
+  (self : graph.expression.AliasSyntax) :
+  RustM graph.expression.AliasSyntax
+  := do
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.name
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.metadata.Metadata.Insts.CoreCloneClone self.metadata
+  ok { expression := ei, «name» := si, metadata := o }
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::AliasSyntax}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 358:9-358:14 -/
 @[reducible]
@@ -57506,6 +53833,22 @@ impl_def graph.expression.AliasSyntax.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.AliasSyntax.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::MultiAliasSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 367:9-367:14
+    Visibility: public -/
+def graph.expression.MultiAliasSyntax.Insts.CoreCloneClone.clone
+  (self : graph.expression.MultiAliasSyntax) :
+  RustM graph.expression.MultiAliasSyntax
+  := do
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.names
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.metadata.Metadata.Insts.CoreCloneClone self.metadata
+  ok { expression := ei, names := v, metadata := o }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::MultiAliasSyntax}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 367:9-367:14 -/
@@ -57517,6 +53860,15 @@ impl_def graph.expression.MultiAliasSyntax.Insts.CoreCloneClone :
     graph.expression.MultiAliasSyntax.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BetweenSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 376:9-376:14
+    Visibility: public -/
+def graph.expression.BetweenSyntax.Insts.CoreCloneClone.clone
+  (self : graph.expression.BetweenSyntax) :
+  RustM graph.expression.BetweenSyntax
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BetweenSyntax}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 376:9-376:14 -/
 @[reducible]
@@ -57526,6 +53878,24 @@ impl_def graph.expression.BetweenSyntax.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.BetweenSyntax.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CaseExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 386:9-386:14
+    Visibility: public -/
+def graph.expression.CaseExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.CaseExpression) :
+  RustM graph.expression.CaseExpression
+  := do
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.operand
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone
+      (graph.id.ExpressionId × graph.id.ExpressionId)) self.when_then
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.else_expression
+  ok { operand := o, when_then := v, else_expression := o1 }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CaseExpression}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 386:9-386:14 -/
@@ -57537,6 +53907,20 @@ impl_def graph.expression.CaseExpression.Insts.CoreCloneClone :
     graph.expression.CaseExpression.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::InListExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 395:9-395:14
+    Visibility: public -/
+def graph.expression.InListExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.InListExpression) :
+  RustM graph.expression.InListExpression
+  := do
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.list
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.negated
+  ok { expression := ei, list := v, negated := b }
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::InListExpression}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 395:9-395:14 -/
 @[reducible]
@@ -57546,6 +53930,15 @@ impl_def graph.expression.InListExpression.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.InListExpression.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LikeExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 404:9-404:14
+    Visibility: public -/
+def graph.expression.LikeExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.LikeExpression) :
+  RustM graph.expression.LikeExpression
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LikeExpression}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 404:9-404:14 -/
@@ -57557,6 +53950,15 @@ impl_def graph.expression.LikeExpression.Insts.CoreCloneClone :
     graph.expression.LikeExpression.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GetStructField}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 416:9-416:14
+    Visibility: public -/
+def graph.expression.GetStructField.Insts.CoreCloneClone.clone
+  (self : graph.expression.GetStructField) :
+  RustM graph.expression.GetStructField
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GetStructField}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 416:9-416:14 -/
 @[reducible]
@@ -57566,6 +53968,23 @@ impl_def graph.expression.GetStructField.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.GetStructField.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UpdateFields}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 425:9-425:14
+    Visibility: public -/
+def graph.expression.UpdateFields.Insts.CoreCloneClone.clone
+  (self : graph.expression.UpdateFields) :
+  RustM graph.expression.UpdateFields
+  := do
+  let ei ←
+    graph.id.ExpressionId.Insts.CoreCloneClone.clone self.struct_expression
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.field_path
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.value_expression
+  ok { struct_expression := ei, field_path := v, value_expression := o }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UpdateFields}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 425:9-425:14 -/
@@ -57577,6 +53996,31 @@ impl_def graph.expression.UpdateFields.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.UpdateFields.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GroupingSetExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 434:9-434:14
+    Visibility: public -/
+def graph.expression.GroupingSetExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.GroupingSetExpression) :
+  RustM graph.expression.GroupingSetExpression
+  := do
+  match self with
+  | graph.expression.GroupingSetExpression.Rollup __self_0 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
+    ok (graph.expression.GroupingSetExpression.Rollup v)
+  | graph.expression.GroupingSetExpression.Cube __self_0 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
+    ok (graph.expression.GroupingSetExpression.Cube v)
+  | graph.expression.GroupingSetExpression.GroupingSets __self_0 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        (alloc.vec.Vec.Insts.CoreCloneClone
+        graph.id.ExpressionId.Insts.CoreCloneClone) __self_0
+    ok (graph.expression.GroupingSetExpression.GroupingSets v)
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GroupingSetExpression}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 434:9-434:14 -/
 @[reducible]
@@ -57586,6 +54030,19 @@ impl_def graph.expression.GroupingSetExpression.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.GroupingSetExpression.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LambdaExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 452:9-452:14
+    Visibility: public -/
+def graph.expression.LambdaExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.LambdaExpression) :
+  RustM graph.expression.LambdaExpression
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.expression.LambdaParameter.Insts.CoreCloneClone self.parameters
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.body
+  ok { parameters := v, body := ei }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LambdaExpression}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 452:9-452:14 -/
@@ -57597,6 +54054,15 @@ impl_def graph.expression.LambdaExpression.Insts.CoreCloneClone :
     graph.expression.LambdaExpression.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SubqueryRefKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 460:9-460:14
+    Visibility: public -/
+def graph.expression.SubqueryRefKind.Insts.CoreCloneClone.clone
+  (self : graph.expression.SubqueryRefKind) :
+  RustM graph.expression.SubqueryRefKind
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SubqueryRefKind}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 460:9-460:14 -/
 @[reducible]
@@ -57606,6 +54072,15 @@ impl_def graph.expression.SubqueryRefKind.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.SubqueryRefKind.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::TemporalLiteralKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 469:9-469:14
+    Visibility: public -/
+def graph.expression.TemporalLiteralKind.Insts.CoreCloneClone.clone
+  (self : graph.expression.TemporalLiteralKind) :
+  RustM graph.expression.TemporalLiteralKind
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::TemporalLiteralKind}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 469:9-469:14 -/
@@ -57617,6 +54092,25 @@ impl_def graph.expression.TemporalLiteralKind.Insts.CoreCloneClone :
     graph.expression.TemporalLiteralKind.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardReplaceColumn}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 480:9-480:14
+    Visibility: public -/
+def graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone.clone
+  (self : graph.expression.WildcardReplaceColumn) :
+  RustM graph.expression.WildcardReplaceColumn
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardReplaceColumn}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 480:9-480:14 -/
+@[reducible]
+impl_def graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.WildcardReplaceColumn := {
+  clone := graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone
+}
+
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardOptions}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 489:9-489:14 -/
 @[reducible]
@@ -57625,6 +54119,50 @@ impl_def graph.expression.WildcardOptions.Insts.CoreCloneClone :
   clone := graph.expression.WildcardOptions.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.WildcardOptions.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 500:9-500:14
+    Visibility: public -/
+def graph.expression.SelectItem.Insts.CoreCloneClone.clone
+  (self : graph.expression.SelectItem) :
+  RustM graph.expression.SelectItem
+  := do
+  match self with
+  | graph.expression.SelectItem.Expression __self_0 __self_1 __self_2 =>
+    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_1
+    let o1 ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        graph.metadata.Metadata.Insts.CoreCloneClone __self_2
+    ok (graph.expression.SelectItem.Expression ei o o1)
+  | graph.expression.SelectItem.Wildcard __self_0 __self_1 __self_2 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_0
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        core.I64.Insts.CoreCloneClone __self_1
+    let wo ←
+      graph.expression.WildcardOptions.Insts.CoreCloneClone.clone __self_2
+    ok (graph.expression.SelectItem.Wildcard v o wo)
+  | graph.expression.SelectItem.Regex __self_0 __self_1 =>
+    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        core.I64.Insts.CoreCloneClone __self_1
+    ok (graph.expression.SelectItem.Regex si o)
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 500:9-500:14 -/
+@[reducible]
+impl_def graph.expression.SelectItem.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.SelectItem := {
+  clone := graph.expression.SelectItem.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.SelectItem.Insts.CoreCloneClone
 }
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::combine]:
@@ -59453,6 +55991,26 @@ impl_def graph.fragment.ExchangeDependency.Insts.CoreCloneClone :
     graph.fragment.ExchangeDependency.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeDistribution}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 8:9-8:14
+    Visibility: public -/
+def graph.relation.exchange.ExchangeDistribution.Insts.CoreCloneClone.clone
+  (self : graph.relation.exchange.ExchangeDistribution) :
+  RustM graph.relation.exchange.ExchangeDistribution
+  := do
+  match self with
+  | graph.relation.exchange.ExchangeDistribution.Single =>
+    ok graph.relation.exchange.ExchangeDistribution.Single
+  | graph.relation.exchange.ExchangeDistribution.RoundRobin __self_0 =>
+    let i ← core.U32.Insts.CoreCloneClone.clone __self_0
+    ok (graph.relation.exchange.ExchangeDistribution.RoundRobin i)
+  | graph.relation.exchange.ExchangeDistribution.Hash __self_0 __self_1 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
+    let i ← core.U32.Insts.CoreCloneClone.clone __self_1
+    ok (graph.relation.exchange.ExchangeDistribution.Hash v i)
+
 /-- [sail_plan_core::graph::fragment::replace_exchange_read_at]:
     Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 125:0-159:1 -/
 def graph.fragment.replace_exchange_read_at
@@ -59868,6 +56426,16 @@ impl_def graph.id.CommandId.Insts.CoreCmpPartialEqCommandId :
     graph.id.CommandId.Insts.CoreCmpPartialEqCommandId
 }
 
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ExpressionId> for sail_plan_core::graph::id::ExpressionId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 22:0-25:1 -/
+@[reducible]
+impl_def graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId :
+  core.cmp.PartialEq graph.id.ExpressionId graph.id.ExpressionId := {
+  eq := graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
+}
+
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ValueId> for sail_plan_core::graph::id::ValueId}::eq]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 32:0-35:1
     Visibility: public -/
@@ -59893,6 +56461,23 @@ impl_def graph.id.AttributeId.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.id.AttributeId.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.id.AttributeId.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SiteId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 47:0-50:1
+    Visibility: public -/
+def graph.id.SiteId.Insts.CoreCloneClone.clone
+  (self : graph.id.SiteId) : RustM graph.id.SiteId := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SiteId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 47:0-50:1 -/
+@[reducible]
+impl_def graph.id.SiteId.Insts.CoreCloneClone : core.clone.Clone
+  graph.id.SiteId := {
+  clone := graph.id.SiteId.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.id.SiteId.Insts.CoreCloneClone
 }
 
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::SiteId> for sail_plan_core::graph::id::SiteId}::eq]:
@@ -59980,6 +56565,26 @@ impl_def graph.id.SubqueryId.Insts.CoreCmpPartialEqSubqueryId :
     graph.id.SubqueryId.Insts.CoreCmpPartialEqSubqueryId
 }
 
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::LambdaId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 62:0-65:1 -/
+@[reducible]
+impl_def graph.id.LambdaId.Insts.CoreCloneClone : core.clone.Clone
+  graph.id.LambdaId := {
+  clone := graph.id.LambdaId.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.id.LambdaId.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SourceId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 67:0-70:1 -/
+@[reducible]
+impl_def graph.id.SourceId.Insts.CoreCloneClone : core.clone.Clone
+  graph.id.SourceId := {
+  clone := graph.id.SourceId.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.id.SourceId.Insts.CoreCloneClone
+}
+
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::SourceId> for sail_plan_core::graph::id::SourceId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 67:0-70:1 -/
 @[reducible]
@@ -59988,6 +56593,23 @@ impl_def graph.id.SourceId.Insts.CoreCmpPartialEqSourceId : core.cmp.PartialEq
   eq := graph.id.SourceId.Insts.CoreCmpPartialEqSourceId.eq
   ne := core.cmp.PartialEq.ne.default
     graph.id.SourceId.Insts.CoreCmpPartialEqSourceId
+}
+
+/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SnapshotId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 72:0-75:1
+    Visibility: public -/
+def graph.id.SnapshotId.Insts.CoreCloneClone.clone
+  (self : graph.id.SnapshotId) : RustM graph.id.SnapshotId := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SnapshotId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 72:0-75:1 -/
+@[reducible]
+impl_def graph.id.SnapshotId.Insts.CoreCloneClone : core.clone.Clone
+  graph.id.SnapshotId := {
+  clone := graph.id.SnapshotId.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.id.SnapshotId.Insts.CoreCloneClone
 }
 
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::SnapshotId> for sail_plan_core::graph::id::SnapshotId}::eq]:
@@ -60016,6 +56638,13 @@ impl_def graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId :
   ne := core.cmp.PartialEq.ne.default
     graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId
 }
+
+/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FragmentInputId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 82:0-85:1
+    Visibility: public -/
+def graph.id.FragmentInputId.Insts.CoreCloneClone.clone
+  (self : graph.id.FragmentInputId) : RustM graph.id.FragmentInputId := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FragmentInputId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 82:0-85:1 -/
@@ -60146,6 +56775,13 @@ def graph.metadata.Metadata.Insts.CoreDefaultDefault : core.default.Default
   default := graph.metadata.Metadata.Insts.CoreDefaultDefault.default
 }
 
+/-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanRoot}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 112:9-112:14
+    Visibility: public -/
+def graph.PlanRoot.Insts.CoreCloneClone.clone
+  (self : graph.PlanRoot) : RustM graph.PlanRoot := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanRoot}]
     Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 112:9-112:14 -/
 @[reducible]
@@ -60176,6 +56812,15 @@ impl_def graph.origin.Origin.Insts.CoreCloneClone : core.clone.Clone
     graph.origin.Origin.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::AggregateMode}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 8:9-8:14
+    Visibility: public -/
+def graph.relation.aggregate.AggregateMode.Insts.CoreCloneClone.clone
+  (self : graph.relation.aggregate.AggregateMode) :
+  RustM graph.relation.aggregate.AggregateMode
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::AggregateMode}]
     Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 8:9-8:14 -/
 @[reducible]
@@ -60184,6 +56829,50 @@ impl_def graph.relation.aggregate.AggregateMode.Insts.CoreCloneClone :
   clone := graph.relation.aggregate.AggregateMode.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.aggregate.AggregateMode.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::AggregateSlotMapping}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 28:9-28:14
+    Visibility: public -/
+def graph.relation.aggregate.AggregateSlotMapping.Insts.CoreCloneClone.clone
+  (self : graph.relation.aggregate.AggregateSlotMapping) :
+  RustM graph.relation.aggregate.AggregateSlotMapping
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.flat_group_expressions
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone core.Bool.Insts.CoreCloneClone)
+      self.grouping_set_masks
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.has_grouping_sets
+  let v2 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      (core.option.Option.Insts.CoreCloneClone
+      (alloc.vec.Vec.Insts.CoreCloneClone core.U32.Insts.CoreCloneClone))
+      self.grouping_function_argument_slots
+  let v3 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.relation.aggregate.AggregateOutputSlot.Insts.CoreCloneClone
+      self.output_slots
+  ok
+    {
+      flat_group_expressions := v,
+      grouping_set_masks := v1,
+      has_grouping_sets := b,
+      grouping_function_argument_slots := v2,
+      output_slots := v3
+    }
+
+/-- Trait implementation: [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::AggregateSlotMapping}]
+    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 28:9-28:14 -/
+@[reducible]
+impl_def graph.relation.aggregate.AggregateSlotMapping.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.aggregate.AggregateSlotMapping := {
+  clone :=
+    graph.relation.aggregate.AggregateSlotMapping.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.aggregate.AggregateSlotMapping.Insts.CoreCloneClone
 }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::Aggregate}]
@@ -60195,6 +56884,20 @@ impl_def graph.relation.aggregate.Aggregate.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.aggregate.Aggregate.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::Distinct}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 59:9-59:14
+    Visibility: public -/
+def graph.relation.aggregate.Distinct.Insts.CoreCloneClone.clone
+  (self : graph.relation.aggregate.Distinct) :
+  RustM graph.relation.aggregate.Distinct
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      graph.id.ExpressionId.Insts.CoreCloneClone) self.on_expressions
+  ok { input := ri, on_expressions := o }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::aggregate::{impl core::clone::Clone for sail_plan_core::graph::relation::aggregate::Distinct}]
     Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 59:9-59:14 -/
@@ -60216,6 +56919,15 @@ impl_def graph.relation.exchange.ExchangeDistribution.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.exchange.ExchangeDistribution.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeOutputMode}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 22:9-22:14
+    Visibility: public -/
+def graph.relation.exchange.ExchangeOutputMode.Insts.CoreCloneClone.clone
+  (self : graph.relation.exchange.ExchangeOutputMode) :
+  RustM graph.relation.exchange.ExchangeOutputMode
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeOutputMode}]
     Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 22:9-22:14 -/
@@ -60247,6 +56959,44 @@ impl_def graph.relation.exchange.ExchangeInputMode.Insts.CoreCloneClone :
     graph.relation.exchange.ExchangeInputMode.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::TaskPlacement}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 41:9-41:14
+    Visibility: public -/
+def graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone.clone
+  (self : graph.relation.exchange.TaskPlacement) :
+  RustM graph.relation.exchange.TaskPlacement
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::TaskPlacement}]
+    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 41:9-41:14 -/
+@[reducible]
+impl_def graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.exchange.TaskPlacement := {
+  clone := graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeWrite}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 49:9-49:14
+    Visibility: public -/
+def graph.relation.exchange.ExchangeWrite.Insts.CoreCloneClone.clone
+  (self : graph.relation.exchange.ExchangeWrite) :
+  RustM graph.relation.exchange.ExchangeWrite
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let ed ←
+    graph.relation.exchange.ExchangeDistribution.Insts.CoreCloneClone.clone
+      self.distribution
+  let eom ←
+    graph.relation.exchange.ExchangeOutputMode.Insts.CoreCloneClone.clone
+      self.mode
+  let tp ←
+    graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone.clone
+      self.placement
+  ok { input := ri, distribution := ed, mode := eom, placement := tp }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeWrite}]
     Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 49:9-49:14 -/
 @[reducible]
@@ -60256,6 +57006,15 @@ impl_def graph.relation.exchange.ExchangeWrite.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.exchange.ExchangeWrite.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeRead}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 59:9-59:14
+    Visibility: public -/
+def graph.relation.exchange.ExchangeRead.Insts.CoreCloneClone.clone
+  (self : graph.relation.exchange.ExchangeRead) :
+  RustM graph.relation.exchange.ExchangeRead
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeRead}]
     Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 59:9-59:14 -/
@@ -60267,6 +57026,15 @@ impl_def graph.relation.exchange.ExchangeRead.Insts.CoreCloneClone :
     graph.relation.exchange.ExchangeRead.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::filter::{impl core::clone::Clone for sail_plan_core::graph::relation::filter::Filter}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/filter.rs', lines 6:9-6:14
+    Visibility: public -/
+def graph.relation.filter.Filter.Insts.CoreCloneClone.clone
+  (self : graph.relation.filter.Filter) :
+  RustM graph.relation.filter.Filter
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::relation::filter::{impl core::clone::Clone for sail_plan_core::graph::relation::filter::Filter}]
     Source: 'crates/sail-plan-core/src/graph/relation/filter.rs', lines 6:9-6:14 -/
 @[reducible]
@@ -60276,6 +57044,15 @@ impl_def graph.relation.filter.Filter.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.filter.Filter.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 9:9-9:14
+    Visibility: public -/
+def graph.relation.join.JoinKind.Insts.CoreCloneClone.clone
+  (self : graph.relation.join.JoinKind) :
+  RustM graph.relation.join.JoinKind
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinKind}]
     Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 9:9-9:14 -/
@@ -60298,6 +57075,150 @@ impl_def graph.relation.join.JoinKind.Insts.CoreCmpPartialEqJoinKind :
     graph.relation.join.JoinKind.Insts.CoreCmpPartialEqJoinKind
 }
 
+/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinCriteriaSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 26:9-26:14
+    Visibility: public -/
+def graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone.clone
+  (self : graph.relation.join.JoinCriteriaSyntax) :
+  RustM graph.relation.join.JoinCriteriaSyntax
+  := do
+  match self with
+  | graph.relation.join.JoinCriteriaSyntax.Natural =>
+    ok graph.relation.join.JoinCriteriaSyntax.Natural
+  | graph.relation.join.JoinCriteriaSyntax.On __self_0 =>
+    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
+    ok (graph.relation.join.JoinCriteriaSyntax.On ei)
+  | graph.relation.join.JoinCriteriaSyntax.Using __self_0 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_0
+    ok (graph.relation.join.JoinCriteriaSyntax.Using v)
+  | graph.relation.join.JoinCriteriaSyntax.None =>
+    ok graph.relation.join.JoinCriteriaSyntax.None
+
+/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinCriteriaSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 26:9-26:14 -/
+@[reducible]
+impl_def graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.join.JoinCriteriaSyntax := {
+  clone := graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinKeyPair}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 36:9-36:14
+    Visibility: public -/
+def graph.relation.join.JoinKeyPair.Insts.CoreCloneClone.clone
+  (self : graph.relation.join.JoinKeyPair) :
+  RustM graph.relation.join.JoinKeyPair
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinKeyPair}]
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 36:9-36:14 -/
+@[reducible]
+impl_def graph.relation.join.JoinKeyPair.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.join.JoinKeyPair := {
+  clone := graph.relation.join.JoinKeyPair.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.join.JoinKeyPair.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinCondition}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 45:9-45:14
+    Visibility: public -/
+def graph.relation.join.JoinCondition.Insts.CoreCloneClone.clone
+  (self : graph.relation.join.JoinCondition) :
+  RustM graph.relation.join.JoinCondition
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.relation.join.JoinKeyPair.Insts.CoreCloneClone self.equi_keys
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.filter
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.null_aware
+  ok { equi_keys := v, filter := o, null_aware := b }
+
+/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinCondition}]
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 45:9-45:14 -/
+@[reducible]
+impl_def graph.relation.join.JoinCondition.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.join.JoinCondition := {
+  clone := graph.relation.join.JoinCondition.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.join.JoinCondition.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinDataType}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 54:9-54:14
+    Visibility: public -/
+def graph.relation.join.JoinDataType.Insts.CoreCloneClone.clone
+  (self : graph.relation.join.JoinDataType) :
+  RustM graph.relation.join.JoinDataType
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinDataType}]
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 54:9-54:14 -/
+@[reducible]
+impl_def graph.relation.join.JoinDataType.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.join.JoinDataType := {
+  clone := graph.relation.join.JoinDataType.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.join.JoinDataType.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinStrategy}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 62:9-62:14
+    Visibility: public -/
+def graph.relation.join.JoinStrategy.Insts.CoreCloneClone.clone
+  (self : graph.relation.join.JoinStrategy) :
+  RustM graph.relation.join.JoinStrategy
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::JoinStrategy}]
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 62:9-62:14 -/
+@[reducible]
+impl_def graph.relation.join.JoinStrategy.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.join.JoinStrategy := {
+  clone := graph.relation.join.JoinStrategy.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.join.JoinStrategy.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::Join}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 71:9-71:14
+    Visibility: public -/
+def graph.relation.join.Join.Insts.CoreCloneClone.clone
+  (self : graph.relation.join.Join) : RustM graph.relation.join.Join := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.left
+  let ri1 ← graph.id.RelationId.Insts.CoreCloneClone.clone self.right
+  let jk ← graph.relation.join.JoinKind.Insts.CoreCloneClone.clone self.kind
+  let d ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.relation.join.JoinCondition.Insts.CoreCloneClone
+      graph.relation.join.JoinCriteriaSyntax.Insts.CoreCloneClone
+      self.condition
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.relation.join.JoinDataType.Insts.CoreCloneClone self.join_data_type
+  let d1 ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.relation.join.JoinStrategy.Insts.CoreCloneClone (BuiltinClone Unit)
+      self.strategy
+  ok
+    {
+      left := ri,
+      right := ri1,
+      kind := jk,
+      condition := d,
+      join_data_type := o,
+      strategy := d1
+    }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::Join}]
     Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 71:9-71:14 -/
 @[reducible]
@@ -60307,6 +57228,21 @@ impl_def graph.relation.join.Join.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.join.Join.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::LateralJoin}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 83:9-83:14
+    Visibility: public -/
+def graph.relation.join.LateralJoin.Insts.CoreCloneClone.clone
+  (self : graph.relation.join.LateralJoin) :
+  RustM graph.relation.join.LateralJoin
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.left
+  let ri1 ← graph.id.RelationId.Insts.CoreCloneClone.clone self.right
+  let jk ← graph.relation.join.JoinKind.Insts.CoreCloneClone.clone self.kind
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.condition
+  ok { left := ri, right := ri1, kind := jk, condition := o }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::join::{impl core::clone::Clone for sail_plan_core::graph::relation::join::LateralJoin}]
     Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 83:9-83:14 -/
@@ -60318,6 +57254,17 @@ impl_def graph.relation.join.LateralJoin.Insts.CoreCloneClone :
     graph.relation.join.LateralJoin.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Values}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 9:9-9:14
+    Visibility: public -/
+def graph.relation.misc.Values.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.Values) : RustM graph.relation.misc.Values := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      graph.id.ExpressionId.Insts.CoreCloneClone) self.rows
+  ok { rows := v }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Values}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 9:9-9:14 -/
 @[reducible]
@@ -60327,6 +57274,13 @@ impl_def graph.relation.misc.Values.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.misc.Values.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Range}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 16:9-16:14
+    Visibility: public -/
+def graph.relation.misc.Range.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.Range) : RustM graph.relation.misc.Range := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Range}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 16:9-16:14 -/
@@ -60338,6 +57292,15 @@ impl_def graph.relation.misc.Range.Insts.CoreCloneClone : core.clone.Clone
     graph.relation.misc.Range.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::LocalRelation}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 26:9-26:14
+    Visibility: public -/
+def graph.relation.misc.LocalRelation.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.LocalRelation) :
+  RustM graph.relation.misc.LocalRelation
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::LocalRelation}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 26:9-26:14 -/
 @[reducible]
@@ -60347,6 +57310,31 @@ impl_def graph.relation.misc.LocalRelation.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.misc.LocalRelation.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Generate}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 34:9-34:14
+    Visibility: public -/
+def graph.relation.misc.Generate.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.Generate) :
+  RustM graph.relation.misc.Generate
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.generator
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.outer
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.qualifier
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.column_names
+  ok
+    {
+      input := ri,
+      generator := ei,
+      outer := b,
+      qualifier := o,
+      column_names := v
+    }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Generate}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 34:9-34:14 -/
@@ -60358,6 +57346,24 @@ impl_def graph.relation.misc.Generate.Insts.CoreCloneClone : core.clone.Clone
     graph.relation.misc.Generate.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::RepartitionKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 45:9-45:14
+    Visibility: public -/
+def graph.relation.misc.RepartitionKind.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.RepartitionKind) :
+  RustM graph.relation.misc.RepartitionKind
+  := do
+  match self with
+  | graph.relation.misc.RepartitionKind.RoundRobin =>
+    ok graph.relation.misc.RepartitionKind.RoundRobin
+  | graph.relation.misc.RepartitionKind.Coalesce =>
+    ok graph.relation.misc.RepartitionKind.Coalesce
+  | graph.relation.misc.RepartitionKind.Hash __self_0 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
+    ok (graph.relation.misc.RepartitionKind.Hash v)
+
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::RepartitionKind}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 45:9-45:14 -/
 @[reducible]
@@ -60367,6 +57373,21 @@ impl_def graph.relation.misc.RepartitionKind.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.misc.RepartitionKind.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Repartition}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 54:9-54:14
+    Visibility: public -/
+def graph.relation.misc.Repartition.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.Repartition) :
+  RustM graph.relation.misc.Repartition
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let rk ←
+    graph.relation.misc.RepartitionKind.Insts.CoreCloneClone.clone self.kind
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone core.U32.Insts.CoreCloneClone
+      self.num_partitions
+  ok { input := ri, kind := rk, num_partitions := o }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Repartition}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 54:9-54:14 -/
@@ -60378,6 +57399,13 @@ impl_def graph.relation.misc.Repartition.Insts.CoreCloneClone :
     graph.relation.misc.Repartition.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Sample}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 63:9-63:14
+    Visibility: public -/
+def graph.relation.misc.Sample.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.Sample) : RustM graph.relation.misc.Sample := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::Sample}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 63:9-63:14 -/
 @[reducible]
@@ -60387,6 +57415,15 @@ impl_def graph.relation.misc.Sample.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.misc.Sample.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::MonotonicId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 75:9-75:14
+    Visibility: public -/
+def graph.relation.misc.MonotonicId.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.MonotonicId) :
+  RustM graph.relation.misc.MonotonicId
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::MonotonicId}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 75:9-75:14 -/
@@ -60398,6 +57435,15 @@ impl_def graph.relation.misc.MonotonicId.Insts.CoreCloneClone :
     graph.relation.misc.MonotonicId.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::SparkPartitionId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 83:9-83:14
+    Visibility: public -/
+def graph.relation.misc.SparkPartitionId.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.SparkPartitionId) :
+  RustM graph.relation.misc.SparkPartitionId
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::SparkPartitionId}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 83:9-83:14 -/
 @[reducible]
@@ -60407,6 +57453,15 @@ impl_def graph.relation.misc.SparkPartitionId.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.misc.SparkPartitionId.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::SeededRandom}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 91:9-91:14
+    Visibility: public -/
+def graph.relation.misc.SeededRandom.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.SeededRandom) :
+  RustM graph.relation.misc.SeededRandom
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::SeededRandom}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 91:9-91:14 -/
@@ -60418,6 +57473,22 @@ impl_def graph.relation.misc.SeededRandom.Insts.CoreCloneClone :
     graph.relation.misc.SeededRandom.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::SchemaPivot}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 100:9-100:14
+    Visibility: public -/
+def graph.relation.misc.SchemaPivot.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.SchemaPivot) :
+  RustM graph.relation.misc.SchemaPivot
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.names
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.values
+  ok { input := ri, names := v, values := v1 }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::SchemaPivot}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 100:9-100:14 -/
 @[reducible]
@@ -60427,6 +57498,23 @@ impl_def graph.relation.misc.SchemaPivot.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.misc.SchemaPivot.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::RelationExtension}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 110:9-110:14
+    Visibility: public -/
+def graph.relation.misc.RelationExtension.Insts.CoreCloneClone.clone
+  (self : graph.relation.misc.RelationExtension) :
+  RustM graph.relation.misc.RelationExtension
+  := do
+  let si ← graph.id.SiteId.Insts.CoreCloneClone.clone self.site
+  let si1 ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.kind
+  let i ← core.U32.Insts.CoreCloneClone.clone self.payload_id
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.RelationId.Insts.CoreCloneClone self.inputs
+  let ce ←
+    graph.command.effect.CommandEffects.Insts.CoreCloneClone.clone self.effect
+  ok { site := si, kind := si1, payload_id := i, inputs := v, effect := ce }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::misc::{impl core::clone::Clone for sail_plan_core::graph::relation::misc::RelationExtension}]
     Source: 'crates/sail-plan-core/src/graph/relation/misc.rs', lines 110:9-110:14 -/
@@ -60438,6 +57526,13 @@ impl_def graph.relation.misc.RelationExtension.Insts.CoreCloneClone :
     graph.relation.misc.RelationExtension.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::Empty}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 52:9-52:14
+    Visibility: public -/
+def graph.relation.Empty.Insts.CoreCloneClone.clone
+  (self : graph.relation.Empty) : RustM graph.relation.Empty := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::Empty}]
     Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 52:9-52:14 -/
 @[reducible]
@@ -60447,6 +57542,23 @@ impl_def graph.relation.Empty.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.Empty.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::SubqueryAlias}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 59:9-59:14
+    Visibility: public -/
+def graph.relation.SubqueryAlias.Insts.CoreCloneClone.clone
+  (self : graph.relation.SubqueryAlias) :
+  RustM graph.relation.SubqueryAlias
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.alias
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.qualifier
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.columns
+  ok { input := ri, «alias» := si, qualifier := v, columns := v1 }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::SubqueryAlias}]
     Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 59:9-59:14 -/
@@ -60466,6 +57578,29 @@ impl_def graph.relation.RelationKind.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.relation.RelationKind.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.RelationKind.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::Relation}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 113:9-113:14
+    Visibility: public -/
+def graph.relation.Relation.Insts.CoreCloneClone.clone
+  (self : graph.relation.Relation) : RustM graph.relation.Relation := do
+  let rk ← graph.relation.RelationKind.Insts.CoreCloneClone.clone self.kind
+  let d ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone Unit)
+      self.schema
+  let o ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
+  ok { kind := rk, schema := d, origin := o }
+
+/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::Relation}]
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 113:9-113:14 -/
+@[reducible]
+impl_def graph.relation.Relation.Insts.CoreCloneClone : core.clone.Clone
+  graph.relation.Relation := {
+  clone := graph.relation.Relation.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.Relation.Insts.CoreCloneClone
 }
 
 /-- [sail_plan_core::graph::relation::ops::{sail_plan_core::graph::relation::RelationKind}::as_subquery_alias]:
@@ -60880,6 +58015,19 @@ def graph.relation.ops.RelationKind.as_empty
   | graph.relation.RelationKind.Hint _ => ok core.option.Option.None
   | graph.relation.RelationKind.SurfaceOp _ => ok core.option.Option.None
 
+/-- [sail_plan_core::graph::relation::project::{impl core::clone::Clone for sail_plan_core::graph::relation::project::Project}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/project.rs', lines 9:9-9:14
+    Visibility: public -/
+def graph.relation.project.Project.Insts.CoreCloneClone.clone
+  (self : graph.relation.project.Project) :
+  RustM graph.relation.project.Project
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.expression.SelectItem.Insts.CoreCloneClone self.items
+  ok { input := ri, items := v }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::project::{impl core::clone::Clone for sail_plan_core::graph::relation::project::Project}]
     Source: 'crates/sail-plan-core/src/graph/relation/project.rs', lines 9:9-9:14 -/
 @[reducible]
@@ -60916,6 +58064,16 @@ impl_def graph.relation.scan.SourceOption.Insts.CoreCmpPartialEqSourceOption :
     graph.relation.scan.SourceOption.Insts.CoreCmpPartialEqSourceOption
 }
 
+/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::SourceSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 19:9-19:14 -/
+@[reducible]
+impl_def graph.relation.scan.SourceSyntax.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.scan.SourceSyntax := {
+  clone := graph.relation.scan.SourceSyntax.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.scan.SourceSyntax.Insts.CoreCloneClone
+}
+
 /-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::cmp::PartialEq<sail_plan_core::graph::relation::scan::SourceSyntax> for sail_plan_core::graph::relation::scan::SourceSyntax}]
     Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 19:16-19:25 -/
 @[reducible]
@@ -60926,6 +58084,109 @@ impl_def graph.relation.scan.SourceSyntax.Insts.CoreCmpPartialEqSourceSyntax :
   ne := core.cmp.PartialEq.ne.default
     graph.relation.scan.SourceSyntax.Insts.CoreCmpPartialEqSourceSyntax
 }
+
+/-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::SnapshotSelector}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 46:9-46:14
+    Visibility: public -/
+def graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone.clone
+  (self : graph.relation.scan.SnapshotSelector) :
+  RustM graph.relation.scan.SnapshotSelector
+  := do
+  match self with
+  | graph.relation.scan.SnapshotSelector.Latest =>
+    ok graph.relation.scan.SnapshotSelector.Latest
+  | graph.relation.scan.SnapshotSelector.Version __self_0 =>
+    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
+    ok (graph.relation.scan.SnapshotSelector.Version i)
+  | graph.relation.scan.SnapshotSelector.VersionExpression __self_0 =>
+    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
+    ok (graph.relation.scan.SnapshotSelector.VersionExpression ei)
+  | graph.relation.scan.SnapshotSelector.TimestampMicroseconds __self_0 =>
+    let i ← core.I64.Insts.CoreCloneClone.clone __self_0
+    ok (graph.relation.scan.SnapshotSelector.TimestampMicroseconds i)
+  | graph.relation.scan.SnapshotSelector.TimestampExpression __self_0 =>
+    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
+    ok (graph.relation.scan.SnapshotSelector.TimestampExpression ei)
+  | graph.relation.scan.SnapshotSelector.BranchOrTag __self_0 =>
+    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
+    ok (graph.relation.scan.SnapshotSelector.BranchOrTag si)
+
+/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::SnapshotSelector}]
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 46:9-46:14 -/
+@[reducible]
+impl_def graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.scan.SnapshotSelector := {
+  clone := graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::PushedFilter}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 58:9-58:14
+    Visibility: public -/
+def graph.relation.scan.PushedFilter.Insts.CoreCloneClone.clone
+  (self : graph.relation.scan.PushedFilter) :
+  RustM graph.relation.scan.PushedFilter
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::PushedFilter}]
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 58:9-58:14 -/
+@[reducible]
+impl_def graph.relation.scan.PushedFilter.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.scan.PushedFilter := {
+  clone := graph.relation.scan.PushedFilter.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.scan.PushedFilter.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::ScanRead}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 66:9-66:14
+    Visibility: public -/
+def graph.relation.scan.ScanRead.Insts.CoreCloneClone.clone
+  (self : graph.relation.scan.ScanRead) :
+  RustM graph.relation.scan.ScanRead
+  := do
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone core.U32.Insts.CoreCloneClone)
+      self.projection
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.relation.scan.PushedFilter.Insts.CoreCloneClone self.pushed_filters
+  let i ← core.U32.Insts.CoreCloneClone.clone self.partition_count
+  ok { projection := o, pushed_filters := v, partition_count := i }
+
+/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::ScanRead}]
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 66:9-66:14 -/
+@[reducible]
+impl_def graph.relation.scan.ScanRead.Insts.CoreCloneClone : core.clone.Clone
+  graph.relation.scan.ScanRead := {
+  clone := graph.relation.scan.ScanRead.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.scan.ScanRead.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::Scan}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 78:9-78:14
+    Visibility: public -/
+def graph.relation.scan.Scan.Insts.CoreCloneClone.clone
+  (self : graph.relation.scan.Scan) : RustM graph.relation.scan.Scan := do
+  let si ← graph.id.SiteId.Insts.CoreCloneClone.clone self.site
+  let d ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.id.SourceId.Insts.CoreCloneClone
+      graph.relation.scan.SourceSyntax.Insts.CoreCloneClone self.source
+  let d1 ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      (core.option.Option.Insts.CoreCloneClone
+      graph.id.SnapshotId.Insts.CoreCloneClone)
+      graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone self.snapshot
+  let d2 ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.relation.scan.ScanRead.Insts.CoreCloneClone (BuiltinClone Unit)
+      self.read
+  ok { site := si, source := d, snapshot := d1, read := d2 }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::Scan}]
     Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 78:9-78:14 -/
@@ -60956,6 +58217,15 @@ impl_def graph.relation.set.SetOpKind.Insts.CoreCloneClone : core.clone.Clone
     graph.relation.set.SetOpKind.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::set::{impl core::clone::Clone for sail_plan_core::graph::relation::set::SetOperation}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/set.rs', lines 15:9-15:14
+    Visibility: public -/
+def graph.relation.set.SetOperation.Insts.CoreCloneClone.clone
+  (self : graph.relation.set.SetOperation) :
+  RustM graph.relation.set.SetOperation
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::relation::set::{impl core::clone::Clone for sail_plan_core::graph::relation::set::SetOperation}]
     Source: 'crates/sail-plan-core/src/graph/relation/set.rs', lines 15:9-15:14 -/
 @[reducible]
@@ -60965,6 +58235,21 @@ impl_def graph.relation.set.SetOperation.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.set.SetOperation.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::sort::{impl core::clone::Clone for sail_plan_core::graph::relation::sort::Sort}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/sort.rs', lines 9:9-9:14
+    Visibility: public -/
+def graph.relation.sort.Sort.Insts.CoreCloneClone.clone
+  (self : graph.relation.sort.Sort) : RustM graph.relation.sort.Sort := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.expression.SortOrderExpression.Insts.CoreCloneClone self.order
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_global
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone core.U64.Insts.CoreCloneClone
+      self.fetch
+  ok { input := ri, order := v, is_global := b, fetch := o }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::sort::{impl core::clone::Clone for sail_plan_core::graph::relation::sort::Sort}]
     Source: 'crates/sail-plan-core/src/graph/relation/sort.rs', lines 9:9-9:14 -/
@@ -60976,6 +58261,33 @@ impl_def graph.relation.sort.Sort.Insts.CoreCloneClone : core.clone.Clone
     graph.relation.sort.Sort.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::sort::{impl core::clone::Clone for sail_plan_core::graph::relation::sort::Limit}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/sort.rs', lines 19:9-19:14
+    Visibility: public -/
+def graph.relation.sort.Limit.Insts.CoreCloneClone.clone
+  (self : graph.relation.sort.Limit) : RustM graph.relation.sort.Limit := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.skip
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.fetch
+  let o2 ←
+    core.option.Option.Insts.CoreCloneClone.clone core.U64.Insts.CoreCloneClone
+      self.resolved_skip
+  let o3 ←
+    core.option.Option.Insts.CoreCloneClone.clone core.U64.Insts.CoreCloneClone
+      self.resolved_fetch
+  ok
+    {
+      input := ri,
+      skip := o,
+      fetch := o1,
+      resolved_skip := o2,
+      resolved_fetch := o3
+    }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::sort::{impl core::clone::Clone for sail_plan_core::graph::relation::sort::Limit}]
     Source: 'crates/sail-plan-core/src/graph/relation/sort.rs', lines 19:9-19:14 -/
 @[reducible]
@@ -60985,6 +58297,18 @@ impl_def graph.relation.sort.Limit.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.sort.Limit.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::sort::{impl core::clone::Clone for sail_plan_core::graph::relation::sort::Tail}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/sort.rs', lines 30:9-30:14
+    Visibility: public -/
+def graph.relation.sort.Tail.Insts.CoreCloneClone.clone
+  (self : graph.relation.sort.Tail) : RustM graph.relation.sort.Tail := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.limit
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone core.U64.Insts.CoreCloneClone
+      self.resolved_limit
+  ok { input := ri, limit := ei, resolved_limit := o }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::sort::{impl core::clone::Clone for sail_plan_core::graph::relation::sort::Tail}]
     Source: 'crates/sail-plan-core/src/graph/relation/sort.rs', lines 30:9-30:14 -/
@@ -60996,6 +58320,20 @@ impl_def graph.relation.sort.Tail.Insts.CoreCloneClone : core.clone.Clone
     graph.relation.sort.Tail.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::WithCtes}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 12:9-12:14
+    Visibility: public -/
+def graph.relation.surface.WithCtes.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.WithCtes) :
+  RustM graph.relation.surface.WithCtes
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.recursive
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
+      × graph.id.RelationId)) self.ctes
+  ok { input := ri, recursive := b, ctes := v }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::WithCtes}]
     Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 12:9-12:14 -/
 @[reducible]
@@ -61005,6 +58343,19 @@ impl_def graph.relation.surface.WithCtes.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.surface.WithCtes.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::WithRelations}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 21:9-21:14
+    Visibility: public -/
+def graph.relation.surface.WithRelations.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.WithRelations) :
+  RustM graph.relation.surface.WithRelations
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.root
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone ((core.option.Option
+      Std.I64) × graph.id.RelationId)) self.references
+  ok { root := ri, references := v }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::WithRelations}]
     Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 21:9-21:14 -/
@@ -61016,6 +58367,22 @@ impl_def graph.relation.surface.WithRelations.Insts.CoreCloneClone :
     graph.relation.surface.WithRelations.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::WithParameters}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 29:9-29:14
+    Visibility: public -/
+def graph.relation.surface.WithParameters.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.WithParameters) :
+  RustM graph.relation.surface.WithParameters
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.positional
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
+      × graph.id.ExpressionId)) self.named
+  ok { input := ri, positional := v, named := v1 }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::WithParameters}]
     Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 29:9-29:14 -/
 @[reducible]
@@ -61025,6 +58392,19 @@ impl_def graph.relation.surface.WithParameters.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.surface.WithParameters.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::NamedWindows}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 38:9-38:14
+    Visibility: public -/
+def graph.relation.surface.NamedWindows.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.NamedWindows) :
+  RustM graph.relation.surface.NamedWindows
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone (graph.id.SymbolId
+      × graph.expression.WindowSpec)) self.windows
+  ok { input := ri, windows := v }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::NamedWindows}]
     Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 38:9-38:14 -/
@@ -61036,6 +58416,15 @@ impl_def graph.relation.surface.NamedWindows.Insts.CoreCloneClone :
     graph.relation.surface.NamedWindows.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PlanIdScope}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 46:9-46:14
+    Visibility: public -/
+def graph.relation.surface.PlanIdScope.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.PlanIdScope) :
+  RustM graph.relation.surface.PlanIdScope
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PlanIdScope}]
     Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 46:9-46:14 -/
 @[reducible]
@@ -61046,6 +58435,20 @@ impl_def graph.relation.surface.PlanIdScope.Insts.CoreCloneClone :
     graph.relation.surface.PlanIdScope.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::Hint}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 54:9-54:14
+    Visibility: public -/
+def graph.relation.surface.Hint.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.Hint) :
+  RustM graph.relation.surface.Hint
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.name
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.parameters
+  ok { input := ri, «name» := si, parameters := v }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::Hint}]
     Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 54:9-54:14 -/
 @[reducible]
@@ -61054,6 +58457,31 @@ impl_def graph.relation.surface.Hint.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.relation.surface.Hint.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.surface.Hint.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PivotValueSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 63:9-63:14
+    Visibility: public -/
+def graph.relation.surface.PivotValueSyntax.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.PivotValueSyntax) :
+  RustM graph.relation.surface.PivotValueSyntax
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.values
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.alias
+  ok { values := v, «alias» := o }
+
+/-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PivotValueSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 63:9-63:14 -/
+@[reducible]
+impl_def graph.relation.surface.PivotValueSyntax.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.surface.PivotValueSyntax := {
+  clone := graph.relation.surface.PivotValueSyntax.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.surface.PivotValueSyntax.Insts.CoreCloneClone
 }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::PivotSyntax}]
@@ -61066,6 +58494,64 @@ impl_def graph.relation.surface.PivotSyntax.Insts.CoreCloneClone :
     graph.relation.surface.PivotSyntax.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::UnpivotValueSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 102:9-102:14
+    Visibility: public -/
+def graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.UnpivotValueSyntax) :
+  RustM graph.relation.surface.UnpivotValueSyntax
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.columns
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.alias
+  ok { columns := v, «alias» := o }
+
+/-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::UnpivotValueSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 102:9-102:14 -/
+@[reducible]
+impl_def graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.surface.UnpivotValueSyntax := {
+  clone := graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::UnpivotSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 110:9-110:14
+    Visibility: public -/
+def graph.relation.surface.UnpivotSyntax.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.UnpivotSyntax) :
+  RustM graph.relation.surface.UnpivotSyntax
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      graph.id.ExpressionId.Insts.CoreCloneClone) self.ids
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      graph.relation.surface.UnpivotValueSyntax.Insts.CoreCloneClone)
+      self.values
+  let si ←
+    graph.id.SymbolId.Insts.CoreCloneClone.clone self.variable_column_name
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.value_column_names
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.include_nulls
+  ok
+    {
+      input := ri,
+      ids := o,
+      values := o1,
+      variable_column_name := si,
+      value_column_names := v,
+      include_nulls := b
+    }
+
 /-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::UnpivotSyntax}]
     Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 110:9-110:14 -/
 @[reducible]
@@ -61075,6 +58561,15 @@ impl_def graph.relation.surface.UnpivotSyntax.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.surface.UnpivotSyntax.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::TableSampleMethod}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 122:9-122:14
+    Visibility: public -/
+def graph.relation.surface.TableSampleMethod.Insts.CoreCloneClone.clone
+  (self : graph.relation.surface.TableSampleMethod) :
+  RustM graph.relation.surface.TableSampleMethod
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::relation::surface::{impl core::clone::Clone for sail_plan_core::graph::relation::surface::TableSampleMethod}]
     Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 122:9-122:14 -/
@@ -61095,6 +58590,40 @@ impl_def graph.relation.surface.SurfaceRelationOp.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.surface.SurfaceRelationOp.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::relation::window::{impl core::clone::Clone for sail_plan_core::graph::relation::window::WindowItem}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/window.rs', lines 8:9-8:14
+    Visibility: public -/
+def graph.relation.window.WindowItem.Insts.CoreCloneClone.clone
+  (self : graph.relation.window.WindowItem) :
+  RustM graph.relation.window.WindowItem
+  := do
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.alias
+  ok { expression := ei, «alias» := si }
+
+/-- Trait implementation: [sail_plan_core::graph::relation::window::{impl core::clone::Clone for sail_plan_core::graph::relation::window::WindowItem}]
+    Source: 'crates/sail-plan-core/src/graph/relation/window.rs', lines 8:9-8:14 -/
+@[reducible]
+impl_def graph.relation.window.WindowItem.Insts.CoreCloneClone :
+  core.clone.Clone graph.relation.window.WindowItem := {
+  clone := graph.relation.window.WindowItem.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.relation.window.WindowItem.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::relation::window::{impl core::clone::Clone for sail_plan_core::graph::relation::window::WindowRelation}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/relation/window.rs', lines 16:9-16:14
+    Visibility: public -/
+def graph.relation.window.WindowRelation.Insts.CoreCloneClone.clone
+  (self : graph.relation.window.WindowRelation) :
+  RustM graph.relation.window.WindowRelation
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.relation.window.WindowItem.Insts.CoreCloneClone self.items
+  ok { input := ri, items := v }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::window::{impl core::clone::Clone for sail_plan_core::graph::relation::window::WindowRelation}]
     Source: 'crates/sail-plan-core/src/graph/relation/window.rs', lines 16:9-16:14 -/
@@ -61362,64 +58891,6 @@ impl_def graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind :
   ne := core.cmp.PartialEq.ne.default
     graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind
 }
-
-/-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::ExternalFunctionBinding}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 152:9-152:14
-    Visibility: public -/
-def graph.resources.ExternalFunctionBinding.Insts.CoreCloneClone.clone
-  (self : graph.resources.ExternalFunctionBinding) :
-  RustM graph.resources.ExternalFunctionBinding
-  := do
-  let st ← graph.symbol.SymbolTable.Insts.CoreCloneClone.clone self.symbols
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.data_type.DataType.Insts.CoreCloneClone self.data_types
-  let vs ← graph.value.ValueStore.Insts.CoreCloneClone.clone self.values
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.key_name
-  let i ← core.U32.Insts.CoreCloneClone.clone self.key_version
-  let si1 ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.primitive_name
-  let i1 ← core.U32.Insts.CoreCloneClone.clone self.primitive_version
-  let fk ← graph.resources.FunctionKind.Insts.CoreCloneClone.clone self.kind
-  let fo ←
-    graph.resources.FunctionOptions.Insts.CoreCloneClone.clone self.options
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      (core.option.Option.Insts.CoreCloneClone
-      graph.id.DataTypeId.Insts.CoreCloneClone) self.coercions
-  let v2 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      (core.option.Option.Insts.CoreCloneClone
-      graph.value.TypedValue.Insts.CoreCloneClone) self.argument_constants
-  let f ← graph.data_type.Field.Insts.CoreCloneClone.clone self.return_field
-  let ep ←
-    graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
-      self.properties
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.value.TypedValue.Insts.CoreCloneClone self.folded_literal
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.Box.Insts.CoreCloneClone
-      graph.expression.fragment.ExpressionFragment.Insts.CoreCloneClone)
-      self.expansion
-  ok
-    {
-      symbols := st,
-      data_types := v,
-      values := vs,
-      key_name := si,
-      key_version := i,
-      primitive_name := si1,
-      primitive_version := i1,
-      kind := fk,
-      options := fo,
-      coercions := v1,
-      argument_constants := v2,
-      return_field := f,
-      properties := ep,
-      folded_literal := o,
-      expansion := o1
-    }
 
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::ExternalFunctionBinding}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 152:9-152:14 -/

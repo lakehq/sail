@@ -735,22 +735,11 @@ fn default_generator_column_names(
     }
 }
 
-fn infer_generator_output_names(
+fn intern_generator_output_names(
     graph: &mut PlanGraph,
-    generator_expr: ExpressionId,
-    input_scope: &ScopeInfo,
-    case_sensitive: bool,
+    kind: u8,
+    is_map: bool,
 ) -> PlanResult<Vec<SymbolId>> {
-    let arg_data_type = generator_arg_data_type(graph, generator_expr, input_scope, case_sensitive);
-    let kind = generator_function_kind(graph, generator_expr);
-    if kind == 3 {
-        // `inline` / `inline_outer`: expand struct field names from `List<Struct<...>>`.
-        if let Some(field_names) = inline_struct_field_names(graph, arg_data_type) {
-            return Ok(field_names);
-        }
-    }
-    let is_map = is_map_data_type(graph, arg_data_type)
-        || generator_arg_is_map(graph, generator_expr, input_scope, case_sensitive);
     if kind == 1 {
         let pos = graph.intern_symbol("pos")?;
         if is_map {
@@ -774,6 +763,24 @@ fn infer_generator_output_names(
     }
     let col = graph.intern_symbol("col")?;
     Ok(vec![col])
+}
+
+fn infer_generator_output_names(
+    graph: &mut PlanGraph,
+    generator_expr: ExpressionId,
+    input_scope: &ScopeInfo,
+    case_sensitive: bool,
+) -> PlanResult<Vec<SymbolId>> {
+    let arg_data_type = generator_arg_data_type(graph, generator_expr, input_scope, case_sensitive);
+    let kind = generator_function_kind(graph, generator_expr);
+    if kind == 3
+        && let Some(field_names) = inline_struct_field_names(graph, arg_data_type)
+    {
+        return Ok(field_names);
+    }
+    let is_map = is_map_data_type(graph, arg_data_type)
+        || generator_arg_is_map(graph, generator_expr, input_scope, case_sensitive);
+    intern_generator_output_names(graph, kind, is_map)
 }
 
 fn generator_arg_data_type(

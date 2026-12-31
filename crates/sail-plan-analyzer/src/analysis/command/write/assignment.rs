@@ -378,26 +378,44 @@ fn is_strict_numeric_widening(source: &DataType, target: &DataType) -> bool {
     }
 }
 
+fn is_date32_type(ty: &DataType) -> bool {
+    matches!(ty, DataType::Date32)
+}
+
+fn is_strict_store_mode(mode: StoreAssignmentMode) -> bool {
+    matches!(mode, StoreAssignmentMode::Strict)
+}
+
+fn is_legacy_store_mode(mode: StoreAssignmentMode) -> bool {
+    matches!(mode, StoreAssignmentMode::Legacy)
+}
+
+fn is_direct_scalar_store_compatible(source: &DataType, target: &DataType) -> bool {
+    let both_utf8 = is_utf8_type(source) && is_utf8_type(target);
+    let both_binary = is_binary_type(source) && is_binary_type(target);
+    let date_to_ts = is_date32_type(source) && is_timestamp_type(target);
+    let both_ts = is_timestamp_type(source) && is_timestamp_type(target);
+    both_utf8 || both_binary || date_to_ts || both_ts
+}
+
 fn is_scalar_store_compatible(
     source: &DataType,
     target: &DataType,
     mode: StoreAssignmentMode,
 ) -> bool {
-    if (is_utf8_type(source) && is_utf8_type(target))
-        || (is_binary_type(source) && is_binary_type(target))
-        || (matches!(source, DataType::Date32) && is_timestamp_type(target))
-        || (is_timestamp_type(source) && is_timestamp_type(target))
-    {
+    if is_direct_scalar_store_compatible(source, target) {
         return true;
     }
-    if is_timestamp_type(source) && matches!(target, DataType::Date32) {
-        return !matches!(mode, StoreAssignmentMode::Strict);
+    let ts_to_date = is_timestamp_type(source) && is_date32_type(target);
+    if ts_to_date {
+        return !is_strict_store_mode(mode);
     }
-    if is_numeric_type(source) && is_numeric_type(target) {
-        return !matches!(mode, StoreAssignmentMode::Strict)
-            || is_strict_numeric_widening(source, target);
+    let both_numeric = is_numeric_type(source) && is_numeric_type(target);
+    if both_numeric {
+        return !is_strict_store_mode(mode) || is_strict_numeric_widening(source, target);
     }
-    if matches!(mode, StoreAssignmentMode::Legacy) && is_utf8_type(target) {
+    let legacy_to_utf8 = is_legacy_store_mode(mode) && is_utf8_type(target);
+    if legacy_to_utf8 {
         return !is_compound_type(source);
     }
     false

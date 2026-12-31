@@ -324,6 +324,48 @@ impl SimplifyPredicatesExpressionRewriter {
         }
     }
 
+    fn try_simplify_logical_binary(
+        &mut self,
+        graph: &mut PlanGraph,
+        operator: BinaryOperator,
+        identity: bool,
+        left: ExpressionId,
+        right: ExpressionId,
+        field: &Field,
+        origin: Origin,
+    ) -> PlanResult<Option<ExpressionId>> {
+        let left_value = boolean_literal_value(graph, left);
+        let right_value = boolean_literal_value(graph, right);
+        if left_value == Some(identity) {
+            self.changed = true;
+            return Ok(Some(right));
+        }
+        if right_value == Some(identity) {
+            self.changed = true;
+            return Ok(Some(left));
+        }
+        // Only discard the other side of AND false or OR true if it is pure and total.
+        let can_absorb = (left_value == Some(!identity) && is_pure_total_expression(graph, right))
+            || (right_value == Some(!identity) && is_pure_total_expression(graph, left));
+        if can_absorb {
+            self.changed = true;
+            return Ok(Some(self.add_boolean_literal(
+                graph,
+                !identity,
+                field.clone(),
+                origin,
+            )?));
+        }
+        if operator == BinaryOperator::Or
+            && let Some(factored) =
+                self.try_factor_or_common_conjuncts(graph, left, right, field, origin)?
+        {
+            self.changed = true;
+            return Ok(Some(factored));
+        }
+        Ok(None)
+    }
+
     fn simplify_binary(
         &mut self,
         graph: &mut PlanGraph,
@@ -339,31 +381,12 @@ impl SimplifyPredicatesExpressionRewriter {
             BinaryOperator::Or => Some(false),
             _ => None,
         };
-        if let Some(identity) = identity {
-            let left_value = boolean_literal_value(graph, left);
-            let right_value = boolean_literal_value(graph, right);
-            if left_value == Some(identity) {
-                self.changed = true;
-                return Ok(right);
-            }
-            if right_value == Some(identity) {
-                self.changed = true;
-                return Ok(left);
-            }
-            // Only discard the other side of AND false or OR true if it is pure and total.
-            if (left_value == Some(!identity) && is_pure_total_expression(graph, right))
-                || (right_value == Some(!identity) && is_pure_total_expression(graph, left))
-            {
-                self.changed = true;
-                return self.add_boolean_literal(graph, !identity, field, origin);
-            }
-            if operator == BinaryOperator::Or
-                && let Some(factored) =
-                    self.try_factor_or_common_conjuncts(graph, left, right, &field, origin)?
-            {
-                self.changed = true;
-                return Ok(factored);
-            }
+        if let Some(identity) = identity
+            && let Some(simplified) = self.try_simplify_logical_binary(
+                graph, operator, identity, left, right, &field, origin,
+            )?
+        {
+            return Ok(simplified);
         }
         graph.add_expression(Expression {
             kind: ExpressionKind::Binary {

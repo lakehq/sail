@@ -104,6 +104,61 @@ pub(crate) fn rewrite_in_subquery(
     })
 }
 
+fn merge_in_subquery_keys(
+    graph: &mut PlanGraph,
+    mut equi_keys: Vec<JoinKeyPair>,
+    mut residual_filter: Option<ExpressionId>,
+    in_keys: Vec<JoinKeyPair>,
+    negated: bool,
+    ctx: SubqueryRewriteContext<'_>,
+) -> PlanResult<(Vec<JoinKeyPair>, Option<ExpressionId>)> {
+    let use_multi_key_null_aware_filter = negated && in_keys.len() > 1;
+    if !use_multi_key_null_aware_filter {
+        for pair in in_keys {
+            equi_keys.push(pair);
+        }
+        return Ok((equi_keys, residual_filter));
+    }
+    if !equi_keys.is_empty() {
+        residual_filter = conjoin_pair_exprs(
+            graph,
+            residual_filter,
+            equi_keys.as_slice(),
+            false,
+            ctx.boolean_type,
+            ctx.and_name,
+            ctx.origin,
+        )?;
+        equi_keys = Vec::new();
+    }
+    residual_filter = conjoin_pair_exprs(
+        graph,
+        residual_filter,
+        in_keys.as_slice(),
+        true,
+        ctx.boolean_type,
+        ctx.and_name,
+        ctx.origin,
+    )?;
+    Ok((equi_keys, residual_filter))
+}
+
+fn prepare_value_in_subquery_input(
+    graph: &mut PlanGraph,
+    clean_sub: RelationId,
+    sub_schema: RelationSchema,
+    equi_keys: Vec<JoinKeyPair>,
+    has_residual_filter: bool,
+    origin: Origin,
+) -> PlanResult<(RelationId, RelationSchema, Vec<JoinKeyPair>)> {
+    if has_residual_filter {
+        return Ok((clean_sub, sub_schema, equi_keys));
+    }
+    let (proj_sub, proj_schema, projected_keys) =
+        project_subquery_equi_keys(graph, clean_sub, equi_keys.as_slice(), origin)?;
+    Ok((proj_sub, proj_schema, projected_keys))
+}
+
 pub(crate) fn rewrite_value_in_subquery(
     graph: &mut PlanGraph,
     current: &mut RelationId,
@@ -118,7 +173,7 @@ pub(crate) fn rewrite_value_in_subquery(
     let orig_sub_schema = graph.require_relation_schema(subquery, origin)?.clone();
     let (clean_sub, corr_filter) = strip_outer_filter(graph, subquery, ctx)?;
     let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
-    let (mut equi_keys, mut residual_filter) = split_join_equi_keys(
+    let (equi_keys, residual_filter) = split_join_equi_keys(
         graph,
         corr_filter,
         &left_schema,
@@ -128,42 +183,16 @@ pub(crate) fn rewrite_value_in_subquery(
         origin,
     )?;
     let in_keys = build_in_subquery_key_pairs(graph, left_expr, &orig_sub_schema, origin)?;
-    let use_multi_key_null_aware_filter = negated && in_keys.len() > 1;
-    if use_multi_key_null_aware_filter {
-        if !equi_keys.is_empty() {
-            residual_filter = conjoin_pair_exprs(
-                graph,
-                residual_filter,
-                equi_keys.as_slice(),
-                false,
-                ctx.boolean_type,
-                ctx.and_name,
-                origin,
-            )?;
-            equi_keys = Vec::new();
-        }
-        residual_filter = conjoin_pair_exprs(
-            graph,
-            residual_filter,
-            in_keys.as_slice(),
-            true,
-            ctx.boolean_type,
-            ctx.and_name,
-            origin,
-        )?;
-    } else {
-        for pair in in_keys {
-            equi_keys.push(pair);
-        }
-    }
-    let (dedup_sub, dedup_schema) = if residual_filter.is_none() {
-        let (proj_sub, proj_schema, projected_keys) =
-            project_subquery_equi_keys(graph, clean_sub, equi_keys.as_slice(), origin)?;
-        equi_keys = projected_keys;
-        (proj_sub, proj_schema)
-    } else {
-        (clean_sub, sub_schema)
-    };
+    let (equi_keys, residual_filter) =
+        merge_in_subquery_keys(graph, equi_keys, residual_filter, in_keys, negated, ctx)?;
+    let (dedup_sub, dedup_schema, equi_keys) = prepare_value_in_subquery_input(
+        graph,
+        clean_sub,
+        sub_schema,
+        equi_keys,
+        residual_filter.is_some(),
+        origin,
+    )?;
     let (marked_sub, mark_attr) =
         build_exists_marker_relation(graph, dedup_sub, &dedup_schema, ctx.boolean_type, origin)?;
     let marked_schema = graph.require_relation_schema(marked_sub, origin)?.clone();
@@ -446,6 +475,26 @@ fn struct_call_arg_exprs(graph: &PlanGraph, left_expr: ExpressionId) -> Option<V
     Some(out)
 }
 
+fn matching_struct_call_arg_exprs(
+    graph: &PlanGraph,
+    left_expr: ExpressionId,
+    expected_len: usize,
+) -> Option<Vec<ExpressionId>> {
+    let arg_exprs = struct_call_arg_exprs(graph, left_expr)?;
+    if arg_exprs.len() == expected_len {
+        Some(arg_exprs)
+    } else {
+        None
+    }
+}
+
+fn struct_fields_of_data_type(graph: &PlanGraph, data_type: DataTypeId) -> Option<Vec<Field>> {
+    match graph.data_type(data_type)? {
+        DataType::Struct { fields } => Some(fields.clone()),
+        _ => None,
+    }
+}
+
 fn extract_in_left_tuple_exprs(
     graph: &mut PlanGraph,
     left_expr: ExpressionId,
@@ -455,15 +504,13 @@ fn extract_in_left_tuple_exprs(
     if expected_len == 1 {
         return Ok(vec![left_expr]);
     }
-    if let Some(arg_exprs) = struct_call_arg_exprs(graph, left_expr)
-        && arg_exprs.len() == expected_len
-    {
+    if let Some(arg_exprs) = matching_struct_call_arg_exprs(graph, left_expr, expected_len) {
         return Ok(arg_exprs);
     }
     let Some(left_field) = graph.expression_field(left_expr).cloned() else {
         return Err(PlanError::InvalidProjection { origin });
     };
-    let Some(DataType::Struct { fields }) = graph.data_type(left_field.data_type).cloned() else {
+    let Some(fields) = struct_fields_of_data_type(graph, left_field.data_type) else {
         return Err(PlanError::InvalidProjection { origin });
     };
     if fields.len() != expected_len {

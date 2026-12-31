@@ -128,6 +128,120 @@ pub fn has_replace_matching_command_options(
         || find_command_option_ci(symbols, options, "replaceOn", "replace_on").is_some()
 }
 
+fn is_replace_where_mode(mode: &InsertMode) -> bool {
+    matches!(mode, InsertMode::ReplaceWhere(_))
+}
+
+fn is_overwrite_partitions_mode(mode: &InsertMode) -> bool {
+    matches!(mode, InsertMode::OverwritePartitions)
+}
+
+fn is_explicit_replace_mode(mode: &InsertMode) -> bool {
+    matches!(
+        mode,
+        InsertMode::ReplaceWhere(_) | InsertMode::ReplaceOn(_) | InsertMode::ReplaceUsing(_)
+    )
+}
+
+fn normalize_replace_on_or_using_policy(
+    symbols: &SymbolTable,
+    options: &[CommandOption],
+    mode: &InsertMode,
+    context: InsertOptionPolicyContext,
+    has_replace_where: bool,
+    replace_using_opt: Option<SymbolId>,
+    replace_on_opt: Option<SymbolId>,
+    target_alias: Option<SymbolId>,
+) -> Result<NormalizedInsertPolicy, WriteOptionPolicyError> {
+    let incompatible_replace_where = has_replace_where || is_replace_where_mode(mode);
+    if incompatible_replace_where {
+        return Err(WriteOptionPolicyError::OverwriteByFilterIncompatibleReplaceOnOrUsing);
+    }
+    let has_partition_overwrite_opt = find_command_option_ci(
+        symbols,
+        options,
+        "partitionOverwriteMode",
+        "partition_overwrite_mode",
+    )
+    .is_some();
+    let incompatible_dynamic_partition =
+        is_overwrite_partitions_mode(mode) || has_partition_overwrite_opt;
+    if incompatible_dynamic_partition {
+        return Err(WriteOptionPolicyError::DynamicPartitionOverwriteIncompatibleReplaceOnOrUsing);
+    }
+    let overwrite_schema = is_option_eq_ci(
+        symbols,
+        find_command_option_ci(symbols, options, "overwriteSchema", "overwrite_schema"),
+        "true",
+    );
+    let incompatible_on_using_or_schema = (replace_using_opt.is_some() && replace_on_opt.is_some())
+        || (context.is_overwrite && overwrite_schema);
+    if incompatible_on_using_or_schema {
+        return Err(WriteOptionPolicyError::IncompatibleReplaceOnUsingOrOverwriteSchema);
+    }
+    if is_option_eq_ci(
+        symbols,
+        find_command_option_ci(symbols, options, "dataChange", "data_change"),
+        "false",
+    ) {
+        return Err(WriteOptionPolicyError::IncompatibleDataChangeFalse);
+    }
+    if let Some(raw_columns) = replace_using_opt {
+        return Ok(NormalizedInsertPolicy::ReplaceUsingText {
+            raw_columns,
+            apply_override: context.is_overwrite,
+        });
+    }
+    if let Some(raw_condition) = replace_on_opt {
+        let missing_existing_target =
+            context.is_overwrite && context.supports_replace_on && !context.has_existing_target;
+        if missing_existing_target {
+            return Err(WriteOptionPolicyError::ReplaceOnRequiresExistingTarget);
+        }
+        return Ok(NormalizedInsertPolicy::ReplaceOnText {
+            raw_condition,
+            target_alias,
+            apply_override: context.is_overwrite,
+        });
+    }
+    Ok(NormalizedInsertPolicy::KeepMode)
+}
+
+fn resolve_dynamic_partition_overwrite(
+    symbols: &SymbolTable,
+    options: &[CommandOption],
+    default_dynamic: bool,
+) -> Result<bool, WriteOptionPolicyError> {
+    let dynamic_opt = find_command_option_ci(
+        symbols,
+        options,
+        "partitionOverwriteMode",
+        "partition_overwrite_mode",
+    );
+    match dynamic_opt {
+        Some(sym) => {
+            if is_option_eq_ci(symbols, Some(sym), "dynamic") {
+                Ok(true)
+            } else if is_option_eq_ci(symbols, Some(sym), "static") {
+                Ok(false)
+            } else {
+                Err(WriteOptionPolicyError::InvalidPartitionOverwriteMode(sym))
+            }
+        }
+        None => {
+            let overwrite_mode_opt =
+                find_command_option_ci(symbols, options, "overwrite-mode", "overwrite-mode");
+            if is_option_eq_ci(symbols, overwrite_mode_opt, "dynamic") {
+                Ok(true)
+            } else if is_option_eq_ci(symbols, overwrite_mode_opt, "static") {
+                Ok(false)
+            } else {
+                Ok(default_dynamic)
+            }
+        }
+    }
+}
+
 /// Normalizes option-derived write policies (`replaceWhere`, `replaceOn`, `replaceUsing`,
 /// `targetAlias`, `partitionOverwriteMode`, `overwrite-mode`, `overwriteSchema`, `dataChange`)
 /// in portable `sail-plan-analyzer` before frontend SQL expression parsing.
@@ -145,62 +259,22 @@ pub fn normalize_insert_option_policy(
     let replace_on_opt = find_command_option_ci(symbols, options, "replaceOn", "replace_on");
     let target_alias = find_command_option_ci(symbols, options, "targetAlias", "target_alias");
 
-    if replace_using_opt.is_some() || replace_on_opt.is_some() {
-        if has_replace_where || matches!(insert.mode, InsertMode::ReplaceWhere(_)) {
-            return Err(WriteOptionPolicyError::OverwriteByFilterIncompatibleReplaceOnOrUsing);
-        }
-        let has_partition_overwrite_opt = find_command_option_ci(
+    let has_replace_on_or_using = replace_using_opt.is_some() || replace_on_opt.is_some();
+    if has_replace_on_or_using {
+        return normalize_replace_on_or_using_policy(
             symbols,
             options,
-            "partitionOverwriteMode",
-            "partition_overwrite_mode",
-        )
-        .is_some();
-        if matches!(insert.mode, InsertMode::OverwritePartitions) || has_partition_overwrite_opt {
-            return Err(
-                WriteOptionPolicyError::DynamicPartitionOverwriteIncompatibleReplaceOnOrUsing,
-            );
-        }
-        let overwrite_schema = is_option_eq_ci(
-            symbols,
-            find_command_option_ci(symbols, options, "overwriteSchema", "overwrite_schema"),
-            "true",
+            &insert.mode,
+            context,
+            has_replace_where,
+            replace_using_opt,
+            replace_on_opt,
+            target_alias,
         );
-        if (replace_using_opt.is_some() && replace_on_opt.is_some())
-            || (context.is_overwrite && overwrite_schema)
-        {
-            return Err(WriteOptionPolicyError::IncompatibleReplaceOnUsingOrOverwriteSchema);
-        }
-        if is_option_eq_ci(
-            symbols,
-            find_command_option_ci(symbols, options, "dataChange", "data_change"),
-            "false",
-        ) {
-            return Err(WriteOptionPolicyError::IncompatibleDataChangeFalse);
-        }
-        if let Some(raw_columns) = replace_using_opt {
-            return Ok(NormalizedInsertPolicy::ReplaceUsingText {
-                raw_columns,
-                apply_override: context.is_overwrite,
-            });
-        }
-        if let Some(raw_condition) = replace_on_opt {
-            if context.is_overwrite && context.supports_replace_on && !context.has_existing_target {
-                return Err(WriteOptionPolicyError::ReplaceOnRequiresExistingTarget);
-            }
-            return Ok(NormalizedInsertPolicy::ReplaceOnText {
-                raw_condition,
-                target_alias,
-                apply_override: context.is_overwrite,
-            });
-        }
     }
 
-    if !matches!(
-        insert.mode,
-        InsertMode::ReplaceWhere(_) | InsertMode::ReplaceOn(_) | InsertMode::ReplaceUsing(_)
-    ) && context.is_overwrite
-    {
+    let check_overwrite_options = !is_explicit_replace_mode(&insert.mode) && context.is_overwrite;
+    if check_overwrite_options {
         if context.honor_replace_where
             && let Some(raw_condition) = replace_where_opt
         {
@@ -209,34 +283,11 @@ pub fn normalize_insert_option_policy(
                 target_alias,
             });
         }
-        let dynamic_opt = find_command_option_ci(
+        let is_dynamic = resolve_dynamic_partition_overwrite(
             symbols,
             options,
-            "partitionOverwriteMode",
-            "partition_overwrite_mode",
-        );
-        let is_dynamic = match dynamic_opt {
-            Some(sym) => {
-                if is_option_eq_ci(symbols, Some(sym), "dynamic") {
-                    true
-                } else if is_option_eq_ci(symbols, Some(sym), "static") {
-                    false
-                } else {
-                    return Err(WriteOptionPolicyError::InvalidPartitionOverwriteMode(sym));
-                }
-            }
-            None => {
-                let overwrite_mode_opt =
-                    find_command_option_ci(symbols, options, "overwrite-mode", "overwrite-mode");
-                if is_option_eq_ci(symbols, overwrite_mode_opt, "dynamic") {
-                    true
-                } else if is_option_eq_ci(symbols, overwrite_mode_opt, "static") {
-                    false
-                } else {
-                    context.default_dynamic_partition_overwrite
-                }
-            }
-        };
+            context.default_dynamic_partition_overwrite,
+        )?;
         if is_dynamic {
             return Ok(NormalizedInsertPolicy::DynamicPartitionOverwrite);
         }

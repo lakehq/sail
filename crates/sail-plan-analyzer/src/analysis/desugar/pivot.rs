@@ -90,6 +90,65 @@ struct PivotFilterRewriter {
     force_ignore_nulls: bool,
 }
 
+fn merge_pivot_filter_condition(
+    graph: &mut PlanGraph,
+    existing: Option<ExpressionId>,
+    condition: ExpressionId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    match existing {
+        Some(existing) => graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::And,
+                left: existing,
+                right: condition,
+            },
+            origin,
+        )),
+        None => Ok(condition),
+    }
+}
+
+fn apply_pivot_ignore_nulls(
+    graph: &mut PlanGraph,
+    call: &mut FunctionCall,
+    force_ignore_nulls: bool,
+    origin: Origin,
+) -> PlanResult<()> {
+    let should_apply = force_ignore_nulls && is_first_or_last_call(graph, call);
+    if !should_apply {
+        return Ok(());
+    }
+    if call.arguments.len() >= 2 {
+        let bool_type = graph.add_data_type(DataType::Boolean)?;
+        let true_value = graph.add_value(Value::Boolean(true))?;
+        let true_expr = graph.add_expression(Expression::new(
+            ExpressionKind::Literal(TypedValue {
+                data_type: bool_type,
+                value: Some(true_value),
+            }),
+            origin,
+        ))?;
+        call.arguments[1].expression = true_expr;
+    } else if call.ignore_nulls.is_none() {
+        call.ignore_nulls = Some(true);
+    }
+    Ok(())
+}
+
+fn sync_pending_pivot_syntax(
+    call: &mut FunctionCall,
+    merged: ExpressionId,
+    force_ignore_nulls: bool,
+) {
+    if let Deferred::Pending(ref mut syntax) = call.function {
+        syntax.filter = Some(merged);
+        if force_ignore_nulls && call.ignore_nulls == Some(true) {
+            syntax.ignore_nulls = Some(true);
+        }
+    }
+}
+
 impl ExpressionRewriter for PivotFilterRewriter {
     fn rewrite(
         &mut self,
@@ -102,42 +161,12 @@ impl ExpressionRewriter for PivotFilterRewriter {
         match expression.kind {
             ExpressionKind::FunctionCall(mut call) => {
                 if is_aggregate_call(graph, id) {
-                    let merged = match call.filter {
-                        Some(existing) => graph.add_expression(Expression::new(
-                            ExpressionKind::Binary {
-                                operator: BinaryOperator::And,
-                                left: existing,
-                                right: self.condition,
-                            },
-                            origin,
-                        ))?,
-                        None => self.condition,
-                    };
-                    if self.force_ignore_nulls && is_first_or_last_call(graph, &call) {
-                        if call.arguments.len() >= 2 {
-                            let bool_type = graph.add_data_type(DataType::Boolean)?;
-                            let true_value = graph.add_value(Value::Boolean(true))?;
-                            let true_expr = graph.add_expression(Expression::new(
-                                ExpressionKind::Literal(TypedValue {
-                                    data_type: bool_type,
-                                    value: Some(true_value),
-                                }),
-                                origin,
-                            ))?;
-                            call.arguments[1].expression = true_expr;
-                        } else if call.ignore_nulls.is_none() {
-                            call.ignore_nulls = Some(true);
-                        }
-                    }
+                    let merged =
+                        merge_pivot_filter_condition(graph, call.filter, self.condition, origin)?;
+                    apply_pivot_ignore_nulls(graph, &mut call, self.force_ignore_nulls, origin)?;
                     call.site = graph.allocate_site_id()?;
                     call.filter = Some(merged);
-                    if let Deferred::Pending(mut syntax) = call.function {
-                        syntax.filter = Some(merged);
-                        if self.force_ignore_nulls && call.ignore_nulls == Some(true) {
-                            syntax.ignore_nulls = Some(true);
-                        }
-                        call.function = Deferred::Pending(syntax);
-                    }
+                    sync_pending_pivot_syntax(&mut call, merged, self.force_ignore_nulls);
                     graph
                         .add_expression(Expression::new(ExpressionKind::FunctionCall(call), origin))
                 } else {

@@ -5,11 +5,11 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    Attribute, BinaryOperator, ColumnReference, DataType, Deferred, Expression, ExpressionId,
-    ExpressionKind, ExpressionProperties, Field, Filter, Join, JoinCondition, JoinKeyPair,
-    JoinKind, Origin, PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema,
-    SelectItem, SortOrderExpression, TypedValue, Value, WindowExpression, WindowItem,
-    WindowRelation, WindowSpec,
+    Attribute, BinaryOperator, ColumnReference, DataType, DataTypeId, Deferred, Expression,
+    ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, Join, JoinCondition,
+    JoinKeyPair, JoinKind, Origin, PlanGraph, Project, Relation, RelationId, RelationKind,
+    RelationSchema, SelectItem, SortOrderExpression, TypedValue, Value, WindowExpression,
+    WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::combine_conjuncts;
 
@@ -457,6 +457,105 @@ fn build_row_number_window_relation(
     Ok((win_relation, rn_attr))
 }
 
+struct RnBoundSpec<'a> {
+    bound: u64,
+    lit_name: &'a str,
+    cmp_name: &'a str,
+    operator: BinaryOperator,
+}
+
+fn build_rn_bound_predicate(
+    graph: &mut PlanGraph,
+    rn_col: ExpressionId,
+    int32_type: DataTypeId,
+    spec: RnBoundSpec<'_>,
+    ctx: SubqueryRewriteContext<'_>,
+) -> PlanResult<ExpressionId> {
+    let origin = ctx.origin;
+    let bound_i32 = if spec.bound > i32::MAX as u64 {
+        i32::MAX
+    } else {
+        spec.bound as i32
+    };
+    let lit_sym = graph.intern_symbol(spec.lit_name)?;
+    let lit_val = graph.add_value(Value::Int32(bound_i32))?;
+    let lit_expr = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: int32_type,
+            value: Some(lit_val),
+        }),
+        field: Deferred::Ready(Field::new(lit_sym, int32_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    let cmp_sym = graph.intern_symbol(spec.cmp_name)?;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: spec.operator,
+            left: rn_col,
+            right: lit_expr,
+        },
+        field: Deferred::Ready(Field::new(cmp_sym, ctx.boolean_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })
+}
+
+fn append_optional_rn_offset_pred(
+    graph: &mut PlanGraph,
+    rn_col: ExpressionId,
+    int32_type: DataTypeId,
+    offset: u64,
+    ctx: SubqueryRewriteContext<'_>,
+    preds: &mut Vec<ExpressionId>,
+) -> PlanResult<()> {
+    if offset == 0 {
+        return Ok(());
+    }
+    let gt_expr = build_rn_bound_predicate(
+        graph,
+        rn_col,
+        int32_type,
+        RnBoundSpec {
+            bound: offset,
+            lit_name: "__sail_rn_off",
+            cmp_name: "__sail_rn_gt",
+            operator: BinaryOperator::GreaterThan,
+        },
+        ctx,
+    )?;
+    preds.push(gt_expr);
+    Ok(())
+}
+
+fn append_optional_rn_fetch_pred(
+    graph: &mut PlanGraph,
+    rn_col: ExpressionId,
+    int32_type: DataTypeId,
+    offset: u64,
+    fetch: Option<u64>,
+    ctx: SubqueryRewriteContext<'_>,
+    preds: &mut Vec<ExpressionId>,
+) -> PlanResult<()> {
+    let Some(lim) = fetch else {
+        return Ok(());
+    };
+    let lte_expr = build_rn_bound_predicate(
+        graph,
+        rn_col,
+        int32_type,
+        RnBoundSpec {
+            bound: offset.saturating_add(lim),
+            lit_name: "__sail_rn_end",
+            cmp_name: "__sail_rn_lte",
+            operator: BinaryOperator::LessThanOrEqual,
+        },
+        ctx,
+    )?;
+    preds.push(lte_expr);
+    Ok(())
+}
+
 fn build_rn_range_filter(
     graph: &mut PlanGraph,
     input: RelationId,
@@ -474,67 +573,8 @@ fn build_rn_range_filter(
         origin,
     })?;
     let mut preds = Vec::new();
-    if offset > 0 {
-        let off_i32 = if offset > i32::MAX as u64 {
-            i32::MAX
-        } else {
-            offset as i32
-        };
-        let off_sym = graph.intern_symbol("__sail_rn_off")?;
-        let off_val = graph.add_value(Value::Int32(off_i32))?;
-        let off_lit = graph.add_expression(Expression {
-            kind: ExpressionKind::Literal(TypedValue {
-                data_type: int32_type,
-                value: Some(off_val),
-            }),
-            field: Deferred::Ready(Field::new(off_sym, int32_type, false)),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-            origin,
-        })?;
-        let gt_sym = graph.intern_symbol("__sail_rn_gt")?;
-        let gt_expr = graph.add_expression(Expression {
-            kind: ExpressionKind::Binary {
-                operator: BinaryOperator::GreaterThan,
-                left: rn_col,
-                right: off_lit,
-            },
-            field: Deferred::Ready(Field::new(gt_sym, ctx.boolean_type, false)),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-            origin,
-        })?;
-        preds.push(gt_expr);
-    }
-    if let Some(lim) = fetch {
-        let end_u64 = offset.saturating_add(lim);
-        let end_i32 = if end_u64 > i32::MAX as u64 {
-            i32::MAX
-        } else {
-            end_u64 as i32
-        };
-        let end_sym = graph.intern_symbol("__sail_rn_end")?;
-        let end_val = graph.add_value(Value::Int32(end_i32))?;
-        let end_lit = graph.add_expression(Expression {
-            kind: ExpressionKind::Literal(TypedValue {
-                data_type: int32_type,
-                value: Some(end_val),
-            }),
-            field: Deferred::Ready(Field::new(end_sym, int32_type, false)),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-            origin,
-        })?;
-        let lte_sym = graph.intern_symbol("__sail_rn_lte")?;
-        let lte_expr = graph.add_expression(Expression {
-            kind: ExpressionKind::Binary {
-                operator: BinaryOperator::LessThanOrEqual,
-                left: rn_col,
-                right: end_lit,
-            },
-            field: Deferred::Ready(Field::new(lte_sym, ctx.boolean_type, false)),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-            origin,
-        })?;
-        preds.push(lte_expr);
-    }
+    append_optional_rn_offset_pred(graph, rn_col, int32_type, offset, ctx, &mut preds)?;
+    append_optional_rn_fetch_pred(graph, rn_col, int32_type, offset, fetch, ctx, &mut preds)?;
     let Some(predicate) = combine_conjuncts(
         graph,
         preds.as_slice(),

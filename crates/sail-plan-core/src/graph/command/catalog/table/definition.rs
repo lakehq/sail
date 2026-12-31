@@ -120,8 +120,8 @@ pub struct BucketBy {
 
 /// Portable table definition describing object structure and persistent properties,
 /// independent of creation mode.
-#[derive(Clone, Default)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, Default, PartialEq, Eq))]
 pub struct TableDefinition {
     pub external: bool,
     pub columns: Vec<TableColumnDefinition>,

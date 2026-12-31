@@ -37,8 +37,8 @@ impl ColumnMapping {
 }
 
 /// Shared write configuration attached to input-driven writes and streaming sinks.
-#[derive(Clone, Default)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, Default, PartialEq, Eq))]
 pub struct WriteOptions {
     pub options: Vec<CommandOption>,
     pub sort_columns: Vec<WriteSortColumn>,

@@ -345,6 +345,33 @@ impl DesugarPlanRelationRewriter {
         ))
     }
 
+    fn build_deduplicate_on_expressions(
+        graph: &mut PlanGraph,
+        input_scope: &ScopeInfo,
+        column_names: &[SymbolId],
+        all_columns_as_keys: bool,
+        origin: Origin,
+    ) -> PlanResult<(Option<Vec<ExpressionId>>, bool)> {
+        let use_all = all_columns_as_keys || column_names.is_empty();
+        if !use_all {
+            return Ok((
+                Some(build_column_expr_list(graph, column_names, origin)?),
+                true,
+            ));
+        }
+        if input_scope.columns.is_empty() {
+            return Ok((None, false));
+        }
+        let use_visible = scope_has_hidden_columns(input_scope)
+            && count_visible_columns(input_scope.columns.as_slice()) > 0;
+        let exprs = if use_visible {
+            build_visible_indexed_column_expr_list(graph, input_scope.columns.as_slice(), origin)?
+        } else {
+            build_indexed_column_expr_list(graph, input_scope.columns.as_slice(), origin)?
+        };
+        Ok((Some(exprs), true))
+    }
+
     fn desugar_deduplicate(
         &self,
         graph: &mut PlanGraph,
@@ -356,40 +383,13 @@ impl DesugarPlanRelationRewriter {
     ) -> PlanResult<(RelationId, ScopeInfo)> {
         let mapped_input = require_mapped_relation(mapped, input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
-        let (on_expressions, is_on) = if all_columns_as_keys || column_names.is_empty() {
-            if input_scope.columns.is_empty() {
-                (None, false)
-            } else if scope_has_hidden_columns(&input_scope)
-                && count_visible_columns(input_scope.columns.as_slice()) > 0
-            {
-                (
-                    Some(build_visible_indexed_column_expr_list(
-                        graph,
-                        input_scope.columns.as_slice(),
-                        origin,
-                    )?),
-                    true,
-                )
-            } else {
-                (
-                    Some(build_indexed_column_expr_list(
-                        graph,
-                        input_scope.columns.as_slice(),
-                        origin,
-                    )?),
-                    true,
-                )
-            }
-        } else {
-            (
-                Some(build_column_expr_list(
-                    graph,
-                    column_names.as_slice(),
-                    origin,
-                )?),
-                true,
-            )
-        };
+        let (on_expressions, is_on) = Self::build_deduplicate_on_expressions(
+            graph,
+            &input_scope,
+            column_names.as_slice(),
+            all_columns_as_keys,
+            origin,
+        )?;
         let rewritten = graph.add_relation_detached(Relation::new(
             RelationKind::Distinct(Distinct {
                 input: mapped_input,

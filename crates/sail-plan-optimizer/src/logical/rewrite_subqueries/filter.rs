@@ -990,6 +990,21 @@ fn is_bare_resolved_column(graph: &PlanGraph, id: ExpressionId) -> bool {
     }
 }
 
+fn is_utf8_cast_target(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn float_zero_literal_value(data_type: &DataType) -> Option<Value> {
+    match data_type {
+        DataType::Float32 => Some(Value::Float32Bits(0)),
+        DataType::Float64 => Some(Value::Float64Bits(0)),
+        _ => None,
+    }
+}
+
 fn normalize_float_to_string_cast_expr(
     graph: &mut PlanGraph,
     expr_id: ExpressionId,
@@ -1005,22 +1020,17 @@ fn normalize_float_to_string_cast_expr(
     let Some(target_dt) = graph.data_type(cast.target_type) else {
         return Ok(expr_id);
     };
-    if !matches!(
-        target_dt,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    ) {
+    if !is_utf8_cast_target(target_dt) {
         return Ok(expr_id);
     }
     let Some(src_field) = graph.expression_field(cast.expression).cloned() else {
         return Ok(expr_id);
     };
-    let Some(src_dt) = graph.data_type(src_field.data_type).cloned() else {
+    let Some(src_dt) = graph.data_type(src_field.data_type) else {
         return Ok(expr_id);
     };
-    let zero_val = match src_dt {
-        DataType::Float32 => Value::Float32Bits(0),
-        DataType::Float64 => Value::Float64Bits(0),
-        _ => return Ok(expr_id),
+    let Some(zero_val) = float_zero_literal_value(src_dt) else {
+        return Ok(expr_id);
     };
     let zero_sym = graph.intern_symbol("__sail_zero")?;
     let zero_val_id = graph.add_value(zero_val)?;

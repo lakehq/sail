@@ -22,35 +22,16 @@ pub(crate) fn resolve_command_executable_inputs(command: &Command) -> Vec<Relati
     }
 }
 
-/// Applies provider-supplied physical distribution and ordering requirements to the primary
-/// executable input slot of a command by inserting detached portable `Repartition` and `Sort`
-/// operators without modifying `PlanGraph::root`.
-pub(crate) fn enforce_command_physical_requirements(
+fn apply_write_distribution(
     graph: &mut PlanGraph,
-    requirements: &CommandPhysicalRequirements,
+    current: RelationId,
+    distribution: &WriteDistribution,
+    input_schema: &RelationSchema,
     schema_bindings: &[SchemaBinding],
-    skipped: bool,
     origin: Origin,
-    executable_inputs: &mut [RelationId],
-) -> PlanResult<()> {
-    if skipped || executable_inputs.is_empty() {
-        return Ok(());
-    }
-    let has_distribution = !matches!(
-        requirements.required_distribution,
-        WriteDistribution::Unspecified
-    );
-    let has_ordering = !requirements.required_ordering.is_empty();
-    if !has_distribution && !has_ordering {
-        return Ok(());
-    }
-    let mut current = executable_inputs[0];
-    let Some(input_schema) = graph.relation_schema(current).cloned() else {
-        return Err(PlanError::InvalidGraph { origin });
-    };
-
-    match &requirements.required_distribution {
-        WriteDistribution::Unspecified => {}
+) -> PlanResult<RelationId> {
+    match distribution {
+        WriteDistribution::Unspecified => Ok(current),
         WriteDistribution::SinglePartition => {
             let mut relation = Relation::new(
                 RelationKind::Repartition(Repartition {
@@ -61,12 +42,12 @@ pub(crate) fn enforce_command_physical_requirements(
                 origin,
             );
             relation.schema = Deferred::Ready(input_schema.clone());
-            current = graph.add_relation_detached(relation)?;
+            graph.add_relation_detached(relation)
         }
         WriteDistribution::HashPartitioned(cols) => {
             let hash_exprs = build_hash_expressions(
                 graph,
-                &input_schema,
+                input_schema,
                 schema_bindings,
                 cols.as_slice(),
                 origin,
@@ -80,31 +61,83 @@ pub(crate) fn enforce_command_physical_requirements(
                 origin,
             );
             relation.schema = Deferred::Ready(input_schema.clone());
-            current = graph.add_relation_detached(relation)?;
+            graph.add_relation_detached(relation)
         }
     }
+}
 
-    if has_ordering {
-        let order = build_sort_orders(
-            graph,
-            &input_schema,
-            schema_bindings,
-            requirements.required_ordering.as_slice(),
-            origin,
-        )?;
-        let mut relation = Relation::new(
-            RelationKind::Sort(Sort {
-                input: current,
-                order,
-                is_global: false,
-                fetch: None,
-            }),
-            origin,
-        );
-        relation.schema = Deferred::Ready(input_schema);
-        current = graph.add_relation_detached(relation)?;
+fn apply_write_ordering(
+    graph: &mut PlanGraph,
+    current: RelationId,
+    ordering: &[WriteSortRequirement],
+    input_schema: RelationSchema,
+    schema_bindings: &[SchemaBinding],
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    if ordering.is_empty() {
+        return Ok(current);
     }
+    let order = build_sort_orders(graph, &input_schema, schema_bindings, ordering, origin)?;
+    let mut relation = Relation::new(
+        RelationKind::Sort(Sort {
+            input: current,
+            order,
+            is_global: false,
+            fetch: None,
+        }),
+        origin,
+    );
+    relation.schema = Deferred::Ready(input_schema);
+    graph.add_relation_detached(relation)
+}
 
+fn has_command_physical_requirements(requirements: &CommandPhysicalRequirements) -> bool {
+    if !matches!(
+        requirements.required_distribution,
+        WriteDistribution::Unspecified
+    ) {
+        return true;
+    }
+    !requirements.required_ordering.is_empty()
+}
+
+/// Applies provider-supplied physical distribution and ordering requirements to the primary
+/// executable input slot of a command by inserting detached portable `Repartition` and `Sort`
+/// operators without modifying `PlanGraph::root`.
+pub(crate) fn enforce_command_physical_requirements(
+    graph: &mut PlanGraph,
+    requirements: &CommandPhysicalRequirements,
+    schema_bindings: &[SchemaBinding],
+    skipped: bool,
+    origin: Origin,
+    executable_inputs: &mut [RelationId],
+) -> PlanResult<()> {
+    let skip_enforcement = skipped || executable_inputs.is_empty();
+    if skip_enforcement {
+        return Ok(());
+    }
+    if !has_command_physical_requirements(requirements) {
+        return Ok(());
+    }
+    let Some(input_schema) = graph.relation_schema(executable_inputs[0]).cloned() else {
+        return Err(PlanError::InvalidGraph { origin });
+    };
+    let current = apply_write_distribution(
+        graph,
+        executable_inputs[0],
+        &requirements.required_distribution,
+        &input_schema,
+        schema_bindings,
+        origin,
+    )?;
+    let current = apply_write_ordering(
+        graph,
+        current,
+        requirements.required_ordering.as_slice(),
+        input_schema,
+        schema_bindings,
+        origin,
+    )?;
     executable_inputs[0] = current;
     Ok(())
 }

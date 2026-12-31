@@ -63,6 +63,29 @@ pub(crate) fn wrap_cast(
     })
 }
 
+fn signed_int_widening_rank(data_type: &DataType) -> Option<u8> {
+    match data_type {
+        DataType::Int8 => Some(1),
+        DataType::Int16 => Some(2),
+        DataType::Int32 => Some(3),
+        DataType::Int64 => Some(4),
+        _ => None,
+    }
+}
+
+fn is_scalar_utf8_widening_source(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+    )
+}
+
 pub(crate) fn is_infallible_widening_cast(
     graph: &PlanGraph,
     from: DataTypeId,
@@ -71,30 +94,27 @@ pub(crate) fn is_infallible_widening_cast(
     if from == to {
         return true;
     }
-    let (Some(source), Some(target)) = (graph.data_type(from), graph.data_type(to)) else {
+    let Some(source) = graph.data_type(from) else {
         return false;
     };
-    matches!(
-        (source, target),
-        (DataType::Null, _)
-            | (
-                DataType::Int8,
-                DataType::Int16 | DataType::Int32 | DataType::Int64
-            )
-            | (DataType::Int16, DataType::Int32 | DataType::Int64)
-            | (DataType::Int32, DataType::Int64)
-            | (DataType::Float32, DataType::Float64)
-            | (
-                DataType::Boolean
-                    | DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::Float32
-                    | DataType::Float64,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            )
-    )
+    let Some(target) = graph.data_type(to) else {
+        return false;
+    };
+    if matches!(source, DataType::Null) {
+        return true;
+    }
+    if let (Some(src_rank), Some(dst_rank)) = (
+        signed_int_widening_rank(source),
+        signed_int_widening_rank(target),
+    ) && dst_rank > src_rank
+    {
+        return true;
+    }
+    let float32_to_64 = matches!(source, DataType::Float32) && matches!(target, DataType::Float64);
+    if float32_to_64 {
+        return true;
+    }
+    is_utf8_data_type(target) && is_scalar_utf8_widening_source(source)
 }
 
 pub(crate) fn is_integer_type(graph: &PlanGraph, id: DataTypeId) -> bool {
@@ -560,47 +580,69 @@ fn is_float_type(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Float32 | DataType::Float64)
 }
 
+fn widen_decimal_with_numeric(
+    left: &DataType,
+    right: &DataType,
+    left_decimal: Option<(u8, i8, bool)>,
+    right_decimal: Option<(u8, i8, bool)>,
+) -> DataType {
+    let any_float = is_float_type(left) || is_float_type(right);
+    if any_float {
+        return DataType::Float64;
+    }
+    if let (Some((left_p, left_s, left_wide)), Some(right_p)) =
+        (left_decimal, integer_decimal_precision(right))
+    {
+        return widen_decimal_pair(left_p, left_s, right_p, 0, left_wide);
+    }
+    if let (Some(left_p), Some((right_p, right_s, right_wide))) =
+        (integer_decimal_precision(left), right_decimal)
+    {
+        return widen_decimal_pair(left_p, 0, right_p, right_s, right_wide);
+    }
+    DataType::Decimal128 {
+        precision: 38,
+        scale: 10,
+    }
+}
+
+fn try_widen_decimal_pair(
+    left_decimal: Option<(u8, i8, bool)>,
+    right_decimal: Option<(u8, i8, bool)>,
+) -> Option<DataType> {
+    let (left_p, left_s, left_wide) = left_decimal?;
+    let (right_p, right_s, right_wide) = right_decimal?;
+    Some(widen_decimal_pair(
+        left_p,
+        left_s,
+        right_p,
+        right_s,
+        left_wide || right_wide,
+    ))
+}
+
 fn widen_numeric(left: &DataType, right: &DataType, ansi_mode: bool) -> Option<DataType> {
     let left_decimal = decimal_precision_scale(left);
     let right_decimal = decimal_precision_scale(right);
-    if let (Some((left_p, left_s, left_wide)), Some((right_p, right_s, right_wide))) =
-        (left_decimal, right_decimal)
-    {
-        return Some(widen_decimal_pair(
-            left_p,
-            left_s,
-            right_p,
-            right_s,
-            left_wide || right_wide,
-        ));
+    if let Some(widened) = try_widen_decimal_pair(left_decimal, right_decimal) {
+        return Some(widened);
     }
     let left_rank = numeric_rank(left);
     let right_rank = numeric_rank(right);
     let decimal_with_numeric = (left_decimal.is_some() && right_rank.is_some())
         || (right_decimal.is_some() && left_rank.is_some());
     if decimal_with_numeric {
-        if is_float_type(left) || is_float_type(right) {
-            return Some(DataType::Float64);
-        }
-        if let (Some((left_p, left_s, left_wide)), Some(right_p)) =
-            (left_decimal, integer_decimal_precision(right))
-        {
-            return Some(widen_decimal_pair(left_p, left_s, right_p, 0, left_wide));
-        }
-        if let (Some(left_p), Some((right_p, right_s, right_wide))) =
-            (integer_decimal_precision(left), right_decimal)
-        {
-            return Some(widen_decimal_pair(left_p, 0, right_p, right_s, right_wide));
-        }
-        return Some(DataType::Decimal128 {
-            precision: 38,
-            scale: 10,
-        });
+        return Some(widen_decimal_with_numeric(
+            left,
+            right,
+            left_decimal,
+            right_decimal,
+        ));
     }
-    if ansi_mode
+    let int_with_float32 = ansi_mode
         && ((is_integer_data_type(left) && *right == DataType::Float32)
-            || (is_integer_data_type(right) && *left == DataType::Float32))
-    {
+            || (is_integer_data_type(right) && *left == DataType::Float32));
+    if int_with_float32 {
         return Some(DataType::Float64);
     }
     let left_rank = left_rank?;
@@ -728,35 +770,51 @@ fn widen_utf8_with_other(other: &DataType, ansi_mode: bool) -> DataType {
     DataType::Utf8
 }
 
+fn try_widen_timestamp_pair(
+    left_timestamp: Option<(TimeUnit, TimestampZone)>,
+    right_timestamp: Option<(TimeUnit, TimestampZone)>,
+) -> Option<DataType> {
+    let (left_unit, left_zone) = left_timestamp?;
+    let (right_unit, right_zone) = right_timestamp?;
+    let unit = max_time_unit(left_unit, right_unit);
+    let zone = if left_zone == right_zone {
+        left_zone
+    } else {
+        TimestampZone::Local
+    };
+    Some(DataType::Timestamp { unit, zone })
+}
+
+fn try_widen_date_and_timestamp(
+    is_date: bool,
+    timestamp: Option<(TimeUnit, TimestampZone)>,
+) -> Option<DataType> {
+    if !is_date {
+        return None;
+    }
+    let (unit, zone) = timestamp?;
+    Some(DataType::Timestamp {
+        unit,
+        zone: normalize_timestamp_zone(zone),
+    })
+}
+
 fn widen_spark_compatible(left: &DataType, right: &DataType, ansi_mode: bool) -> Option<DataType> {
     let left_timestamp = extract_timestamp_parts(left);
     let right_timestamp = extract_timestamp_parts(right);
-    if let (Some((left_unit, left_zone)), Some((right_unit, right_zone))) =
-        (left_timestamp, right_timestamp)
-    {
-        let unit = max_time_unit(left_unit, right_unit);
-        let zone = if left_zone == right_zone {
-            left_zone
-        } else {
-            TimestampZone::Local
-        };
-        return Some(DataType::Timestamp { unit, zone });
+    if let Some(widened) = try_widen_timestamp_pair(left_timestamp, right_timestamp) {
+        return Some(widened);
     }
     let left_date = is_date_data_type(left);
     let right_date = is_date_data_type(right);
-    if left_date && let Some((unit, zone)) = right_timestamp {
-        return Some(DataType::Timestamp {
-            unit,
-            zone: normalize_timestamp_zone(zone),
-        });
+    if let Some(widened) = try_widen_date_and_timestamp(left_date, right_timestamp) {
+        return Some(widened);
     }
-    if right_date && let Some((unit, zone)) = left_timestamp {
-        return Some(DataType::Timestamp {
-            unit,
-            zone: normalize_timestamp_zone(zone),
-        });
+    if let Some(widened) = try_widen_date_and_timestamp(right_date, left_timestamp) {
+        return Some(widened);
     }
-    if left_date && right_date && left != right {
+    let distinct_dates = left_date && right_date && left != right;
+    if distinct_dates {
         return Some(DataType::Date32);
     }
     if is_utf8_data_type(left) {

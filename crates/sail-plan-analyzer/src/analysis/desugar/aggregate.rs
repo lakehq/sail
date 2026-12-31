@@ -172,9 +172,9 @@ impl ExpressionRewriter for ExtractAggregateRewriter {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        if !contains_expression_id(self.window_function_ids.as_slice(), id)
-            && is_aggregate_call(graph, id)
-        {
+        let is_pure_aggregate = !contains_expression_id(self.window_function_ids.as_slice(), id)
+            && is_aggregate_call(graph, id);
+        if is_pure_aggregate {
             let agg_alias =
                 intern_agg_column_name(graph, self.base_index + self.pure_aggregates.len())?;
             self.pure_aggregates.push(id);

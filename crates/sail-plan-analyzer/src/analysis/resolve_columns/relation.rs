@@ -102,6 +102,16 @@ impl ResolveColumnsRelationRewriter {
         }
     }
 
+    fn can_reuse_resolved_relation(relation: &Relation, mapped: &[Option<RelationId>]) -> bool {
+        let is_wrapper = matches!(
+            relation.kind,
+            RelationKind::SubqueryAlias(_) | RelationKind::PlanIdScope(_) | RelationKind::Hint(_)
+        );
+        !is_wrapper
+            && relation.schema.is_ready()
+            && relation_inputs_unchanged(&relation.kind, mapped)
+    }
+
     fn rewrite_relation(
         &mut self,
         graph: &mut PlanGraph,
@@ -110,14 +120,7 @@ impl ResolveColumnsRelationRewriter {
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
         let origin = relation.origin;
-        let is_wrapper = matches!(
-            relation.kind,
-            RelationKind::SubqueryAlias(_) | RelationKind::PlanIdScope(_) | RelationKind::Hint(_)
-        );
-        if !is_wrapper
-            && relation.schema.is_ready()
-            && relation_inputs_unchanged(&relation.kind, mapped)
-        {
+        if Self::can_reuse_resolved_relation(&relation, mapped) {
             return Ok(id);
         }
         match relation.kind {

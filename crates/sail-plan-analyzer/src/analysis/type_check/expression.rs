@@ -49,6 +49,51 @@ impl TypeCheckRelationRewriter {
         rewrite_expression(graph, root, false, &mut rewriter)
     }
 
+    fn type_check_unary_operand(
+        &self,
+        graph: &mut PlanGraph,
+        operator: UnaryOperator,
+        child: ExpressionId,
+        child_field: &Field,
+        child_data_type: &DataType,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, DataTypeId, bool, Metadata)> {
+        match operator {
+            UnaryOperator::Not => {
+                let child = self.coerce_to_boolean(graph, child, child_data_type, origin)?;
+                Ok((
+                    child,
+                    self.boolean_type,
+                    child_field.nullable,
+                    Metadata::empty(),
+                ))
+            }
+            UnaryOperator::IsNull
+            | UnaryOperator::IsNotNull
+            | UnaryOperator::IsUnknown
+            | UnaryOperator::IsNotUnknown => {
+                Ok((child, self.boolean_type, false, Metadata::empty()))
+            }
+            UnaryOperator::IsTrue
+            | UnaryOperator::IsNotTrue
+            | UnaryOperator::IsFalse
+            | UnaryOperator::IsNotFalse => {
+                let child = self.coerce_to_boolean(graph, child, child_data_type, origin)?;
+                Ok((child, self.boolean_type, false, Metadata::empty()))
+            }
+            UnaryOperator::Negate => {
+                let metadata = strip_column_metadata(graph, &child_field.metadata);
+                Ok((child, child_field.data_type, child_field.nullable, metadata))
+            }
+            UnaryOperator::BitwiseNot => Ok((
+                child,
+                child_field.data_type,
+                child_field.nullable,
+                Metadata::empty(),
+            )),
+        }
+    }
+
     fn type_check_unary(
         &self,
         graph: &mut PlanGraph,
@@ -71,35 +116,19 @@ impl TypeCheckRelationRewriter {
             ));
         }
         let (child_field, _) = graph.require_expression_field_and_properties(child, origin)?;
-        let child_type_id = child_field.data_type;
-        let child_nullable = child_field.nullable;
-        let child_metadata = child_field.metadata.clone();
-        let Some(child_data_type) = graph.data_type(child_type_id) else {
+        let child_field = child_field.clone();
+        let Some(child_data_type) = graph.data_type(child_field.data_type).cloned() else {
             return Err(PlanError::InvalidIndex { origin });
         };
-        let child_data_type = child_data_type.clone();
-        let (child, result_type, result_nullable, result_metadata) = match operator {
-            UnaryOperator::Not => {
-                let child = self.coerce_to_boolean(graph, child, &child_data_type, origin)?;
-                (child, self.boolean_type, child_nullable, Metadata::empty())
-            }
-            UnaryOperator::IsNull
-            | UnaryOperator::IsNotNull
-            | UnaryOperator::IsUnknown
-            | UnaryOperator::IsNotUnknown => (child, self.boolean_type, false, Metadata::empty()),
-            UnaryOperator::IsTrue
-            | UnaryOperator::IsNotTrue
-            | UnaryOperator::IsFalse
-            | UnaryOperator::IsNotFalse => {
-                let child = self.coerce_to_boolean(graph, child, &child_data_type, origin)?;
-                (child, self.boolean_type, false, Metadata::empty())
-            }
-            UnaryOperator::Negate => {
-                let metadata = strip_column_metadata(graph, &child_metadata);
-                (child, child_type_id, child_nullable, metadata)
-            }
-            UnaryOperator::BitwiseNot => (child, child_type_id, child_nullable, Metadata::empty()),
-        };
+        let (child, result_type, result_nullable, result_metadata) = self
+            .type_check_unary_operand(
+                graph,
+                operator,
+                child,
+                &child_field,
+                &child_data_type,
+                origin,
+            )?;
         let child_properties = require_expression_properties(graph, child, origin)?;
         graph.add_expression(Expression {
             kind: ExpressionKind::Unary {
@@ -115,6 +144,85 @@ impl TypeCheckRelationRewriter {
         })
     }
 
+    fn type_check_binary_operands(
+        &self,
+        graph: &mut PlanGraph,
+        operator: BinaryOperator,
+        operands: &BinaryOperands,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, ExpressionId, DataTypeId, bool, bool)> {
+        let either_nullable = operands.left_nullable || operands.right_nullable;
+        match operator.kind() {
+            BinaryOperatorKind::Logical => self.type_check_binary_logical(graph, operands, origin),
+            BinaryOperatorKind::Comparison => {
+                self.type_check_binary_comparison(graph, operands, either_nullable, origin)
+            }
+            BinaryOperatorKind::NullSafeComparison => {
+                self.type_check_binary_comparison(graph, operands, false, origin)
+            }
+            BinaryOperatorKind::Arithmetic => {
+                self.type_check_binary_arithmetic(graph, operator, operands, origin)
+            }
+            BinaryOperatorKind::Bitwise => self.type_check_binary_bitwise(graph, operands, origin),
+            BinaryOperatorKind::StringConcat => {
+                let left = wrap_cast(
+                    graph,
+                    operands.left,
+                    self.utf8_type,
+                    self.default_name,
+                    origin,
+                )?;
+                let right = wrap_cast(
+                    graph,
+                    operands.right,
+                    self.utf8_type,
+                    self.default_name,
+                    origin,
+                )?;
+                Ok((left, right, self.utf8_type, either_nullable, false))
+            }
+            BinaryOperatorKind::Regex => {
+                let left = wrap_cast(
+                    graph,
+                    operands.left,
+                    self.utf8_type,
+                    self.default_name,
+                    origin,
+                )?;
+                let right = wrap_cast(
+                    graph,
+                    operands.right,
+                    self.utf8_type,
+                    self.default_name,
+                    origin,
+                )?;
+                Ok((left, right, self.boolean_type, either_nullable, false))
+            }
+        }
+    }
+
+    fn combine_binary_properties(
+        graph: &PlanGraph,
+        operator: BinaryOperator,
+        left: ExpressionId,
+        left_properties: ExpressionProperties,
+        right_properties: ExpressionProperties,
+        extra_fallible: bool,
+    ) -> ExpressionProperties {
+        let short_circuit = match operator {
+            BinaryOperator::And => matches!(literal_bool_state(graph, left), Some(Some(false))),
+            BinaryOperator::Or => matches!(literal_bool_state(graph, left), Some(Some(true))),
+            _ => false,
+        };
+        let mut properties = if short_circuit {
+            left_properties
+        } else {
+            left_properties.combine(right_properties)
+        };
+        properties.fallible = properties.fallible || extra_fallible;
+        properties
+    }
+
     fn type_check_binary(
         &self,
         graph: &mut PlanGraph,
@@ -126,7 +234,9 @@ impl TypeCheckRelationRewriter {
     ) -> PlanResult<ExpressionId> {
         let left = require_mapped_expression(mapped, left, origin)?;
         let right = require_mapped_expression(mapped, right, origin)?;
-        if graph.expression_field(left).is_none() || graph.expression_field(right).is_none() {
+        let missing_field =
+            graph.expression_field(left).is_none() || graph.expression_field(right).is_none();
+        if missing_field {
             if self.strict {
                 return Err(PlanError::InvalidStorage { origin });
             }
@@ -153,60 +263,18 @@ impl TypeCheckRelationRewriter {
             left_nullable,
             right_nullable,
         };
-        let (left, right, result_type, result_nullable, extra_fallible) = match operator.kind() {
-            BinaryOperatorKind::Logical => {
-                self.type_check_binary_logical(graph, &operands, origin)?
-            }
-            BinaryOperatorKind::Comparison => self.type_check_binary_comparison(
-                graph,
-                &operands,
-                operands.left_nullable || operands.right_nullable,
-                origin,
-            )?,
-            BinaryOperatorKind::NullSafeComparison => {
-                self.type_check_binary_comparison(graph, &operands, false, origin)?
-            }
-            BinaryOperatorKind::Arithmetic => {
-                self.type_check_binary_arithmetic(graph, operator, &operands, origin)?
-            }
-            BinaryOperatorKind::Bitwise => {
-                self.type_check_binary_bitwise(graph, &operands, origin)?
-            }
-            BinaryOperatorKind::StringConcat => {
-                let left = wrap_cast(graph, left, self.utf8_type, self.default_name, origin)?;
-                let right = wrap_cast(graph, right, self.utf8_type, self.default_name, origin)?;
-                (
-                    left,
-                    right,
-                    self.utf8_type,
-                    left_nullable || right_nullable,
-                    false,
-                )
-            }
-            BinaryOperatorKind::Regex => {
-                let left = wrap_cast(graph, left, self.utf8_type, self.default_name, origin)?;
-                let right = wrap_cast(graph, right, self.utf8_type, self.default_name, origin)?;
-                (
-                    left,
-                    right,
-                    self.boolean_type,
-                    left_nullable || right_nullable,
-                    false,
-                )
-            }
-        };
+        let (left, right, result_type, result_nullable, extra_fallible) =
+            self.type_check_binary_operands(graph, operator, &operands, origin)?;
         let left_properties = require_expression_properties(graph, left, origin)?;
         let right_properties = require_expression_properties(graph, right, origin)?;
-        let mut properties = match operator {
-            BinaryOperator::And if matches!(literal_bool_state(graph, left), Some(Some(false))) => {
-                left_properties
-            }
-            BinaryOperator::Or if matches!(literal_bool_state(graph, left), Some(Some(true))) => {
-                left_properties
-            }
-            _ => left_properties.combine(right_properties),
-        };
-        properties.fallible = properties.fallible || extra_fallible;
+        let properties = Self::combine_binary_properties(
+            graph,
+            operator,
+            left,
+            left_properties,
+            right_properties,
+            extra_fallible,
+        );
         graph.add_expression(Expression {
             kind: ExpressionKind::Binary {
                 operator,
@@ -255,6 +323,36 @@ impl TypeCheckRelationRewriter {
         Ok((left, right, self.boolean_type, result_nullable, false))
     }
 
+    fn resolve_arithmetic_result_type(
+        graph: &mut PlanGraph,
+        operator: BinaryOperator,
+        common: DataTypeId,
+    ) -> PlanResult<DataTypeId> {
+        let promote_div = operator == BinaryOperator::Divide && is_integer_type(graph, common);
+        if promote_div {
+            graph.add_data_type(DataType::Float64)
+        } else {
+            Ok(common)
+        }
+    }
+
+    fn cast_pair_if_needed(
+        &self,
+        graph: &mut PlanGraph,
+        left: ExpressionId,
+        right: ExpressionId,
+        current_type: DataTypeId,
+        target_type: DataTypeId,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, ExpressionId)> {
+        if target_type == current_type {
+            return Ok((left, right));
+        }
+        let left = wrap_cast(graph, left, target_type, self.default_name, origin)?;
+        let right = wrap_cast(graph, right, target_type, self.default_name, origin)?;
+        Ok((left, right))
+    }
+
     fn type_check_binary_arithmetic(
         &self,
         graph: &mut PlanGraph,
@@ -264,19 +362,17 @@ impl TypeCheckRelationRewriter {
     ) -> PlanResult<(ExpressionId, ExpressionId, DataTypeId, bool, bool)> {
         let left_data_type = expression_data_type(graph, operands.left)?;
         let right_data_type = expression_data_type(graph, operands.right)?;
-        if is_temporal_or_interval(&left_data_type) || is_temporal_or_interval(&right_data_type) {
-            let result_type = if is_temporal_or_interval(&left_data_type) {
+        let left_temporal = is_temporal_or_interval(&left_data_type);
+        let right_temporal = is_temporal_or_interval(&right_data_type);
+        let any_temporal = left_temporal || right_temporal;
+        if any_temporal {
+            let result_type = if left_temporal {
                 operands.left_type_id
             } else {
                 operands.right_type_id
             };
-            return Ok((
-                operands.left,
-                operands.right,
-                result_type,
-                operands.left_nullable || operands.right_nullable,
-                false,
-            ));
+            let nullable = operands.left_nullable || operands.right_nullable;
+            return Ok((operands.left, operands.right, result_type, nullable, false));
         }
         let Some(common) = find_common_type(graph, operands.left_type_id, operands.right_type_id)?
         else {
@@ -286,26 +382,12 @@ impl TypeCheckRelationRewriter {
         let right = wrap_cast(graph, operands.right, common, self.default_name, origin)?;
         let division_or_modulo =
             matches!(operator, BinaryOperator::Divide | BinaryOperator::Modulo);
-        let result_type = if operator == BinaryOperator::Divide && is_integer_type(graph, common) {
-            graph.add_data_type(DataType::Float64)?
-        } else {
-            common
-        };
-        let (left, right) = if result_type != common {
-            (
-                wrap_cast(graph, left, result_type, self.default_name, origin)?,
-                wrap_cast(graph, right, result_type, self.default_name, origin)?,
-            )
-        } else {
-            (left, right)
-        };
-        Ok((
-            left,
-            right,
-            result_type,
-            operands.left_nullable || operands.right_nullable || division_or_modulo,
-            division_or_modulo && graph.context().semantic.ansi_mode,
-        ))
+        let result_type = Self::resolve_arithmetic_result_type(graph, operator, common)?;
+        let (left, right) =
+            self.cast_pair_if_needed(graph, left, right, common, result_type, origin)?;
+        let nullable = operands.left_nullable || operands.right_nullable || division_or_modulo;
+        let fallible = division_or_modulo && graph.context().semantic.ansi_mode;
+        Ok((left, right, result_type, nullable, fallible))
     }
 
     fn type_check_binary_bitwise(

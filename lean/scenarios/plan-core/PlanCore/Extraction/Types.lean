@@ -3653,10 +3653,10 @@ inductive graph.compare.ExpressionComparePolicy where
 | BoundDisplayKey : graph.compare.ExpressionComparePolicy
 
 /-- [sail_plan_core::graph::compare::expression::ExpressionCompareContext]
-    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 96:0-99:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 96:0-102:1 -/
 structure graph.compare.expression.ExpressionCompareContext where
-  graph : graph.PlanGraph
   policy : graph.compare.ExpressionComparePolicy
+  graph : graph.PlanGraph
 
 /-- [sail_plan_core::graph::expression::fragment::CompactTableBuilder]
     Source: 'crates/sail-plan-core/src/graph/expression/fragment/mod.rs', lines 95:0-101:1
@@ -3676,10 +3676,10 @@ structure graph.expression.fragment.extract.FragmentExtractState where
   function_map : alloc.vec.Vec (core.option.Option graph.id.FunctionId)
 
 /-- [sail_plan_core::graph::expression::fragment::extract::FragmentExtractContext]
-    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 36:0-39:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/fragment/extract.rs', lines 36:0-42:1 -/
 structure graph.expression.fragment.extract.FragmentExtractContext where
-  graph : graph.PlanGraph
   expression_map : Slice (core.option.Option graph.id.ExpressionId)
+  graph : graph.PlanGraph
 
 /-- [sail_plan_core::graph::expression::fragment::ExpressionFragment]
     Source: 'crates/sail-plan-core/src/graph/expression/fragment/mod.rs', lines 37:0-49:1

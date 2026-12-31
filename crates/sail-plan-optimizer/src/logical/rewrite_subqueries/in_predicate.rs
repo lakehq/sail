@@ -1054,6 +1054,101 @@ fn simplify_in_function_call_arm(
     })
 }
 
+fn rebuild_analyzed_kind(
+    graph: &mut PlanGraph,
+    kind: ExpressionKind,
+    field: Field,
+    properties: Deferred<ExpressionProperties>,
+    origin: Origin,
+    mapped: &[Option<ExpressionId>],
+) -> PlanResult<ExpressionId> {
+    rebuild_analyzed_expression(
+        graph,
+        Expression {
+            kind,
+            field: Deferred::Ready(field),
+            properties,
+            origin,
+        },
+        mapped,
+    )
+}
+
+fn simplify_in_cast_arm(
+    graph: &mut PlanGraph,
+    cast: CastExpression,
+    mapped: &[Option<ExpressionId>],
+    field: Field,
+    properties: Deferred<ExpressionProperties>,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let child = require_mapped_expression(mapped, cast.expression, origin)?;
+    let can_unwrap = is_boolean_data_type(graph, cast.target_type)
+        && is_expr_boolean(graph, child)
+        && expressions_contain_in_subquery(graph, &[child]);
+    if can_unwrap {
+        return Ok(child);
+    }
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Cast(CastExpression {
+            expression: child,
+            target_type: cast.target_type,
+            naming: cast.naming,
+            is_try: cast.is_try,
+        }),
+        field: Deferred::Ready(field),
+        properties,
+        origin,
+    })
+}
+
+struct BinaryArmInput {
+    operator: BinaryOperator,
+    left: ExpressionId,
+    right: ExpressionId,
+    field: Field,
+    properties: Deferred<ExpressionProperties>,
+    origin: Origin,
+}
+
+fn simplify_in_binary_arm(
+    graph: &mut PlanGraph,
+    arm: BinaryArmInput,
+    mapped: &[Option<ExpressionId>],
+    boolean_type: DataTypeId,
+) -> PlanResult<ExpressionId> {
+    let operator = arm.operator;
+    let origin = arm.origin;
+    let left = require_mapped_expression(mapped, arm.left, origin)?;
+    let right = require_mapped_expression(mapped, arm.right, origin)?;
+    let is_eq_with_subquery = matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
+        && expressions_contain_in_subquery(graph, &[left, right]);
+    if is_eq_with_subquery {
+        if is_expr_boolean(graph, left)
+            && let FoldedConst::Bool(val) = fold_simple_const(graph, right)
+        {
+            let negate = val == (operator == BinaryOperator::NotEqual);
+            return wrap_optional_not(graph, left, negate, boolean_type, origin);
+        }
+        if is_expr_boolean(graph, right)
+            && let FoldedConst::Bool(val) = fold_simple_const(graph, left)
+        {
+            let negate = val == (operator == BinaryOperator::NotEqual);
+            return wrap_optional_not(graph, right, negate, boolean_type, origin);
+        }
+    }
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        },
+        field: Deferred::Ready(arm.field),
+        properties: arm.properties,
+        origin,
+    })
+}
+
 impl ExpressionRewriter for SimplifyInPredicateRewriter {
     fn rewrite(
         &mut self,
@@ -1074,89 +1169,43 @@ impl ExpressionRewriter for SimplifyInPredicateRewriter {
                 if is_expr_boolean(graph, child) {
                     Ok(child)
                 } else {
-                    rebuild_analyzed_expression(
+                    rebuild_analyzed_kind(
                         graph,
-                        Expression {
-                            kind: ExpressionKind::Alias(alias),
-                            field: Deferred::Ready(field),
-                            properties,
-                            origin,
-                        },
+                        ExpressionKind::Alias(alias),
+                        field,
+                        properties,
+                        origin,
                         mapped,
                     )
                 }
             }
             ExpressionKind::Cast(cast) => {
-                let child = require_mapped_expression(mapped, cast.expression, origin)?;
-                if is_boolean_data_type(graph, cast.target_type)
-                    && is_expr_boolean(graph, child)
-                    && expressions_contain_in_subquery(graph, &[child])
-                {
-                    Ok(child)
-                } else {
-                    graph.add_expression(Expression {
-                        kind: ExpressionKind::Cast(CastExpression {
-                            expression: child,
-                            target_type: cast.target_type,
-                            naming: cast.naming,
-                            is_try: cast.is_try,
-                        }),
-                        field: Deferred::Ready(field),
-                        properties,
-                        origin,
-                    })
-                }
+                simplify_in_cast_arm(graph, cast, mapped, field, properties, origin)
             }
             ExpressionKind::Binary {
                 operator,
                 left,
                 right,
-            } => {
-                let left = require_mapped_expression(mapped, left, origin)?;
-                let right = require_mapped_expression(mapped, right, origin)?;
-                if matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
-                    && expressions_contain_in_subquery(graph, &[left, right])
-                {
-                    if is_expr_boolean(graph, left)
-                        && let FoldedConst::Bool(val) = fold_simple_const(graph, right)
-                    {
-                        let negate = val == (operator == BinaryOperator::NotEqual);
-                        return wrap_optional_not(graph, left, negate, self.boolean_type, origin);
-                    }
-                    if is_expr_boolean(graph, right)
-                        && let FoldedConst::Bool(val) = fold_simple_const(graph, left)
-                    {
-                        let negate = val == (operator == BinaryOperator::NotEqual);
-                        return wrap_optional_not(graph, right, negate, self.boolean_type, origin);
-                    }
-                }
-                graph.add_expression(Expression {
-                    kind: ExpressionKind::Binary {
-                        operator,
-                        left,
-                        right,
-                    },
-                    field: Deferred::Ready(field),
+            } => simplify_in_binary_arm(
+                graph,
+                BinaryArmInput {
+                    operator,
+                    left,
+                    right,
+                    field,
                     properties,
                     origin,
-                })
-            }
+                },
+                mapped,
+                self.boolean_type,
+            ),
             ExpressionKind::Case(case) if case.operand.is_none() => {
                 simplify_in_case_arm(graph, case, mapped, field, properties, origin)
             }
             ExpressionKind::FunctionCall(call) => {
                 simplify_in_function_call_arm(graph, call, mapped, field, properties, origin)
             }
-            other => rebuild_analyzed_expression(
-                graph,
-                Expression {
-                    kind: other,
-                    field: Deferred::Ready(field),
-                    properties,
-                    origin,
-                },
-                mapped,
-            ),
+            other => rebuild_analyzed_kind(graph, other, field, properties, origin, mapped),
         }
     }
 }
@@ -1225,6 +1274,97 @@ struct PushNotState<'a> {
     results: &'a mut Vec<ExpressionId>,
 }
 
+fn push_eval_leaf(
+    graph: &mut PlanGraph,
+    id: ExpressionId,
+    negate: bool,
+    boolean_type: DataTypeId,
+    origin: Origin,
+    results: &mut Vec<ExpressionId>,
+) -> PlanResult<()> {
+    let out = if negate {
+        wrap_optional_not(graph, id, true, boolean_type, origin)?
+    } else {
+        id
+    };
+    results.push(out);
+    Ok(())
+}
+
+struct PushEvalBinaryInput {
+    id: ExpressionId,
+    operator: BinaryOperator,
+    left: ExpressionId,
+    right: ExpressionId,
+    field: Deferred<Field, ()>,
+    properties: Deferred<ExpressionProperties, ()>,
+    origin: Origin,
+}
+
+fn push_eval_binary(
+    graph: &mut PlanGraph,
+    input: PushEvalBinaryInput,
+    negate: bool,
+    ctx: SubqueryRewriteContext<'_>,
+    state: PushNotState<'_>,
+) -> PlanResult<()> {
+    if !negate {
+        state.stack.push(PushNotTask::BuildBinary {
+            orig_id: input.id,
+            orig_left: input.left,
+            orig_right: input.right,
+            operator: input.operator,
+            field: input.field,
+            properties: input.properties,
+            origin: input.origin,
+            force_new: false,
+        });
+        state.stack.push(PushNotTask::Eval {
+            id: input.right,
+            negate: false,
+        });
+        state.stack.push(PushNotTask::Eval {
+            id: input.left,
+            negate: false,
+        });
+        return Ok(());
+    }
+    let flipped = match input.operator {
+        BinaryOperator::Or => Some((BinaryOperator::And, ctx.and_name)),
+        BinaryOperator::And => Some((BinaryOperator::Or, graph.intern_symbol("or")?)),
+        _ => None,
+    };
+    let Some((new_op, name)) = flipped else {
+        return push_eval_leaf(
+            graph,
+            input.id,
+            true,
+            ctx.boolean_type,
+            ctx.origin,
+            state.results,
+        );
+    };
+    state.stack.push(PushNotTask::BuildBinary {
+        orig_id: input.id,
+        orig_left: input.left,
+        orig_right: input.right,
+        operator: new_op,
+        field: Deferred::Ready(Field::new(name, ctx.boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: ctx.origin,
+        force_new: true,
+    });
+    state.stack.push(PushNotTask::Eval {
+        id: input.right,
+        negate: true,
+    });
+    state.stack.push(PushNotTask::Eval {
+        id: input.left,
+        negate: true,
+    });
+    Ok(())
+}
+
 fn step_push_not_eval(
     graph: &mut PlanGraph,
     id: ExpressionId,
@@ -1234,24 +1374,11 @@ fn step_push_not_eval(
 ) -> PlanResult<()> {
     let origin = ctx.origin;
     let boolean_type = ctx.boolean_type;
-    if !expressions_contain_in_subquery(graph, &[id]) {
-        let out = if negate {
-            wrap_optional_not(graph, id, true, boolean_type, origin)?
-        } else {
-            id
-        };
-        state.results.push(out);
-        return Ok(());
-    }
     let idx = id.0 as usize;
-    if idx >= state.active.len() || state.active[idx] {
-        let out = if negate {
-            wrap_optional_not(graph, id, true, boolean_type, origin)?
-        } else {
-            id
-        };
-        state.results.push(out);
-        return Ok(());
+    let is_active = idx >= state.active.len() || state.active[idx];
+    let skip_eval = !expressions_contain_in_subquery(graph, &[id]) || is_active;
+    if skip_eval {
+        return push_eval_leaf(graph, id, negate, boolean_type, origin, state.results);
     }
     state.active[idx] = true;
     state.stack.push(PushNotTask::Exit(id));
@@ -1265,6 +1392,7 @@ fn step_push_not_eval(
                 id: inner_id,
                 negate: !negate,
             });
+            Ok(())
         }
         ExpressionKind::InSubquery {
             expression,
@@ -1286,88 +1414,27 @@ fn step_push_not_eval(
             } else {
                 state.results.push(id);
             }
-        }
-        ExpressionKind::Binary {
-            operator: BinaryOperator::Or,
-            left,
-            right,
-        } if negate => {
-            state.stack.push(PushNotTask::BuildBinary {
-                orig_id: id,
-                orig_left: left,
-                orig_right: right,
-                operator: BinaryOperator::And,
-                field: Deferred::Ready(Field::new(ctx.and_name, boolean_type, true)),
-                properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                origin,
-                force_new: true,
-            });
-            state.stack.push(PushNotTask::Eval {
-                id: right,
-                negate: true,
-            });
-            state.stack.push(PushNotTask::Eval {
-                id: left,
-                negate: true,
-            });
-        }
-        ExpressionKind::Binary {
-            operator: BinaryOperator::And,
-            left,
-            right,
-        } if negate => {
-            let or_name = graph.intern_symbol("or")?;
-            state.stack.push(PushNotTask::BuildBinary {
-                orig_id: id,
-                orig_left: left,
-                orig_right: right,
-                operator: BinaryOperator::Or,
-                field: Deferred::Ready(Field::new(or_name, boolean_type, true)),
-                properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                origin,
-                force_new: true,
-            });
-            state.stack.push(PushNotTask::Eval {
-                id: right,
-                negate: true,
-            });
-            state.stack.push(PushNotTask::Eval {
-                id: left,
-                negate: true,
-            });
+            Ok(())
         }
         ExpressionKind::Binary {
             operator,
             left,
             right,
-        } if !negate => {
-            state.stack.push(PushNotTask::BuildBinary {
-                orig_id: id,
-                orig_left: left,
-                orig_right: right,
+        } => push_eval_binary(
+            graph,
+            PushEvalBinaryInput {
+                id,
                 operator,
+                left,
+                right,
                 field: expr.field,
                 properties: expr.properties,
                 origin: expr.origin,
-                force_new: false,
-            });
-            state.stack.push(PushNotTask::Eval {
-                id: right,
-                negate: false,
-            });
-            state.stack.push(PushNotTask::Eval {
-                id: left,
-                negate: false,
-            });
-        }
-        _ => {
-            let out = if negate {
-                wrap_optional_not(graph, id, true, boolean_type, origin)?
-            } else {
-                id
-            };
-            state.results.push(out);
-        }
+            },
+            negate,
+            ctx,
+            state,
+        ),
+        _ => push_eval_leaf(graph, id, negate, boolean_type, origin, state.results),
     }
-    Ok(())
 }

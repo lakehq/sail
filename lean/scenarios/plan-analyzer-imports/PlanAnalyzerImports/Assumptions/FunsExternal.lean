@@ -7,6 +7,7 @@ public import Aeneas
 public import CoreModels
 public import PlanAnalyzerImports.Extraction.Types
 public import PlanCore.Extraction
+public import RustStd.Clone
 public import RustStd.String
 @[expose] public section
 open CoreModels Aeneas
@@ -27,3 +28,33 @@ set_option maxHeartbeats 1000000
 /- You can set the `maxRecDepth` value with the `-max-recdepth` CLI option -/
 set_option maxRecDepth 2048
 open sail_plan_analyzer
+
+def analysis.pivot.ExternalPivotResolution.Insts.CoreCloneClone.clone
+    (self : analysis.pivot.ExternalPivotResolution) :
+    RustM analysis.pivot.ExternalPivotResolution :=
+  RustStd.Clone.clone self
+
+def analysis.source.types.ExternalSourceDescription.Insts.CoreCloneClone.clone
+    (self : analysis.source.types.ExternalSourceDescription) :
+    RustM analysis.source.types.ExternalSourceDescription :=
+  RustStd.Clone.clone self
+
+def analysis.source.types.CommandResolutionAction.Insts.CoreCloneClone.clone
+    (self : analysis.source.types.CommandResolutionAction) :
+    RustM analysis.source.types.CommandResolutionAction :=
+  RustStd.Clone.clone self
+
+def analysis.source.types.ExternalInsertMode.Insts.CoreCloneClone.clone
+    (self : analysis.source.types.ExternalInsertMode) :
+    RustM analysis.source.types.ExternalInsertMode :=
+  RustStd.Clone.clone self
+
+def analysis.source.types.ExternalCommandAnalysis.Insts.CoreCloneClone.clone
+    (self : analysis.source.types.ExternalCommandAnalysis) :
+    RustM analysis.source.types.ExternalCommandAnalysis :=
+  RustStd.Clone.clone self
+
+def analysis.source.types.ExternalSchemaDescription.Insts.CoreCloneClone.clone
+    (self : analysis.source.types.ExternalSchemaDescription) :
+    RustM analysis.source.types.ExternalSchemaDescription :=
+  RustStd.Clone.clone self
