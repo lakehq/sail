@@ -28,7 +28,7 @@ use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::managed::METADATA_LOCATION_KEY;
 use sail_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
-    DatabaseStatus, IcebergRestTableSessionRef, S3Endpoint, ScanAuthority, StorageCredential,
+    DatabaseStatus, IcebergRestTableSessionRef, ScanAuthority, StorageCredential,
     TableAccessSessionRef, TableColumnStatus, TableKind, TableStatus, TableStorageCredentials,
     ViewResolutionContext,
 };
@@ -40,9 +40,9 @@ use sail_iceberg::{
 use tokio::sync::OnceCell;
 
 use crate::credentials::{
-    RefreshedStorageCredential, extract_table_s3_defaults,
-    extract_table_storage_credentials_with_locations, is_secret_config_key, is_url_config_key,
-    parent_directory_location, remote_signing_enabled as credentials_remote_signing_enabled,
+    RefreshedStorageCredential, TableS3Defaults, extract_table_storage_credentials_with_locations,
+    is_secret_config_key, is_url_config_key, parent_directory_location,
+    remote_signing_enabled as credentials_remote_signing_enabled,
     select_refreshed_storage_credential,
 };
 use crate::r#gen::{ApiClient, ApiError, PageToken};
@@ -83,24 +83,16 @@ const UNREGISTER_TABLE_ENDPOINT_NO_PREFIX: &str =
     "POST /v1/namespaces/{namespace}/tables/{table}/unregister";
 const MAX_CACHED_TABLE_S3_DEFAULTS: usize = 1024;
 
-#[derive(Debug, Clone)]
-enum CachedTableS3Defaults {
-    KnownNone,
-    Known(S3Endpoint),
-}
-
 type TableS3DefaultsKey = (Vec<String>, String);
 
 #[derive(Default)]
 struct TableS3DefaultsCacheInner {
-    entries: HashMap<TableS3DefaultsKey, CachedTableS3Defaults>,
+    entries: HashMap<TableS3DefaultsKey, TableS3Defaults>,
     order: VecDeque<TableS3DefaultsKey>,
 }
 
-/// Bounded per-table cache of non-secret `LoadTableResult.config` S3 transport defaults,
-/// distinguishing `KnownNone` (table was seen with no S3 endpoint override, e.g. AWS S3)
-/// from `Unseen` (cache miss) so `/credentials` refreshes avoid redundant `GET /tables/{table}`
-/// calls while preserving table-level `s3.endpoint` / `client.region` / `s3.path-style-access`.
+/// Keep table-level S3 settings across `/credentials` refreshes. An empty entry
+/// means we have loaded this table and it has no overrides.
 #[derive(Default)]
 struct TableS3DefaultsCache {
     inner: Mutex<TableS3DefaultsCacheInner>,
@@ -111,7 +103,7 @@ impl TableS3DefaultsCache {
         (Vec::<String>::from(database.clone()), table.to_string())
     }
 
-    fn get(&self, database: &Namespace, table: &str) -> Option<CachedTableS3Defaults> {
+    fn get(&self, database: &Namespace, table: &str) -> Option<TableS3Defaults> {
         let key = Self::key(database, table);
         let guard = self
             .inner
@@ -127,10 +119,7 @@ impl TableS3DefaultsCache {
         table_config: Option<&HashMap<String, String>>,
     ) {
         let key = Self::key(database, table);
-        let value = match extract_table_s3_defaults(table_config) {
-            Some(endpoint) => CachedTableS3Defaults::Known(endpoint),
-            None => CachedTableS3Defaults::KnownNone,
-        };
+        let value = TableS3Defaults::from_config(table_config);
         let mut guard = self
             .inner
             .lock()
@@ -1186,7 +1175,12 @@ impl IcebergRestCatalogProvider {
         table_config: Option<&HashMap<String, String>>,
         catalog_config: &CatalogConfig<'_>,
     ) -> bool {
-        credentials_remote_signing_enabled(None, table_config, catalog_config.properties.as_ref())
+        credentials_remote_signing_enabled(
+            None,
+            table_config,
+            catalog_config.properties.as_ref(),
+            None,
+        )
     }
 
     fn hash_non_secret_string_map<'a>(
@@ -3563,12 +3557,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             && catalog_config.supports_load_credentials().unwrap_or(true);
 
         let cached_table_s3 = self.table_s3_defaults.get(database, table);
-        let (table_config_known, cached_s3_defaults) = match &cached_table_s3 {
-            Some(CachedTableS3Defaults::Known(endpoint)) => (true, Some(endpoint)),
-            Some(CachedTableS3Defaults::KnownNone) => (true, None),
-            None => (false, None),
-        };
-
         let mut load_credentials_entries = Vec::new();
 
         if use_load_credentials {
@@ -3588,13 +3576,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     match select_refreshed_storage_credential(
                         &request.location,
                         catalog_config.properties.as_ref(),
-                        cached_s3_defaults,
+                        cached_table_s3.as_ref(),
                         &response.inner.storage_credentials,
                         None,
                     )? {
                         RefreshedStorageCredential::RemoteSigning => return Ok(None),
                         RefreshedStorageCredential::Vended(credentials) => {
-                            let unseen_s3_without_endpoint = !table_config_known
+                            let unseen_s3_without_endpoint = cached_table_s3.is_none()
                                 && matches!(
                                     &credentials.credential,
                                     StorageCredential::S3 { endpoint, .. }
@@ -7053,6 +7041,37 @@ mod tests {
                 assert!(matches!(
                     update,
                     TableStorageCredentialsUpdate::FetchOnDemand
+                ));
+                let entries = create_table_response_with_access_session_hints();
+                Mock::given(method("GET"))
+                    .and(path(ctx.path("/namespaces/db1/tables/table1/credentials")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "storage-credentials": entries["storage-credentials"]
+                    })))
+                    .expect(1)
+                    .mount(&ctx.server)
+                    .await;
+                let issued = ctx
+                    .catalog
+                    .get_table_storage_credentials(
+                        &namespace,
+                        "table1",
+                        TableStorageCredentialsRequest {
+                            format: LakehouseFormat::Iceberg,
+                            table_id: None,
+                            location: "s3://bucket/table".into(),
+                            access: sail_common_datafusion::catalog::StorageAccess::ReadWrite,
+                            staging_table_id: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    issued,
+                    Some(TableStorageCredentials {
+                        credential: StorageCredential::S3 { .. },
+                        ..
+                    })
                 ));
             } else {
                 assert!(matches!(update, TableStorageCredentialsUpdate::NoneIssued));

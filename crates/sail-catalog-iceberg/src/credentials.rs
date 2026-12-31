@@ -84,37 +84,40 @@ pub(crate) fn is_url_config_key(key: &str) -> bool {
         || lower.ends_with("_endpoint")
 }
 
-/// Extracts non-secret S3 transport defaults (`s3.endpoint`, `client.region`,
-/// `s3.path-style-access`) from a `LoadTableResult.config` map for caching across
-/// `/credentials` refreshes.
-pub(crate) fn extract_table_s3_defaults(
-    table_config: Option<&HashMap<String, String>>,
-) -> Option<S3Endpoint> {
-    let config = table_config?;
-    let url = non_empty_trimmed(config, S3_ENDPOINT_KEY);
-    let region = non_empty_trimmed(config, S3_REGION_KEY);
-    let path_style_access = parse_bool(config, S3_PATH_STYLE_ACCESS_KEY);
-    if url.is_some() || region.is_some() || path_style_access.is_some() {
-        Some(S3Endpoint {
-            url,
-            region,
-            path_style_access,
-        })
-    } else {
-        None
+/// Non-secret table overrides retained for refreshes that return only credential entries.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TableS3Defaults {
+    url: Option<String>,
+    region: Option<String>,
+    path_style_access: Option<bool>,
+    remote_signing: Option<bool>,
+}
+
+impl TableS3Defaults {
+    pub(crate) fn from_config(config: Option<&HashMap<String, String>>) -> Self {
+        let Some(config) = config else {
+            return Self::default();
+        };
+        Self {
+            url: non_empty_trimmed(config, S3_ENDPOINT_KEY),
+            region: non_empty_trimmed(config, S3_REGION_KEY),
+            path_style_access: parse_bool(config, S3_PATH_STYLE_ACCESS_KEY),
+            remote_signing: parse_bool(config, S3_REMOTE_SIGNING_ENABLED_KEY),
+        }
     }
 }
 
-/// Returns whether S3 remote signing is enabled across `credential_config -> table_config -> catalog_props`.
+/// Use the same precedence as the other S3 settings, including an explicit table-level false.
 pub(crate) fn remote_signing_enabled(
     credential_config: Option<&HashMap<String, String>>,
     table_config: Option<&HashMap<String, String>>,
     catalog_props: &HashMap<String, String>,
+    s3_defaults: Option<&TableS3Defaults>,
 ) -> bool {
     resolve_s3_setting(
         credential_config,
         table_config,
-        None,
+        s3_defaults.and_then(|defaults| defaults.remote_signing),
         catalog_props,
         |cfg| parse_bool(cfg, S3_REMOTE_SIGNING_ENABLED_KEY),
     ) == Some(true)
@@ -500,12 +503,12 @@ fn extract_s3_credential(
     catalog_props: &HashMap<String, String>,
     table_config: Option<&HashMap<String, String>>,
     credential_config: Option<&HashMap<String, String>>,
-    s3_defaults: Option<&S3Endpoint>,
+    s3_defaults: Option<&TableS3Defaults>,
 ) -> CatalogResult<ExtractedCredential> {
     // Remote signing is a separate delegation mechanism (e.g. Lakekeeper) and must not be
     // treated as vended credentials; mark it explicitly so it outranks broader prefixes and
     // suppresses legacy `table_config` fallback.
-    if remote_signing_enabled(credential_config, table_config, catalog_props) {
+    if remote_signing_enabled(credential_config, table_config, catalog_props, s3_defaults) {
         return Ok(ExtractedCredential::RemoteSigning);
     }
 
@@ -656,7 +659,7 @@ fn extract_credential(
     catalog_props: &HashMap<String, String>,
     table_config: Option<&HashMap<String, String>>,
     credential_config: Option<&HashMap<String, String>>,
-    s3_defaults: Option<&S3Endpoint>,
+    s3_defaults: Option<&TableS3Defaults>,
 ) -> CatalogResult<ExtractedCredential> {
     match canonical_storage_scheme(scheme).as_ref() {
         "s3" => extract_s3_credential(
@@ -690,7 +693,7 @@ impl ParsedStorageCredential<'_> {
         target: &StorageLocationPrefix,
         catalog_props: &HashMap<String, String>,
         table_config: Option<&HashMap<String, String>>,
-        s3_defaults: Option<&S3Endpoint>,
+        s3_defaults: Option<&TableS3Defaults>,
     ) -> CatalogResult<ExtractedCredential> {
         if let Some(ref extracted) = self.pre_extracted {
             return Ok(extracted.clone());
@@ -716,7 +719,7 @@ fn parse_storage_credentials<'a>(
     include_disjoint: bool,
     catalog_props: &HashMap<String, String>,
     table_config: Option<&HashMap<String, String>>,
-    s3_defaults: Option<&S3Endpoint>,
+    s3_defaults: Option<&TableS3Defaults>,
 ) -> CatalogResult<Vec<ParsedStorageCredential<'a>>> {
     let mut parsed = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -787,7 +790,7 @@ fn select_best_covering(
     parsed: &[ParsedStorageCredential<'_>],
     catalog_props: &HashMap<String, String>,
     table_config: Option<&HashMap<String, String>>,
-    s3_defaults: Option<&S3Endpoint>,
+    s3_defaults: Option<&TableS3Defaults>,
 ) -> CatalogResult<Option<(PrefixRank, ExtractedCredential)>> {
     let mut best: Option<(PrefixRank, ExtractedCredential)> = None;
     for entry in parsed {
@@ -817,7 +820,7 @@ fn extract_legacy_table_config_credential(
     target_prefix: &StorageLocationPrefix,
     catalog_props: &HashMap<String, String>,
     table_config: Option<&HashMap<String, String>>,
-    s3_defaults: Option<&S3Endpoint>,
+    s3_defaults: Option<&TableS3Defaults>,
 ) -> CatalogResult<ExtractedCredential> {
     let Some(table_cfg) = table_config else {
         return Ok(ExtractedCredential::None);
@@ -1139,7 +1142,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
 pub(crate) fn select_refreshed_storage_credential(
     target_location: &str,
     catalog_props: &HashMap<String, String>,
-    s3_defaults: Option<&S3Endpoint>,
+    s3_defaults: Option<&TableS3Defaults>,
     storage_credentials: &[crate::r#gen::StorageCredential],
     table_config: Option<&HashMap<String, String>>,
 ) -> CatalogResult<RefreshedStorageCredential> {
