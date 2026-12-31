@@ -981,6 +981,10 @@ pub fn set_operation_coercion(
                 timezone.as_ref().map(|_| session_timezone.into()),
             ))
         }
+        (Timestamp(_, Some(_)), Timestamp(_, None))
+        | (Timestamp(_, None), Timestamp(_, Some(_))) => {
+            Some(Timestamp(Microsecond, Some(session_timezone.into())))
+        }
         _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
             set_operation_coercion(left, right, ansi_mode, session_timezone)
         }),

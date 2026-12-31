@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit};
@@ -7,7 +8,8 @@ use datafusion_common::{DFSchema, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::{
-    has_unique_field_names, struct_fields_by_name, unwrap_dictionary_and_ree, unwrap_encoded_field,
+    has_unique_field_names, struct_fields_by_name, struct_names_same_unique_set,
+    unwrap_dictionary_and_ree, unwrap_encoded_field,
 };
 use sail_common_datafusion::metadata::{
     cast_output_nullable, coerced_type_field, data_type_contains_time, field_time_precision,
@@ -363,11 +365,20 @@ fn common_timestamp_type(
             field(left, right).map(|(field, mixed)| (DataType::Map(field, *sorted), mixed))
         }
         (DataType::Struct(left), DataType::Struct(right)) if left.len() == right.len() => {
-            let fields = left
-                .iter()
-                .zip(right.iter())
-                .map(|(left, right)| (left.name() == right.name()).then(|| field(left, right))?)
-                .collect::<Option<Vec<_>>>()?;
+            let fields = if struct_names_same_unique_set(left, right) {
+                let right_by_name: BTreeMap<&str, &FieldRef> =
+                    right.iter().map(|f| (f.name().as_str(), f)).collect();
+                left.iter()
+                    .map(|left| field(left, right_by_name.get(left.name().as_str()).copied()?))
+                    .collect::<Option<Vec<_>>>()?
+            } else {
+                left.iter()
+                    .zip(right.iter())
+                    .map(|(left, right)| {
+                        (left.name() == right.name()).then(|| field(left, right))?
+                    })
+                    .collect::<Option<Vec<_>>>()?
+            };
             let mixed = fields.iter().any(|(_, mixed)| *mixed);
             Some((
                 DataType::Struct(
@@ -451,10 +462,22 @@ fn mixes_timestamp_ntz(left: &DataType, right: &DataType) -> bool {
             mixes_timestamp_ntz(left.data_type(), right.data_type())
         }
         (DataType::Struct(left), DataType::Struct(right)) if left.len() == right.len() => {
-            left.iter().zip(right.iter()).any(|(left, right)| {
-                left.name() == right.name()
-                    && mixes_timestamp_ntz(left.data_type(), right.data_type())
-            })
+            if struct_names_same_unique_set(left, right) {
+                let right_by_name: BTreeMap<&str, &FieldRef> =
+                    right.iter().map(|f| (f.name().as_str(), f)).collect();
+                left.iter().any(|left| {
+                    right_by_name
+                        .get(left.name().as_str())
+                        .is_some_and(|right| {
+                            mixes_timestamp_ntz(left.data_type(), right.data_type())
+                        })
+                })
+            } else {
+                left.iter().zip(right.iter()).any(|(left, right)| {
+                    left.name() == right.name()
+                        && mixes_timestamp_ntz(left.data_type(), right.data_type())
+                })
+            }
         }
         _ => false,
     }
@@ -510,10 +533,19 @@ fn with_session_timestamps(
                     let others = others
                         .iter()
                         .filter_map(|other| match other {
-                            DataType::Struct(other) => other
-                                .get(i)
-                                .filter(|other| other.name() == inner.name())
-                                .map(|other| other.data_type()),
+                            DataType::Struct(other) => {
+                                if struct_names_same_unique_set(fields, other) {
+                                    other
+                                        .iter()
+                                        .find(|other| other.name() == inner.name())
+                                        .map(|other| other.data_type())
+                                } else {
+                                    other
+                                        .get(i)
+                                        .filter(|other| other.name() == inner.name())
+                                        .map(|other| other.data_type())
+                                }
+                            }
                             _ => None,
                         })
                         .collect::<Vec<_>>();

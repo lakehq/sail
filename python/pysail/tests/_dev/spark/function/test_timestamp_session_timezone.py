@@ -6,6 +6,9 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType, TimestampType
+
+from pysail.testing.spark.utils.common import is_jvm_spark
 
 
 @pytest.mark.parametrize("session_timezone", ["Europe/Amsterdam", "Asia/Kathmandu"], indirect=True)
@@ -126,7 +129,9 @@ def test_union_by_name_date_and_timestamp_coercion(spark):
     prev_tz = spark.conf.get("spark.sql.session.timeZone")
     try:
         spark.conf.set("spark.sql.session.timeZone", "America/New_York")
-        df_date = spark.sql("SELECT 1 AS id, DATE '2024-07-15' AS u_ts, named_struct('d', DATE '2024-07-15', 'a', 10) AS s")
+        df_date = spark.sql(
+            "SELECT 1 AS id, DATE '2024-07-15' AS u_ts, named_struct('d', DATE '2024-07-15', 'a', 10) AS s"
+        )
         df_ts = spark.sql(
             "SELECT TIMESTAMP '2024-07-15 12:00:00' AS u_ts, 2 AS id, named_struct('d', TIMESTAMP '2024-07-15 12:00:00', 'b', 'x') AS s, 99 AS extra"
         )
@@ -159,8 +164,26 @@ def test_union_by_name_date_and_timestamp_coercion(spark):
             .collect()
         )
         assert [tuple(r) for r in missing_rows] == [
-            (1, "timestamp", "2024-07-15 00:00:00", "struct<d:timestamp,a:int,b:string>", "2024-07-15 00:00:00", 10, None, None),
-            (2, "timestamp", "2024-07-15 12:00:00", "struct<d:timestamp,a:int,b:string>", "2024-07-15 12:00:00", None, "x", 99),
+            (
+                1,
+                "timestamp",
+                "2024-07-15 00:00:00",
+                "struct<d:timestamp,a:int,b:string>",
+                "2024-07-15 00:00:00",
+                10,
+                None,
+                None,
+            ),
+            (
+                2,
+                "timestamp",
+                "2024-07-15 12:00:00",
+                "struct<d:timestamp,a:int,b:string>",
+                "2024-07-15 12:00:00",
+                None,
+                "x",
+                99,
+            ),
             (3, "timestamp", "2024-07-16 00:00:00", "struct<d:timestamp,a:int,b:string>", None, None, None, None),
         ]
 
@@ -179,5 +202,293 @@ def test_union_by_name_date_and_timestamp_coercion(spark):
                 (1, f"{dt_str} 01:00:00", "left", None),
                 (2, f"{dt_str} 01:00:00", None, 7),
             ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_reordered_struct_timestamp_ntz_and_mixed_temporal_coercion(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    pq_path = tmp_path / "struct_utc_ts.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int32()),
+                "c": pa.StructArray.from_arrays(
+                    [
+                        pa.array(
+                            [datetime(2024, 7, 15, 16, 0, tzinfo=timezone.utc)],
+                            type=pa.timestamp("us", tz="UTC"),
+                        ),
+                        pa.array([10], type=pa.int32()),
+                    ],
+                    names=["a", "b"],
+                ),
+            }
+        ),
+        pq_path,
+    )
+    to_schema = StructType(
+        [
+            StructField("id", IntegerType(), True),
+            StructField(
+                "c",
+                StructType(
+                    [
+                        StructField("a", TimestampType(), True),
+                        StructField("missing", StringType(), True),
+                        StructField("b", IntegerType(), True),
+                    ]
+                ),
+                True,
+            ),
+        ]
+    )
+    zones_and_unix = [
+        ("GMT+05:30", 1721025000, "2024-07-15 21:30:00"),
+        ("PST", 1721070000, "2024-07-15 09:00:00"),
+        ("IST", 1721025000, "2024-07-15 21:30:00"),
+        ("SystemV/EST5EDT", 1721059200, "2024-07-15 12:00:00"),
+        ("+05:30:45", 1721024955, "2024-07-15 21:30:45"),
+        ("America/New_York", 1721059200, "2024-07-15 12:00:00"),
+        ("America/Havana", 1721059200, "2024-07-15 12:00:00"),
+    ]
+    try:
+        for tz, expected_sec, pq_local_str in zones_and_unix:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+
+            for allow_missing in (False, True):
+                unioned = (
+                    spark.sql("SELECT 1 AS id, named_struct('a', TIMESTAMP '2024-07-15 12:00:00', 'b', 10) AS c")
+                    .unionByName(
+                        spark.sql(
+                            "SELECT named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-07-15 12:00:00') AS c, 2 AS id"
+                        ),
+                        allowMissingColumns=allow_missing,
+                    )
+                    .selectExpr("id", "unix_seconds(c.a)", "CAST(c.a AS STRING)", "c.b")
+                    .orderBy("id")
+                    .collect()
+                )
+                assert [tuple(r) for r in unioned] == [
+                    (1, expected_sec, "2024-07-15 12:00:00", 10),
+                    (2, expected_sec, "2024-07-15 12:00:00", 20),
+                ]
+
+            pq_unioned = (
+                spark.read.parquet(str(pq_path))
+                .unionByName(
+                    spark.sql("SELECT named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-07-15 12:00:00') AS c, 2 AS id")
+                )
+                .selectExpr("id", "unix_seconds(c.a)", "CAST(c.a AS STRING)", "c.b")
+                .orderBy("id")
+                .collect()
+            )
+            assert [tuple(r) for r in pq_unioned] == [
+                (1, 1721059200, pq_local_str, 10),
+                (2, expected_sec, "2024-07-15 12:00:00", 20),
+            ]
+
+            projected_rows = sorted(
+                spark.sql("SELECT 2 AS id, named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-07-15 12:00:00') AS c")
+                .to(to_schema)
+                .selectExpr("id", "unix_seconds(c.a)", "CAST(c.a AS STRING)", "c.missing", "c.b")
+                .collect(),
+                key=lambda r: r.id,
+            )
+            assert [tuple(r) for r in projected_rows] == [(2, expected_sec, "2024-07-15 12:00:00", None, 20)]
+
+            aligned_vals = spark.sql(
+                "SELECT id, unix_seconds(c.a), CAST(c.a AS STRING), c.b FROM VALUES "
+                "(1, named_struct('a', TIMESTAMP '2024-07-15 12:00:00', 'b', 10)), "
+                "(2, named_struct('a', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'b', 20)) AS t(id, c) "
+                "ORDER BY id"
+            ).collect()
+            assert [tuple(r) for r in aligned_vals] == [
+                (1, expected_sec, "2024-07-15 12:00:00", 10),
+                (2, expected_sec, "2024-07-15 12:00:00", 20),
+            ]
+
+            if not is_jvm_spark():
+                reordered_vals = spark.sql(
+                    "SELECT id, unix_seconds(c.a), CAST(c.a AS STRING), c.b FROM VALUES "
+                    "(1, named_struct('a', TIMESTAMP '2024-07-15 12:00:00', 'b', 10)), "
+                    "(2, named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-07-15 12:00:00')) AS t(id, c) "
+                    "ORDER BY id"
+                ).collect()
+                assert [tuple(r) for r in reordered_vals] == [
+                    (1, expected_sec, "2024-07-15 12:00:00", 10),
+                    (2, expected_sec, "2024-07-15 12:00:00", 20),
+                ]
+
+                cond_rows = spark.sql(
+                    """
+                    SELECT
+                        id,
+                        CAST(
+                            CASE WHEN id = 0
+                                THEN named_struct('a', TIMESTAMP '2024-07-15 12:00:00', 'b', CAST(id + 10 AS INT))
+                                ELSE named_struct('b', CAST(id + 20 AS INT), 'a', TIMESTAMP_NTZ '2024-07-15 12:00:00')
+                            END AS STRING
+                        ) AS case_s,
+                        CAST(
+                            coalesce(
+                                CASE WHEN id = 0 THEN named_struct('a', TIMESTAMP '2024-07-15 12:00:00', 'b', 10) END,
+                                named_struct('b', 21, 'a', TIMESTAMP_NTZ '2024-07-15 12:00:00')
+                            ) AS STRING
+                        ) AS coal_s,
+                        unix_seconds(
+                            array(
+                                named_struct('a', TIMESTAMP '2024-07-15 12:00:00', 'b', 10),
+                                named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-07-15 12:00:00')
+                            )[1].a
+                        ) AS arr_sec
+                    FROM range(2)
+                    ORDER BY id
+                    """
+                ).collect()
+                assert [tuple(r) for r in cond_rows] == [
+                    (0, "{2024-07-15 12:00:00, 10}", "{2024-07-15 12:00:00, 10}", expected_sec),
+                    (1, "{2024-07-15 12:00:00, 21}", "{2024-07-15 12:00:00, 21}", expected_sec),
+                ]
+
+                pq_cond = (
+                    spark.read.parquet(str(pq_path))
+                    .selectExpr(
+                        "unix_seconds(CASE WHEN id = 99 THEN c ELSE named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-07-15 12:00:00') END.a)",
+                        "CAST(CASE WHEN id = 99 THEN c ELSE named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-07-15 12:00:00') END AS STRING)",
+                    )
+                    .collect()
+                )
+                assert [tuple(r) for r in pq_cond] == [(expected_sec, "{2024-07-15 12:00:00, 20}")]
+
+        mixed_cases = [
+            ("SystemV/EST5EDT", "2024-07-15", "2024-07-15 00:00:00", 1721016000, 1721059200),
+            ("+05:30:45", "2024-07-15", "2024-07-15 00:00:00", 1720981755, 1721024955),
+            ("America/Havana", "2024-03-10", "2024-03-10 01:00:00", 1710046800, 1710086400),
+            ("America/Havana", "2105-03-08", "2105-03-08 01:00:00", 4265931600, 4265971200),
+        ]
+        for tz, dt_str, expected_date_ts, expected_date_sec, expected_noon_sec in mixed_cases:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            left_df = spark.sql(
+                f"""
+                SELECT
+                    1 AS id,
+                    named_struct(
+                        'd', TIMESTAMP '{dt_str} 12:00:00',
+                        'ts', TIMESTAMP '{dt_str} 12:00:00',
+                        'ntz', TIMESTAMP_NTZ '{dt_str} 00:30:00',
+                        'arr_ntz', array(TIMESTAMP_NTZ '{dt_str} 00:30:00'),
+                        't', CAST('09:15:30.123456' AS TIME(6)),
+                        'n', 100L
+                    ) AS c
+                """
+            )
+            right_df = spark.sql(
+                f"""
+                SELECT
+                    named_struct(
+                        'n', 200,
+                        't', CAST('09:15:30.123' AS TIME(3)),
+                        'arr_ntz', CAST(NULL AS ARRAY<TIMESTAMP_NTZ>),
+                        'ntz', CAST(NULL AS TIMESTAMP_NTZ),
+                        'ts', TIMESTAMP_NTZ '{dt_str} 12:00:00',
+                        'd', DATE '{dt_str}'
+                    ) AS c,
+                    2 AS id
+                """
+            )
+            mixed_union = (
+                left_df.unionByName(right_df)
+                .selectExpr(
+                    "id",
+                    "typeof(c)",
+                    "CAST(c.d AS STRING)",
+                    "unix_seconds(c.d)",
+                    "CAST(c.ts AS STRING)",
+                    "unix_seconds(c.ts)",
+                    "CAST(c.ntz AS STRING)",
+                    "CAST(c.arr_ntz AS STRING)",
+                    "CAST(c.t AS STRING)",
+                    "c.n",
+                )
+                .orderBy("id")
+                .collect()
+            )
+            expected_type = (
+                "struct<d:timestamp,ts:timestamp,ntz:timestamp_ntz,arr_ntz:array<timestamp_ntz>,t:time(6),n:bigint>"
+            )
+            assert [tuple(r) for r in mixed_union] == [
+                (
+                    1,
+                    expected_type,
+                    f"{dt_str} 12:00:00",
+                    expected_noon_sec,
+                    f"{dt_str} 12:00:00",
+                    expected_noon_sec,
+                    f"{dt_str} 00:30:00",
+                    f"[{dt_str} 00:30:00]",
+                    "09:15:30.123456",
+                    100,
+                ),
+                (
+                    2,
+                    expected_type,
+                    expected_date_ts,
+                    expected_date_sec,
+                    f"{dt_str} 12:00:00",
+                    expected_noon_sec,
+                    None,
+                    None,
+                    "09:15:30.123",
+                    200,
+                ),
+            ]
+
+            if not is_jvm_spark():
+                mixed_vals = (
+                    spark.sql(
+                        f"""
+                        VALUES
+                            (
+                                1,
+                                named_struct(
+                                    'd', TIMESTAMP '{dt_str} 12:00:00',
+                                    'ts', TIMESTAMP '{dt_str} 12:00:00',
+                                    'ntz', TIMESTAMP_NTZ '{dt_str} 00:30:00',
+                                    'arr_ntz', array(TIMESTAMP_NTZ '{dt_str} 00:30:00'),
+                                    't', CAST('09:15:30.123456' AS TIME(6)),
+                                    'n', 100L
+                                )
+                            ),
+                            (
+                                2,
+                                named_struct(
+                                    'n', 200,
+                                    't', CAST('09:15:30.123' AS TIME(3)),
+                                    'arr_ntz', NULL,
+                                    'ntz', NULL,
+                                    'ts', TIMESTAMP_NTZ '{dt_str} 12:00:00',
+                                    'd', DATE '{dt_str}'
+                                )
+                            )
+                        """
+                    )
+                    .toDF("id", "c")
+                    .selectExpr(
+                        "id",
+                        "typeof(c)",
+                        "CAST(c.d AS STRING)",
+                        "unix_seconds(c.d)",
+                        "CAST(c.ts AS STRING)",
+                        "unix_seconds(c.ts)",
+                        "CAST(c.ntz AS STRING)",
+                        "CAST(c.arr_ntz AS STRING)",
+                        "CAST(c.t AS STRING)",
+                        "c.n",
+                    )
+                    .orderBy("id")
+                    .collect()
+                )
+                assert [tuple(r) for r in mixed_vals] == [tuple(r) for r in mixed_union]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
