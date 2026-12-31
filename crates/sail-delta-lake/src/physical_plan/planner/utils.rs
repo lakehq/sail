@@ -317,12 +317,20 @@ pub fn build_standard_write_layers(
 
     let writer_schema = plan.schema();
     let write_context = ctx.prepare_write_context(&original_schema, sink_mode, None)?;
+    let mut options = ctx
+        .writer_options()?
+        .with_generation_expressions(ctx.generation_expressions().clone())
+        .with_identity_columns(ctx.identity_columns().clone());
+    options.discover_existing = DeltaCommitExec::uses_log_discovery(
+        &ctx.session(),
+        ctx.lakehouse_table(),
+        ctx.table_exists(),
+        sink_mode,
+    )?;
     let writer = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),
-        ctx.writer_options()?
-            .with_generation_expressions(ctx.generation_expressions().clone())
-            .with_identity_columns(ctx.identity_columns().clone()),
+        options,
         ctx.metadata_configuration().clone(),
         ctx.partition_columns().to_vec(),
         sink_mode.clone(),

@@ -20,6 +20,7 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
+use object_store::path::Path;
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{LakehouseCapability, RegisterStagedDeltaTableRequest};
 use sail_catalog::manager::CatalogManager;
@@ -48,7 +49,7 @@ use crate::spec::{
     update_materialized_row_tracking_column_names,
 };
 use crate::table::{
-    create_delta_table_with_object_store, open_catalog_table, open_table_error,
+    create_logstore_with_object_store, open_catalog_table, open_table_error,
     resolved_delta_catalog_context,
 };
 use crate::transaction::{
@@ -598,6 +599,48 @@ impl ExecutionPlan for DeltaCommitExec {
             );
         }
 
+        let discover_existing = Self::uses_log_discovery(
+            context.as_ref(),
+            self.lakehouse_table.as_ref(),
+            self.table_exists,
+            &self.sink_mode,
+        )?;
+        self.execute_stream(context, discover_existing)
+    }
+}
+
+impl DeltaCommitExec {
+    pub(super) fn uses_log_discovery(
+        context: &impl SessionExtensionAccessor,
+        lakehouse_table: Option<&LakehouseExecutionContext>,
+        table_exists: bool,
+        sink_mode: &PhysicalSinkMode,
+    ) -> Result<bool> {
+        if !table_exists
+            && matches!(
+                sink_mode,
+                PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists
+            )
+            && let Some(binding) = lakehouse_table
+            && binding.operation == LakehouseOperation::Create
+        {
+            context
+                .extension::<CatalogManager>()?
+                .has_lakehouse_capability(
+                    &binding.catalog_table,
+                    LakehouseCapability::DeltaLogDiscovery,
+                )
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(crate) fn execute_stream(
+        &self,
+        context: Arc<TaskContext>,
+        discover_existing: bool,
+    ) -> Result<SendableRecordBatchStream> {
         // The write creates the table that the catalog staged, and the catalog registers
         // the table after the version 0 commit succeeds.
         let staged_create = self.staged_create.clone().filter(|_| !self.table_exists);
@@ -606,8 +649,8 @@ impl ExecutionPlan for DeltaCommitExec {
         let properties = CommitProperties::with_checksum_config(context.session_config())?;
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
-        let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
-        let elapsed_compute = MetricBuilder::new(&self.metrics).elapsed_compute(partition);
+        let output_rows = MetricBuilder::new(&self.metrics).output_rows(0);
+        let elapsed_compute = MetricBuilder::new(&self.metrics).elapsed_compute(0);
         let plan_metrics = self.metrics.clone();
 
         let table_url = self.table_url.clone();
@@ -621,8 +664,12 @@ impl ExecutionPlan for DeltaCommitExec {
         let output = self.output;
         let future = async move {
             let _elapsed_compute_timer = elapsed_compute.timer();
-            let storage_config = StorageConfig;
             let object_store = get_object_store_from_context(&context, &table_url)?;
+            let log_store =
+                create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let mut discovered = false;
+            let mut created_files = Vec::new();
 
             let mut total_rows = 0u64;
             let mut has_data = false;
@@ -654,6 +701,9 @@ impl ExecutionPlan for DeltaCommitExec {
                                 "unsupported action in commit batch: {e}"
                             ))
                         })?;
+                        if discover_existing && let CommitAction::Add(add) = &ca {
+                            created_files.push(Path::from_url_path(&add.path)?);
+                        }
                         match ca {
                             CommitAction::Protocol(_)
                             | CommitAction::Metadata(_)
@@ -668,6 +718,9 @@ impl ExecutionPlan for DeltaCommitExec {
                         identity_high_water_marks,
                     } in decoded_meta
                     {
+                        // A discovery writer always reports Create unless it saw a
+                        // competing log and returned the no-op commit metadata.
+                        discovered |= discover_existing && op.is_none();
                         total_rows = total_rows.checked_add(row_count).ok_or_else(|| {
                             DataFusionError::Execution("Delta commit row count overflow".into())
                         })?;
@@ -697,6 +750,17 @@ impl ExecutionPlan for DeltaCommitExec {
                             .to_string(),
                     ));
                 }
+            }
+
+            if discovered {
+                return concurrent_create(
+                    &log_store,
+                    created_files,
+                    &sink_mode,
+                    &table_url,
+                    output,
+                )
+                .await;
             }
 
             // A missing count from any removal partition must not become a partial total.
@@ -881,37 +945,10 @@ impl ExecutionPlan for DeltaCommitExec {
                 || operation.is_table_replace()
                 || operation.is_unconditional_overwrite();
 
-            let table = create_delta_table_with_object_store(
-                table_url.clone(),
-                object_store.clone(),
-                storage_config.clone(),
-            )
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let log_store = table.log_store();
-
-            let discover_existing = if !table_exists
-                && matches!(
-                    sink_mode,
-                    PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists
-                )
-                && let Some(binding) = &lakehouse_table
-                && binding.operation == LakehouseOperation::Create
-            {
-                context
-                    .extension::<CatalogManager>()?
-                    .has_lakehouse_capability(
-                        &binding.catalog_table,
-                        LakehouseCapability::DeltaLogDiscovery,
-                    )
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-            } else {
-                false
-            };
-
             if !table_exists
                 && staged_create.is_none()
                 && table_replacement.is_none()
+                && !discover_existing
                 && matches!(sink_mode, PhysicalSinkMode::IgnoreIfExists)
             {
                 match log_store.get_latest_version(-1).await {
@@ -1320,12 +1357,14 @@ impl ExecutionPlan for DeltaCommitExec {
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
                 else {
-                    if matches!(sink_mode, PhysicalSinkMode::IgnoreIfExists) {
-                        return output.empty_batch();
-                    }
-                    return Err(DataFusionError::Plan(format!(
-                        "Delta table already exists at path: {table_url}"
-                    )));
+                    return concurrent_create(
+                        &log_store,
+                        created_files,
+                        &sink_mode,
+                        &table_url,
+                        output,
+                    )
+                    .await;
                 };
                 finalized
             };
@@ -1367,6 +1406,36 @@ impl ExecutionPlan for DeltaCommitExec {
             stream,
         )))
     }
+}
+
+/// Only a confirmed competing create can discard this attempt's unique data files.
+/// A failed commit may have landed, so errors never reach this cleanup path.
+async fn concurrent_create(
+    log_store: &LogStoreRef,
+    created_files: Vec<Path>,
+    sink_mode: &PhysicalSinkMode,
+    table_url: &Url,
+    output: CommandOutput,
+) -> Result<RecordBatch> {
+    if !created_files.is_empty() {
+        let paths = stream::iter(created_files.into_iter().map(Ok)).boxed();
+        let mut deletes = log_store.object_store(None).delete_stream(paths);
+        let mut failures = 0;
+        while let Some(result) = deletes.next().await {
+            if result.is_err() {
+                failures += 1;
+            }
+        }
+        if failures > 0 {
+            log::warn!("Failed to delete {failures} uncommitted Delta data files");
+        }
+    }
+    if matches!(sink_mode, PhysicalSinkMode::IgnoreIfExists) {
+        return output.empty_batch();
+    }
+    Err(NonRetryableError::wrap(DataFusionError::Plan(format!(
+        "Delta table already exists at path: {table_url}"
+    ))))
 }
 
 /// A replacement may fail to register after committing storage. Only a successful log

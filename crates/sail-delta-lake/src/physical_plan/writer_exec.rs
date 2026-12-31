@@ -47,17 +47,18 @@ use url::Url;
 
 use crate::conversion::DeltaTypeConverter;
 use crate::datasource::{RowTrackingScanColumns, with_row_tracking_fields};
-use crate::delta_log::get_object_store_from_context;
+use crate::delta_log::{StorageConfig, get_object_store_from_context};
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
 };
 use crate::schema::{adapt_array_to_physical_field, effective_column_mapping_mode};
 use crate::spec::{
-    Action, ColumnMappingMode, DeltaOperation, ExistingClusteringContext, Protocol, StructType,
-    TableFeature, TableProperties, effective_clustering_columns_for_write,
+    Action, ColumnMappingMode, DeltaError, DeltaOperation, ExistingClusteringContext, Protocol,
+    StructType, TableFeature, TableProperties, effective_clustering_columns_for_write,
     selected_stats_physical_paths,
 };
+use crate::table::create_logstore_with_object_store;
 use crate::transaction::OperationMetrics;
 use crate::writer::variant_shredding::{VariantShreddingConfig, variant_top_level_columns};
 use crate::writer::{DeltaWriter, FileLayout, RandomPrefix, WriterConfig, parquet_file_schema};
@@ -649,6 +650,22 @@ impl DeltaWriterExec {
                         output_bytes.add(0);
                         return encode_actions(vec![], Some(ExecCommitMeta::default()));
                     }
+                }
+            }
+
+            if options.discover_existing {
+                let log_store = create_logstore_with_object_store(
+                    object_store.clone(),
+                    table_url.clone(),
+                    StorageConfig,
+                )
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                match log_store.get_latest_version(-1).await {
+                    // Report a no-op even for ErrorIfExists so the driver can clean up
+                    // other partitions that finished before this one saw the winner.
+                    Ok(_) => return encode_actions(vec![], Some(ExecCommitMeta::default())),
+                    Err(DeltaError::MissingVersion) => {}
+                    Err(err) => return Err(DataFusionError::External(Box::new(err))),
                 }
             }
 
