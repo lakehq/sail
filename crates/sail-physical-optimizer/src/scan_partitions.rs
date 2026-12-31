@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::Result;
@@ -164,8 +165,10 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<RowG
 
 // Parquet range pruning uses the first column's first page. An existing
 // byte split owns precisely the groups whose first page lies in that split.
-fn selected_row_groups(file: &PartitionedFile) -> Option<(&[ParquetRowGroup], i64)> {
-    let groups = &file.extensions.get::<ParquetScanMetadata>()?.row_groups;
+pub(crate) fn selected_row_groups(
+    file: &PartitionedFile,
+    groups: &[ParquetRowGroup],
+) -> Option<Range<usize>> {
     let end = i64::try_from(file.object_meta.size).ok()?;
     if groups.first().is_some_and(|g| g.offset < 0)
         || groups.last().is_some_and(|g| g.offset >= end)
@@ -176,14 +179,11 @@ fn selected_row_groups(file: &PartitionedFile) -> Option<(&[ParquetRowGroup], i6
         return None;
     }
     let Some(range) = &file.range else {
-        return Some((groups, end));
+        return Some(0..groups.len());
     };
     let start = groups.partition_point(|g| g.offset < range.start);
     let stop = groups.partition_point(|g| g.offset < range.end);
-    Some((
-        groups.get(start..stop)?,
-        groups.get(stop).map_or(end, |g| g.offset),
-    ))
+    (start <= stop).then_some(start..stop)
 }
 
 fn plan_row_group_ranges(files: &[FileGroup], min_size: usize) -> Option<RowGroupRanges<'_>> {
@@ -191,7 +191,12 @@ fn plan_row_group_ranges(files: &[FileGroup], min_size: usize) -> Option<RowGrou
     let mut total_size = 0u64;
     let mut num_groups = 0usize;
     for file in files.iter().flat_map(FileGroup::iter) {
-        let (groups, end) = selected_row_groups(file)?;
+        let all = &file.extensions.get::<ParquetScanMetadata>()?.row_groups;
+        let selected = selected_row_groups(file, all)?;
+        let end = all
+            .get(selected.end)
+            .map_or(i64::try_from(file.object_meta.size).ok()?, |g| g.offset);
+        let groups = all.get(selected)?;
         if groups.is_empty() {
             continue;
         }

@@ -654,6 +654,54 @@
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
 
+- key: execution.iceberg_statistics.collect_on_write
+  type: boolean
+  default: "false"
+  description: |
+    Whether to collect Puffin NDV Theta sketches inline during Iceberg write operations
+    (`CTAS`, table replacement, full `INSERT OVERWRITE`, and `INSERT` appends) and commit
+    them atomically in the same Iceberg transaction.
+    Appends incrementally union new sketches with an exact parent Puffin file when available
+    and skip Puffin publication if no exact parent Puffin exists.
+    Collection is best-effort and never fails the underlying table write.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_statistics.collect_on_write_min_rows
+  type: number
+  default: "10000"
+  description: |
+    Minimum total rows written in a single Iceberg commit before write-time Puffin
+    statistics collection stages and commits a Puffin statistics file.
+    Writes below this threshold skip Puffin file I/O to prevent micro-batch commit
+    latency amplification and small `.stats` file bloat; query planning falls back to
+    ancestor Puffin statistics within `puffin_ndv_max_row_drift`.
+    When collection is enabled, setting this to `0` allows any non-empty eligible write.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_statistics.collect_on_write_max_columns
+  type: number
+  default: "64"
+  description: |
+    Maximum number of eligible primitive columns to sketch during Iceberg write-time
+    Puffin statistics collection. Setting this to `0` disables the column limit.
+    This bounds per-writer sketch memory and serialized sketch payload size on wide tables.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_statistics.collect_on_write_max_value_bytes
+  type: number
+  default: "16384"
+  description: |
+    Maximum encoded byte length of a single variable-length value (string, binary, fixed,
+    geometry, or geography) hashed during Iceberg write-time Puffin statistics collection.
+    If a column encounters a value exceeding this limit, that column's write-time sketch
+    is disqualified rather than skipping individual values. Setting this to `0` disables
+    the per-value size limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
 - key: execution.checkpoint.path
   type: string
   default: ""

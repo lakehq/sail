@@ -23,6 +23,7 @@ use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::expressions::{
     Column as PhysicalColumn, Literal as PhysicalLiteral,
 };
+use sail_function::scalar::variant::variant_get::VariantGet;
 
 use crate::schema::arrow_field_physical_name;
 use crate::spec::{ColumnMappingMode, DeltaResult};
@@ -127,7 +128,10 @@ pub fn predicate_uses_struct_value(expr: &Expr, schema: &DFSchema) -> bool {
         }
         let is_value = match expr {
             Expr::Column(_) => true,
-            Expr::ScalarFunction(function) => function.func.inner().is::<GetFieldFunc>(),
+            Expr::ScalarFunction(function) => {
+                function.func.inner().is::<GetFieldFunc>()
+                    || function.func.inner().is::<VariantGet>()
+            }
             _ => false,
         };
         if !is_value {
@@ -164,7 +168,8 @@ pub fn physical_predicate_uses_struct_value(
             return Ok(TreeNodeRecursion::Jump);
         }
         let is_value = expr.downcast_ref::<PhysicalColumn>().is_some()
-            || ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(expr.as_ref()).is_some();
+            || ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(expr.as_ref()).is_some()
+            || ScalarFunctionExpr::try_downcast_func::<VariantGet>(expr.as_ref()).is_some();
         if !is_value {
             return Ok(TreeNodeRecursion::Continue);
         }

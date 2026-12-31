@@ -335,16 +335,19 @@ def _encode_statistics(
     distinct: int | None,
     min_bytes: bytes | None,
     max_bytes: bytes | None,
+    min_exact: bool,
+    max_exact: bool,
 ) -> bytes:
     buf = bytearray()
     last_id = 0
 
-    # Backwards-compatible min/max fields (1: max, 2: min) for numeric/UTF8 types
-    if max_bytes is not None and col.converted_type != _CT_DECIMAL:
+    # Legacy bounds use signed ordering. Only the integer physical types
+    # (including our compact decimals) have the same ordering here.
+    if max_bytes is not None and col.physical_type != _PT_BYTE_ARRAY:
         buf.extend(_field_header(_FT_BINARY, 1, last_id))
         buf.extend(_binary(max_bytes))
         last_id = 1
-    if min_bytes is not None and col.converted_type != _CT_DECIMAL:
+    if min_bytes is not None and col.physical_type != _PT_BYTE_ARRAY:
         buf.extend(_field_header(_FT_BINARY, 2, last_id))
         buf.extend(_binary(min_bytes))
         last_id = 2
@@ -369,9 +372,34 @@ def _encode_statistics(
         buf.extend(_binary(min_bytes))
         last_id = 6
 
-    buf.extend(_field_header(_FT_BOOL_TRUE if max_bytes is not None else _FT_BOOL_FALSE, 7, last_id))
+    buf.extend(_field_header(_FT_BOOL_TRUE if max_exact else _FT_BOOL_FALSE, 7, last_id))
     last_id = 7
-    buf.extend(_field_header(_FT_BOOL_TRUE if min_bytes is not None else _FT_BOOL_FALSE, 8, last_id))
+    buf.extend(_field_header(_FT_BOOL_TRUE if min_exact else _FT_BOOL_FALSE, 8, last_id))
+    buf.append(_FT_STOP)
+    return bytes(buf)
+
+
+def _encode_size_statistics(col: _ParsedColumnSpec, rows: int, nulls: int | None, unencoded: int | None) -> bytes:
+    """Encode ColumnMetaData.size_statistics (16) after statistics (12)."""
+    # An empty payload and an unknown size have different planning semantics.
+    if unencoded is None and (not col.nullable or nulls is None):
+        return b""
+
+    buf = bytearray(_field_header(_FT_STRUCT, 16, 12))
+    last_id = 0
+    if unencoded is not None:
+        if col.physical_type != _PT_BYTE_ARRAY or unencoded < 0:
+            msg = f"Invalid unencoded byte count for {col.name}"
+            raise ValueError(msg)
+        buf.extend(_field_header(_FT_I64, 1, last_id))
+        buf.extend(_zigzag_varint(unencoded))
+        last_id = 1
+    # Flat optional columns have definition levels 0 (null) and 1 (present).
+    if col.nullable and nulls is not None:
+        buf.extend(_field_header(_FT_LIST, 3, last_id))
+        buf.extend(_list_header(_FT_I64, 2))
+        buf.extend(_zigzag_varint(nulls))
+        buf.extend(_zigzag_varint(rows - nulls))
     buf.append(_FT_STOP)
     return bytes(buf)
 
@@ -380,6 +408,8 @@ def _compile_rg_template(
     raw_tpl: dict[str, Any],
     columns: list[_ParsedColumnSpec],
     codec_id: int,
+    *,
+    rle_for_required: bool,
 ) -> _CompiledRowGroupTemplate:
     rg_rows = int(raw_tpl["rows"])
     col_map = raw_tpl["columns"]
@@ -387,12 +417,21 @@ def _compile_rg_template(
 
     for col in columns:
         st_entry = col_map[col.name]
-        comp_sz = max(1, int(st_entry["compressed"])) if rg_rows > 0 else max(0, int(st_entry["compressed"]))
+        comp_sz = int(st_entry["compressed"])
         uncomp_sz = int(st_entry["uncompressed"])
         raw_dict = st_entry.get("dict_bytes")
-        dict_bytes = max(0, min(int(raw_dict), comp_sz)) if raw_dict is not None else None
+        dict_bytes = int(raw_dict) if raw_dict is not None else None
+        if comp_sz < 0 or uncomp_sz < 0 or (rg_rows > 0 and comp_sz == 0):
+            msg = f"Invalid Parquet chunk sizes for {col.name}"
+            raise ValueError(msg)
+        if dict_bytes is not None and not 0 <= dict_bytes < comp_sz:
+            msg = f"Invalid Parquet dictionary size for {col.name}"
+            raise ValueError(msg)
 
-        encodings = [_ENC_PLAIN, _ENC_RLE, _ENC_RLE_DICTIONARY] if col.nullable else [_ENC_PLAIN, _ENC_RLE_DICTIONARY]
+        # Some writers list RLE for required fields even without definition levels.
+        encodings = [_ENC_PLAIN, _ENC_RLE_DICTIONARY]
+        if col.nullable or rle_for_required:
+            encodings.insert(1, _ENC_RLE)
 
         # Pre-encode ColumnChunk header + ColumnMetaData fields 1..7 + field 9 header
         prefix = bytearray()
@@ -430,13 +469,25 @@ def _compile_rg_template(
         min_b = _encode_stat_value(col, st_entry.get("min"))
         max_b = _encode_stat_value(col, st_entry.get("max"))
         nulls = int(st_entry["nulls"]) if st_entry.get("nulls") is not None else None
+        if nulls is not None and not 0 <= nulls <= rg_rows:
+            msg = f"Invalid null count for {col.name}"
+            raise ValueError(msg)
         distinct = int(st_entry["distinct"]) if st_entry.get("distinct") is not None else None
-        stats_bytes = _encode_statistics(col, nulls=nulls, distinct=distinct, min_bytes=min_b, max_bytes=max_b)
+        stats_bytes = _encode_statistics(
+            col,
+            nulls=nulls,
+            distinct=distinct,
+            min_bytes=min_b,
+            max_bytes=max_b,
+            min_exact=min_b is not None and st_entry.get("min_exact", True),
+            max_exact=max_b is not None and st_entry.get("max_exact", True),
+        )
 
         last_before_stats = 11 if dict_bytes is not None else 9
         suffix = bytearray()
         suffix.extend(_field_header(_FT_STRUCT, 12, last_before_stats))
         suffix.extend(stats_bytes)
+        suffix.extend(_encode_size_statistics(col, rg_rows, nulls, st_entry.get("unencoded_bytes")))
         # End ColumnMetaData + End ColumnChunk
         suffix.append(_FT_STOP)
         suffix.append(_FT_STOP)
@@ -470,10 +521,19 @@ def synthesize_parquet_footer(table_spec: dict[str, Any], *, compression: str = 
     compiled_by_idx: dict[int, _CompiledRowGroupTemplate] = {}
     ordered_compiled: list[_CompiledRowGroupTemplate] = []
     for raw_tpl in raw_templates:
-        compiled = _compile_rg_template(raw_tpl, columns, codec_id)
-        compiled_by_idx[int(raw_tpl["chunk_index"])] = compiled
+        index = int(raw_tpl["chunk_index"])
+        if index in compiled_by_idx or not 0 <= index < num_row_groups:
+            msg = f"Invalid or duplicate row-group template index {index}"
+            raise ValueError(msg)
+        compiled = _compile_rg_template(
+            raw_tpl, columns, codec_id, rle_for_required=table_spec.get("rle_for_required", False)
+        )
+        compiled_by_idx[index] = compiled
         ordered_compiled.append(compiled)
 
+    if num_row_groups and not ordered_compiled:
+        msg = "Missing row-group templates"
+        raise ValueError(msg)
     interior = ordered_compiled[:-1] if len(ordered_compiled) > 1 else ordered_compiled
     write_ordinal = num_row_groups <= _MAX_I16_ORDINAL
     col_list_hdr = _field_header(_FT_LIST, 1, 0) + _list_header(_ET_STRUCT, len(columns))

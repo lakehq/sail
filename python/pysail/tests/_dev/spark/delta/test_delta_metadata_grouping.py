@@ -198,10 +198,12 @@ def test_metadata_grouping_residual_and_fallback_plans(spark, tmp_path, snapshot
     }
     plans = {}
     try:
+        # Plan every query before execution can populate the local replay cache.
+        for name, (query, _) in queries.items():
+            plans[name] = normalize_plan_text(spark.sql(query)._explain_string())  # noqa: SLF001
         for name, (query, expected) in queries.items():
             result = spark.sql(query)
             assert sorted(map(tuple, result.collect()), key=repr) == sorted(expected, key=repr), name
-            plans[name] = normalize_plan_text(result._explain_string())  # noqa: SLF001
         assert plans == snapshot
     finally:
         spark.catalog.dropTempView("metadata_plan_inputs")
@@ -225,8 +227,8 @@ def test_metadata_grouping_missing_row_count_plans(spark, tmp_path, snapshot, me
     }
     plans = {}
     for name, (query, expected) in queries.items():
-        assert query.collect() == expected, name
         plans[name] = normalize_plan_text(query._explain_string())  # noqa: SLF001
+        assert query.collect() == expected, name
     assert plans == snapshot
 
 
@@ -388,6 +390,12 @@ def test_empty_partition_encoding_is_null(spark, tmp_path, snapshot, metadata_as
         mapping_mode,
     )
     frame = spark.read.format("delta").option("metadataAsDataRead", metadata_as_data).load(str(path))
+    assert {
+        "null_group": normalize_plan_text(frame.where("p IS NULL").groupBy("p").count()._explain_string()),  # noqa: SLF001
+        "mixed_predicate": normalize_plan_text(
+            frame.where("(p IS NULL AND v > 0) OR (p = '__HIVE_DEFAULT_PARTITION__' AND v < 0)")._explain_string()  # noqa: SLF001
+        ),
+    } == snapshot
     assert frame.select("p", "v").orderBy("v").collect() == [
         Row(hive_marker, -4),
         Row(None, -1),
@@ -409,12 +417,6 @@ def test_empty_partition_encoding_is_null(spark, tmp_path, snapshot, metadata_as
         .orderBy("v")
         .collect()
     ] == [-4, 1, 2]
-    assert {
-        "null_group": normalize_plan_text(frame.where("p IS NULL").groupBy("p").count()._explain_string()),  # noqa: SLF001
-        "mixed_predicate": normalize_plan_text(
-            frame.where("(p IS NULL AND v > 0) OR (p = '__HIVE_DEFAULT_PARTITION__' AND v < 0)")._explain_string()  # noqa: SLF001
-        ),
-    } == snapshot
 
 
 @pytest.mark.yamlsnapshot(group="plan")

@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common_datafusion::catalog::{
-    S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
-    StorageLocationPrefix, TableStorageCredentials, canonical_storage_scheme,
+    S3Endpoint, S3EnvironmentEndpoint, ScopedTableStorageCredentials, StorageAccess,
+    StorageCredential, StorageLocationPrefix, TableStorageCredentials, canonical_storage_scheme,
     is_onelake_storage_host, is_valid_storage_scheme, onelake_paired_host,
 };
 
@@ -48,15 +48,8 @@ pub(crate) fn is_secret_config_key(key: &str) -> bool {
             | GCS_OAUTH2_TOKEN_EXPIRES_AT_MS_KEY
             | "token"
             | "credential"
-            | "header.authorization"
-            | "header.proxy-authorization"
-            | "header.cookie"
-            | "header.x-api-key"
-            | "header.x-amz-security-token"
-            | "header.original-authorization"
-            | "header.original-x-amz-security-token"
-            | "header.x-identity-header"
-    ) || lower.starts_with(ADLS_SAS_TOKEN_PREFIX)
+    ) || lower.starts_with(crate::REST_CATALOG_PROP_HEADER_PREFIX)
+        || lower.starts_with(ADLS_SAS_TOKEN_PREFIX)
         || lower.starts_with(ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX)
         || lower.starts_with("urn:ietf:params:oauth:token-type:")
         || lower.contains("secret")
@@ -87,7 +80,7 @@ pub(crate) fn is_url_config_key(key: &str) -> bool {
 /// Non-secret table overrides retained for refreshes that return only credential entries.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TableS3Defaults {
-    url: Option<String>,
+    pub(super) url: Option<String>,
     region: Option<String>,
     path_style_access: Option<bool>,
     remote_signing: Option<bool>,
@@ -1203,6 +1196,98 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
     Ok(result)
 }
 
+/// Returns whether the process environment already specifies an explicit S3 endpoint
+/// (`AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, or `AWS_ENDPOINT`).
+pub(crate) fn ambient_s3_endpoint_configured() -> bool {
+    ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_ENDPOINT"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+/// Extracts non-secret `StorageCredential::S3Environment` endpoint routes from
+/// `LoadTableResult.config` (and catalog defaults) when no vended credentials are used.
+///
+/// Never reads secret keys (`s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`,
+/// or `storage-credentials`), ignores invalid `s3.endpoint` URLs, and respects
+/// `s3.remote-signing-enabled = true`.
+pub(crate) fn extract_table_s3_environment_routes(
+    table_location: &str,
+    additional_table_locations: &[String],
+    catalog_props: &HashMap<String, String>,
+    table_config: Option<&HashMap<String, String>>,
+) -> Vec<ScopedTableStorageCredentials> {
+    if remote_signing_enabled(None, table_config, catalog_props, None) {
+        return Vec::new();
+    }
+    let Some(url) = resolve_s3_setting(None, table_config, None, catalog_props, |cfg| {
+        non_empty_trimmed(cfg, S3_ENDPOINT_KEY)
+    }) else {
+        return Vec::new();
+    };
+    if S3Endpoint::validate_url(&url).is_err() {
+        return Vec::new();
+    }
+
+    let trimmed_table_location = table_location.trim();
+    let Ok(table_prefix) = StorageLocationPrefix::parse_credential_prefix(trimmed_table_location)
+    else {
+        return Vec::new();
+    };
+    if !is_routable_cloud_location(&table_prefix)
+        || canonical_storage_scheme(table_prefix.scheme()) != "s3"
+    {
+        return Vec::new();
+    }
+
+    let region = resolve_s3_setting(None, table_config, None, catalog_props, |cfg| {
+        non_empty_trimmed(cfg, S3_REGION_KEY)
+    });
+    let path_style_access = resolve_s3_setting(None, table_config, None, catalog_props, |cfg| {
+        parse_bool(cfg, S3_PATH_STYLE_ACCESS_KEY)
+    });
+    let credentials = TableStorageCredentials {
+        credential: StorageCredential::S3Environment {
+            endpoint: S3EnvironmentEndpoint {
+                url,
+                region,
+                path_style_access,
+            },
+        },
+        expires_at_ms: None,
+        access: StorageAccess::ReadWrite,
+    };
+
+    let mut result = vec![ScopedTableStorageCredentials::vended(
+        trimmed_table_location,
+        credentials.clone(),
+    )];
+    let mut extra_prefixes: Vec<StorageLocationPrefix> = Vec::new();
+    for extra in additional_table_locations {
+        let trimmed_extra = extra.trim();
+        let Ok(extra_prefix) = StorageLocationPrefix::parse_credential_prefix(trimmed_extra) else {
+            continue;
+        };
+        if !is_routable_disjoint_location(&extra_prefix)
+            || canonical_storage_scheme(extra_prefix.scheme()) != "s3"
+        {
+            continue;
+        }
+        if exact_raw_covers(&table_prefix, &extra_prefix)
+            || extra_prefixes
+                .iter()
+                .any(|prefix| exact_raw_covers(prefix, &extra_prefix))
+        {
+            continue;
+        }
+        extra_prefixes.push(extra_prefix);
+        result.push(ScopedTableStorageCredentials::vended(
+            trimmed_extra,
+            credentials.clone(),
+        ));
+    }
+    result
+}
+
 /// Selects the best refreshed credential covering `target_location` from either
 /// `LoadCredentialsResponse` (`table_config == None`) or a fallback `LoadTableResult`.
 ///
@@ -1935,5 +2020,86 @@ mod tests {
                     )
             }));
         }
+    }
+
+    #[test]
+    fn s3_environment_routes_extract_non_secret_endpoint_only() {
+        let catalog_props = HashMap::from([("client.region".to_string(), "us-west-2".to_string())]);
+        let table_config = HashMap::from([
+            (
+                "s3.endpoint".to_string(),
+                "http://127.0.0.1:9000".to_string(),
+            ),
+            ("s3.path-style-access".to_string(), "true".to_string()),
+            // Secret keys must be completely ignored.
+            ("s3.access-key-id".to_string(), "LEGACY-AK".to_string()),
+            ("s3.secret-access-key".to_string(), "LEGACY-SK".to_string()),
+        ]);
+
+        let routes = extract_table_s3_environment_routes(
+            "s3://bucket/warehouse/db/tbl",
+            &[
+                "s3://bucket/warehouse/db/tbl/data".to_string(),
+                "s3://bucket/other/data".to_string(),
+            ],
+            &catalog_props,
+            Some(&table_config),
+        );
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].location, "s3://bucket/warehouse/db/tbl");
+        assert_eq!(routes[1].location, "s3://bucket/other/data");
+        for route in &routes {
+            assert_eq!(
+                route.credentials,
+                ScopedStorageCredentials::Vended(TableStorageCredentials {
+                    credential: StorageCredential::S3Environment {
+                        endpoint: S3EnvironmentEndpoint {
+                            url: "http://127.0.0.1:9000".to_string(),
+                            region: Some("us-west-2".to_string()),
+                            path_style_access: Some(true),
+                        },
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::ReadWrite,
+                })
+            );
+        }
+
+        // Invalid endpoint URLs are ignored rather than failing non-vended loads.
+        let invalid_config =
+            HashMap::from([("s3.endpoint".to_string(), "not-a-valid-url".to_string())]);
+        assert!(
+            extract_table_s3_environment_routes(
+                "s3://bucket/warehouse/db/tbl",
+                &[],
+                &catalog_props,
+                Some(&invalid_config),
+            )
+            .is_empty()
+        );
+
+        // Remote signing suppresses S3Environment routing.
+        let mut remote_sign_config = table_config.clone();
+        remote_sign_config.insert("s3.remote-signing-enabled".to_string(), "true".to_string());
+        assert!(
+            extract_table_s3_environment_routes(
+                "s3://bucket/warehouse/db/tbl",
+                &[],
+                &catalog_props,
+                Some(&remote_sign_config),
+            )
+            .is_empty()
+        );
+
+        // Non-S3 table locations do not receive S3Environment routes.
+        assert!(
+            extract_table_s3_environment_routes(
+                "gs://bucket/warehouse/db/tbl",
+                &[],
+                &catalog_props,
+                Some(&table_config),
+            )
+            .is_empty()
+        );
     }
 }

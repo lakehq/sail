@@ -40,6 +40,34 @@ impl From<ConfigKeyValue> for connect::KeyValue {
     }
 }
 
+/// Spark uses binary units even for MB. Negative thresholds disable automatic broadcast.
+pub(crate) fn parse_broadcast_threshold(value: &str) -> SparkResult<usize> {
+    let (sign, input) = value.strip_prefix('-').map_or((1, value), |v| (-1, v));
+    let input = input.trim();
+    let digits = input.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, suffix) = input.split_at(digits);
+    let invalid = || {
+        SparkError::invalid(format!(
+            "[INVALID_CONF_VALUE.TYPE_MISMATCH] The value '{value}' in the config \"spark.sql.autoBroadcastJoinThreshold\" is invalid. It should be a/an 'bytes in BYTE' value. SQLSTATE: 22022"
+        ))
+    };
+    let unit = match suffix.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "ki" | "kb" | "kib" => 1 << 10,
+        "m" | "mi" | "mb" | "mib" => 1 << 20,
+        "g" | "gi" | "gb" | "gib" => 1 << 30,
+        "t" | "ti" | "tb" | "tib" => 1 << 40,
+        "p" | "pi" | "pb" | "pib" => 1 << 50,
+        _ => return Err(invalid()),
+    };
+    let bytes = number
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(invalid)?;
+    usize::try_from((sign * bytes).max(0)).map_err(|_| invalid())
+}
+
 pub(crate) struct SparkRuntimeConfig {
     entries:
         &'static phf::Map<&'static str, &'static crate::spark::config::SparkConfigEntry<'static>>,
@@ -170,6 +198,9 @@ impl SparkRuntimeConfig {
     pub(crate) fn set(&mut self, key: String, value: String) -> SparkResult<()> {
         Self::check_static_config(&key)?;
         self.validate_removed_key(key.as_str(), value.as_str())?;
+        if key == SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD {
+            parse_broadcast_threshold(&value)?;
+        }
         // Spark limits this setting to Int32; Sail accepts positive Int64 counts,
         // matching its partitioning hints. Plan conversion checks the usize limit.
         if key == SparkConfigKey::SPARK_SQL_SHUFFLE_PARTITIONS {

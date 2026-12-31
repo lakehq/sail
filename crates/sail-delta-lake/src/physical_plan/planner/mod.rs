@@ -10,6 +10,7 @@ use sail_common_datafusion::datasource::PhysicalSinkMode;
 mod change_data;
 mod commit;
 pub mod context;
+mod dml_metadata;
 mod log_scan;
 mod log_segment;
 pub(crate) mod metadata_predicate;

@@ -12,6 +12,7 @@ use sail_cache::file_range_cache::MokaFileRangeCache;
 use sail_cache::scope::ParquetMetadataSingleFlight;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
+use sail_common_datafusion::session::iceberg::IcebergStatisticsSessionConfig;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
@@ -99,6 +100,9 @@ impl WorkerSessionFactory {
             .with_extension(Arc::new(VendedObjectStores::new(
                 runtime.clone(),
                 registry_target,
+            )))
+            .with_extension(Arc::new(IcebergStatisticsSessionConfig::new(
+                app_config.execution.iceberg_statistics.clone(),
             )));
         if let Some(multipart) = multipart {
             config.set_extension(multipart);
@@ -191,6 +195,22 @@ mod tests {
         assert!(provider.multipart_store(memory.as_ref())?.is_some());
         let file = ObjectStoreUrl::local_filesystem();
         assert!(provider.multipart_store(file.as_ref())?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_has_iceberg_statistics_config() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = AppConfig::load()?;
+        config.execution.iceberg_statistics.collect_on_write = true;
+        config
+            .execution
+            .iceberg_statistics
+            .collect_on_write_min_rows = 42;
+        let session = worker_session(config)?;
+        let context = session.task_ctx();
+        let stats = context.extension::<IcebergStatisticsSessionConfig>()?;
+        assert!(stats.config().collect_on_write);
+        assert_eq!(stats.config().collect_on_write_min_rows, 42);
         Ok(())
     }
 

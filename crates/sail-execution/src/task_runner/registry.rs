@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{JobId, TaskAttempt, TaskKey};
@@ -11,7 +11,9 @@ use crate::id::{JobId, TaskAttempt, TaskKey};
 pub(super) struct TaskRegistry {
     admitted: HashSet<TaskKey>,
     canceled: HashSet<TaskKey>,
-    closed_jobs: HashSet<JobId>,
+    /// Disjoint inclusive ranges. A late launch must still be rejected after
+    /// many jobs, but workers can join late and jobs can close out of order.
+    closed_jobs: BTreeMap<u64, u64>,
 }
 
 impl TaskRegistry {
@@ -65,13 +67,31 @@ impl TaskRegistry {
     }
 
     pub fn close_job(&mut self, job_id: JobId) {
-        self.closed_jobs.insert(job_id);
+        let id = u64::from(job_id);
+        let mut start = id;
+        if let Some((&first, &last)) = self.closed_jobs.range(..=id).next_back() {
+            if last >= id {
+                return;
+            }
+            if last + 1 == id {
+                start = first;
+            }
+        }
+        let end = id
+            .checked_add(1)
+            .and_then(|next| self.closed_jobs.remove(&next))
+            .unwrap_or(id);
+        self.closed_jobs.insert(start, end);
         self.admitted.retain(|key| key.job_id != job_id);
         self.canceled.retain(|key| key.job_id != job_id);
     }
 
     pub fn is_job_closed(&self, job_id: JobId) -> bool {
-        self.closed_jobs.contains(&job_id)
+        let id = u64::from(job_id);
+        self.closed_jobs
+            .range(..=id)
+            .next_back()
+            .is_some_and(|(_, &last)| last >= id)
     }
 
     pub fn is_canceled(&self, key: &TaskKey) -> bool {
@@ -128,6 +148,24 @@ mod tests {
         registry.cancel(&task(0, 0).task_key(job_id, stage));
         assert!(registry.check_batch(job_id, stage, &tasks).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn closed_ranges_preserve_gaps_and_merge_out_of_order() {
+        let mut registry = TaskRegistry::default();
+        for id in [6, 7, 4, 3, 7, 4] {
+            registry.close_job(JobId::from(id));
+        }
+        assert_eq!(registry.closed_jobs, BTreeMap::from([(3, 4), (6, 7)]));
+        assert!(!registry.is_job_closed(JobId::from(5)));
+        registry.close_job(JobId::from(5));
+        for id in 8..1000 {
+            registry.close_job(JobId::from(id));
+        }
+        assert_eq!(registry.closed_jobs, BTreeMap::from([(3, 999)]));
+        assert!(!registry.is_job_closed(JobId::from(2)));
+        assert!(registry.is_job_closed(JobId::from(5)));
+        assert!(!registry.is_job_closed(JobId::from(1000)));
     }
 
     #[test]

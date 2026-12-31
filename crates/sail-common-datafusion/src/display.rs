@@ -647,7 +647,14 @@ macro_rules! temporal_display {
                         let naive = try_convert!(value, $converter, "temporal")?;
                         write!(f, "{}", naive.format(s))?
                     }
-                    TimeFormat::Spark => write!(f, "{}", $formatter(value))?,
+                    TimeFormat::Spark => {
+                        // Spark checks the time of day when rendering it. Propagate
+                        // invalid values to CAST before Display can stringify them as ERROR.
+                        if matches!(self.data_type(), DataType::Time32(_) | DataType::Time64(_)) {
+                            try_convert!(value, $converter, "time")?;
+                        }
+                        write!(f, "{}", $formatter(value))?
+                    }
                 }
                 Ok(())
             }
