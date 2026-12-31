@@ -87,3 +87,16 @@ def test_pandas_window_retracts_to_an_empty_range(spark, invocation):
     actual = df.select("id", value.alias("n")).orderBy("id").collect()
     expected = df.select("id", F.count("id").over(window).alias("n")).orderBy("id").collect()
     assert actual == expected
+
+
+@pytest.mark.spark(version=">=4", skip_if_jvm=True, reason="Sail supports struct stars in inline window UDFs")
+def test_pandas_window_keyword_follows_expanded_struct(spark):
+    from pyspark.sql.functions import col
+
+    @pandas_udf("long")
+    def combine(a: pd.Series, b: pd.Series, *, v: pd.Series) -> int:
+        return int((100 * a + 10 * b + v).sum())
+
+    df = spark.sql("SELECT named_struct('a', 1L, 'b', 2L) AS x, 3L AS v")
+    value = combine(col("x.*"), v=col("v")).over(Window.partitionBy())
+    assert df.select(value.alias("n")).collect() == [(123,)]

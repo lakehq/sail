@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, Date32Array, Date64Array,
-    Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
-    LargeStringArray, PrimitiveArray, RecordBatch, StringArray, StringViewArray, StructArray,
-    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array, DictionaryArray,
+    FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, LargeBinaryArray, LargeStringArray, PrimitiveArray, RecordBatch, StringArray,
+    StringViewArray, StructArray, Time32MillisecondArray, Time32SecondArray,
+    Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array,
 };
-use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit,
+    ArrowDictionaryKeyType, ArrowPrimitiveType, DataType, Field, Int8Type, Int16Type, Int32Type,
+    Int64Type, Schema as ArrowSchema, SchemaRef, TimeUnit, UInt8Type, UInt16Type, UInt32Type,
+    UInt64Type,
 };
 use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
@@ -23,24 +28,27 @@ use datafusion::physical_plan::{
 };
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
+use sail_common::config::IcebergStatisticsConfig;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::alpha::{AlphaSketch, CompactSketchUnion};
+use super::alpha::{AlphaSketch, CompactSketchUnion, compact_sketch_estimate};
 use crate::datasource::IcebergScan;
 use crate::io::StoreContext;
 use crate::io::puffin::{
     MAX_PUFFIN_STATS_BYTES, PUFFIN_MAGIC, append_puffin_footer_with_properties,
     is_replace_ancestor, read_puffin_blobs, read_puffin_file, read_puffin_file_with_limit,
 };
+use crate::operations::PreparedSnapshotCommit;
 use crate::physical_plan::IcebergTableStatsExec;
 use crate::physical_plan::write_location::resolve_metadata_directory;
 use crate::procedure::rewrite_data_files::RewriteStatisticsMode;
 use crate::spec::{
-    BlobMetadata, Datum, Literal, Operation, PrimitiveType, Schema, Snapshot, StatisticsFile,
-    TableMetadata, Type,
+    BlobMetadata, Datum, Literal, Operation, PrimitiveLiteral, PrimitiveType, Schema, Snapshot,
+    StatisticsFile, TableMetadata, TableUpdate, Type,
 };
 use crate::utils::conversions::array_value_to_literal;
+use crate::wap::SnapshotCommitTarget;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TableStatsColumnSpec {
@@ -57,6 +65,20 @@ pub struct TableStatsPlan {
     pub field_ids: Vec<i32>,
 }
 
+/// Coordinator-planned write-time Puffin NDV collection settings carried to writers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteStatisticsPlan {
+    pub columns: Vec<TableStatsColumnSpec>,
+    pub min_rows: u64,
+    pub max_value_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SketchUpdateOutcome {
+    Updated,
+    ValueTooLarge,
+}
+
 pub(crate) struct PrecomputedTableStats {
     pub(crate) snapshot_id: i64,
     pub(crate) sequence_number: i64,
@@ -69,8 +91,12 @@ impl PrecomputedTableStats {
         ctx: &TaskContext,
         store: &StoreContext,
         metadata: &TableMetadata,
+        snapshot: &Snapshot,
         path: String,
     ) -> Result<(StatisticsFile, Vec<u8>)> {
+        let schema = snapshot_schema(metadata, snapshot).ok_or_else(|| {
+            plan_datafusion_err!("Missing schema for snapshot {}", self.snapshot_id)
+        })?;
         build_puffin_file(
             ctx,
             store,
@@ -78,9 +104,8 @@ impl PrecomputedTableStats {
                 .statistics
                 .iter()
                 .find(|file| file.snapshot_id == self.snapshot_id && file.key_metadata.is_none()),
-            self.snapshot_id,
-            self.sequence_number,
-            &self.per_column_sketches,
+            schema,
+            self,
             path,
         )
         .await
@@ -198,7 +223,7 @@ fn for_each_valid_primitive<T: ArrowPrimitiveType>(
     array: &PrimitiveArray<T>,
     nulls: Option<&NullBuffer>,
     mut f: impl FnMut(T::Native) -> Result<()>,
-) -> Result<()> {
+) -> Result<SketchUpdateOutcome> {
     let values = array.values();
     match nulls {
         None => {
@@ -219,7 +244,92 @@ fn for_each_valid_primitive<T: ArrowPrimitiveType>(
             }
         }
     }
-    Ok(())
+    Ok(SketchUpdateOutcome::Updated)
+}
+
+#[inline]
+fn update_sketch_from_dictionary<K: ArrowDictionaryKeyType>(
+    sketch: &mut AlphaSketch,
+    primitive: &PrimitiveType,
+    array: &ArrayRef,
+    nulls: Option<&NullBuffer>,
+    max_value_bytes: Option<usize>,
+) -> Result<SketchUpdateOutcome>
+where
+    usize: TryFrom<K::Native>,
+{
+    let dict = array
+        .as_any()
+        .downcast_ref::<DictionaryArray<K>>()
+        .ok_or_else(|| DataFusionError::Internal("Expected DictionaryArray".to_string()))?;
+    let values = dict.values();
+    if values.is_empty() {
+        return Ok(SketchUpdateOutcome::Updated);
+    }
+    let keys = dict.keys().values();
+    let valid_keys = keys.len() - nulls.map_or(0, NullBuffer::null_count);
+    let indices = keys.iter().enumerate().filter_map(|(row, &key)| {
+        if nulls.is_some_and(|n| n.is_null(row)) {
+            return None;
+        }
+        usize::try_from(key).ok().filter(|&idx| idx < values.len())
+    });
+
+    // A small slice can retain a large dictionary. When the indices fit in
+    // less space than the dense mask, visit only the referenced values.
+    if valid_keys < values.len() / size_of::<usize>() {
+        let mut referenced = Vec::with_capacity(valid_keys);
+        referenced.extend(indices);
+        // Preserve dictionary order and avoid copying variable-width values.
+        referenced.sort_unstable();
+        referenced.dedup();
+        for idx in referenced {
+            let outcome = update_sketch_from_array_with_limit(
+                sketch,
+                primitive,
+                &values.slice(idx, 1),
+                None,
+                max_value_bytes,
+            )?;
+            if outcome == SketchUpdateOutcome::ValueTooLarge {
+                return Ok(outcome);
+            }
+        }
+        return Ok(SketchUpdateOutcome::Updated);
+    }
+
+    let mut referenced = vec![false; values.len()];
+    for idx in indices {
+        referenced[idx] = true;
+    }
+    let referenced_mask = NullBuffer::new(BooleanBuffer::from(referenced));
+    update_sketch_from_array_with_limit(
+        sketch,
+        primitive,
+        values,
+        Some(&referenced_mask),
+        max_value_bytes,
+    )
+}
+
+#[inline(always)]
+fn update_var_bytes<'a>(
+    sketch: &mut AlphaSketch,
+    bytes: &'a [u8],
+    prev: &mut Option<&'a [u8]>,
+    max_value_bytes: Option<usize>,
+) -> bool {
+    if let Some(limit) = max_value_bytes
+        && bytes.len() > limit
+    {
+        return false;
+    }
+    if *prev == Some(bytes) {
+        return true;
+    }
+    sketch.update_bytes(bytes);
+    *prev = Some(bytes);
+    true
 }
 
 fn update_sketch_from_array(
@@ -228,13 +338,88 @@ fn update_sketch_from_array(
     array: &ArrayRef,
     enclosing_nulls: Option<&NullBuffer>,
 ) -> Result<()> {
+    let _ = update_sketch_from_array_with_limit(sketch, primitive, array, enclosing_nulls, None)?;
+    Ok(())
+}
+
+fn update_sketch_from_array_with_limit(
+    sketch: &mut AlphaSketch,
+    primitive: &PrimitiveType,
+    array: &ArrayRef,
+    enclosing_nulls: Option<&NullBuffer>,
+    max_value_bytes: Option<usize>,
+) -> Result<SketchUpdateOutcome> {
     if array.is_empty() {
-        return Ok(());
+        return Ok(SketchUpdateOutcome::Updated);
     }
     let combined_nulls = NullBuffer::union(enclosing_nulls, array.logical_nulls().as_ref());
     let nulls = combined_nulls.as_ref();
     if nulls.is_some_and(|n| n.null_count() == array.len()) {
-        return Ok(());
+        return Ok(SketchUpdateOutcome::Updated);
+    }
+
+    if let DataType::Dictionary(key_type, _) = array.data_type() {
+        return match key_type.as_ref() {
+            DataType::Int8 => update_sketch_from_dictionary::<Int8Type>(
+                sketch,
+                primitive,
+                array,
+                nulls,
+                max_value_bytes,
+            ),
+            DataType::Int16 => update_sketch_from_dictionary::<Int16Type>(
+                sketch,
+                primitive,
+                array,
+                nulls,
+                max_value_bytes,
+            ),
+            DataType::Int32 => update_sketch_from_dictionary::<Int32Type>(
+                sketch,
+                primitive,
+                array,
+                nulls,
+                max_value_bytes,
+            ),
+            DataType::Int64 => update_sketch_from_dictionary::<Int64Type>(
+                sketch,
+                primitive,
+                array,
+                nulls,
+                max_value_bytes,
+            ),
+            DataType::UInt8 => update_sketch_from_dictionary::<UInt8Type>(
+                sketch,
+                primitive,
+                array,
+                nulls,
+                max_value_bytes,
+            ),
+            DataType::UInt16 => update_sketch_from_dictionary::<UInt16Type>(
+                sketch,
+                primitive,
+                array,
+                nulls,
+                max_value_bytes,
+            ),
+            DataType::UInt32 => update_sketch_from_dictionary::<UInt32Type>(
+                sketch,
+                primitive,
+                array,
+                nulls,
+                max_value_bytes,
+            ),
+            DataType::UInt64 => update_sketch_from_dictionary::<UInt64Type>(
+                sketch,
+                primitive,
+                array,
+                nulls,
+                max_value_bytes,
+            ),
+            _ => Err(DataFusionError::Execution(format!(
+                "Unsupported Arrow dictionary key type {key_type:?}"
+            ))),
+        };
     }
 
     match (primitive, array.data_type()) {
@@ -248,21 +433,43 @@ fn update_sketch_from_array(
                 .as_any()
                 .downcast_ref::<BooleanArray>()
                 .ok_or_else(|| DataFusionError::Internal("Expected BooleanArray".to_string()))?;
+            let mut seen_false = false;
+            let mut seen_true = false;
             match nulls {
                 None => {
                     for row in 0..arr.len() {
-                        sketch.update_u8(u8::from(arr.value(row)));
+                        if arr.value(row) {
+                            seen_true = true;
+                        } else {
+                            seen_false = true;
+                        }
+                        if seen_false && seen_true {
+                            break;
+                        }
                     }
                 }
                 Some(n) => {
                     for row in 0..arr.len() {
                         if n.is_valid(row) {
-                            sketch.update_u8(u8::from(arr.value(row)));
+                            if arr.value(row) {
+                                seen_true = true;
+                            } else {
+                                seen_false = true;
+                            }
+                            if seen_false && seen_true {
+                                break;
+                            }
                         }
                     }
                 }
             }
-            return Ok(());
+            if seen_false {
+                sketch.update_u8(0);
+            }
+            if seen_true {
+                sketch.update_u8(1);
+            }
+            return Ok(SketchUpdateOutcome::Updated);
         }
         (PrimitiveType::Int, DataType::Int32) => {
             let arr = array
@@ -776,21 +983,36 @@ fn update_sketch_from_array(
                 .as_any()
                 .downcast_ref::<StringArray>()
                 .ok_or_else(|| DataFusionError::Internal("Expected StringArray".to_string()))?;
+            let mut prev = None;
             match nulls {
                 None => {
                     for row in 0..arr.len() {
-                        sketch.update_bytes(arr.value(row).as_bytes());
+                        if !update_var_bytes(
+                            sketch,
+                            arr.value(row).as_bytes(),
+                            &mut prev,
+                            max_value_bytes,
+                        ) {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
+                        }
                     }
                 }
                 Some(n) => {
                     for row in 0..arr.len() {
-                        if n.is_valid(row) {
-                            sketch.update_bytes(arr.value(row).as_bytes());
+                        if n.is_valid(row)
+                            && !update_var_bytes(
+                                sketch,
+                                arr.value(row).as_bytes(),
+                                &mut prev,
+                                max_value_bytes,
+                            )
+                        {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
                         }
                     }
                 }
             }
-            return Ok(());
+            return Ok(SketchUpdateOutcome::Updated);
         }
         (PrimitiveType::String, DataType::LargeUtf8) => {
             let arr = array
@@ -799,42 +1021,72 @@ fn update_sketch_from_array(
                 .ok_or_else(|| {
                     DataFusionError::Internal("Expected LargeStringArray".to_string())
                 })?;
+            let mut prev = None;
             match nulls {
                 None => {
                     for row in 0..arr.len() {
-                        sketch.update_bytes(arr.value(row).as_bytes());
+                        if !update_var_bytes(
+                            sketch,
+                            arr.value(row).as_bytes(),
+                            &mut prev,
+                            max_value_bytes,
+                        ) {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
+                        }
                     }
                 }
                 Some(n) => {
                     for row in 0..arr.len() {
-                        if n.is_valid(row) {
-                            sketch.update_bytes(arr.value(row).as_bytes());
+                        if n.is_valid(row)
+                            && !update_var_bytes(
+                                sketch,
+                                arr.value(row).as_bytes(),
+                                &mut prev,
+                                max_value_bytes,
+                            )
+                        {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
                         }
                     }
                 }
             }
-            return Ok(());
+            return Ok(SketchUpdateOutcome::Updated);
         }
         (PrimitiveType::String, DataType::Utf8View) => {
             let arr = array
                 .as_any()
                 .downcast_ref::<StringViewArray>()
                 .ok_or_else(|| DataFusionError::Internal("Expected StringViewArray".to_string()))?;
+            let mut prev = None;
             match nulls {
                 None => {
                     for row in 0..arr.len() {
-                        sketch.update_bytes(arr.value(row).as_bytes());
+                        if !update_var_bytes(
+                            sketch,
+                            arr.value(row).as_bytes(),
+                            &mut prev,
+                            max_value_bytes,
+                        ) {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
+                        }
                     }
                 }
                 Some(n) => {
                     for row in 0..arr.len() {
-                        if n.is_valid(row) {
-                            sketch.update_bytes(arr.value(row).as_bytes());
+                        if n.is_valid(row)
+                            && !update_var_bytes(
+                                sketch,
+                                arr.value(row).as_bytes(),
+                                &mut prev,
+                                max_value_bytes,
+                            )
+                        {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
                         }
                     }
                 }
             }
-            return Ok(());
+            return Ok(SketchUpdateOutcome::Updated);
         }
         (PrimitiveType::Uuid, DataType::FixedSizeBinary(size)) => {
             if *size != 16 {
@@ -872,7 +1124,7 @@ fn update_sketch_from_array(
                     }
                 }
             }
-            return Ok(());
+            return Ok(SketchUpdateOutcome::Updated);
         }
         (PrimitiveType::Fixed(expected), DataType::FixedSizeBinary(size)) => {
             let physical_size = u64::try_from(*size).map_err(|_| {
@@ -885,27 +1137,33 @@ fn update_sketch_from_array(
                     "Arrow fixed-size binary width {physical_size} does not match Iceberg width {expected}"
                 )));
             }
+            if let Some(limit) = max_value_bytes
+                && physical_size > limit as u64
+            {
+                return Ok(SketchUpdateOutcome::ValueTooLarge);
+            }
             let arr = array
                 .as_any()
                 .downcast_ref::<FixedSizeBinaryArray>()
                 .ok_or_else(|| {
                     DataFusionError::Internal("Expected FixedSizeBinaryArray".to_string())
                 })?;
+            let mut prev = None;
             match nulls {
                 None => {
                     for row in 0..arr.len() {
-                        sketch.update_bytes(arr.value(row));
+                        let _ = update_var_bytes(sketch, arr.value(row), &mut prev, None);
                     }
                 }
                 Some(n) => {
                     for row in 0..arr.len() {
                         if n.is_valid(row) {
-                            sketch.update_bytes(arr.value(row));
+                            let _ = update_var_bytes(sketch, arr.value(row), &mut prev, None);
                         }
                     }
                 }
             }
-            return Ok(());
+            return Ok(SketchUpdateOutcome::Updated);
         }
         (
             PrimitiveType::Binary
@@ -917,21 +1175,26 @@ fn update_sketch_from_array(
                 .as_any()
                 .downcast_ref::<datafusion::arrow::array::BinaryArray>()
                 .ok_or_else(|| DataFusionError::Internal("Expected BinaryArray".to_string()))?;
+            let mut prev = None;
             match nulls {
                 None => {
                     for row in 0..arr.len() {
-                        sketch.update_bytes(arr.value(row));
+                        if !update_var_bytes(sketch, arr.value(row), &mut prev, max_value_bytes) {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
+                        }
                     }
                 }
                 Some(n) => {
                     for row in 0..arr.len() {
-                        if n.is_valid(row) {
-                            sketch.update_bytes(arr.value(row));
+                        if n.is_valid(row)
+                            && !update_var_bytes(sketch, arr.value(row), &mut prev, max_value_bytes)
+                        {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
                         }
                     }
                 }
             }
-            return Ok(());
+            return Ok(SketchUpdateOutcome::Updated);
         }
         (
             PrimitiveType::Binary
@@ -945,21 +1208,26 @@ fn update_sketch_from_array(
                 .ok_or_else(|| {
                     DataFusionError::Internal("Expected LargeBinaryArray".to_string())
                 })?;
+            let mut prev = None;
             match nulls {
                 None => {
                     for row in 0..arr.len() {
-                        sketch.update_bytes(arr.value(row));
+                        if !update_var_bytes(sketch, arr.value(row), &mut prev, max_value_bytes) {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
+                        }
                     }
                 }
                 Some(n) => {
                     for row in 0..arr.len() {
-                        if n.is_valid(row) {
-                            sketch.update_bytes(arr.value(row));
+                        if n.is_valid(row)
+                            && !update_var_bytes(sketch, arr.value(row), &mut prev, max_value_bytes)
+                        {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
                         }
                     }
                 }
             }
-            return Ok(());
+            return Ok(SketchUpdateOutcome::Updated);
         }
         (
             PrimitiveType::Binary
@@ -971,26 +1239,39 @@ fn update_sketch_from_array(
                 .as_any()
                 .downcast_ref::<datafusion::arrow::array::BinaryViewArray>()
                 .ok_or_else(|| DataFusionError::Internal("Expected BinaryViewArray".to_string()))?;
+            let mut prev = None;
             match nulls {
                 None => {
                     for row in 0..arr.len() {
-                        sketch.update_bytes(arr.value(row));
+                        if !update_var_bytes(sketch, arr.value(row), &mut prev, max_value_bytes) {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
+                        }
                     }
                 }
                 Some(n) => {
                     for row in 0..arr.len() {
-                        if n.is_valid(row) {
-                            sketch.update_bytes(arr.value(row));
+                        if n.is_valid(row)
+                            && !update_var_bytes(sketch, arr.value(row), &mut prev, max_value_bytes)
+                        {
+                            return Ok(SketchUpdateOutcome::ValueTooLarge);
                         }
                     }
                 }
             }
-            return Ok(());
+            return Ok(SketchUpdateOutcome::Updated);
         }
         _ => {}
     }
 
     // Fallback for uncommon Arrow array encodings (e.g. variable binary for UUID/Fixed).
+    let check_var_limit = matches!(
+        primitive,
+        PrimitiveType::String
+            | PrimitiveType::Binary
+            | PrimitiveType::Fixed(_)
+            | PrimitiveType::Geometry { .. }
+            | PrimitiveType::Geography { .. }
+    );
     let ty = Type::Primitive(primitive.clone());
     for row in 0..array.len() {
         if nulls.is_some_and(|n| n.is_null(row)) {
@@ -1002,10 +1283,16 @@ fn update_sketch_from_array(
             let bytes = Datum::new(primitive.clone(), value)
                 .to_bytes()
                 .map_err(DataFusionError::Execution)?;
+            if check_var_limit
+                && let Some(limit) = max_value_bytes
+                && bytes.len() > limit
+            {
+                return Ok(SketchUpdateOutcome::ValueTooLarge);
+            }
             sketch.update_bytes(&bytes);
         }
     }
-    Ok(())
+    Ok(SketchUpdateOutcome::Updated)
 }
 
 impl ColumnSketch {
@@ -1088,6 +1375,7 @@ pub(crate) fn select_columns(
 fn select_eligible_columns_by_field_ids(
     schema: &Schema,
     candidate_ids: impl IntoIterator<Item = i32>,
+    max_columns: usize,
 ) -> Vec<TableStatsColumnSpec> {
     let mut seen = HashSet::new();
     let mut specs = Vec::new();
@@ -1113,6 +1401,9 @@ fn select_eligible_columns_by_field_ids(
             root_column: path[0].name.clone(),
             nested_path: path[1..].iter().map(|f| f.name.clone()).collect(),
         });
+        if max_columns > 0 && specs.len() == max_columns {
+            break;
+        }
     }
     specs
 }
@@ -1172,20 +1463,13 @@ pub(super) async fn compute(
     names: Option<&[String]>,
     path: String,
 ) -> Result<(StatisticsFile, Vec<u8>)> {
-    let schema = match snapshot.schema_id() {
-        Some(id) => metadata
-            .schemas
-            .iter()
-            .find(|schema| schema.schema_id() == id),
-        None => metadata.current_schema(),
-    }
-    .ok_or_else(|| {
+    let schema = snapshot_schema(metadata, snapshot).ok_or_else(|| {
         plan_datafusion_err!("Missing schema for snapshot {}", snapshot.snapshot_id())
     })?;
     let selected = select_columns(schema, names)?;
     compute_for_selected_columns(ctx, url, metadata, snapshot, schema, selected)
         .await?
-        .to_statistics_file(ctx, store, metadata, path)
+        .to_statistics_file(ctx, store, metadata, snapshot, path)
         .await
 }
 
@@ -1237,6 +1521,14 @@ async fn compute_for_selected_columns(
 // SPDX-SnippetEnd
 
 const THETA_BLOB_TYPE: &str = "apache-datasketches-theta-v1";
+const UUID_ENCODING: &str = "sail.uuid-encoding";
+
+fn snapshot_schema<'a>(metadata: &'a TableMetadata, snapshot: &Snapshot) -> Option<&'a Schema> {
+    match snapshot.schema_id() {
+        Some(id) => metadata.schemas.iter().find(|s| s.schema_id() == id),
+        None => metadata.current_schema(),
+    }
+}
 
 fn statistics_file_path(
     metadata: &TableMetadata,
@@ -1257,34 +1549,30 @@ fn statistics_file_path(
     }
 }
 
-/// Walks the `parent_snapshot_id` chain crossing only `Operation::Replace` steps to find an
-/// exact, unencrypted `StatisticsFile` whose logical data matches `starting_snapshot_id`.
-#[cfg(test)]
-pub(crate) fn find_exact_replace_chain_statistics(
-    metadata: &TableMetadata,
-    starting_snapshot_id: i64,
-) -> Option<&StatisticsFile> {
-    find_exact_replace_chain_statistics_with_chain(metadata, starting_snapshot_id)
-        .map(|(file, _)| file)
+struct ExactStatistics<'a> {
+    file: &'a StatisticsFile,
+    replace_chain_ids: HashSet<i64>,
+    snapshots_by_id: HashMap<i64, &'a Snapshot>,
+    schemas_by_id: HashMap<i32, &'a Schema>,
 }
 
-fn find_exact_replace_chain_statistics_with_chain(
+/// Walks the `parent_snapshot_id` chain crossing only `Operation::Replace` steps to find an
+/// exact, unencrypted `StatisticsFile` whose logical data matches `starting_snapshot_id`.
+fn find_exact_replace_chain_statistics(
     metadata: &TableMetadata,
     starting_snapshot_id: i64,
-) -> Option<(&StatisticsFile, HashSet<i64>)> {
+) -> Option<ExactStatistics<'_>> {
     let snapshots_by_id: HashMap<i64, &Snapshot> = metadata
         .snapshots
         .iter()
         .map(|s| (s.snapshot_id(), s))
         .collect();
-    let mut visited = HashSet::new();
     let mut replace_chain_ids = HashSet::new();
     let mut current = Some(starting_snapshot_id);
     while let Some(snapshot_id) = current {
-        if !visited.insert(snapshot_id) {
+        if !replace_chain_ids.insert(snapshot_id) {
             break;
         }
-        replace_chain_ids.insert(snapshot_id);
         if let Some(file) = metadata
             .statistics
             .iter()
@@ -1306,7 +1594,16 @@ fn find_exact_replace_chain_statistics_with_chain(
             if has_stale_theta {
                 return None;
             }
-            return Some((file, replace_chain_ids));
+            return Some(ExactStatistics {
+                file,
+                replace_chain_ids,
+                snapshots_by_id,
+                schemas_by_id: metadata
+                    .schemas
+                    .iter()
+                    .map(|s| (s.schema_id(), s))
+                    .collect(),
+            });
         }
         let Some(snapshot) = snapshots_by_id.get(&snapshot_id) else {
             break;
@@ -1549,18 +1846,17 @@ pub(crate) async fn prepare_rewrite_statistics(
     };
 
     if !(digested_deletes && mode == RewriteStatisticsMode::Refresh)
-        && let Some((exact_stats, replace_chain_ids)) =
-            find_exact_replace_chain_statistics_with_chain(metadata, parent_id)
+        && let Some(exact) = find_exact_replace_chain_statistics(metadata, parent_id)
     {
         let target_path = statistics_file_path(metadata, table_url, new_snapshot.snapshot_id())?;
         crate::procedure::expire_snapshots::checked_metadata_path(store, table_url, &target_path)?;
         return match inherit_puffin_raw(
             ctx,
             store,
-            exact_stats,
+            exact.file,
             PuffinInheritanceTarget {
                 snapshots: &metadata.snapshots,
-                replace_chain_ids: &replace_chain_ids,
+                replace_chain_ids: &exact.replace_chain_ids,
                 new_snapshot_id: new_snapshot.snapshot_id(),
                 schema,
                 target_path,
@@ -1572,7 +1868,7 @@ pub(crate) async fn prepare_rewrite_statistics(
             Err(error) => {
                 log::warn!(
                     "Skipping Iceberg Puffin inheritance during rewrite_data_files because source statistics file '{}' could not be read: {error}",
-                    exact_stats.statistics_path
+                    exact.file.statistics_path
                 );
                 Ok(None)
             }
@@ -1624,6 +1920,9 @@ pub(crate) async fn prepare_rewrite_refresh(
     {
         return Ok(None);
     }
+    let Some(schema) = snapshot_schema(metadata, snapshot) else {
+        return Ok(None);
+    };
     let (computed, target_path) = if cached
         .as_ref()
         .is_some_and(|stats| stats.snapshot_id == snapshot.snapshot_id())
@@ -1635,13 +1934,6 @@ pub(crate) async fn prepare_rewrite_refresh(
         })?;
         (computed, target_path)
     } else {
-        let schema = match snapshot.schema_id() {
-            Some(id) => metadata.schemas.iter().find(|s| s.schema_id() == id),
-            None => metadata.current_schema(),
-        };
-        let Some(schema) = schema else {
-            return Ok(None);
-        };
         let ancestor_stats = snapshot
             .parent_snapshot_id()
             .and_then(|parent_id| find_nearest_ancestor_statistics(metadata, parent_id));
@@ -1654,7 +1946,7 @@ pub(crate) async fn prepare_rewrite_refresh(
         if mode == RewriteStatisticsMode::Refresh {
             ids.extend(schema.fields().iter().map(|field| field.id));
         }
-        let selected = select_eligible_columns_by_field_ids(schema, ids);
+        let selected = select_eligible_columns_by_field_ids(schema, ids, 0);
         if selected.is_empty() {
             return Ok(None);
         }
@@ -1665,19 +1957,11 @@ pub(crate) async fn prepare_rewrite_refresh(
                 .await?;
         (&*cached.insert(stats), target_path)
     };
-    let exact_parent = snapshot.parent_snapshot_id().and_then(|id| {
-        find_exact_replace_chain_statistics_with_chain(metadata, id).map(|(file, _)| file)
-    });
-    let (file, bytes) = build_puffin_file(
-        ctx,
-        store,
-        exact_parent,
-        computed.snapshot_id,
-        computed.sequence_number,
-        &computed.per_column_sketches,
-        target_path,
-    )
-    .await?;
+    let exact_parent = snapshot
+        .parent_snapshot_id()
+        .and_then(|id| find_exact_replace_chain_statistics(metadata, id).map(|exact| exact.file));
+    let (file, bytes) =
+        build_puffin_file(ctx, store, exact_parent, schema, computed, target_path).await?;
     Ok(Some((file, bytes)))
 }
 
@@ -1723,33 +2007,69 @@ async fn tracked_theta_field_ids(
     ids
 }
 
+fn is_uuid_column(schema: &Schema, field_id: i32) -> bool {
+    schema.field_by_id(field_id).is_some_and(|field| {
+        matches!(
+            field.field_type.as_ref(),
+            Type::Primitive(PrimitiveType::Uuid)
+        )
+    })
+}
+
+fn append_theta_blob(
+    bytes: &mut Vec<u8>,
+    schema: &Schema,
+    snapshot_id: i64,
+    sequence_number: i64,
+    field_id: i32,
+    compact: &[u8],
+    estimate: i64,
+) -> Result<(BlobMetadata, serde_json::Value)> {
+    let mut properties = HashMap::from([("ndv".into(), estimate.to_string())]);
+    if is_uuid_column(schema, field_id) {
+        properties.insert(UUID_ENCODING.into(), "iceberg".into());
+    }
+    let payload = zstd::bulk::compress(compact, 0)?;
+    let blob = BlobMetadata {
+        r#type: THETA_BLOB_TYPE.into(),
+        snapshot_id,
+        sequence_number,
+        fields: vec![field_id],
+        properties,
+    };
+    let mut descriptor =
+        serde_json::to_value(&blob).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    descriptor["compression-codec"] = "zstd".into();
+    descriptor["offset"] = bytes.len().into();
+    descriptor["length"] = payload.len().into();
+    bytes.extend_from_slice(&payload);
+    Ok((blob, descriptor))
+}
+
 async fn build_puffin_file(
     ctx: &TaskContext,
     store: &StoreContext,
     existing: Option<&StatisticsFile>,
-    snapshot_id: i64,
-    sequence_number: i64,
-    per_column_sketches: &[(i32, (Vec<u8>, i64))],
+    schema: &Schema,
+    stats: &PrecomputedTableStats,
     path: String,
 ) -> Result<(StatisticsFile, Vec<u8>)> {
+    let snapshot_id = stats.snapshot_id;
+    let sequence_number = stats.sequence_number;
+    let per_column_sketches = &stats.per_column_sketches;
     let mut bytes = PUFFIN_MAGIC.to_vec();
     let mut blob_metadata = Vec::with_capacity(per_column_sketches.len());
     let mut descriptors = Vec::with_capacity(per_column_sketches.len());
     for (field_id, (compact, estimate)) in per_column_sketches {
-        let payload = zstd::bulk::compress(compact, 0)?;
-        let blob = BlobMetadata {
-            r#type: THETA_BLOB_TYPE.into(),
+        let (blob, descriptor) = append_theta_blob(
+            &mut bytes,
+            schema,
             snapshot_id,
             sequence_number,
-            fields: vec![*field_id],
-            properties: HashMap::from([("ndv".into(), estimate.to_string())]),
-        };
-        let mut descriptor =
-            serde_json::to_value(&blob).map_err(|e| DataFusionError::External(Box::new(e)))?;
-        descriptor["compression-codec"] = "zstd".into();
-        descriptor["offset"] = bytes.len().into();
-        descriptor["length"] = payload.len().into();
-        bytes.extend_from_slice(&payload);
+            *field_id,
+            compact,
+            *estimate,
+        )?;
         descriptors.push(descriptor);
         blob_metadata.push(blob);
     }
@@ -1881,6 +2201,894 @@ pub(crate) async fn merge_sketch_stream(
         snapshot_id: plan.snapshot_id,
         sequence_number: plan.sequence_number,
         per_column_sketches: merged,
+    })
+}
+
+const MAX_THETA_DECOMPRESSED_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteStatisticsCommitMode {
+    /// CTAS, RTAS, empty-table first write, or full `INSERT OVERWRITE`.
+    Replace,
+    /// Pure `INSERT` (`FastAppend`) onto an existing table.
+    IncrementalAppend,
+}
+
+struct WriteColumnSketch {
+    target: ColumnTarget,
+    sketch: AlphaSketch,
+    disqualified: bool,
+    max_value_bytes: Option<usize>,
+}
+
+/// Inline best-effort Puffin Theta sketch accumulator run per writer partition.
+pub(crate) struct WriteTableStatsAccumulator {
+    columns: Vec<WriteColumnSketch>,
+}
+
+impl WriteTableStatsAccumulator {
+    pub(crate) fn try_new(table_schema: &ArrowSchema, plan: &WriteStatisticsPlan) -> Result<Self> {
+        let max_value_bytes = (plan.max_value_bytes > 0).then_some(plan.max_value_bytes);
+        let mut columns = Vec::with_capacity(plan.columns.len());
+        for spec in &plan.columns {
+            let Ok(root_index) = table_schema.index_of(&spec.root_column) else {
+                continue;
+            };
+            columns.push(WriteColumnSketch {
+                target: ColumnTarget {
+                    root_index,
+                    nested_path: spec.nested_path.clone(),
+                    field_id: spec.field_id,
+                    primitive: spec.primitive.clone(),
+                },
+                sketch: AlphaSketch::default(),
+                disqualified: false,
+                max_value_bytes,
+            });
+        }
+        Ok(Self { columns })
+    }
+
+    /// Updates sketches from an aligned batch (with Iceberg defaults materialized and types cast).
+    /// When `raw_padded` preserves a dictionary array whose value type matches the aligned target
+    /// type, the dictionary array is hashed directly via the dictionary fast-path.
+    pub(crate) fn update_batch(&mut self, raw_padded: Option<&RecordBatch>, aligned: &RecordBatch) {
+        if aligned.num_rows() == 0 {
+            return;
+        }
+        for col in &mut self.columns {
+            if col.disqualified {
+                continue;
+            }
+            let result = if col.target.nested_path.is_empty()
+                && let Some(raw) = raw_padded
+                && col.target.root_index < raw.num_columns()
+                && let DataType::Dictionary(_, value_type) =
+                    raw.column(col.target.root_index).data_type()
+                && value_type.as_ref() == aligned.schema().field(col.target.root_index).data_type()
+            {
+                update_sketch_from_array_with_limit(
+                    &mut col.sketch,
+                    &col.target.primitive,
+                    raw.column(col.target.root_index),
+                    None,
+                    col.max_value_bytes,
+                )
+            } else {
+                update_column_sketch_with_limit(
+                    &mut col.sketch,
+                    &col.target,
+                    aligned,
+                    col.max_value_bytes,
+                )
+            };
+            match result {
+                Ok(SketchUpdateOutcome::Updated) => {}
+                Ok(SketchUpdateOutcome::ValueTooLarge) => {
+                    col.disqualified = true;
+                    col.sketch = AlphaSketch::default();
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Disqualifying write-time Puffin sketch for field {} due to error: {error}",
+                        col.target.field_id
+                    );
+                    col.disqualified = true;
+                    col.sketch = AlphaSketch::default();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<(i32, Option<Vec<u8>>)> {
+        self.columns
+            .into_iter()
+            .map(|col| {
+                let field_id = col.target.field_id;
+                if col.disqualified {
+                    (field_id, None)
+                } else {
+                    let (compact, _) = col.sketch.compact();
+                    (field_id, Some(compact))
+                }
+            })
+            .collect()
+    }
+}
+
+fn update_column_sketch_with_limit(
+    sketch: &mut AlphaSketch,
+    target: &ColumnTarget,
+    batch: &RecordBatch,
+    max_value_bytes: Option<usize>,
+) -> Result<SketchUpdateOutcome> {
+    let mut array: &ArrayRef = batch.column(target.root_index);
+    let mut enclosing_nulls: Option<NullBuffer> = None;
+    for field_name in &target.nested_path {
+        let parent = array
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| plan_datafusion_err!("Expected struct parent for {field_name}"))?;
+        enclosing_nulls = NullBuffer::union(enclosing_nulls.as_ref(), parent.nulls());
+        let index = parent
+            .fields()
+            .find(field_name)
+            .ok_or_else(|| plan_datafusion_err!("Missing struct field {field_name}"))?
+            .0;
+        array = parent.column(index);
+    }
+    update_sketch_from_array_with_limit(
+        sketch,
+        &target.primitive,
+        array,
+        enclosing_nulls.as_ref(),
+        max_value_bytes,
+    )
+}
+
+/// Merge batches as they arrive so the commit retains only one union per field.
+/// A disqualification from any partition permanently excludes that field.
+#[derive(Default)]
+pub(crate) struct WriteTableStatsMerger {
+    unions: BTreeMap<i32, Option<CompactSketchUnion>>,
+}
+
+impl WriteTableStatsMerger {
+    pub(crate) fn update(&mut self, entries: impl IntoIterator<Item = (i32, Option<Vec<u8>>)>) {
+        for (field_id, sketch_bytes) in entries {
+            let state = self
+                .unions
+                .entry(field_id)
+                .or_insert_with(|| Some(CompactSketchUnion::default()));
+            let Some(union) = state else {
+                continue;
+            };
+            let Some(bytes) = sketch_bytes else {
+                *state = None;
+                continue;
+            };
+            if let Err(error) = union.update(&bytes) {
+                log::warn!(
+                    "Disqualifying write-time Puffin sketch for field {field_id} during partition merge: {error}"
+                );
+                *state = None;
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> BTreeMap<i32, Vec<u8>> {
+        self.unions
+            .into_iter()
+            .filter_map(|(id, state)| Some((id, state?.compact().0)))
+            .collect()
+    }
+}
+
+/// Returns `false` only when the snapshot summary explicitly proves zero data records.
+pub(crate) fn snapshot_may_have_rows(snapshot: &Snapshot) -> bool {
+    snapshot
+        .summary()
+        .additional_properties
+        .get("total-records")
+        .and_then(|value| value.parse::<u64>().ok())
+        != Some(0)
+}
+
+fn primitive_types_hash_compatibly(old: &PrimitiveType, new: &PrimitiveType) -> bool {
+    if old == new {
+        return true;
+    }
+    matches!(
+        (old, new),
+        (
+            PrimitiveType::Decimal { scale: s1, .. },
+            PrimitiveType::Decimal { scale: s2, .. }
+        ) if s1 == s2
+    )
+}
+
+/// A concurrent promotion can preserve data-file compatibility but change the bytes
+/// hashed by the writer. Recheck each attempt without altering sketches needed on retry.
+pub(crate) fn compatible_write_sketches<'a>(
+    sketches: &'a BTreeMap<i32, Vec<u8>>,
+    writer: &Schema,
+    current: &Schema,
+) -> Cow<'a, BTreeMap<i32, Vec<u8>>> {
+    let mut compatible = Cow::Borrowed(sketches);
+    for &id in sketches.keys() {
+        if let Some(old) = writer.field_by_id(id)
+            && let Some(new) = current.field_by_id(id)
+            && let (Type::Primitive(old), Type::Primitive(new)) =
+                (old.field_type.as_ref(), new.field_type.as_ref())
+            && primitive_types_hash_compatibly(old, new)
+        {
+            continue;
+        }
+        compatible.to_mut().remove(&id);
+    }
+    compatible
+}
+
+fn field_type_compatible_for_theta_merge(
+    exact: &ExactStatistics<'_>,
+    blob: &BlobMetadata,
+    parent: &Snapshot,
+    new_schema: &Schema,
+    field_id: i32,
+) -> bool {
+    let Some(new_field) = new_schema.field_by_id(field_id) else {
+        return false;
+    };
+    let Type::Primitive(new_prim) = new_field.field_type.as_ref() else {
+        return false;
+    };
+    if *new_prim == PrimitiveType::Variant {
+        return false;
+    }
+
+    // A compaction while a nullable field was dropped can discard its values,
+    // even if a later schema restores the same ID. Check every replacement
+    // back to the blob's source, which can predate the statistics file.
+    let mut current = parent.snapshot_id();
+    let mut remaining = exact.snapshots_by_id.len();
+    while let Some(snapshot) = exact.snapshots_by_id.get(&current) {
+        let Some(schema) = snapshot
+            .schema_id()
+            .and_then(|id| exact.schemas_by_id.get(&id))
+        else {
+            return false;
+        };
+        let Some(field) = schema.field_by_id(field_id) else {
+            return false;
+        };
+        let Type::Primitive(primitive) = field.field_type.as_ref() else {
+            return false;
+        };
+        if !primitive_types_hash_compatibly(primitive, new_prim) {
+            return false;
+        }
+        if current == blob.snapshot_id {
+            return true;
+        }
+        let Some(parent_id) = snapshot.parent_snapshot_id() else {
+            return false;
+        };
+        if remaining == 0 || snapshot.summary().operation != Operation::Replace {
+            return false;
+        }
+        remaining -= 1;
+        current = parent_id;
+    }
+    if current != blob.snapshot_id {
+        return false;
+    }
+
+    // Expiration can remove both the source snapshot and its schema. Retained schemas
+    // cannot rule out an earlier int, float, or date with a different hash encoding.
+    if matches!(
+        new_prim,
+        PrimitiveType::Long
+            | PrimitiveType::Double
+            | PrimitiveType::Timestamp
+            | PrimitiveType::TimestampNs
+    ) {
+        return false;
+    }
+    let mut saw_any = false;
+    for schema in exact.schemas_by_id.values() {
+        if let Some(old_field) = schema.field_by_id(field_id) {
+            saw_any = true;
+            let Type::Primitive(old_prim) = old_field.field_type.as_ref() else {
+                return false;
+            };
+            if !primitive_types_hash_compatibly(old_prim, new_prim) {
+                return false;
+            }
+        }
+    }
+    saw_any
+}
+
+fn decompress_puffin_blob_with_limit(
+    descriptor: &serde_json::Value,
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    match descriptor
+        .get("compression-codec")
+        .and_then(serde_json::Value::as_str)
+    {
+        None | Some("none") => {
+            if payload.len() > max_bytes {
+                return datafusion_common::exec_err!(
+                    "Puffin Theta sketch blob exceeds size limit {max_bytes}"
+                );
+            }
+            Ok(payload.to_vec())
+        }
+        Some("zstd") => {
+            let decoder = zstd::stream::Decoder::new(payload)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let mut decoded = Vec::new();
+            let limit = u64::try_from(max_bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            decoder
+                .take(limit)
+                .read_to_end(&mut decoded)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            if decoded.len() > max_bytes {
+                return datafusion_common::exec_err!(
+                    "Decompressed Puffin Theta sketch blob exceeds size limit {max_bytes}"
+                );
+            }
+            Ok(decoded)
+        }
+        Some(codec) => datafusion_common::exec_err!(
+            "Unsupported Puffin compression codec '{codec}' for incremental Theta merge"
+        ),
+    }
+}
+
+/// Plans write-time Puffin NDV collection for an Iceberg write operation.
+///
+/// - For CTAS, RTAS, empty-table first writes, or full `INSERT OVERWRITE`, selects eligible
+///   top-level primitive columns up to `collect_on_write_max_columns`.
+/// - For pure `INSERT` appends onto a non-empty table, selects only columns tracked in an
+///   exact parent (or `Replace`-chain) Puffin file with hash-compatible types, plus newly added
+///   primitive columns absent from the parent snapshot schema. If no exact parent Puffin exists,
+///   returns `None` so writers pay zero sketching overhead.
+pub(crate) fn plan_write_statistics(
+    config: &IcebergStatisticsConfig,
+    writer_schema: &Schema,
+    base_metadata: Option<&TableMetadata>,
+    commit_target: &SnapshotCommitTarget,
+    is_full_replace: bool,
+) -> Option<WriteStatisticsPlan> {
+    if !config.collect_on_write {
+        return None;
+    }
+    let max_columns = config.collect_on_write_max_columns;
+    let parent_snapshot = if is_full_replace {
+        None
+    } else {
+        base_metadata.and_then(|meta| {
+            crate::wap::target_snapshot(meta, commit_target)
+                .ok()
+                .flatten()
+        })
+    };
+    let parent_may_have_rows = parent_snapshot.is_some_and(snapshot_may_have_rows);
+
+    let columns = if !parent_may_have_rows {
+        select_eligible_columns_by_field_ids(
+            writer_schema,
+            writer_schema.fields().iter().map(|field| field.id),
+            max_columns,
+        )
+    } else {
+        let metadata = base_metadata?;
+        let parent = parent_snapshot?;
+        let exact = find_exact_replace_chain_statistics(metadata, parent.snapshot_id())?;
+        let parent_schema = exact.schemas_by_id.get(&parent.schema_id()?)?;
+
+        let tracked = exact.file.blob_metadata.iter().filter_map(|blob| {
+            let &[field_id] = blob.fields.as_slice() else {
+                return None;
+            };
+            (blob.r#type == THETA_BLOB_TYPE
+                && field_type_compatible_for_theta_merge(
+                    &exact,
+                    blob,
+                    parent,
+                    writer_schema,
+                    field_id,
+                ))
+            .then_some(field_id)
+        });
+        // Newly added top-level columns absent from the parent snapshot schema can be computed
+        // completely from the new rows (plus optional V3 `initial_default`).
+        let added = writer_schema.fields().iter().filter_map(|field| {
+            if parent_schema.field_by_id(field.id).is_some() {
+                return None;
+            }
+            // The initial default is hashed at commit time, outside the writer's value guard.
+            let default_size = match &field.initial_default {
+                Some(Literal::Primitive(PrimitiveLiteral::String(value))) => value.len(),
+                Some(Literal::Primitive(PrimitiveLiteral::Binary(value))) => value.len(),
+                _ => 0,
+            };
+            let limit = config.collect_on_write_max_value_bytes;
+            (limit == 0 || default_size <= limit).then_some(field.id)
+        });
+        select_eligible_columns_by_field_ids(writer_schema, tracked.chain(added), max_columns)
+    };
+
+    if columns.is_empty() {
+        return None;
+    }
+    Some(WriteStatisticsPlan {
+        columns,
+        min_rows: config.collect_on_write_min_rows,
+        max_value_bytes: config.collect_on_write_max_value_bytes,
+    })
+}
+
+/// A dropped nullable field can be restored with its original ID. Only seed a
+/// sketch from new rows if no earlier snapshot could have written that field.
+fn newly_added_sketches<'a>(
+    metadata: &TableMetadata,
+    snapshots: &HashMap<i64, &Snapshot>,
+    parent: &Snapshot,
+    parent_schema: &Schema,
+    delta: &'a BTreeMap<i32, Vec<u8>>,
+) -> Vec<(i32, &'a [u8])> {
+    let mut added: Vec<_> = delta
+        .iter()
+        .filter(|&(id, _)| parent_schema.field_by_id(*id).is_none())
+        .map(|(&id, bytes)| (id, bytes.as_slice()))
+        .collect();
+    if added.is_empty() {
+        return added;
+    }
+
+    let mut schema_ids = HashSet::new();
+    let mut current = Some(parent.snapshot_id());
+    let mut remaining = snapshots.len();
+    while let Some(id) = current {
+        let Some(&snapshot) = snapshots.get(&id) else {
+            return Vec::new();
+        };
+        if !snapshot_may_have_rows(snapshot) {
+            break;
+        }
+        current = snapshot.parent_snapshot_id();
+        // A cherry-pick reuses files written under the source schema, which may
+        // contain a dropped field absent from every snapshot on this branch.
+        let mut origin = snapshot;
+        loop {
+            let Some(schema_id) = origin.schema_id() else {
+                return Vec::new();
+            };
+            if remaining == 0 {
+                return Vec::new();
+            }
+            remaining -= 1;
+            schema_ids.insert(schema_id);
+            let Some(source) = origin
+                .summary()
+                .additional_properties
+                .get(crate::spec::snapshots::SOURCE_SNAPSHOT_ID)
+            else {
+                break;
+            };
+            let Some(&source) = source.parse::<i64>().ok().and_then(|id| snapshots.get(&id)) else {
+                return Vec::new();
+            };
+            origin = source;
+        }
+    }
+    for schema in &metadata.schemas {
+        if schema_ids.remove(&schema.schema_id()) {
+            added.retain(|(id, _)| schema.field_by_id(*id).is_none());
+        }
+    }
+    if !schema_ids.is_empty() {
+        return Vec::new();
+    }
+    added
+}
+
+/// Builds a Puffin `StatisticsFile` and serialized bytes for a write commit using pre-merged
+/// writer delta sketches.
+///
+/// - `Replace` mode (or empty parent): publishes fresh sketches directly.
+/// - `IncrementalAppend` mode: reads the exact parent (or `Replace`-chain) Puffin file, unions
+///   tracked columns with hash-compatible types, handles newly added columns (including V3
+///   `initial_default`), drops removed/retyped/unupdated Theta blobs, and preserves foreign blobs
+///   verbatim without decompression.
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn prepare_write_statistics(
+    ctx: Option<&TaskContext>,
+    store: &StoreContext,
+    table_url: &Url,
+    metadata: &TableMetadata,
+    new_snapshot: &Snapshot,
+    mode: WriteStatisticsCommitMode,
+    delta_sketches: &BTreeMap<i32, Vec<u8>>,
+    row_count: u64,
+    min_rows: u64,
+) -> Result<Option<(StatisticsFile, Vec<u8>)>> {
+    if row_count == 0 || row_count < min_rows || delta_sketches.is_empty() {
+        return Ok(None);
+    }
+    let Some(new_schema) = snapshot_schema(metadata, new_snapshot) else {
+        return Ok(None);
+    };
+
+    let parent_snapshot = new_snapshot.parent_snapshot_id().and_then(|parent_id| {
+        metadata
+            .snapshots
+            .iter()
+            .find(|snapshot| snapshot.snapshot_id() == parent_id)
+    });
+    let effective_replace = mode == WriteStatisticsCommitMode::Replace
+        || new_snapshot.parent_snapshot_id().is_none()
+        || parent_snapshot.is_some_and(|parent| !snapshot_may_have_rows(parent));
+
+    let target_path = statistics_file_path(metadata, table_url, new_snapshot.snapshot_id())?;
+    crate::procedure::expire_snapshots::checked_metadata_path(store, table_url, &target_path)?;
+
+    if effective_replace {
+        let mut per_column_sketches = Vec::with_capacity(delta_sketches.len());
+        for (&field_id, compact) in delta_sketches {
+            if new_schema.field_by_id(field_id).is_none() {
+                continue;
+            }
+            let estimate = match compact_sketch_estimate(compact) {
+                Ok(est) => est,
+                Err(error) => {
+                    log::warn!(
+                        "Skipping invalid write-time Theta sketch for field {field_id}: {error}"
+                    );
+                    continue;
+                }
+            };
+            per_column_sketches.push((field_id, (compact.clone(), estimate)));
+        }
+        if per_column_sketches.is_empty() {
+            return Ok(None);
+        }
+        return build_puffin_from_sketches_and_foreign(
+            new_schema,
+            new_snapshot.snapshot_id(),
+            new_snapshot.sequence_number(),
+            &per_column_sketches,
+            Vec::new(),
+            None,
+            target_path,
+        );
+    }
+
+    // IncrementalAppend onto a non-empty parent snapshot: require an exact unencrypted parent
+    // Puffin along a pure Replace chain and known parent schema.
+    let Some(parent) = parent_snapshot else {
+        return Ok(None);
+    };
+    let Some(exact) = find_exact_replace_chain_statistics(metadata, parent.snapshot_id()) else {
+        return Ok(None);
+    };
+    let parent_stats = exact.file;
+    let Some(parent_schema) = parent
+        .schema_id()
+        .and_then(|id| exact.schemas_by_id.get(&id))
+    else {
+        return Ok(None);
+    };
+    let Some(ctx) = ctx else {
+        return Ok(None);
+    };
+    let (storage, object) = store.statistics_object(ctx, &parent_stats.statistics_path)?;
+    let response = storage.get(&object).await?;
+    if response.meta.size > MAX_PUFFIN_STATS_BYTES {
+        log::warn!(
+            "Skipping write-time Puffin incremental union because parent statistics file '{}' size {} exceeds limit {MAX_PUFFIN_STATS_BYTES}",
+            parent_stats.statistics_path,
+            response.meta.size
+        );
+        return Ok(None);
+    }
+    let content = response.bytes().await?;
+    if content.len() as u64 > MAX_PUFFIN_STATS_BYTES {
+        log::warn!(
+            "Skipping write-time Puffin incremental union because parent statistics file '{}' size {} exceeds limit {MAX_PUFFIN_STATS_BYTES}",
+            parent_stats.statistics_path,
+            content.len()
+        );
+        return Ok(None);
+    }
+    let stored = read_puffin_file_with_limit(
+        &content,
+        usize::try_from(MAX_PUFFIN_STATS_BYTES).unwrap_or(usize::MAX),
+    )?;
+    let mut unmatched_parent_metadata = vec![true; parent_stats.blob_metadata.len()];
+    let mut replace_ancestor_cache = HashMap::new();
+    let mut merged_sketches: BTreeMap<i32, (Vec<u8>, i64)> = BTreeMap::new();
+    let mut retained_foreign: Vec<(serde_json::Value, Vec<u8>, Option<BlobMetadata>)> = Vec::new();
+
+    for (descriptor, payload) in stored.blobs {
+        let blob: BlobMetadata = serde_json::from_value(descriptor.clone())
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if !valid_for_replace_chain(
+            &exact.snapshots_by_id,
+            &exact.replace_chain_ids,
+            parent_stats.snapshot_id,
+            &blob,
+            &mut replace_ancestor_cache,
+        ) {
+            return Ok(None);
+        }
+        // Matching scans the parent metadata. Skip that scan for Theta fields outside
+        // the writer's column limit or disqualified by a partition.
+        let mut take_match = || {
+            take_matching_table_blob_metadata(
+                &parent_stats.blob_metadata,
+                &mut unmatched_parent_metadata,
+                &blob,
+            )
+        };
+        if blob.r#type != THETA_BLOB_TYPE || blob.fields.len() != 1 {
+            retained_foreign.push((descriptor, payload, take_match().cloned()));
+            continue;
+        }
+        let field_id = blob.fields[0];
+        let Some(delta_bytes) = delta_sketches.get(&field_id) else {
+            continue;
+        };
+        if take_match().is_none()
+            || !field_type_compatible_for_theta_merge(&exact, &blob, parent, new_schema, field_id)
+        {
+            continue;
+        }
+        // Spark can hash UUIDs as UTF-8 text. Only merge UUID blobs known to use
+        // Iceberg's 16-byte representation, even after a partial statistics refresh.
+        if is_uuid_column(new_schema, field_id)
+            && blob.properties.get(UUID_ENCODING).map(String::as_str) != Some("iceberg")
+        {
+            continue;
+        }
+        let parent_compact = match decompress_puffin_blob_with_limit(
+            &descriptor,
+            &payload,
+            MAX_THETA_DECOMPRESSED_BYTES,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log::warn!(
+                    "Skipping write-time Puffin union for field {field_id} because parent blob could not be decoded: {error}"
+                );
+                continue;
+            }
+        };
+        let mut union = CompactSketchUnion::default();
+        if let Err(error) = union
+            .update(&parent_compact)
+            .and_then(|()| union.update(delta_bytes))
+        {
+            log::warn!(
+                "Skipping write-time Puffin union for field {field_id} because Theta union failed: {error}"
+            );
+            continue;
+        }
+        merged_sketches.insert(field_id, union.compact());
+    }
+
+    // Handle newly added columns absent from parent_schema:
+    // - without `initial_default`, all parent rows are NULL, so delta_bytes is complete;
+    // - a non-null initial default occurs only if at least one parent row survives deletes.
+    let has_live_rows =
+        crate::datasource::scan::snapshot_has_live_rows(parent, metadata.format_version);
+    for (field_id, delta_bytes) in newly_added_sketches(
+        metadata,
+        &exact.snapshots_by_id,
+        parent,
+        parent_schema,
+        delta_sketches,
+    ) {
+        let Some(path) = new_schema.field_path_by_id(field_id) else {
+            continue;
+        };
+        let Some(field) = path.last() else {
+            continue;
+        };
+        let Type::Primitive(primitive) = field.field_type.as_ref() else {
+            continue;
+        };
+        if *primitive == PrimitiveType::Variant {
+            continue;
+        }
+        let mut union = CompactSketchUnion::default();
+        match &field.initial_default {
+            None => {
+                if let Err(error) = union.update(delta_bytes) {
+                    log::warn!(
+                        "Skipping write-time Puffin sketch for newly added field {field_id}: {error}"
+                    );
+                    continue;
+                }
+            }
+            Some(Literal::Primitive(default_lit)) => {
+                if !has_live_rows
+                    || !path[..path.len() - 1]
+                        .iter()
+                        .all(|ancestor| ancestor.required)
+                {
+                    continue;
+                }
+                let default_bytes = match Datum::new(primitive.clone(), default_lit.clone())
+                    .to_bytes()
+                {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        log::warn!(
+                            "Skipping write-time Puffin sketch for newly added field {field_id} with unencodable initial-default: {error}"
+                        );
+                        continue;
+                    }
+                };
+                let mut seed_sketch = AlphaSketch::default();
+                seed_sketch.update_bytes(&default_bytes);
+                let (seed_compact, _) = seed_sketch.compact();
+                if let Err(error) = union
+                    .update(&seed_compact)
+                    .and_then(|()| union.update(delta_bytes))
+                {
+                    log::warn!(
+                        "Skipping write-time Puffin sketch for newly added field {field_id}: {error}"
+                    );
+                    continue;
+                }
+            }
+            Some(_) => continue,
+        }
+        merged_sketches.insert(field_id, union.compact());
+    }
+
+    if merged_sketches.is_empty() {
+        return Ok(None);
+    }
+
+    let per_column_sketches: Vec<(i32, (Vec<u8>, i64))> = merged_sketches.into_iter().collect();
+    build_puffin_from_sketches_and_foreign(
+        new_schema,
+        new_snapshot.snapshot_id(),
+        new_snapshot.sequence_number(),
+        &per_column_sketches,
+        retained_foreign,
+        stored.properties,
+        target_path,
+    )
+}
+
+fn build_puffin_from_sketches_and_foreign(
+    schema: &Schema,
+    snapshot_id: i64,
+    sequence_number: i64,
+    per_column_sketches: &[(i32, (Vec<u8>, i64))],
+    retained_foreign: Vec<(serde_json::Value, Vec<u8>, Option<BlobMetadata>)>,
+    properties: Option<serde_json::Map<String, serde_json::Value>>,
+    path: String,
+) -> Result<Option<(StatisticsFile, Vec<u8>)>> {
+    let mut bytes = PUFFIN_MAGIC.to_vec();
+    let mut blob_metadata = Vec::with_capacity(per_column_sketches.len() + retained_foreign.len());
+    let mut descriptors = Vec::with_capacity(per_column_sketches.len() + retained_foreign.len());
+    for (field_id, (compact, estimate)) in per_column_sketches {
+        let (blob, descriptor) = append_theta_blob(
+            &mut bytes,
+            schema,
+            snapshot_id,
+            sequence_number,
+            *field_id,
+            compact,
+            *estimate,
+        )?;
+        descriptors.push(descriptor);
+        blob_metadata.push(blob);
+    }
+    for (mut descriptor, payload, matched) in retained_foreign {
+        descriptor["offset"] = bytes.len().into();
+        bytes.extend_from_slice(&payload);
+        descriptors.push(descriptor);
+        blob_metadata.extend(matched);
+    }
+    let footer = append_puffin_footer_with_properties(&mut bytes, descriptors, properties)?;
+    if bytes.len() as u64 > MAX_PUFFIN_STATS_BYTES {
+        log::warn!(
+            "Skipping write-time Puffin statistics attachment for snapshot {snapshot_id} because file size {} exceeds limit {MAX_PUFFIN_STATS_BYTES}",
+            bytes.len()
+        );
+        return Ok(None);
+    }
+    Ok(Some((
+        StatisticsFile {
+            snapshot_id,
+            statistics_path: path,
+            file_size_in_bytes: bytes.len() as i64,
+            file_footer_size_in_bytes: footer,
+            key_metadata: None,
+            blob_metadata,
+        },
+        bytes,
+    )))
+}
+
+/// Best-effort staging helper for write-time Puffin statistics.
+/// Builds the Puffin file, uploads it to object storage, registers its path on
+/// `prepared_snapshot` for automatic cleanup on commit failure/conflict, and returns
+/// `Some(TableUpdate::SetStatistics { .. })` on success. Never fails the caller's write.
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn stage_write_statistics(
+    ctx: Option<&TaskContext>,
+    store: &StoreContext,
+    table_url: &Url,
+    metadata: &TableMetadata,
+    new_snapshot: &Snapshot,
+    mode: WriteStatisticsCommitMode,
+    delta_sketches: &BTreeMap<i32, Vec<u8>>,
+    row_count: u64,
+    min_rows: u64,
+    prepared_snapshot: &mut PreparedSnapshotCommit,
+) -> Option<TableUpdate> {
+    let prepared = match prepare_write_statistics(
+        ctx,
+        store,
+        table_url,
+        metadata,
+        new_snapshot,
+        mode,
+        delta_sketches,
+        row_count,
+        min_rows,
+    )
+    .await
+    {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return None,
+        Err(error) => {
+            log::warn!(
+                "Skipping write-time Puffin statistics attachment for snapshot {}: {error}",
+                new_snapshot.snapshot_id()
+            );
+            return None;
+        }
+    };
+    let (stats_file, stats_bytes) = prepared;
+    let resolved = match ctx {
+        Some(ctx) => store.statistics_object(ctx, &stats_file.statistics_path),
+        None => store
+            .resolve(&stats_file.statistics_path)
+            .map(|(s, path)| (Arc::clone(s), path)),
+    };
+    let (stats_store, stats_path) = match resolved {
+        Ok(pair) => pair,
+        Err(error) => {
+            log::warn!(
+                "Skipping write-time Puffin statistics attachment because resolving '{}' failed: {error}",
+                stats_file.statistics_path
+            );
+            return None;
+        }
+    };
+    if let Err(error) = stats_store.put(&stats_path, stats_bytes.into()).await {
+        log::warn!(
+            "Skipping write-time Puffin statistics attachment because staging '{}' failed: {error}",
+            stats_file.statistics_path
+        );
+        return None;
+    }
+    prepared_snapshot.register_created_path(stats_store, stats_path);
+    Some(TableUpdate::SetStatistics {
+        statistics: stats_file,
     })
 }
 
@@ -2711,16 +3919,19 @@ mod tests {
         };
         let mut update_sketch = AlphaSketch::default();
         update_sketch.update_u32_le(42);
-        let updated_sketches = vec![(1, update_sketch.compact())];
+        let mut updated_stats = PrecomputedTableStats {
+            snapshot_id: 3,
+            sequence_number: 3,
+            per_column_sketches: vec![(1, update_sketch.compact())],
+        };
 
         // Same-snapshot update succeeds and preserves the > 32 MiB custom blob.
         let (same_snap_file, same_snap_bytes) = build_puffin_file(
             &session.task_ctx(),
             &store_ctx,
             Some(&large_existing),
-            3,
-            3,
-            &updated_sketches,
+            &schema,
+            &updated_stats,
             "memory:///puffin_r3/metadata/s3-large-updated.stats".into(),
         )
         .await?;
@@ -2736,13 +3947,14 @@ mod tests {
         assert_eq!(same_snap_parsed.blobs.len(), 2);
 
         // Inherited refresh (different snapshot_id) still skips the > 32 MiB parent file.
+        updated_stats.snapshot_id = 4;
+        updated_stats.sequence_number = 4;
         let (inherited_file, _) = build_puffin_file(
             &session.task_ctx(),
             &store_ctx,
             Some(&large_existing),
-            4,
-            4,
-            &updated_sketches,
+            &schema,
+            &updated_stats,
             "memory:///puffin_r3/metadata/s4-refresh.stats".into(),
         )
         .await?;
@@ -2750,6 +3962,8 @@ mod tests {
         assert_eq!(inherited_file.blob_metadata[0].r#type, THETA_BLOB_TYPE);
 
         // Same-snapshot update still rejects overlapping blob ranges in the existing file.
+        updated_stats.snapshot_id = 2;
+        updated_stats.sequence_number = 2;
         let same_snap_overlap = StatisticsFile {
             snapshot_id: 2,
             ..source_overlap
@@ -2759,13 +3973,628 @@ mod tests {
                 &session.task_ctx(),
                 &store_ctx,
                 Some(&same_snap_overlap),
-                2,
-                2,
-                &updated_sketches,
+                &schema,
+                &updated_stats,
                 "memory:///puffin_r3/metadata/s2-overlap-updated.stats".into(),
             )
             .await
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_dictionary_slice_skips_null_and_unreferenced_values() -> Result<()> {
+        let mut values = vec![Some("too large to hash"); 100_000];
+        values[99_999] = Some("last");
+        values[42] = None;
+        values[7] = Some("first");
+        let keys = Int32Array::from(vec![
+            Some(0),
+            Some(99_999),
+            None,
+            Some(42),
+            Some(7),
+            Some(99_999),
+            Some(1),
+        ]);
+        let dict = DictionaryArray::try_new(keys, Arc::new(StringArray::from(values)))?;
+        let slice = Arc::new(dict.slice(1, 6)) as ArrayRef;
+        let parent = NullBuffer::from(vec![true, true, true, true, true, false]);
+        let mut sketch = AlphaSketch::default();
+        assert_eq!(
+            update_sketch_from_array_with_limit(
+                &mut sketch,
+                &PrimitiveType::String,
+                &slice,
+                Some(&parent),
+                Some(5),
+            )?,
+            SketchUpdateOutcome::Updated
+        );
+        let expected = Arc::new(StringArray::from(vec!["last", "first"])) as ArrayRef;
+        assert_eq!(
+            sketch.compact(),
+            reference_compact(&expected, &PrimitiveType::String)
+        );
+        assert_eq!(
+            update_sketch_from_array_with_limit(
+                &mut AlphaSketch::default(),
+                &PrimitiveType::String,
+                &slice,
+                None,
+                Some(5),
+            )?,
+            SketchUpdateOutcome::ValueTooLarge
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_and_boolean_fast_paths_match_reference_and_respect_limits() -> Result<()> {
+        // 1. Dictionary with unreferenced values (including an oversized unreferenced string)
+        //    and nulls must match row-by-row reference bit-for-bit.
+        let dict_values = Arc::new(StringArray::from(vec![
+            Some("alpha"),
+            Some("beta"),
+            Some("unreferenced-very-long-string-exceeding-limit"),
+            None,
+            Some("gamma"),
+        ])) as ArrayRef;
+        let keys = Int32Array::from(vec![
+            Some(0),
+            Some(0),
+            Some(1),
+            None,
+            Some(3),
+            Some(4),
+            Some(1),
+        ]);
+        let dict_array = Arc::new(DictionaryArray::try_new(keys, dict_values)?) as ArrayRef;
+        let mut fast = AlphaSketch::default();
+        let outcome = update_sketch_from_array_with_limit(
+            &mut fast,
+            &PrimitiveType::String,
+            &dict_array,
+            None,
+            Some(16),
+        )?;
+        assert_eq!(outcome, SketchUpdateOutcome::Updated);
+        let (fast_bytes, fast_ndv) = fast.compact();
+        assert_eq!(fast_ndv, 3);
+        let unpacked = datafusion::arrow::compute::cast(&dict_array, &DataType::Utf8)?;
+        let (ref_bytes, ref_ndv) = reference_compact(&unpacked, &PrimitiveType::String);
+        assert_eq!(ref_ndv, 3);
+        assert_eq!(fast_bytes, ref_bytes);
+
+        // 2. When a referenced dictionary entry exceeds max_value_bytes, column is disqualified.
+        let keys_with_large = Int8Array::from(vec![Some(0), Some(2)]);
+        let dict_with_large = Arc::new(DictionaryArray::try_new(
+            keys_with_large,
+            Arc::new(StringArray::from(vec![
+                Some("ok"),
+                Some("unused"),
+                Some("this-referenced-value-is-too-large"),
+            ])) as ArrayRef,
+        )?) as ArrayRef;
+        let mut oversized = AlphaSketch::default();
+        assert_eq!(
+            update_sketch_from_array_with_limit(
+                &mut oversized,
+                &PrimitiveType::String,
+                &dict_with_large,
+                None,
+                Some(16),
+            )?,
+            SketchUpdateOutcome::ValueTooLarge
+        );
+
+        // 3. Boolean O(1) fast-path matches reference bit-for-bit across all combinations.
+        for values in [
+            vec![Some(true), Some(true), Some(true)],
+            vec![Some(false), Some(false)],
+            vec![Some(true), None, Some(false), Some(true), Some(false)],
+            vec![None, None],
+        ] {
+            let arr = Arc::new(BooleanArray::from(values)) as ArrayRef;
+            let mut fast_bool = AlphaSketch::default();
+            update_sketch_from_array(&mut fast_bool, &PrimitiveType::Boolean, &arr, None)?;
+            assert_eq!(
+                fast_bool.compact(),
+                reference_compact(&arr, &PrimitiveType::Boolean)
+            );
+        }
+
+        // 4. Consecutive-duplicate run-length fast-path matches reference bit-for-bit.
+        let run_arr = Arc::new(StringArray::from(vec![
+            Some("p1"),
+            Some("p1"),
+            Some("p1"),
+            None,
+            Some("p1"),
+            Some("p2"),
+            Some("p2"),
+            Some(""),
+            Some("p3"),
+        ])) as ArrayRef;
+        let mut fast_run = AlphaSketch::default();
+        update_sketch_from_array(&mut fast_run, &PrimitiveType::String, &run_arr, None)?;
+        assert_eq!(
+            fast_run.compact(),
+            reference_compact(&run_arr, &PrimitiveType::String)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn column_limit_stops_after_distinct_eligible_fields() {
+        let schema = Schema::builder()
+            .with_fields((1..=3).map(|id| {
+                Arc::new(crate::spec::NestedField::optional(
+                    id,
+                    format!("c{id}"),
+                    Type::Primitive(PrimitiveType::Int),
+                ))
+            }))
+            .build()
+            .expect("schema");
+        let mut candidates = [2, 2, 99, 1, 3].into_iter();
+        let selected = select_eligible_columns_by_field_ids(&schema, &mut candidates, 2);
+        assert_eq!(
+            selected.iter().map(|s| s.field_id).collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(candidates.next(), Some(3));
+        assert_eq!(
+            select_eligible_columns_by_field_ids(&schema, 1..=3, 0).len(),
+            3
+        );
+    }
+
+    #[test]
+    fn write_accumulator_disqualifies_oversized_column_across_partitions() -> Result<()> {
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("bio", DataType::Utf8, true),
+        ]));
+        let plan = WriteStatisticsPlan {
+            columns: vec![
+                TableStatsColumnSpec {
+                    root_column: "id".into(),
+                    nested_path: vec![],
+                    field_id: 1,
+                    primitive: PrimitiveType::Int,
+                },
+                TableStatsColumnSpec {
+                    root_column: "bio".into(),
+                    nested_path: vec![],
+                    field_id: 2,
+                    primitive: PrimitiveType::String,
+                },
+            ],
+            min_rows: 0,
+            max_value_bytes: 8,
+        };
+
+        let mut part0 = WriteTableStatsAccumulator::try_new(&arrow_schema, &plan)?;
+        let batch0 = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("c")])),
+            ],
+        )?;
+        part0.update_batch(None, &batch0);
+
+        let mut part1 = WriteTableStatsAccumulator::try_new(&arrow_schema, &plan)?;
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("ok"),
+                    Some("exceeds-eight-bytes"),
+                ])),
+            ],
+        )?;
+        part1.update_batch(None, &batch1);
+
+        let entries = part0.finish();
+        let mut merger = WriteTableStatsMerger::default();
+        merger.update(entries.clone());
+        merger.update(part1.finish());
+        // Later batches cannot restore a disqualified column.
+        merger.update(entries);
+        let merged = merger.finish();
+        assert_eq!(merged.keys().copied().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            compact_sketch_estimate(merged.get(&1).expect("id sketch")).expect("ndv"),
+            4
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_write_statistics_handles_schema_evolution_and_foreign_blobs() -> Result<()> {
+        use datafusion::prelude::SessionContext;
+        use object_store::ObjectStore;
+        use object_store::path::Path as ObjectPath;
+
+        use crate::spec::{NestedField, SnapshotBuilder, Summary};
+
+        let schema_v0 = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([
+                Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "cat",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+                Arc::new(NestedField::optional(
+                    3,
+                    "amt",
+                    Type::Primitive(PrimitiveType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    }),
+                )),
+            ])
+            .build()
+            .expect("schema v0");
+        // Schema v1: promotes `id` Int -> Long (incompatible hash bytes!), widens `amt`
+        // Decimal(10, 2) -> Decimal(18, 2) (compatible minimal BE bytes!), and adds `tag` with
+        // V3 initial_default = "legacy".
+        let mut tag_field = NestedField::optional(4, "tag", Type::Primitive(PrimitiveType::String));
+        tag_field.initial_default = Some(Literal::Primitive(
+            crate::spec::PrimitiveLiteral::String("legacy".into()),
+        ));
+        let schema_v1 = Schema::builder()
+            .with_schema_id(1)
+            .with_fields([
+                Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "cat",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+                Arc::new(NestedField::optional(
+                    3,
+                    "amt",
+                    Type::Primitive(PrimitiveType::Decimal {
+                        precision: 18,
+                        scale: 2,
+                    }),
+                )),
+                Arc::new(tag_field),
+            ])
+            .build()
+            .expect("schema v1");
+
+        let mut s1_id = AlphaSketch::default();
+        s1_id.update_u32_le(1);
+        s1_id.update_u32_le(2);
+        let mut s1_cat = AlphaSketch::default();
+        s1_cat.update_bytes(b"a");
+        s1_cat.update_bytes(b"b");
+        let mut s1_amt = AlphaSketch::default();
+        let (d1, st1) = decimal_i128_minimal_be_bytes(1050);
+        s1_amt.update_bytes(&d1[st1..]);
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let url = Url::parse("memory:///cow_evo/").expect("url");
+        let store_ctx = StoreContext::new(Arc::clone(&store), &url)?;
+        let session = SessionContext::new();
+        session
+            .runtime_env()
+            .register_object_store(&Url::parse("memory:///").expect("mem"), Arc::clone(&store));
+
+        // Build S1 Puffin with Theta blobs (1, 2, 3) plus an opaque custom lz4 foreign blob.
+        let foreign_payload = b"opaque-lz4-bytes".to_vec();
+        let foreign_blob = BlobMetadata {
+            r#type: "custom-lz4-v1".into(),
+            snapshot_id: 1,
+            sequence_number: 1,
+            fields: vec![],
+            properties: HashMap::from([("tag".into(), "keep".into())]),
+        };
+        let mut foreign_desc = serde_json::to_value(&foreign_blob).expect("json");
+        foreign_desc["compression-codec"] = "lz4".into();
+        foreign_desc["length"] = foreign_payload.len().into();
+        let (s1_stats, s1_bytes) = build_puffin_from_sketches_and_foreign(
+            &schema_v0,
+            1,
+            1,
+            &[
+                (1, s1_id.compact()),
+                (2, s1_cat.compact()),
+                (3, s1_amt.compact()),
+            ],
+            vec![(foreign_desc, foreign_payload.clone(), Some(foreign_blob))],
+            None,
+            "memory:///cow_evo/metadata/1-s1.stats".into(),
+        )?
+        .expect("s1 puffin");
+        store
+            .put(
+                &ObjectPath::from("cow_evo/metadata/1-s1.stats"),
+                s1_bytes.into(),
+            )
+            .await?;
+
+        let snap1 = SnapshotBuilder::new()
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_schema_id(0)
+            .with_manifest_list("memory:///cow_evo/metadata/snap-1.avro")
+            .with_summary(
+                Summary::new(Operation::Append)
+                    .with_property("total-records", "2")
+                    .with_property("total-delete-files", "0"),
+            )
+            .build()
+            .expect("snap1");
+        let snap2 = SnapshotBuilder::new()
+            .with_snapshot_id(2)
+            .with_parent_snapshot_id(1)
+            .with_sequence_number(2)
+            .with_schema_id(1)
+            .with_manifest_list("memory:///cow_evo/metadata/snap-2.avro")
+            .with_summary(Summary::new(Operation::Append).with_property("total-records", "4"))
+            .build()
+            .expect("snap2");
+        let metadata = TableMetadata {
+            format_version: crate::spec::FormatVersion::V3,
+            table_uuid: None,
+            location: url.to_string(),
+            last_sequence_number: 2,
+            last_updated_ms: 0,
+            last_column_id: 4,
+            schemas: vec![schema_v0, schema_v1],
+            current_schema_id: 1,
+            partition_specs: vec![],
+            default_spec_id: 0,
+            last_partition_id: 999,
+            properties: HashMap::new(),
+            current_snapshot_id: Some(1),
+            next_row_id: Some(2),
+            encryption_keys: vec![],
+            snapshots: vec![snap1],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![],
+            default_sort_order_id: None,
+            refs: HashMap::new(),
+            statistics: vec![s1_stats],
+            partition_statistics: vec![],
+        };
+
+        // Writer delta sketches under schema_v1: id(Long)=1,3; cat="b","c"; amt=10.50,20.00; tag="new".
+        let mut d_id = AlphaSketch::default();
+        d_id.update_u64_le(1);
+        d_id.update_u64_le(3);
+        let mut d_cat = AlphaSketch::default();
+        d_cat.update_bytes(b"b");
+        d_cat.update_bytes(b"c");
+        let mut d_amt = AlphaSketch::default();
+        d_amt.update_bytes(&d1[st1..]);
+        let (d2, st2) = decimal_i128_minimal_be_bytes(2000);
+        d_amt.update_bytes(&d2[st2..]);
+        let mut d_tag = AlphaSketch::default();
+        d_tag.update_bytes(b"new");
+
+        let delta = BTreeMap::from([
+            (1, d_id.compact().0),
+            (2, d_cat.compact().0),
+            (3, d_amt.compact().0),
+            (4, d_tag.compact().0),
+        ]);
+
+        let (merged_file, merged_bytes) = prepare_write_statistics(
+            Some(&session.task_ctx()),
+            &store_ctx,
+            &url,
+            &metadata,
+            &snap2,
+            WriteStatisticsCommitMode::IncrementalAppend,
+            &delta,
+            2,
+            1,
+        )
+        .await?
+        .expect("merged puffin");
+
+        let ndvs: HashMap<i32, i64> = merged_file
+            .blob_metadata
+            .iter()
+            .filter(|b| b.r#type == THETA_BLOB_TYPE)
+            .map(|b| (b.fields[0], b.properties["ndv"].parse().expect("ndv")))
+            .collect();
+        // Field 1 (Int -> Long) must be omitted; fields 2, 3, 4 (with V3 initial_default) exact!
+        assert!(!ndvs.contains_key(&1));
+        assert_eq!(ndvs.get(&2), Some(&3)); // "a", "b", "c"
+        assert_eq!(ndvs.get(&3), Some(&2)); // 10.50, 20.00
+        assert_eq!(ndvs.get(&4), Some(&2)); // "legacy" (initial_default) + "new"
+        // Foreign custom-lz4-v1 blob preserved raw bytes verbatim!
+        let parsed = read_puffin_file(&merged_bytes)?;
+        let foreign = parsed
+            .blobs
+            .iter()
+            .find(|(desc, _)| desc["type"] == "custom-lz4-v1")
+            .expect("foreign blob preserved");
+        assert_eq!(foreign.1, foreign_payload);
+        assert_eq!(foreign.0["compression-codec"], "lz4");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_write_statistics_handles_unordered_and_corrupt_v3_theta_blobs() -> Result<()> {
+        use datafusion::prelude::SessionContext;
+        use object_store::ObjectStore;
+        use object_store::path::Path as ObjectPath;
+
+        use crate::spec::{NestedField, Operation, Schema, SnapshotBuilder, Summary};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let url = Url::parse("memory:///cow_unordered/").expect("url");
+        let store_ctx = StoreContext::new(Arc::clone(&store), &url)?;
+        let session = SessionContext::new();
+        session
+            .runtime_env()
+            .register_object_store(&Url::parse("memory:///").expect("mem"), Arc::clone(&store));
+
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([Arc::new(NestedField::optional(
+                1,
+                "k",
+                Type::Primitive(PrimitiveType::Long),
+            ))])
+            .build()
+            .expect("schema");
+
+        // Build 4-value sketch and serialize as an unordered v3 compact blob (flags = 0x0a).
+        let mut s = AlphaSketch::default();
+        for v in 0..4i64 {
+            s.update_u64_le(v as u64);
+        }
+        let (ordered_compact, _) = s.compact();
+        let (_, mut hashes) =
+            crate::procedure::stats::alpha::decode_compact_sketch(&ordered_compact)
+                .expect("decode ordered");
+        hashes.reverse();
+        let mut unordered_compact = Vec::with_capacity(16 + hashes.len() * 8);
+        unordered_compact.extend_from_slice(&[2, 3, 3, 0, 0, 0x0a, 0xcc, 0x93]);
+        unordered_compact.extend((hashes.len() as u32).to_le_bytes());
+        unordered_compact.extend(1_f32.to_le_bytes());
+        for h in &hashes {
+            unordered_compact.extend(h.to_le_bytes());
+        }
+
+        let build_meta = |s1_stats: StatisticsFile| {
+            let snap1 = SnapshotBuilder::new()
+                .with_snapshot_id(1)
+                .with_sequence_number(1)
+                .with_schema_id(0)
+                .with_manifest_list("memory:///cow_unordered/metadata/snap-1.avro")
+                .with_summary(Summary::new(Operation::Append).with_property("total-records", "4"))
+                .build()
+                .expect("snap1");
+            let snap2 = SnapshotBuilder::new()
+                .with_snapshot_id(2)
+                .with_parent_snapshot_id(1)
+                .with_sequence_number(2)
+                .with_schema_id(0)
+                .with_manifest_list("memory:///cow_unordered/metadata/snap-2.avro")
+                .with_summary(Summary::new(Operation::Append).with_property("total-records", "8"))
+                .build()
+                .expect("snap2");
+            let meta = TableMetadata {
+                format_version: crate::spec::FormatVersion::V2,
+                table_uuid: None,
+                location: url.to_string(),
+                last_sequence_number: 2,
+                last_updated_ms: 0,
+                last_column_id: 1,
+                schemas: vec![schema.clone()],
+                current_schema_id: 0,
+                partition_specs: vec![],
+                default_spec_id: 0,
+                last_partition_id: 999,
+                properties: HashMap::new(),
+                current_snapshot_id: Some(1),
+                next_row_id: None,
+                encryption_keys: vec![],
+                snapshots: vec![snap1],
+                snapshot_log: vec![],
+                metadata_log: vec![],
+                sort_orders: vec![],
+                default_sort_order_id: None,
+                refs: HashMap::new(),
+                statistics: vec![s1_stats],
+                partition_statistics: vec![],
+            };
+            (meta, snap2)
+        };
+
+        let delta = BTreeMap::from([(1, ordered_compact.clone())]);
+
+        // 1. Valid unordered v3 parent blob + identical 4-value delta -> NDV stays 4 (not 8).
+        let (s1_stats, s1_bytes) = build_puffin_from_sketches_and_foreign(
+            &schema,
+            1,
+            1,
+            &[(1, (unordered_compact.clone(), 4))],
+            vec![],
+            None,
+            "memory:///cow_unordered/metadata/1-unordered.stats".into(),
+        )?
+        .expect("unordered puffin");
+        store
+            .put(
+                &ObjectPath::from("cow_unordered/metadata/1-unordered.stats"),
+                s1_bytes.into(),
+            )
+            .await?;
+        let (meta1, snap2_1) = build_meta(s1_stats);
+        let (merged_file, _) = prepare_write_statistics(
+            Some(&session.task_ctx()),
+            &store_ctx,
+            &url,
+            &meta1,
+            &snap2_1,
+            WriteStatisticsCommitMode::IncrementalAppend,
+            &delta,
+            4,
+            1,
+        )
+        .await?
+        .expect("valid unordered v3 sketch should merge cleanly");
+        assert_eq!(merged_file.blob_metadata[0].properties["ndv"], "4");
+
+        // 2. Corrupt parent blob claiming ORDERED_FLAG while unsorted -> skips incremental union.
+        let mut corrupt_ordered = unordered_compact.clone();
+        corrupt_ordered[5] = 0x1a;
+        let (s2_stats, s2_bytes) = build_puffin_from_sketches_and_foreign(
+            &schema,
+            1,
+            1,
+            &[(1, (corrupt_ordered, 4))],
+            vec![],
+            None,
+            "memory:///cow_unordered/metadata/1-corrupt.stats".into(),
+        )?
+        .expect("corrupt puffin");
+        store
+            .put(
+                &ObjectPath::from("cow_unordered/metadata/1-corrupt.stats"),
+                s2_bytes.into(),
+            )
+            .await?;
+        let (meta2, snap2_2) = build_meta(s2_stats);
+        let skipped = prepare_write_statistics(
+            Some(&session.task_ctx()),
+            &store_ctx,
+            &url,
+            &meta2,
+            &snap2_2,
+            WriteStatisticsCommitMode::IncrementalAppend,
+            &delta,
+            4,
+            1,
+        )
+        .await?;
+        assert!(
+            skipped.is_none(),
+            "corrupt parent sketch must skip incremental union"
         );
         Ok(())
     }

@@ -57,7 +57,7 @@ impl PlanResolver<'_> {
         let function_name: String = function_name.into();
 
         // Separate positional args from named (keyword) args before resolution
-        let (positional_args, kwarg_names) = Self::extract_kwargs(arguments);
+        let (positional_args, mut kwarg_names) = Self::extract_kwargs(arguments);
 
         // Validate named arguments before building the payload:
         // 1. No duplicate kwarg names → DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.DOUBLE_NAMED_ARGUMENT_REFERENCE
@@ -90,7 +90,7 @@ impl PlanResolver<'_> {
         }
 
         let (argument_display_names, arguments) = self
-            .resolve_expressions_and_names(positional_args, schema, state)
+            .resolve_arguments_and_names(positional_args, Some(&mut kwarg_names), schema, state)
             .await?;
         let function = self.resolve_python_udf(function, state)?;
         let func = self.resolve_python_udf_expr(

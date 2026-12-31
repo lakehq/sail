@@ -185,9 +185,9 @@ impl PlanResolver<'_> {
                     function,
                 } = function;
                 let function_name: String = function_name.into();
-                let (arguments, kwargs) = Self::extract_kwargs(arguments);
+                let (arguments, mut kwargs) = Self::extract_kwargs(arguments);
                 let (argument_display_names, arguments) = self
-                    .resolve_expressions_and_names(arguments, schema, state)
+                    .resolve_arguments_and_names(arguments, Some(&mut kwargs), schema, state)
                     .await?;
                 let input_types: Vec<DataType> = arguments
                     .iter()

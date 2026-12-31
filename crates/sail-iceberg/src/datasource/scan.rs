@@ -63,7 +63,9 @@ use crate::utils::get_object_store_from_session;
 mod planning;
 mod statistics;
 pub(crate) use planning::{IcebergScanPlan, ManifestDataFile};
-pub(crate) use statistics::{apply_branch_distinct_counts, wrap_union_with_distinct_counts};
+pub(crate) use statistics::{
+    apply_branch_distinct_counts, snapshot_has_live_rows, wrap_union_with_distinct_counts,
+};
 
 /// Matches physical file columns to Iceberg schema fields by field ID.
 pub fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory> {

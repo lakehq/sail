@@ -534,3 +534,30 @@ def test_nested_variant_append_and_reopen(spark, delta_jvm_spark, tmp_path, shap
                 ).collect()
                 == expected
             )
+
+
+def test_shredded_variant_checkpoint_uses_parquet_statistics(spark, tmp_path):
+    path = tmp_path / "shredded"
+    for offset in (0, 10):
+        (
+            spark.range(offset, offset + 2, numPartitions=1)
+            .selectExpr("id", """parse_json(concat('{"a":', cast(id as string), '}')) as v""")
+            .write.format("delta")
+            .mode("append")
+            .option("delta.enableVariantShredding", "true")
+            .option("delta.checkpointInterval", "1")
+            .option("delta.checkpoint.writeStatsAsStruct", "true")
+            .save(str(path))
+        )
+
+    [checkpoint] = (path / "_delta_log").glob("*.checkpoint.parquet")
+    stats = pq.read_schema(checkpoint).field("add").type.field("stats_parsed").type
+    for name in ("minValues", "maxValues"):
+        bounds = stats.field(name).type
+        assert bounds.field("id").type == pa.int64()
+        # Z85 strings belong in JSON. Parquet Variant statistics may be omitted.
+        if bounds.get_field_index("v") >= 0:
+            assert pa.types.is_struct(bounds.field("v").type)
+    for replay in ("true", "false"):
+        frame = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
+        assert frame.filter("variant_get(v, '$.a', 'int') = 10").select("id").collect() == [(10,)]

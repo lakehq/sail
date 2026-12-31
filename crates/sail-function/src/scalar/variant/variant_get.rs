@@ -503,7 +503,7 @@ impl ScalarUDFImpl for VariantGet {
 ///
 /// Supports Spark-compatible names first, then falls back to Arrow's `DataType::parse()`
 /// for full type coverage (e.g. `"Int64"`, `"Decimal128(10,2)"`).
-fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
+pub fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
     let lower = raw.to_lowercase();
     let trimmed = lower.trim();
 
@@ -561,7 +561,7 @@ fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
     }
 }
 
-fn spark_path_to_variant_path(path: &str, name: &str) -> Result<VariantPath<'static>> {
+pub fn spark_path_to_variant_path(path: &str, name: &str) -> Result<VariantPath<'static>> {
     spark_variant_path_parser()
         .parse(path)
         .into_result()

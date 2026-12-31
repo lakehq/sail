@@ -11,6 +11,7 @@ use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
 use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_functions::expr_fn as datafusion_fn;
 use datafusion_functions_nested::expr_fn::array_length;
+use datafusion_functions_nested::extract::ArrayElement;
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
@@ -19,8 +20,9 @@ use sail_common_datafusion::metadata::{
 };
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_function::scalar::collection::element::{array_element, map_element};
+use sail_function::scalar::collection::element::{CollectionElement, array_element, map_element};
 use sail_function::scalar::misc::raise_error::RaiseError;
+use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
 use sail_function::scalar::r#struct::drop_struct_field::DropStructField;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_function::scalar::table_input::TableInput;
@@ -477,7 +479,16 @@ impl PlanResolver<'_> {
                         "missing or ambiguous field: {name}"
                     )));
                 };
-                expr.field(field.name().to_string())
+                // Delta CHECK constraints allow indexing but reject projections
+                // over every array element. Preserve the original access for validation.
+                if state.config().validate_scalar_function.is_none()
+                    && let Some(projected) =
+                        project_indexed_field(&expr, field, child_is_attribute_path)?
+                {
+                    projected
+                } else {
+                    expr.field(field.name().to_string())
+                }
             }
             _ => {
                 discard_failed_missing_input(&expr, child_is_attribute_path, schema, state);
@@ -570,4 +581,82 @@ impl PlanResolver<'_> {
         };
         Ok(expr.transform(rewrite).data()?)
     }
+}
+
+/// Move a field selection through an array subscript so the scan can project
+/// the field independently of the (possibly fallible) index operation.
+fn project_indexed_field(
+    expr: &expr::Expr,
+    field: &Field,
+    attribute_path: bool,
+) -> PlanResult<Option<expr::Expr>> {
+    use datafusion_common::tree_node::TreeNodeRecursion;
+    use datafusion_expr::ExpressionPlacement;
+    use expr::Expr;
+
+    // A CASE over scalar elements can lose type metadata that the original
+    // struct child carries (for example, the qualifier of INTERVAL YEAR).
+    if TYPE_METADATA_KEYS
+        .iter()
+        .any(|key| field.metadata().contains_key(key))
+    {
+        return Ok(None);
+    }
+    // Only look through the bounds check generated for an attribute path,
+    // never through a user-supplied CASE expression.
+    let (lookup, bounds) = match expr {
+        Expr::Case(case) if attribute_path => {
+            let ([(condition, error)], Some(lookup)) =
+                (case.when_then_expr.as_slice(), case.else_expr.as_deref())
+            else {
+                return Ok(None);
+            };
+            let Expr::Cast(error) = error.as_ref() else {
+                return Ok(None);
+            };
+            (lookup, Some((condition, &error.expr)))
+        }
+        _ => (expr, None),
+    };
+    let Expr::ScalarFunction(function) = lookup else {
+        return Ok(None);
+    };
+    let udf = function.func.inner();
+    if !(udf.is::<ArrayElement>()
+        || udf
+            .downcast_ref::<CollectionElement>()
+            .is_some_and(|f| !f.is_map()))
+    {
+        return Ok(None);
+    }
+    let [array, index] = function.args.as_slice() else {
+        return Ok(None);
+    };
+    if !matches!(
+        array.placement(),
+        ExpressionPlacement::Column | ExpressionPlacement::MoveTowardsLeafNodes
+    ) {
+        return Ok(None);
+    }
+    let projected = ScalarUDF::from(ArrayStructField::new())
+        .call(vec![array.clone(), lit(field.name().clone())]);
+    let element = function.func.call(vec![projected.clone(), index.clone()]);
+    let Some((condition, error)) = bounds else {
+        return Ok(Some(element));
+    };
+    // Projection preserves array lengths and validity. Leaving even one reference
+    // to the original array here would require reading every sibling field.
+    let replace = |expr: &Expr| {
+        expr.clone()
+            .transform_down(|e| {
+                Ok(if &e == array {
+                    Transformed::new(projected.clone(), true, TreeNodeRecursion::Jump)
+                } else {
+                    Transformed::no(e)
+                })
+            })
+            .data()
+    };
+    let error = cast(replace(error)?, field.data_type().clone());
+    Ok(Some(when(replace(condition)?, error).otherwise(element)?))
 }

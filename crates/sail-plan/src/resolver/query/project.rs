@@ -467,7 +467,7 @@ impl PlanResolver<'_> {
                 ));
             };
             let info = state.get_field_info(column.name())?;
-            if info.is_metadata() || (info.is_hidden() && !qualified) {
+            if !info.visible_in_wildcard(qualified) {
                 return Ok(None);
             }
             Ok(Some(NamedExpr::new(
@@ -925,7 +925,10 @@ impl PlanResolver<'_> {
         filter(input, conjunct.one()?)
     }
 
-    pub(super) fn rewrite_multi_expr(&self, expr: Vec<NamedExpr>) -> PlanResult<Vec<NamedExpr>> {
+    pub(in crate::resolver) fn rewrite_multi_expr(
+        &self,
+        expr: Vec<NamedExpr>,
+    ) -> PlanResult<Vec<NamedExpr>> {
         let mut out = vec![];
         for e in expr {
             let NamedExpr {

@@ -38,13 +38,25 @@ use crate::span::TokenSpan;
 use crate::token::{Token, TokenLabel};
 use crate::tree::TreeParser;
 
+pub type WildcardExcept = (
+    crate::ast::keywords::Except,
+    LeftParenthesis,
+    Sequence<Ident, Comma>,
+    RightParenthesis,
+);
+
 #[derive(Debug, Clone, TreeSyntax, TreeText)]
 #[syntax(name = "Expression")]
 pub enum Expr {
     Atom(AtomExpr),
     UnaryOperator(UnaryOperator, Box<Expr>),
     BinaryOperator(Box<Expr>, BinaryOperator, Box<Expr>),
-    Wildcard(Box<Expr>, Period, operator::Asterisk),
+    Wildcard(
+        Box<Expr>,
+        Period,
+        operator::Asterisk,
+        Option<WildcardExcept>,
+    ),
     Field(Box<Expr>, Period, Ident),
     Subscript(Box<Expr>, LeftBracket, Box<Expr>, RightBracket),
     Cast(Box<Expr>, DoubleColon, DataType),
@@ -233,15 +245,7 @@ pub enum AtomExpr {
         RightParenthesis,
     ),
     Function(#[parser(function = |(e, _, _), o| boxed(compose(e, o)))] Box<FunctionExpr>),
-    Wildcard(
-        operator::Asterisk,
-        Option<(
-            crate::ast::keywords::Except,
-            LeftParenthesis,
-            Sequence<Ident, Comma>,
-            RightParenthesis,
-        )>,
-    ),
+    Wildcard(operator::Asterisk, Option<WildcardExcept>),
     StringLiteral(StringLiteral, Vec<StringLiteral>),
     NumberLiteral(NumberLiteral),
     BooleanLiteral(BooleanLiteral),
@@ -647,7 +651,7 @@ pub struct GroupingSet {
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Expr, DataType)")]
 enum ExprModifier {
-    Wildcard(Period, operator::Asterisk),
+    Wildcard(Period, operator::Asterisk, Option<WildcardExcept>),
     Field(Period, Ident),
     Subscript(
         LeftBracket,
@@ -764,7 +768,9 @@ where
             ExprFragment::Modifier { expr, modifier } => {
                 let expr = expr.build::<I, E>()?;
                 match modifier {
-                    ExprModifier::Wildcard(x1, x2) => Ok(Expr::Wildcard(Box::new(expr), x1, x2)),
+                    ExprModifier::Wildcard(x1, x2, except) => {
+                        Ok(Expr::Wildcard(Box::new(expr), x1, x2, except))
+                    }
                     ExprModifier::Field(x1, x2) => Ok(Expr::Field(Box::new(expr), x1, x2)),
                     ExprModifier::Subscript(x1, x2, x3) => {
                         Ok(Expr::Subscript(Box::new(expr), x1, Box::new(x2), x3))

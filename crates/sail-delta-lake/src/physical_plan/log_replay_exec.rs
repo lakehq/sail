@@ -33,7 +33,7 @@ use crate::physical_plan::{
 const COL_STATS_JSON: &str = "stats_json";
 const OUTPUT_BATCH_ROWS: usize = 8192;
 
-fn is_internal_replay_column(name: &str) -> bool {
+pub(super) fn is_internal_replay_column(name: &str) -> bool {
     matches!(
         name,
         COL_REPLAY_PATH | COL_LOG_IS_REMOVE | COL_LOG_VERSION | COL_LOG_STATS_PARSED
@@ -130,6 +130,12 @@ fn take_replay_output_batch(
             }
         }
         stats_parsed_slices.clear();
+    } else if !legacy_int96_stats_paths.is_empty()
+        && let Ok(stats_parsed_idx) =
+            output_schema.index_of(crate::spec::fields::FIELD_NAME_STATS_PARSED)
+        && let Some(stats_parsed) = cols.get_mut(stats_parsed_idx)
+    {
+        *stats_parsed = null_legacy_int96_stats_array(stats_parsed, legacy_int96_stats_paths)?;
     }
 
     RecordBatch::try_new(Arc::clone(output_schema), cols)

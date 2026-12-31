@@ -183,11 +183,13 @@ def test_get_namespace(iceberg_rest_catalog: _native._catalog._iceberg.IcebergRe
 
 
 def test_list_namespaces(iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestCatalogProvider) -> None:
+    from pysail import _native
+
     parent = _namespace("list_namespaces")[0]
     first = [parent, "ios"]
     second = [parent, "macos"]
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(_native._catalog.DatabaseNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.list_databases([parent])
 
     iceberg_rest_catalog.create_database(first, properties=[("owner", "Lake")])
@@ -198,9 +200,11 @@ def test_list_namespaces(iceberg_rest_catalog: _native._catalog._iceberg.Iceberg
 
 
 def test_list_empty_namespaces(iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestCatalogProvider) -> None:
+    from pysail import _native
+
     namespace = _namespace("list_empty_namespaces", "apple")
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(_native._catalog.DatabaseNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.list_databases(namespace)
 
     iceberg_rest_catalog.create_database(namespace, properties=[("owner", "Lake")])
@@ -208,11 +212,13 @@ def test_list_empty_namespaces(iceberg_rest_catalog: _native._catalog._iceberg.I
 
 
 def test_list_root_namespaces(iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestCatalogProvider) -> None:
+    from pysail import _native
+
     root = _namespace("list_root_namespaces")[0]
     first = [root, "apple", "ios"]
     second = [root, "google", "android"]
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(_native._catalog.DatabaseNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.list_databases([root])
 
     iceberg_rest_catalog.create_database(first, properties=[("owner", "Lake")])
@@ -225,9 +231,11 @@ def test_list_root_namespaces(iceberg_rest_catalog: _native._catalog._iceberg.Ic
 def test_list_empty_multi_level_namespaces(
     iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestCatalogProvider,
 ) -> None:
+    from pysail import _native
+
     namespace = _namespace("list_empty_multi_level_namespaces", "a_a", "apple")
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(_native._catalog.DatabaseNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.list_databases(namespace)
 
     iceberg_rest_catalog.create_database(namespace, properties=[("owner", "Lake")])
@@ -370,7 +378,7 @@ def test_drop_table(iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestC
     iceberg_rest_catalog.drop_table(namespace, "t1")
     with pytest.raises(_native._catalog.TableNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.get_table(namespace, "t1")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(_native._catalog.TableNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.drop_table(namespace, "t1")
     iceberg_rest_catalog.drop_table(namespace, "t1", if_exists=True)
 
@@ -510,7 +518,7 @@ def test_drop_view(iceberg_rest_catalog: _native._catalog._iceberg.IcebergRestCa
     iceberg_rest_catalog.drop_view(namespace, "view1")
     with pytest.raises(_native._catalog.ViewNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.get_view(namespace, "view1")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(_native._catalog.ViewNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.drop_view(namespace, "view1")
     iceberg_rest_catalog.drop_view(namespace, "view1", if_exists=True)
 

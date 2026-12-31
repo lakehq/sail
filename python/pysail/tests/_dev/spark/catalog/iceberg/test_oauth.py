@@ -654,18 +654,27 @@ def test_iceberg_oauth_no_redirect_and_secret_redaction(
         text_error_oauth.close()
 
 
-def test_iceberg_oauth_short_secret_omits_token_error_details() -> None:
-    """A short client secret echoed by the token endpoint must stay out of Spark errors."""
+@pytest.mark.parametrize("source", ["client_secret", "cookie", "x-auth"])
+def test_iceberg_oauth_short_secret_omits_token_error_details(source: str) -> None:
+    """A short secret echoed by the token endpoint must stay out of Spark errors."""
     secret = "Q9x"
+    auth = {
+        "client_secret": f'oauth_client_secret="{secret}"',
+        "cookie": f'oauth_client_secret="client-secret", headers={{Cookie="session={secret}"}}',
+        "x-auth": f'oauth_client_secret="client-secret", headers={{X-Auth="Bearer {secret}"}}',
+    }[source]
 
     def _reject(req: _OAuthTokenRequest) -> tuple[int, str, bytes, dict[str, str]]:
-        value = req.form["client_secret"]
+        if source == "client_secret":
+            value = req.form["client_secret"]
+        else:
+            value = req.headers[source].removeprefix("session=" if source == "cookie" else "Bearer ")
         payload = json.dumps({"error": f"invalid_{value}", "error_description": f"Rejected secret {value}"})
         return 400, "application/json", payload.encode(), {}
 
     oauth = _MockOAuthServer(_reject)
     try:
-        catalog = f'[{{name="sail", type="iceberg-rest", uri="{oauth.url}", oauth_client_secret="{secret}"}}]'
+        catalog = f'[{{name="sail", type="iceberg-rest", uri="{oauth.url}", {auth}}}]'
         with (
             isolated_spark_connect_server(envs={"SAIL_CATALOG__LIST": catalog}) as server,
             spark_session_factory(server.remote) as sessions,
@@ -674,6 +683,7 @@ def test_iceberg_oauth_short_secret_omits_token_error_details() -> None:
             with pytest.raises(Exception, match="OAuth token request failed with status 400") as exc:
                 spark.sql("SHOW NAMESPACES IN sail").collect()
             assert secret not in str(exc.value)
+            assert "Rejected secret" not in str(exc.value)
     finally:
         oauth.close()
 

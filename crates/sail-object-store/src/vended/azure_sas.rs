@@ -15,6 +15,7 @@ use object_store::{
     MultipartId, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions,
     PutPayload, PutResult, RenameOptions, Result,
 };
+use percent_encoding::percent_decode_str;
 use reqwest::header::CONTENT_LENGTH;
 use reqwest::{Certificate, NoProxy, Proxy, StatusCode};
 use url::Url;
@@ -366,12 +367,9 @@ async fn delete_single_blob(
             tokio::time::sleep(delete_retry_delay(attempt, retry_after)).await;
             continue;
         }
-        let body = response.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(512).collect();
         return Err(Error::Generic {
             store: "Azure",
-            source: format!("failed to delete Azure blob `{location}`: HTTP {status}: {snippet}")
-                .into(),
+            source: format!("failed to delete Azure blob `{location}`: HTTP {status}").into(),
         });
     }
     Err(Error::Generic {
@@ -408,26 +406,32 @@ pub(super) fn azure_blob_container_url(
             let user = location.username();
             let host = location.host_str()?;
             if !user.is_empty() {
-                let blob_host = if let Some((account, suffix)) = host.split_once(".dfs.") {
+                let decoded_user = percent_decode_str(user).decode_utf8().ok()?.into_owned();
+                let host_lower = host.to_ascii_lowercase();
+                let blob_host = if let Some((account, suffix)) = host_lower.split_once(".dfs.") {
                     format!("{account}.blob.{suffix}")
-                } else if host.contains(".blob.") {
+                } else if host_lower.contains(".blob.")
+                    || host_lower.ends_with(".fabric.microsoft.com")
+                {
                     host.to_string()
                 } else {
                     let account = account_override.unwrap_or(host);
                     format!("{account}.blob.core.windows.net")
                 };
-                (Some(user.to_string()), blob_host)
+                (Some(decoded_user), blob_host)
             } else {
                 let account = account_override?;
+                let decoded_host = percent_decode_str(host).decode_utf8().ok()?.into_owned();
                 (
-                    Some(host.to_string()),
+                    Some(decoded_host),
                     format!("{account}.blob.core.windows.net"),
                 )
             }
         }
         "https" | "http" => {
             let host = location.host_str()?;
-            let blob_host = if let Some((account, suffix)) = host.split_once(".dfs.") {
+            let host_lower = host.to_ascii_lowercase();
+            let blob_host = if let Some((account, suffix)) = host_lower.split_once(".dfs.") {
                 format!("{account}.blob.{suffix}")
             } else {
                 host.to_string()
@@ -464,6 +468,82 @@ pub(super) fn azure_blob_container_url(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn delete_errors_redact_response_body()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let app = axum::Router::new()
+            .fallback(|| async { (StatusCode::FORBIDDEN, "private-sentinel-body") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = Url::parse(&format!("http://{}/container", listener.local_addr()?))?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider: AzureCredentialProvider = Arc::new(
+            object_store::StaticCredentialProvider::new(AzureCredential::SASToken(vec![(
+                "sig".into(),
+                "private-sentinel-signature".into(),
+            )])),
+        );
+        let result =
+            delete_single_blob(&reqwest::Client::new(), &url, &provider, Path::from("blob")).await;
+        let Err(err) = result else {
+            return Err("delete unexpectedly succeeded".into());
+        };
+        assert!(err.to_string().contains("HTTP 403"));
+        assert!(!format!("{err} {err:?}").contains("private-sentinel"));
+        Ok(())
+    }
+
+    #[test]
+    fn sas_endpoint_overrides_only_apply_to_ordinary_azure()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use object_store::azure::AzureConfigKey;
+
+        use crate::vended::builders::vended_azure_builder;
+
+        let emulator = "http://127.0.0.1:10000/devstoreaccount1";
+        for (url, account, endpoint, delete_base) in [
+            (
+                "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com",
+                "onelake",
+                None,
+                "https://onelake.blob.fabric.microsoft.com/My%20Workspace",
+            ),
+            (
+                "https://ws.z28.onelake.fabric.microsoft.com/container",
+                "ws.z28",
+                Some("https://ws.z28.onelake.fabric.microsoft.com"),
+                "https://ws.z28.onelake.fabric.microsoft.com/",
+            ),
+            (
+                "az://container",
+                "devstoreaccount1",
+                Some(emulator),
+                "http://127.0.0.1:10000/devstoreaccount1/container",
+            ),
+        ] {
+            let location = Url::parse(url)?;
+            let builder = vended_azure_builder(
+                &location,
+                [
+                    ("AZURE_STORAGE_ENDPOINT".into(), emulator.into()),
+                    (
+                        "AZURE_STORAGE_ACCOUNT_NAME".into(),
+                        "devstoreaccount1".into(),
+                    ),
+                ],
+            )?;
+            let configured = builder.get_config_value(&AzureConfigKey::Endpoint);
+            let name = builder.get_config_value(&AzureConfigKey::AccountName);
+            assert_eq!(configured.as_deref(), endpoint);
+            assert_eq!(name.as_deref(), Some(account));
+            let delete =
+                azure_blob_container_url(&location, configured.as_deref(), name.as_deref());
+            assert_eq!(delete.as_ref().map(Url::as_str), Some(delete_base));
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_azure_blob_container_url() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let abfss = Url::parse(
@@ -498,6 +578,36 @@ mod tests {
                 .as_ref()
                 .map(Url::as_str),
             Some("https://dbstorage.blob.core.windows.net/")
+        );
+
+        let onelake_spaced = Url::parse(
+            "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t",
+        )?;
+        assert_eq!(
+            azure_blob_container_url(&onelake_spaced, None, None)
+                .as_ref()
+                .map(Url::as_str),
+            Some("https://onelake.blob.fabric.microsoft.com/My%20Workspace")
+        );
+
+        let onelake_dotted = Url::parse(
+            "abfss://ws.with.dot@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t",
+        )?;
+        assert_eq!(
+            azure_blob_container_url(&onelake_dotted, None, None)
+                .as_ref()
+                .map(Url::as_str),
+            Some("https://onelake.blob.fabric.microsoft.com/ws.with.dot")
+        );
+
+        let onelake_wspl = Url::parse(
+            "abfss://ws-1@ws1.z28.onelake.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t",
+        )?;
+        assert_eq!(
+            azure_blob_container_url(&onelake_wspl, None, None)
+                .as_ref()
+                .map(Url::as_str),
+            Some("https://ws1.z28.onelake.fabric.microsoft.com/ws-1")
         );
 
         let emulator = azure_blob_container_url(
