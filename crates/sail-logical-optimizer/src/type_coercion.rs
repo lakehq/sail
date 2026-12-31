@@ -1260,7 +1260,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     .map(|(arg, new_field)| match (&arg, new_field) {
                         (Expr::Lambda(_lambda), ValueOrLambda::Lambda(_)) => Ok(arg),
                         (Expr::Lambda(_lambda), ValueOrLambda::Value(_)) => internal_err!("value_fields_with_higher_order_udf returned a value for a lambda argument"),
-                        (_, ValueOrLambda::Value(new_field)) => arg.cast_to(new_field.data_type(), self.schema),
+                        (_, ValueOrLambda::Value(new_field)) => cast_preserving_time_precision(arg, new_field.data_type(), self.schema),
                         (_, ValueOrLambda::Lambda(_)) => internal_err!("value_fields_with_higher_order_udf returned a lambda for a value argument"),
                     })
                     .collect::<Result<_>>()?;
@@ -1510,12 +1510,14 @@ fn coerce_arguments_for_signature<F: UDFCoercionExt>(
     schema: &DFSchema,
     func: &F,
 ) -> Result<Vec<Expr>> {
-    let coerced_types = coerced_argument_types(&expressions, schema, func)?;
+    let coerced_targets = coerced_argument_targets(&expressions, schema, func)?;
 
     expressions
         .into_iter()
-        .zip(coerced_types)
-        .map(|(expr, data_type)| cast_preserving_time_precision(expr, &data_type, schema))
+        .zip(coerced_targets)
+        .map(|(expr, (data_type, peer_time_precision))| {
+            cast_preserving_time_precision_with_peer(expr, &data_type, peer_time_precision, schema)
+        })
         .collect()
 }
 
@@ -1528,31 +1530,103 @@ fn coerce_scalar_function_arguments_for_signature<F: UDFCoercionExt>(
     schema: &DFSchema,
     func: &F,
 ) -> Result<Vec<Expr>> {
-    let coerced_types = coerced_argument_types(&expressions, schema, func)?;
+    let coerced_targets = coerced_argument_targets(&expressions, schema, func)?;
 
     expressions
         .into_iter()
-        .zip(coerced_types)
-        .map(|(expr, data_type)| coerce_scalar_function_argument(expr, &data_type, schema))
+        .zip(coerced_targets)
+        .map(|(expr, (data_type, peer_time_precision))| {
+            coerce_scalar_function_argument(expr, &data_type, peer_time_precision, schema)
+        })
         .collect()
 }
 
-fn coerced_argument_types<F: UDFCoercionExt>(
+fn map_key_field(data_type: &DataType) -> Option<&arrow::datatypes::FieldRef> {
+    let DataType::Map(entries, _) = unwrap_dictionary_and_ree(data_type) else {
+        return None;
+    };
+    let DataType::Struct(fields) = entries.data_type() else {
+        return None;
+    };
+    fields.first()
+}
+
+fn coerced_argument_targets<F: UDFCoercionExt>(
     expressions: &[Expr],
     schema: &DFSchema,
     func: &F,
-) -> Result<Vec<DataType>> {
+) -> Result<Vec<(DataType, Option<u8>)>> {
     let current_fields = expressions
         .iter()
         .map(|e| e.to_field(schema).map(|(_, f)| f))
         .collect::<Result<Vec<_>>>()?;
 
-    fields_with_udf(&current_fields, func).map(|fields| {
-        fields
-            .into_iter()
-            .map(|field| field.data_type().clone())
-            .collect()
-    })
+    let coerced_types = fields_with_udf(&current_fields, func)?
+        .into_iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
+
+    let time_source_peers: Vec<(&Field, &DataType)> = current_fields
+        .iter()
+        .zip(&coerced_types)
+        .filter_map(|(src, tgt)| {
+            if is_time_data_type(src.data_type()) && is_time_data_type(tgt) {
+                Some((src.as_ref(), unwrap_dictionary_and_ree(tgt)))
+            } else if let (Some(src_elem), Some(tgt_elem)) = (
+                sail_common_datafusion::data_type::list_element_field(src.data_type()),
+                sail_common_datafusion::data_type::list_element_field(tgt),
+            ) && is_time_data_type(src_elem.data_type())
+                && is_time_data_type(tgt_elem.data_type())
+            {
+                Some((
+                    src_elem.as_ref(),
+                    unwrap_dictionary_and_ree(tgt_elem.data_type()),
+                ))
+            } else if let (Some(src_key), Some(tgt_key)) =
+                (map_key_field(src.data_type()), map_key_field(tgt))
+                && is_time_data_type(src_key.data_type())
+                && is_time_data_type(tgt_key.data_type())
+            {
+                Some((
+                    src_key.as_ref(),
+                    unwrap_dictionary_and_ree(tgt_key.data_type()),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    current_fields
+        .iter()
+        .zip(&coerced_types)
+        .map(|(current_field, data_type)| {
+            let mut peer_time_precision = None;
+            if !time_source_peers.is_empty()
+                && !current_field.data_type().is_null()
+                && !is_time_data_type(current_field.data_type())
+                && is_time_data_type(data_type)
+            {
+                let target_leaf = unwrap_dictionary_and_ree(data_type);
+                let peers: Vec<&Field> = time_source_peers
+                    .iter()
+                    .filter(|&&(_, peer_tgt)| peer_tgt == target_leaf)
+                    .map(|&(peer_src, _)| peer_src)
+                    .collect();
+                if !peers.is_empty() {
+                    let coerced =
+                        coerced_type_field(&Field::new("cast", data_type.clone(), true), &peers)?;
+                    if coerced
+                        .metadata()
+                        .contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
+                    {
+                        peer_time_precision = field_time_precision(&coerced);
+                    }
+                }
+            }
+            Ok((data_type.clone(), peer_time_precision))
+        })
+        .collect()
 }
 
 fn is_time_data_type(dt: &DataType) -> bool {
@@ -1565,6 +1639,15 @@ fn is_time_data_type(dt: &DataType) -> bool {
 fn cast_preserving_time_precision(
     expr: Expr,
     data_type: &DataType,
+    schema: &DFSchema,
+) -> Result<Expr> {
+    cast_preserving_time_precision_with_peer(expr, data_type, None, schema)
+}
+
+fn cast_preserving_time_precision_with_peer(
+    expr: Expr,
+    data_type: &DataType,
+    peer_time_precision: Option<u8>,
     schema: &DFSchema,
 ) -> Result<Expr> {
     if matches!(expr, Expr::ScalarSubquery(_)) {
@@ -1580,24 +1663,30 @@ fn cast_preserving_time_precision(
     let out_nullable = src_field
         .as_ref()
         .is_none_or(|f| cast_output_nullable(f.as_ref(), data_type));
-    if is_time_data_type(data_type)
-        && let Some(ref src_field) = src_field
-        && src_field.data_type() != data_type
-        && is_time_data_type(src_field.data_type())
-        && let Some(src_p) = field_time_precision(src_field.as_ref())
-    {
-        let preserved_meta =
-            sync_top_level_type_metadata(src_field.metadata(), &Default::default());
+    let target_time_precision = if is_time_data_type(data_type) {
+        src_field
+            .as_ref()
+            .filter(|f| f.data_type() != data_type && is_time_data_type(f.data_type()))
+            .and_then(|f| field_time_precision(f.as_ref()))
+            .or(peer_time_precision)
+    } else {
+        None
+    };
+    if let Some(target_p) = target_time_precision {
+        let preserved_meta = src_field
+            .as_ref()
+            .map(|f| sync_top_level_type_metadata(f.metadata(), &Default::default()))
+            .unwrap_or_default();
         let base_target =
             explicit_cast_target_field(data_type.clone(), out_nullable, preserved_meta);
-        let target_field = field_with_time_precision(Arc::unwrap_or_clone(base_target), src_p);
+        let target_field = field_with_time_precision(Arc::unwrap_or_clone(base_target), target_p);
         let casted = Expr::Cast(Cast::new_from_field(
             Box::new(expr),
             Arc::new(target_field.clone()),
         ));
         return Ok(truncate_time_expr_if_needed(
             casted,
-            Some(src_field.as_ref()),
+            src_field.as_deref(),
             &target_field,
         ));
     }
@@ -1715,6 +1804,7 @@ pub fn coerce_expr_to_target_field(
 fn coerce_scalar_function_argument(
     expr: Expr,
     data_type: &DataType,
+    peer_time_precision: Option<u8>,
     schema: &DFSchema,
 ) -> Result<Expr> {
     if matches!(&expr, Expr::Cast(_) | Expr::TryCast(_)) && expr.get_type(schema)? == *data_type {
@@ -1722,7 +1812,12 @@ fn coerce_scalar_function_argument(
     }
 
     let Expr::Literal(value, metadata) = expr else {
-        return cast_preserving_time_precision(expr, data_type, schema);
+        return cast_preserving_time_precision_with_peer(
+            expr,
+            data_type,
+            peer_time_precision,
+            schema,
+        );
     };
 
     if value.data_type() != *data_type {
@@ -1730,7 +1825,12 @@ fn coerce_scalar_function_argument(
         if let Some(meta) = &metadata {
             src_field = meta.add_to_field(src_field);
         }
-        let target_probe = Field::new("lit", data_type.clone(), true);
+        let target_probe = match peer_time_precision {
+            Some(peer_p) => {
+                field_with_time_precision(Field::new("lit", data_type.clone(), true), peer_p)
+            }
+            None => Field::new("lit", data_type.clone(), true),
+        };
         if !field_needs_time_truncation(Some(&src_field), &target_probe) {
             let src_time_precision =
                 if is_time_data_type(data_type) && is_time_data_type(&value.data_type()) {
@@ -1768,7 +1868,12 @@ fn coerce_scalar_function_argument(
 
     // A failed value cast (or one requiring sub-precision TIME(p) truncation) remains an
     // expression cast so execution produces the exact truncated value or error.
-    cast_preserving_time_precision(Expr::Literal(value, metadata), data_type, schema)
+    cast_preserving_time_precision_with_peer(
+        Expr::Literal(value, metadata),
+        data_type,
+        peer_time_precision,
+        schema,
+    )
 }
 
 fn coerce_case_expression(

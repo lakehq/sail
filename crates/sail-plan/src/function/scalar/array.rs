@@ -13,7 +13,11 @@ use datafusion_expr::{
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
-use sail_common_datafusion::metadata::widen_mixed_time_arguments;
+use sail_common_datafusion::metadata::{
+    coerced_type_field, data_type_contains_time, widen_mixed_time_arguments,
+};
+use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
+use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_compact::ArrayCompact;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
@@ -283,10 +287,39 @@ fn arrays_overlap(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         &function_context.plan_config.session_timezone,
     )?;
 
-    let nullable_array_type =
-        with_list_value_nullability(&left.get_type(function_context.schema.as_ref())?, true);
-    let left = cast(left, nullable_array_type.clone());
-    let right = cast(right, nullable_array_type.clone());
+    let (_, left_field) = left.to_field(function_context.schema.as_ref())?;
+    let (_, right_field) = right.to_field(function_context.schema.as_ref())?;
+    let both_contain_time = data_type_contains_time(left_field.data_type())
+        && data_type_contains_time(right_field.data_type());
+    let (base_array_type, meta_sources): (DataType, Vec<&arrow::datatypes::Field>) =
+        if both_contain_time {
+            (
+                comparison_coercion(left_field.data_type(), right_field.data_type())
+                    .unwrap_or_else(|| left_field.data_type().clone()),
+                vec![left_field.as_ref(), right_field.as_ref()],
+            )
+        } else {
+            (left_field.data_type().clone(), vec![left_field.as_ref()])
+        };
+    let target_field = coerced_type_field(
+        &arrow::datatypes::Field::new(
+            "overlap",
+            with_list_value_nullability(&base_array_type, true),
+            true,
+        ),
+        &meta_sources,
+    )?;
+    let nullable_array_type = target_field.data_type().clone();
+    let left = truncate_time_expr_for_coercion_if_needed(
+        cast(left, nullable_array_type.clone()),
+        Some(left_field.as_ref()),
+        &target_field,
+    );
+    let right = truncate_time_expr_for_coercion_if_needed(
+        cast(right, nullable_array_type.clone()),
+        Some(right_field.as_ref()),
+        &target_field,
+    );
     let same_type_null_only_array = cast(
         make_array(vec![lit(ScalarValue::Null)]),
         nullable_array_type,

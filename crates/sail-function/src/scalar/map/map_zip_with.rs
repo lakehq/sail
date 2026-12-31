@@ -11,7 +11,7 @@ use datafusion::arrow::array::{
     Array, ArrayRef, MapArray, StructArray, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{cast, take};
+use datafusion::arrow::compute::{can_cast_types, cast, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion_common::cast::as_map_array;
 use datafusion_common::{Result, ScalarValue, exec_err, plan_err};
@@ -20,8 +20,12 @@ use datafusion_expr::{
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
 use sail_common::spec::{SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{coerced_type_field, field_with_type_metadata};
+use sail_common_datafusion::time_truncate::{
+    field_needs_time_truncation_for_coercion, truncate_array_time_to_field,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 
 use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
@@ -229,21 +233,27 @@ impl HigherOrderUDFImpl for MapZipWith {
         let DataType::Struct(fields) = entries_field.data_type() else {
             return exec_err!("{} expected map entries struct", self.name());
         };
+        let [_, value_field] = fields.as_ref() else {
+            return exec_err!(
+                "{} expected map entries with key and value fields",
+                self.name()
+            );
+        };
         let key_param = || Ok(Arc::clone(&inputs.keys));
         let left_param = || Ok(Arc::clone(&inputs.left_values));
         let right_param = || Ok(Arc::clone(&inputs.right_values));
         let params: [&dyn Fn() -> Result<ArrayRef>; 3] = [&key_param, &left_param, &right_param];
         let output_values = if inputs.keys.is_empty() {
-            new_empty_array(fields[1].data_type())
+            new_empty_array(value_field.data_type())
         } else {
             lambda
                 .evaluate(&params, |arrays| repeat_captures(arrays, &inputs.offsets))?
                 .into_array(inputs.keys.len())?
         };
-        let values = if output_values.data_type() == fields[1].data_type() {
+        let values = if output_values.data_type() == value_field.data_type() {
             output_values
         } else {
-            cast(&output_values, fields[1].data_type())?
+            cast_and_truncate_to_field(&output_values, None, value_field)?
         };
         let entries = StructArray::try_new(fields.clone(), vec![inputs.keys, values], None)?;
         Ok(ColumnarValue::Array(Arc::new(MapArray::try_new(
@@ -431,7 +441,11 @@ fn build_lambda_inputs(
     let DataType::Struct(return_fields) = entries_field.data_type() else {
         return exec_err!("{name} expected map return entries struct");
     };
-    let key_type = return_fields[0].data_type().clone();
+    let [key_field, _] = return_fields.as_ref() else {
+        return exec_err!("{name} expected map return entries with key and value fields");
+    };
+    let left_src_key_field = left.entries().fields().first().map(AsRef::as_ref);
+    let right_src_key_field = right.entries().fields().first().map(AsRef::as_ref);
     let left_value_type = left.values().data_type().clone();
     let right_value_type = right.values().data_type().clone();
     let mut keys = Vec::new();
@@ -460,20 +474,42 @@ fn build_lambda_inputs(
         let mut right_by_key = HashMap::new();
         let mut row_keys = Vec::new();
 
-        for index in left_start..left_end {
-            let key = cast_scalar(ScalarValue::try_from_array(left.keys(), index)?, &key_type)?
-                .compacted();
-            if seen.insert(key.clone()) {
-                row_keys.push(key.clone());
-                left_by_key.insert(key, index);
+        if left_end > left_start {
+            let left_len = left_end - left_start;
+            let left_keys = cast_and_truncate_to_field(
+                &left.keys().slice(left_start, left_len),
+                left_src_key_field,
+                key_field,
+            )?;
+            if left_keys.null_count() > 0 {
+                return exec_err!("[NULL_MAP_KEY] Cannot use null as map key.");
+            }
+            for offset in 0..left_len {
+                let key = ScalarValue::try_from_array(&left_keys, offset)?.compacted();
+                if seen.insert(key.clone()) {
+                    row_keys.push(key.clone());
+                    left_by_key.insert(key, left_start + offset);
+                }
             }
         }
-        for index in right_start..right_end {
-            let key = cast_scalar(ScalarValue::try_from_array(right.keys(), index)?, &key_type)?
-                .compacted();
-            right_by_key.entry(key.clone()).or_insert(index);
-            if seen.insert(key.clone()) {
-                row_keys.push(key);
+        if right_end > right_start {
+            let right_len = right_end - right_start;
+            let right_keys = cast_and_truncate_to_field(
+                &right.keys().slice(right_start, right_len),
+                right_src_key_field,
+                key_field,
+            )?;
+            if right_keys.null_count() > 0 {
+                return exec_err!("[NULL_MAP_KEY] Cannot use null as map key.");
+            }
+            for offset in 0..right_len {
+                let key = ScalarValue::try_from_array(&right_keys, offset)?.compacted();
+                right_by_key
+                    .entry(key.clone())
+                    .or_insert(right_start + offset);
+                if seen.insert(key.clone()) {
+                    row_keys.push(key);
+                }
             }
         }
 
@@ -488,7 +524,7 @@ fn build_lambda_inputs(
                 .map(|index| ScalarValue::try_from_array(right.values(), *index))
                 .transpose()?
                 .unwrap_or(ScalarValue::try_new_null(&right_value_type)?);
-            keys.push(cast_scalar(key, &key_type)?);
+            keys.push(key);
             left_values.push(left_value);
             right_values.push(right_value);
             current = current.checked_add(1).ok_or_else(|| {
@@ -501,12 +537,21 @@ fn build_lambda_inputs(
     }
 
     Ok(MapLambdaInputs {
-        keys: scalar_values_to_array(keys, &key_type)?,
+        keys: scalar_values_to_field_array(keys, key_field)?,
         left_values: scalar_values_to_array(left_values, &left_value_type)?,
         right_values: scalar_values_to_array(right_values, &right_value_type)?,
         offsets: OffsetBuffer::new(offsets.into()),
         nulls: Some(NullBuffer::from(nulls)),
     })
+}
+
+fn scalar_values_to_field_array(values: Vec<ScalarValue>, field: &Field) -> Result<ArrayRef> {
+    if values.is_empty() {
+        Ok(new_empty_array(field.data_type()))
+    } else {
+        let array = ScalarValue::iter_to_array(values)?;
+        cast_and_truncate_to_field(&array, Some(field), field)
+    }
 }
 
 fn scalar_values_to_array(values: Vec<ScalarValue>, data_type: &DataType) -> Result<ArrayRef> {
@@ -520,19 +565,34 @@ fn scalar_values_to_array(values: Vec<ScalarValue>, data_type: &DataType) -> Res
 fn cast_array(array: ArrayRef, data_type: &DataType) -> Result<ArrayRef> {
     if array.data_type() == data_type {
         Ok(array)
-    } else {
+    } else if can_cast_types(array.data_type(), data_type) {
         Ok(cast(&array, data_type)?)
+    } else {
+        cast_array_positionally_recursively(&array, data_type)
     }
 }
 
-fn cast_scalar(value: ScalarValue, data_type: &DataType) -> Result<ScalarValue> {
-    if value.data_type() == *data_type {
-        Ok(value)
+fn cast_and_truncate_to_field(
+    array: &ArrayRef,
+    src_field: Option<&Field>,
+    target_field: &Field,
+) -> Result<ArrayRef> {
+    let target_type = target_field.data_type();
+    let leaf = unwrap_dictionary_and_ree(array.data_type());
+    let unpacked = if leaf != array.data_type()
+        && !matches!(
+            target_type,
+            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+        ) {
+        cast(array, leaf)?
     } else {
-        ScalarValue::try_from_array(
-            &cast(&ScalarValue::iter_to_array(vec![value])?, data_type)?,
-            0,
-        )
+        Arc::clone(array)
+    };
+    let casted = cast_array(unpacked, target_type)?;
+    if field_needs_time_truncation_for_coercion(src_field, target_field) {
+        truncate_array_time_to_field(&casted, target_field)
+    } else {
+        Ok(casted)
     }
 }
 

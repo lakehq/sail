@@ -3572,3 +3572,251 @@ def test_time_set_operations_and_to_schema_metadata_preservation(spark):
             assert len(wrapped.groupBy("outer").count().collect()) == 2
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Sail coerces STRING against TIME(p) in map_zip_with and collection lookup helpers",
+)
+def test_map_zip_with_and_collection_string_time_truncation(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    full_str = "12:34:56.987654321"
+    expected_by_p = {
+        0: "12:34:56",
+        2: "12:34:56.98",
+        3: "12:34:56.987",
+        6: "12:34:56.987654",
+        7: "12:34:56.9876543",
+        8: "12:34:56.98765432",
+        9: "12:34:56.987654321",
+    }
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        for p, expected_str in expected_by_p.items():
+            t_expr = f"CAST(TIME '{expected_str}' AS TIME({p}))"
+            for left_map, right_map in (
+                (f"map('{full_str}', 1)", f"map({t_expr}, 2)"),
+                (f"map({t_expr}, 1)", f"map('{full_str}', 2)"),
+            ):
+                row = spark.sql(
+                    f"""
+                    SELECT
+                        typeof(m) AS ty,
+                        size(m) AS sz,
+                        CAST(map_keys(m) AS STRING) AS ks,
+                        m[{t_expr}] AS lkp_time,
+                        m['{full_str}'] AS lkp_str,
+                        CAST(map_values(k_echo) AS STRING) AS k_echo_vals
+                    FROM (
+                        SELECT
+                            map_zip_with(
+                                {left_map},
+                                {right_map},
+                                (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                            ) AS m,
+                            map_zip_with(
+                                {left_map},
+                                {right_map},
+                                (k, v1, v2) -> CAST(k AS STRING)
+                            ) AS k_echo
+                    )
+                    """  # noqa: S608
+                ).collect()[0]
+                assert tuple(row) == (
+                    f"map<time({p}),int>",
+                    1,
+                    f"[{expected_str}]",
+                    3,
+                    3,
+                    f"[{expected_str}]",
+                )
+
+            lookup_row = spark.sql(
+                f"""
+                SELECT
+                    element_at(map({t_expr}, 42), '{full_str}') AS elem_at,
+                    try_element_at(map({t_expr}, 42), '{full_str}') AS try_elem_at,
+                    array_position(array({t_expr}), '{full_str}') AS arr_pos,
+                    arrays_overlap(array({t_expr}), array('{full_str}')) AS arr_ovlp
+                """
+            ).collect()[0]
+            assert tuple(lookup_row) == (42, 42, 1, True)
+
+        # Duplicate keys after truncation within a single map keep the first entry in map_zip_with.
+        dup_row = spark.sql(
+            """
+            SELECT
+                typeof(m) AS ty,
+                size(m) AS sz,
+                CAST(map_keys(m) AS STRING) AS ks,
+                m[CAST(TIME '12:34:56' AS TIME(0))] AS lkp
+            FROM (
+                SELECT map_zip_with(
+                    map('12:34:56.1', 10, '12:34:56.9', 20),
+                    map(CAST(TIME '12:34:56' AS TIME(0)), 2),
+                    (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                ) AS m
+            )
+            """
+        ).collect()[0]
+        assert tuple(dup_row) == ("map<time(0),int>", 1, "[12:34:56]", 12)
+
+        # Reordered unique-field struct keys in map_zip_with match by name and truncate TIME(p).
+        reordered_row = spark.sql(
+            """
+            SELECT
+                typeof(m) AS ty,
+                size(m) AS sz,
+                CAST(map_keys(m) AS STRING) AS ks,
+                m[named_struct('a', CAST(TIME '12:34:56.78' AS TIME(2)), 'b', 7)] AS lkp
+            FROM (
+                SELECT map_zip_with(
+                    map(named_struct('a', '12:34:56.789', 'b', 7), 10),
+                    map(named_struct('b', 7, 'a', CAST(TIME '12:34:56.78' AS TIME(2))), 20),
+                    (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                ) AS m
+            )
+            """
+        ).collect()[0]
+        assert tuple(reordered_row) == ("map<struct<a:time(2),b:int>,int>", 1, "[{12:34:56.78, 7}]", 30)
+
+        # Under ansi=false, MAP<STRING, V> + MAP<TIME(p), V> widens keys to STRING.
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        for p, expected_str in expected_by_p.items():
+            t_expr = f"CAST(TIME '{expected_str}' AS TIME({p}))"
+            distinct_str = "12:34:56.111111111"
+            non_ansi_row = spark.sql(
+                f"""
+                SELECT
+                    typeof(m) AS ty,
+                    size(m) AS sz,
+                    m['{distinct_str}'] AS lkp_distinct,
+                    m['{expected_str}'] AS lkp_formatted
+                FROM (
+                    SELECT map_zip_with(
+                        map('{distinct_str}', 1),
+                        map({t_expr}, 2),
+                        (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                    ) AS m
+                )
+                """  # noqa: S608
+            ).collect()[0]
+            assert tuple(non_ansi_row) == ("map<string,int>", 2, 1, 2)
+
+        trailing_zero_row = spark.sql(
+            """
+            SELECT typeof(m), size(m), CAST(map_keys(m) AS STRING), m['12:34:56.7']
+            FROM (
+                SELECT map_zip_with(
+                    map('12:34:56.7', 1),
+                    map(CAST(TIME '12:34:56.700' AS TIME(3)), 2),
+                    (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                ) AS m
+            )
+            """
+        ).collect()[0]
+        assert tuple(trailing_zero_row) == ("map<string,int>", 1, "[12:34:56.7]", 3)
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+def test_map_zip_with_nested_and_mixed_precision_time_keys(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    full_str = "12:34:56.987654321"
+    expected_by_p = {
+        0: "12:34:56",
+        2: "12:34:56.98",
+        3: "12:34:56.987",
+        6: "12:34:56.987654",
+        7: "12:34:56.9876543",
+        8: "12:34:56.98765432",
+        9: "12:34:56.987654321",
+    }
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        for p, expected_str in expected_by_p.items():
+            t_expr = f"CAST(TIME '{expected_str}' AS TIME({p}))"
+            nested_row = spark.sql(
+                f"""
+                SELECT
+                    typeof(ms) AS ms_ty,
+                    size(ms) AS ms_sz,
+                    CAST(map_keys(ms) AS STRING) AS ms_ks,
+                    ms[named_struct('t', {t_expr})] AS ms_lkp,
+                    typeof(ma) AS ma_ty,
+                    size(ma) AS ma_sz,
+                    CAST(map_keys(ma) AS STRING) AS ma_ks,
+                    ma[array({t_expr})] AS ma_lkp
+                FROM (
+                    SELECT
+                        map_zip_with(
+                            map(named_struct('t', '{full_str}'), 1),
+                            map(named_struct('t', {t_expr}), 2),
+                            (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                        ) AS ms,
+                        map_zip_with(
+                            map(array('{full_str}'), 1),
+                            map(array({t_expr}), 2),
+                            (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                        ) AS ma
+                )
+                """  # noqa: S608
+            ).collect()[0]
+            assert tuple(nested_row) == (
+                f"map<struct<t:time({p})>,int>",
+                1,
+                f"[{{{expected_str}}}]",
+                3,
+                f"map<array<time({p})>,int>",
+                1,
+                f"[[{expected_str}]]",
+                3,
+            )
+
+        dup_struct_row = spark.sql(
+            """
+            SELECT
+                typeof(m),
+                size(m),
+                CAST(map_keys(m) AS STRING),
+                m[named_struct('t', CAST(TIME '12:34:56' AS TIME(0)))]
+            FROM (
+                SELECT map_zip_with(
+                    map(named_struct('t', '12:34:56.1'), 10, named_struct('t', '12:34:56.9'), 20),
+                    map(named_struct('t', CAST(TIME '12:34:56' AS TIME(0))), 2),
+                    (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                ) AS m
+            )
+            """
+        ).collect()[0]
+        assert tuple(dup_struct_row) == ("map<struct<t:time(0)>,int>", 1, "[{12:34:56}]", 12)
+
+        mixed_row = spark.sql(
+            """
+            SELECT
+                typeof(m_0_3),
+                size(m_0_3),
+                m_0_3[CAST(TIME '12:34:56' AS TIME(0))],
+                m_0_3[CAST(TIME '12:34:56.789' AS TIME(3))],
+                typeof(m_0_9),
+                size(m_0_9),
+                m_0_9[CAST(TIME '12:34:56' AS TIME(0))],
+                m_0_9[TIME '12:34:56.123456789']
+            FROM (
+                SELECT
+                    map_zip_with(
+                        map(CAST(TIME '12:34:56' AS TIME(0)), 1),
+                        map(CAST(TIME '12:34:56.789' AS TIME(3)), 2),
+                        (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                    ) AS m_0_3,
+                    map_zip_with(
+                        map(CAST(TIME '12:34:56' AS TIME(0)), 1),
+                        map(TIME '12:34:56.123456789', 2),
+                        (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                    ) AS m_0_9
+            )
+            """
+        ).collect()[0]
+        assert tuple(mixed_row) == ("map<time(3),int>", 2, 1, 2, "map<time(9),int>", 2, 1, 2)
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
