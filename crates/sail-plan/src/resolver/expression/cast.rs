@@ -16,14 +16,15 @@ use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
+use sail_function::scalar::datetime::convert_tz::ConvertTz;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::interval::{
     CalendarInterval, DayTimeInterval, YearMonthInterval, YearMonthIntervalMonths,
 };
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
-    TimestampToTime, cast_timestamp_ltz_to_ntz, cast_timestamp_ltz_to_time,
-    cast_timestamp_ntz_to_ltz,
+    TimestampToTime, cast_local_to_ltz_bijective_with_unit, cast_timestamp_ltz_to_time,
+    cast_timestamp_ntz_to_ltz_with_unit,
 };
 use sail_function::scalar::r#struct::struct_rename::{
     StructRename, all_nested_structs_aligned_and_unique, build_rename_target_type,
@@ -242,24 +243,64 @@ impl PlanResolver<'_> {
         let session_timezone = self.config.session_timezone_label();
         let expr = match (expr_type, cast_to_type.clone(), is_try) {
             (
-                DataType::Timestamp(_, None),
-                DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
+                DataType::Timestamp(src_unit, None),
+                DataType::Timestamp(unit, Some(timezone)),
                 is_try,
-            ) => cast_timestamp_ntz_to_ltz(
-                expr,
-                if timezone == session_timezone {
+            ) => {
+                let tz = if timezone == session_timezone {
                     &self.config.session_timezone
                 } else {
                     &timezone
-                },
-                is_try,
-            ),
-            (DataType::Timestamp(_, Some(_)), DataType::Timestamp(unit, None), is_try) => {
-                let local = cast_timestamp_ltz_to_ntz(expr, &self.config.session_timezone, is_try);
-                if unit == TimeUnit::Microsecond {
-                    local
+                };
+                if sail_common::datetime::calendar::unit_rank(src_unit)
+                    > sail_common::datetime::calendar::unit_rank(unit)
+                {
+                    let label = Arc::from(
+                        sail_common_datafusion::utils::datetime::arrow_timezone_label(tz).as_ref(),
+                    );
+                    let target_field = Arc::new(Field::new(
+                        "cast",
+                        DataType::Timestamp(unit, Some(Arc::clone(&label))),
+                        true,
+                    ));
+                    ScalarUDF::from(
+                        ConvertTz::cast(is_try)
+                            .with_output_timezone(Some(label))
+                            .with_target_field(Some(target_field)),
+                    )
+                    .call(vec![lit(tz.to_string()), lit("UTC"), expr])
                 } else {
-                    cast(local, cast_to_type)
+                    cast_timestamp_ntz_to_ltz_with_unit(expr, tz, unit, is_try)
+                }
+            }
+            (
+                DataType::Date32 | DataType::Date64,
+                DataType::Timestamp(unit, Some(timezone)),
+                is_try,
+            ) => {
+                let tz = if timezone == session_timezone {
+                    &self.config.session_timezone
+                } else {
+                    &timezone
+                };
+                cast_local_to_ltz_bijective_with_unit(expr, tz, unit, is_try)
+            }
+            (DataType::Timestamp(src_unit, Some(_)), DataType::Timestamp(unit, None), is_try) => {
+                let tz = &self.config.session_timezone;
+                if sail_common::utils::datetime::is_fixed_zero_offset_timezone(tz)
+                    && sail_common::datetime::calendar::unit_rank(src_unit)
+                        <= sail_common::datetime::calendar::unit_rank(unit)
+                {
+                    if is_try {
+                        try_cast(expr, DataType::Timestamp(unit, None))
+                    } else {
+                        cast(expr, DataType::Timestamp(unit, None))
+                    }
+                } else {
+                    let target_field =
+                        Arc::new(Field::new("cast", DataType::Timestamp(unit, None), true));
+                    ScalarUDF::from(ConvertTz::cast(is_try).with_target_field(Some(target_field)))
+                        .call(vec![lit(tz.to_string()), lit("UTC"), expr])
                 }
             }
             (

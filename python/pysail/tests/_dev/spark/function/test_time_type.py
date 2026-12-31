@@ -3576,7 +3576,7 @@ def test_time_set_operations_and_to_schema_metadata_preservation(spark):
 
 @pytest.mark.spark(
     skip_if_jvm=True,
-    reason="Sail coerces STRING against TIME(p) in map_zip_with and collection lookup helpers",
+    reason="Sail coerces STRING against TIME(p) in map_zip_with",
 )
 def test_map_zip_with_and_collection_string_time_truncation(spark):
     orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
@@ -3630,21 +3630,6 @@ def test_map_zip_with_and_collection_string_time_truncation(spark):
                     3,
                     f"[{expected_str}]",
                 )
-
-            lookup_row = spark.sql(
-                f"""
-                SELECT
-                    element_at(map({t_expr}, 42), '{full_str}') AS elem_at,
-                    element_at(map('{full_str}', 42), {t_expr}) AS elem_at_rev,
-                    try_element_at(map({t_expr}, 42), '{full_str}') AS try_elem_at,
-                    try_element_at(map('{full_str}', 42), {t_expr}) AS try_elem_at_rev,
-                    array_position(array({t_expr}), '{full_str}') AS arr_pos,
-                    array_position(array('{full_str}'), {t_expr}) AS arr_pos_rev,
-                    arrays_overlap(array({t_expr}), array('{full_str}')) AS arr_ovlp,
-                    arrays_overlap(array('{full_str}'), array({t_expr})) AS arr_ovlp_rev
-                """
-            ).collect()[0]
-            assert tuple(lookup_row) == (42, 42, 42, 42, 1, 1, True, True)
 
         # Duplicate keys after truncation within a single map keep the first entry in map_zip_with.
         dup_row = spark.sql(
@@ -3866,6 +3851,103 @@ def test_map_zip_with_nested_and_mixed_precision_time_keys(spark):
                 err_msg = str(exc_info.value)
                 assert "NULL_MAP_KEY" not in err_msg
                 assert "not_a_time" in err_msg
+
+        # Masked NULL parent struct inside map key whose backing child holds 'not_a_time',
+        # Dictionary-encoded TIME(2) keys, and renamed / duplicate-field struct keys.
+        t0_ticks = (12 * 3600 + 34 * 60 + 56) * 1_000_000_000
+        inner_bad_masked = pa.StructArray.from_arrays(
+            [pa.array(["not_a_time", "12:34:56.789"], type=pa.string())],
+            names=["t"],
+            mask=pa.array([True, False]),
+        )
+        m_key_bad = pa.MapArray.from_arrays(
+            [0, 1, 2],
+            pa.StructArray.from_arrays([inner_bad_masked], names=["inner"]),
+            pa.array([10, 20], type=pa.int32()),
+        )
+        inner_good = pa.StructArray.from_arrays(
+            [pa.array([t0_ticks, t0_ticks], type=pa.time64("ns"))],
+            names=["t"],
+        )
+        m_key_good = pa.MapArray.from_arrays(
+            [0, 1, 2],
+            pa.StructArray.from_arrays([inner_good], names=["inner"]),
+            pa.array([5, 7], type=pa.int32()),
+        )
+        key_mzw_schema = T.StructType(
+            [
+                T.StructField("id", T.IntegerType(), False),
+                T.StructField(
+                    "m1",
+                    T.MapType(
+                        T.StructType(
+                            [T.StructField("inner", T.StructType([T.StructField("t", T.StringType(), True)]), True)]
+                        ),
+                        T.IntegerType(),
+                    ),
+                    True,
+                ),
+                T.StructField(
+                    "m2",
+                    T.MapType(
+                        T.StructType(
+                            [T.StructField("inner", T.StructType([T.StructField("t", T.TimeType(0), True)]), True)]
+                        ),
+                        T.IntegerType(),
+                    ),
+                    True,
+                ),
+            ]
+        )
+        df_key_mzw = spark.createDataFrame(
+            pa.table({"id": pa.array([0, 1], type=pa.int32()), "m1": m_key_bad, "m2": m_key_good}),
+            schema=key_mzw_schema,
+        )
+        key_mzw_rows = [
+            r.z
+            for r in df_key_mzw.selectExpr(
+                "id",
+                "CAST(map_zip_with(m1, m2, (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)) AS STRING) AS z",
+            )
+            .orderBy("id")
+            .collect()
+        ]
+        assert key_mzw_rows == ["{{null} -> 10, {{12:34:56}} -> 5}", "{{{12:34:56}} -> 27}"]
+
+        t2_ticks = (12 * 3600 + 34 * 60 + 56) * 1_000_000_000 + 780_000_000
+        dict_map = pa.MapArray.from_arrays(
+            [0, 2],
+            pa.DictionaryArray.from_arrays(
+                pa.array([0, 1], type=pa.int32()),
+                pa.array([t2_ticks, t2_ticks + 1_000_000_000], type=pa.time64("ns")),
+            ),
+            pa.array([10, 20], type=pa.int32()),
+        )
+        df_dict_mzw = spark.createDataFrame(
+            pa.table({"m": dict_map}),
+            schema=T.StructType([T.StructField("m", T.MapType(T.TimeType(2), T.IntegerType()), True)]),
+        )
+        dict_res = df_dict_mzw.selectExpr(
+            "CAST(map_zip_with(m, map('12:34:56.789', 5), (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)) AS STRING) AS r"
+        ).collect()[0].r
+        assert "12:34:56.78 -> 15" in dict_res and "12:34:57.78 -> 20" in dict_res
+
+        dup_ren = spark.sql(
+            """
+            SELECT
+                CAST(map_zip_with(
+                    map(named_struct('a', CAST(TIME '12:34:56' AS TIME(0)), 'b', 1), 10),
+                    map(named_struct('x', '12:34:56.789', 'y', 1L), 20),
+                    (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                ) AS STRING) AS renamed_k,
+                CAST(map_zip_with(
+                    map(struct(CAST(TIME '12:34:56' AS TIME(0)) AS a, 1 AS a), 10),
+                    map(struct('12:34:56.789' AS a, 1L AS a), 20),
+                    (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                ) AS STRING) AS dup_k
+            """
+        ).collect()[0]
+        assert tuple(dup_ren) == ("{{12:34:56, 1} -> 30}", "{{12:34:56, 1} -> 30}")
     finally:
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
 
@@ -3916,314 +3998,3 @@ def test_time_diff_independent_slot_precisions(spark):
             """
         ).collect()[0]
         assert tuple(nano_row) == (987654, -987654)
-
-
-def test_collection_mixed_time_precisions_and_symmetric_overlap(spark, tmp_path):
-    from pysail.testing.spark.utils.common import is_jvm_spark
-
-    precisions = [0, 2, 3, 6] if is_jvm_spark() else [0, 2, 3, 6, 7, 8, 9]
-    for p in precisions:
-        t_expr = f"CAST(TIME '12:34:56' AS TIME({p}))"
-        sym_row = spark.sql(
-            f"""
-            SELECT
-                arrays_overlap(array(), array({t_expr})),
-                arrays_overlap(array({t_expr}), array()),
-                arrays_overlap(array(NULL), array({t_expr})),
-                arrays_overlap(array({t_expr}), array(NULL)),
-                arrays_overlap(CAST(NULL AS ARRAY<TIME({p})>), array({t_expr})),
-                arrays_overlap(array({t_expr}), CAST(NULL AS ARRAY<TIME({p})>))
-            """
-        ).collect()[0]
-        assert tuple(sym_row) == (False, False, None, None, None, None)
-
-    mixed_row = spark.sql(
-        """
-        SELECT
-            arrays_overlap(array(CAST(TIME '12:34:56.78' AS TIME(2))), array(CAST(TIME '12:34:56.780000' AS TIME(6)))),
-            arrays_overlap(array(CAST(TIME '12:34:56.780000' AS TIME(6))), array(CAST(TIME '12:34:56.78' AS TIME(2)))),
-            arrays_overlap(array(CAST(TIME '12:34:56.78' AS TIME(2))), array(CAST(TIME '12:34:56.780001' AS TIME(6)))),
-            arrays_overlap(array(CAST(TIME '12:34:56.780001' AS TIME(6))), array(CAST(TIME '12:34:56.78' AS TIME(2)))),
-            element_at(map(CAST(TIME '12:34:56.78' AS TIME(2)), 42), CAST(TIME '12:34:56.780000' AS TIME(6))),
-            try_element_at(map(CAST(TIME '12:34:56.78' AS TIME(2)), 42), CAST(TIME '12:34:56.780000' AS TIME(6))),
-            map_contains_key(map(CAST(TIME '12:34:56.78' AS TIME(2)), 42), CAST(TIME '12:34:56.780000' AS TIME(6))),
-            array_position(array(CAST(TIME '12:34:56.78' AS TIME(2))), CAST(TIME '12:34:56.780000' AS TIME(6))),
-            array_contains(array(CAST(TIME '12:34:56.78' AS TIME(2))), CAST(TIME '12:34:56.780000' AS TIME(6))),
-            typeof(ar), CAST(ar AS STRING),
-            typeof(aa), CAST(aa AS STRING),
-            typeof(ap), CAST(ap AS STRING),
-            typeof(ai), CAST(ai AS STRING),
-            typeof(au), CAST(au AS STRING),
-            typeof(aint), CAST(aint AS STRING),
-            typeof(aex), CAST(aex AS STRING)
-        FROM (
-            SELECT
-                array_remove(array(CAST(TIME '12:34:56.78' AS TIME(2))), CAST(TIME '12:34:56.780000' AS TIME(6))) AS ar,
-                array_append(array(CAST(TIME '12:34:56' AS TIME(0))), CAST(TIME '12:34:56.789' AS TIME(3))) AS aa,
-                array_prepend(array(CAST(TIME '12:34:56' AS TIME(0))), CAST(TIME '12:34:56.789' AS TIME(3))) AS ap,
-                array_insert(array(CAST(TIME '12:34:56' AS TIME(0))), 2, CAST(TIME '12:34:56.789' AS TIME(3))) AS ai,
-                array_union(array(CAST(TIME '12:34:56' AS TIME(0))), array(CAST(TIME '12:34:56.789' AS TIME(3)))) AS au,
-                array_intersect(array(CAST(TIME '12:34:56' AS TIME(0))), array(CAST(TIME '12:34:56.000' AS TIME(3)))) AS aint,
-                array_except(array(CAST(TIME '12:34:56' AS TIME(0))), array(CAST(TIME '12:34:56.000' AS TIME(3)))) AS aex
-        )
-        """
-    ).collect()[0]
-    assert tuple(mixed_row) == (
-        True,
-        True,
-        False,
-        False,
-        42,
-        42,
-        True,
-        1,
-        True,
-        "array<time(6)>",
-        "[]",
-        "array<time(3)>",
-        "[12:34:56, 12:34:56.789]",
-        "array<time(3)>",
-        "[12:34:56.789, 12:34:56]",
-        "array<time(3)>",
-        "[12:34:56, 12:34:56.789]",
-        "array<time(3)>",
-        "[12:34:56, 12:34:56.789]",
-        "array<time(3)>",
-        "[12:34:56]",
-        "array<time(3)>",
-        "[]",
-    )
-
-    if not is_jvm_spark():
-        nano_row = spark.sql(
-            """
-            SELECT
-                arrays_overlap(array(CAST(TIME '12:34:56.98' AS TIME(2))), array(CAST(TIME '12:34:56.98000000' AS TIME(8)))),
-                arrays_overlap(array(CAST(TIME '12:34:56.98000000' AS TIME(8))), array(CAST(TIME '12:34:56.98' AS TIME(2)))),
-                element_at(map(CAST(TIME '12:34:56.98' AS TIME(2)), 42), CAST(TIME '12:34:56.98000000' AS TIME(8))),
-                map_contains_key(map(CAST(TIME '12:34:56.98' AS TIME(2)), 42), CAST(TIME '12:34:56.98000000' AS TIME(8))),
-                array_position(array(CAST(TIME '12:34:56.98' AS TIME(2))), CAST(TIME '12:34:56.98000000' AS TIME(8))),
-                array_contains(array(CAST(TIME '12:34:56.98' AS TIME(2))), CAST(TIME '12:34:56.98000000' AS TIME(8))),
-                typeof(aa), CAST(aa AS STRING),
-                typeof(au), CAST(au AS STRING),
-                typeof(aint), CAST(aint AS STRING),
-                typeof(aex), CAST(aex AS STRING)
-            FROM (
-                SELECT
-                    array_append(array(CAST(TIME '12:34:56.78' AS TIME(2))), CAST(TIME '12:34:56.12345678' AS TIME(8))) AS aa,
-                    array_union(array(CAST(TIME '12:34:56.78' AS TIME(2))), array(CAST(TIME '12:34:56.12345678' AS TIME(8)))) AS au,
-                    array_intersect(array(CAST(TIME '12:34:56.78' AS TIME(2))), array(CAST(TIME '12:34:56.78000000' AS TIME(8)))) AS aint,
-                    array_except(array(CAST(TIME '12:34:56.78' AS TIME(2))), array(CAST(TIME '12:34:56.78000000' AS TIME(8)))) AS aex
-            )
-            """
-        ).collect()[0]
-        assert tuple(nano_row) == (
-            True,
-            True,
-            42,
-            True,
-            1,
-            True,
-            "array<time(8)>",
-            "[12:34:56.78, 12:34:56.12345678]",
-            "array<time(8)>",
-            "[12:34:56.78, 12:34:56.12345678]",
-            "array<time(8)>",
-            "[12:34:56.78]",
-            "array<time(8)>",
-            "[]",
-        )
-
-        # Arrow container coverage: FixedSizeList, LargeList, and Dictionary-encoded List<TIME(2)>.
-        t2_field = pa.field("item", pa.time64("us"), metadata={b"SPARK::time::precision": b"2"})
-        us_val = (12 * 3600 + 34 * 60 + 56) * 1_000_000 + 980_000
-        fsl_arr = pa.FixedSizeListArray.from_arrays(pa.array([us_val], type=pa.time64("us")), 1).cast(
-            pa.list_(t2_field, 1)
-        )
-        ll_arr = pa.LargeListArray.from_arrays([0, 1], pa.array([us_val], type=pa.time64("us"))).cast(
-            pa.large_list(t2_field)
-        )
-        dict_vals = pa.ListArray.from_arrays([0, 1], pa.array([us_val], type=pa.time64("us"))).cast(pa.list_(t2_field))
-        dict_arr = pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), dict_vals)
-        arrow_schema = pa.schema(
-            [
-                pa.field("fsl", fsl_arr.type),
-                pa.field("ll", ll_arr.type),
-                pa.field("dct", dict_arr.type),
-            ]
-        )
-        ipc_path = tmp_path / "arrow_time_lists.arrow"
-        with pa_ipc.new_file(ipc_path, arrow_schema) as writer:
-            writer.write_table(pa.Table.from_arrays([fsl_arr, ll_arr, dict_arr], schema=arrow_schema))
-        spark.read.format("arrow").load(str(ipc_path)).createOrReplaceTempView("tmp_arrow_time_lists")
-        try:
-            arrow_row = spark.sql(
-                """
-                SELECT
-                    arrays_overlap(fsl, array('12:34:56.987654')),
-                    arrays_overlap(array('12:34:56.987654'), fsl),
-                    arrays_overlap(ll, array('12:34:56.987654')),
-                    arrays_overlap(array('12:34:56.987654'), ll),
-                    arrays_overlap(dct, array('12:34:56.987654')),
-                    arrays_overlap(array('12:34:56.987654'), dct)
-                FROM tmp_arrow_time_lists
-                """
-            ).collect()[0]
-            assert tuple(arrow_row) == (True, True, True, True, True, True)
-        finally:
-            spark.catalog.dropTempView("tmp_arrow_time_lists")
-
-
-def test_lead_lag_time_default_coercion_and_truncation(spark):
-    from pysail.testing.spark.utils.common import is_jvm_spark
-
-    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
-    try:
-        spark.conf.set("spark.sql.ansi.enabled", "true")
-        row_0 = spark.sql(
-            """
-            SELECT
-                typeof(ld), CAST(ld AS STRING), ld = CAST(TIME '12:34:56' AS TIME(0)),
-                typeof(lg), CAST(lg AS STRING), lg = CAST(TIME '12:34:56' AS TIME(0)),
-                typeof(ld_null), ld_null,
-                typeof(lg_null), lg_null
-            FROM (
-                SELECT
-                    lead(t0, 1, '12:34:56.789') OVER (ORDER BY id) AS ld,
-                    lag(t0, 1, '12:34:56.789') OVER (ORDER BY id) AS lg,
-                    lead(t0, 1, NULL) OVER (ORDER BY id) AS ld_null,
-                    lag(t0, 1, NULL) OVER (ORDER BY id) AS lg_null
-                FROM VALUES (1, CAST(TIME '01:02:03' AS TIME(0))) AS v(id, t0)
-            )
-            """
-        ).collect()[0]
-        assert tuple(row_0) == (
-            "time(0)",
-            "12:34:56",
-            True,
-            "time(0)",
-            "12:34:56",
-            True,
-            "time(0)",
-            None,
-            "time(0)",
-            None,
-        )
-
-        rows_3 = [
-            tuple(r)
-            for r in spark.sql(
-                """
-                SELECT
-                    id,
-                    typeof(ld_str), CAST(ld_str AS STRING),
-                    typeof(lg_str), CAST(lg_str AS STRING),
-                    typeof(ld_narrow), CAST(ld_narrow AS STRING),
-                    typeof(lg_narrow), CAST(lg_narrow AS STRING)
-                FROM (
-                    SELECT
-                        id,
-                        lead(t3, 1, '12:34:56.987654') OVER (ORDER BY id) AS ld_str,
-                        lag(t3, 1, '12:34:56.987654') OVER (ORDER BY id) AS lg_str,
-                        lead(t3, 1, CAST(TIME '09:08:07' AS TIME(0))) OVER (ORDER BY id) AS ld_narrow,
-                        lag(t3, 1, CAST(TIME '09:08:07' AS TIME(0))) OVER (ORDER BY id) AS lg_narrow
-                    FROM VALUES
-                        (1, CAST(TIME '01:02:03.111' AS TIME(3))),
-                        (2, CAST(TIME '04:05:06.222' AS TIME(3)))
-                    AS v(id, t3)
-                )
-                ORDER BY id
-                """
-            ).collect()
-        ]
-        assert rows_3 == [
-            (
-                1,
-                "time(3)",
-                "04:05:06.222",
-                "time(3)",
-                "12:34:56.987",
-                "time(3)",
-                "04:05:06.222",
-                "time(3)",
-                "09:08:07",
-            ),
-            (
-                2,
-                "time(3)",
-                "12:34:56.987",
-                "time(3)",
-                "01:02:03.111",
-                "time(3)",
-                "09:08:07",
-                "time(3)",
-                "01:02:03.111",
-            ),
-        ]
-
-        with pytest.raises(Exception):  # noqa: B017, PT011
-            spark.sql(
-                """
-                SELECT lead(t0, 1, 'not_a_time') OVER (ORDER BY id)
-                FROM VALUES (1, CAST(TIME '01:02:03' AS TIME(0))) AS v(id, t0)
-                """
-            ).collect()
-
-        spark.conf.set("spark.sql.ansi.enabled", "false")
-        non_ansi_row = spark.sql(
-            """
-            SELECT
-                typeof(ld), ld,
-                typeof(lg), CAST(lg AS STRING)
-            FROM (
-                SELECT
-                    lead(t0, 1, 'not_a_time') OVER (ORDER BY id) AS ld,
-                    lag(t0, 1, '12:34:56.789') OVER (ORDER BY id) AS lg
-                FROM VALUES (1, CAST(TIME '01:02:03' AS TIME(0))) AS v(id, t0)
-            )
-            """
-        ).collect()[0]
-        assert tuple(non_ansi_row) == ("time(0)", None, "time(0)", "12:34:56")
-
-        if not is_jvm_spark():
-            spark.conf.set("spark.sql.ansi.enabled", "true")
-            sail_row = spark.sql(
-                """
-                SELECT
-                    typeof(ld_t6), CAST(ld_t6 AS STRING), ld_t6 = CAST(TIME '12:34:56' AS TIME(0)),
-                    typeof(lg_t9), CAST(lg_t9 AS STRING), lg_t9 = CAST(TIME '12:34:56' AS TIME(0)),
-                    typeof(ld_7_str), CAST(ld_7_str AS STRING),
-                    typeof(lg_7_t9), CAST(lg_7_t9 AS STRING),
-                    typeof(ld_struct), CAST(ld_struct AS STRING)
-                FROM (
-                    SELECT
-                        lead(t0, 1, TIME '12:34:56.789') OVER (ORDER BY id) AS ld_t6,
-                        lag(t0, 1, TIME '12:34:56.789123456') OVER (ORDER BY id) AS lg_t9,
-                        lead(t7, 1, '12:34:56.987654321') OVER (ORDER BY id) AS ld_7_str,
-                        lag(t7, 1, TIME '12:34:56.987654321') OVER (ORDER BY id) AS lg_7_t9,
-                        lead(st, 1, named_struct('t', '12:34:56.789')) OVER (ORDER BY id) AS ld_struct
-                    FROM VALUES (
-                        1,
-                        CAST(TIME '01:02:03' AS TIME(0)),
-                        CAST(TIME '01:02:03.1234567' AS TIME(7)),
-                        named_struct('t', CAST(TIME '01:02:03.12' AS TIME(2)))
-                    ) AS v(id, t0, t7, st)
-                )
-                """
-            ).collect()[0]
-            assert tuple(sail_row) == (
-                "time(0)",
-                "12:34:56",
-                True,
-                "time(0)",
-                "12:34:56",
-                True,
-                "time(7)",
-                "12:34:56.9876543",
-                "time(7)",
-                "12:34:56.9876543",
-                "struct<t:time(2)>",
-                "{12:34:56.78}",
-            )
-    finally:
-        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)

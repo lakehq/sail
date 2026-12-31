@@ -163,6 +163,30 @@ pub fn logical_values_nullable(data_type: &adt::DataType) -> bool {
     }
 }
 
+fn field_can_represent_take_null(field: &adt::FieldRef) -> bool {
+    field.is_nullable() && can_take_null_indices(field.data_type())
+}
+
+/// Returns whether Arrow `take` can take nullable indices from an array of type `dt` without
+/// failing (mirroring `arrow-select` `take.rs` null-index propagation across `RunEndEncoded`,
+/// `Union`, `Struct`, and non-zero `FixedSizeList`).
+pub fn can_take_null_indices(dt: &adt::DataType) -> bool {
+    use adt::DataType;
+    match dt {
+        DataType::RunEndEncoded(_, values) => field_can_represent_take_null(values),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, child)| field_can_represent_take_null(child)),
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|field| can_take_null_indices(field.data_type())),
+        DataType::FixedSizeList(field, len) => {
+            *len == 0 || can_take_null_indices(field.data_type())
+        }
+        _ => true,
+    }
+}
+
 /// Returns the data type with the type of the values in place of each
 /// dictionary, at any depth. The fields of a union are returned as they are.
 pub fn without_dictionaries(data_type: &adt::DataType) -> adt::DataType {

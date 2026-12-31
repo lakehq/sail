@@ -672,6 +672,8 @@ message ConvertTzUdf {
   bool null_short_circuit = 2;
   ConvertTzMode mode = 3;
   optional string output_timezone = 4;
+  bool bijective_preimage = 5;
+  optional bytes target_field = 6;
 }
 
 message StandardUdaf {}

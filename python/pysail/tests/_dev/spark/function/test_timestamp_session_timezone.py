@@ -2049,3 +2049,179 @@ def test_set_operation_and_to_schema_metadata_preservation_across_temporal_and_i
     finally:
         spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail Arrow container encodings, nanosecond timestamps, and non-Arrow session zones",
+)
+def test_nested_try_cast_date_start_of_day_nanosecond_and_overflow_bubble_up(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        # 1. America/Toronto 1919-03-31 midnight was skipped (23:30 -> 00:30); DATE -> TIMESTAMP uses atStartOfDay.
+        spark.conf.set("spark.sql.session.timeZone", "America/Toronto")
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        tor = (
+            spark.range(2)
+            .selectExpr(
+                "CAST(CAST(DATE '1919-03-31' AS TIMESTAMP) AS STRING) AS flat_s",
+                "unix_micros(CAST(DATE '1919-03-31' AS TIMESTAMP)) AS flat_us",
+                "CAST(TRY_CAST(DATE '1919-03-31' AS TIMESTAMP) AS STRING) AS try_flat_s",
+                "CAST(CAST(named_struct('d', DATE '1919-03-31') AS STRUCT<d: TIMESTAMP>).d AS STRING) AS struct_s",
+                "transform(TRY_CAST(array(DATE '1919-03-31', NULL) AS ARRAY<TIMESTAMP>), x -> CAST(x AS STRING)) AS arr_s",
+            )
+            .collect()[0]
+        )
+        assert tor.flat_s == "1919-03-31 00:30:00"
+        assert tor.flat_us == -1601753400000000
+        assert tor.try_flat_s == "1919-03-31 00:30:00"
+        assert tor.struct_s == "1919-03-31 00:30:00"
+        assert tor.arr_s == ["1919-03-31 00:30:00", None]
+
+        # 2. Nested TRY_CAST & CAST across +05:30:45, SystemV/EST5EDT, and America/New_York DST overlap/gap.
+        for tz, expected_utc_us in (
+            ("+05:30:45", 1705320000000000 - 19845 * 1_000_000),
+            ("SystemV/EST5EDT", 1705320000000000 + 18000 * 1_000_000),
+        ):
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            row_tz = (
+                spark.range(1)
+                .selectExpr(
+                    "unix_micros(TRY_CAST(named_struct('ts', TIMESTAMP_NTZ '2024-01-15 12:00:00') AS STRUCT<ts: TIMESTAMP>).ts) AS u1",
+                    "unix_micros(CAST(named_struct('ts', TIMESTAMP_NTZ '2024-01-15 12:00:00') AS STRUCT<ts: TIMESTAMP>).ts) AS u2",
+                )
+                .collect()[0]
+            )
+            assert (row_tz.u1, row_tz.u2) == (expected_utc_us, expected_utc_us)
+
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        ny = (
+            spark.range(1)
+            .selectExpr(
+                "TRY_CAST(named_struct('ov', TIMESTAMP_NTZ '2024-11-03 01:30:00', 'gap', TIMESTAMP_NTZ '2024-03-10 02:30:00') "
+                "  AS STRUCT<ov: TIMESTAMP, gap: TIMESTAMP>) AS s"
+            )
+            .selectExpr("unix_micros(s.ov) AS ov_us", "unix_micros(s.gap) AS gap_us")
+            .collect()[0]
+        )
+        assert (ny.ov_us, ny.gap_us) == (1730611800000000, 1710055800000000)
+
+        # 3. Nested TRY_CAST overflow (nullable child -> NULL; non-nullable Map key -> NULL map row),
+        #    masked NULL outer struct under CAST, and FixedSizeList / LargeList / Dictionary shells.
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        i64_max = (1 << 63) - 1
+        pa_tbl = pa.table(
+            {
+                "id": pa.array([0, 1], type=pa.int32()),
+                "s_max": pa.StructArray.from_arrays([pa.array([i64_max, 0], type=pa.timestamp("us"))], names=["ts"]),
+                "m_max": pa.MapArray.from_arrays(
+                    [0, 1, 2],
+                    pa.array([i64_max, 0], type=pa.timestamp("us")),
+                    pa.array([10, 20], type=pa.int32()),
+                ),
+                "s_masked": pa.StructArray.from_arrays(
+                    [pa.array([i64_max, 0], type=pa.timestamp("us"))],
+                    names=["ts"],
+                    mask=pa.array([True, False]),
+                ),
+                "fsl_ts": pa.FixedSizeListArray.from_arrays(
+                    pa.array([1705320000000000, 1705320000000000], type=pa.timestamp("us")), 1
+                ),
+                "ll_ts": pa.LargeListArray.from_arrays(
+                    [0, 1, 2], pa.array([1705320000000000, 1705320000000000], type=pa.timestamp("us"))
+                ),
+                "dict_ts": pa.DictionaryArray.from_arrays(
+                    pa.array([0, 0], type=pa.int32()), pa.array([1705320000000000], type=pa.timestamp("us"))
+                ),
+            }
+        )
+        ov_schema = StructType(
+            [
+                StructField("id", IntegerType(), False),
+                StructField("s_max", StructType([StructField("ts", TimestampNTZType(), True)]), True),
+                StructField("m_max", MapType(TimestampNTZType(), IntegerType()), True),
+                StructField("s_masked", StructType([StructField("ts", TimestampNTZType(), True)]), True),
+                StructField("fsl_ts", ArrayType(TimestampNTZType()), True),
+                StructField("ll_ts", ArrayType(TimestampNTZType()), True),
+                StructField("dict_ts", TimestampNTZType(), True),
+            ]
+        )
+        df_ov = spark.createDataFrame(pa_tbl, schema=ov_schema)
+        spark.conf.set("spark.sql.session.timeZone", "SystemV/EST5EDT")
+        res_ov = (
+            df_ov.selectExpr(
+                "id",
+                "TRY_CAST(s_max AS STRUCT<ts: TIMESTAMP>) AS ts_struct",
+                "TRY_CAST(m_max AS MAP<TIMESTAMP, INT>) AS ts_map",
+                "CAST(s_masked AS STRUCT<ts: TIMESTAMP>) AS masked_cast",
+                "unix_micros(CAST(fsl_ts AS ARRAY<TIMESTAMP>)[0]) AS fsl_u",
+                "unix_micros(TRY_CAST(ll_ts AS ARRAY<TIMESTAMP>)[0]) AS ll_u",
+                "unix_micros(TRY_CAST(dict_ts AS TIMESTAMP)) AS dict_u",
+            )
+            .selectExpr(
+                "id",
+                "ts_struct.ts IS NULL AS s_elem_is_null",
+                "ts_struct IS NULL AS s_outer_is_null",
+                "ts_map IS NULL AS map_is_null",
+                "masked_cast IS NULL AS masked_is_null",
+                "fsl_u",
+                "ll_u",
+                "dict_u",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert (res_ov[0].s_elem_is_null, res_ov[0].s_outer_is_null, res_ov[0].map_is_null, res_ov[0].masked_is_null) == (
+            True,
+            False,
+            True,
+            True,
+        )
+        assert (res_ov[1].s_elem_is_null, res_ov[1].map_is_null, res_ov[1].masked_is_null) == (False, False, False)
+        exp_est = 1705320000000000 + 18000 * 1_000_000
+        assert all((r.fsl_u, r.ll_u, r.dict_u) == (exp_est, exp_est, exp_est) for r in res_ov)
+
+        with pytest.raises(Exception) as exc:  # noqa: PT011
+            df_ov.selectExpr("CAST(s_max AS STRUCT<ts: TIMESTAMP>)").collect()
+        assert "DATETIME_OVERFLOW" in str(exc.value) or "overflow" in str(exc.value).lower()
+
+        # 4. Timestamp(Nanosecond) sub-microsecond preservation & pre-epoch Euclidean floor (-1 ns -> -1 us).
+        ns_in = str(tmp_path / "ns_in.parquet")
+        ns_out = str(tmp_path / "ns_out.parquet")
+        pq.write_table(
+            pa.table(
+                {
+                    "id": pa.array([0, 1, 2], type=pa.int32()),
+                    "ns_ntz": pa.array([-1, -1_000_000_001, 123_456_789], type=pa.timestamp("ns")),
+                    "ns_struct": pa.StructArray.from_arrays(
+                        [pa.array([-1, -1_000_000_001, 123_456_789], type=pa.timestamp("ns"))],
+                        names=["t"],
+                    ),
+                }
+            ),
+            ns_in,
+            version="2.6",
+        )
+        df_ns = spark.read.parquet(ns_in)
+        spark.conf.set("spark.sql.session.timeZone", "+05:30:45")
+        df_ns.selectExpr(
+            "id",
+            "convert_timezone('UTC', '+05:30:45', ns_ntz) AS conv_ns",
+            "unix_micros(CAST(ns_ntz AS TIMESTAMP)) AS cast_us",
+            "unix_micros(TRY_CAST(ns_struct AS STRUCT<t: TIMESTAMP>).t) AS nested_us",
+        ).write.mode("overwrite").parquet(ns_out)
+        arrow_conv = pq.read_table(ns_out).sort_by("id")
+        assert arrow_conv["conv_ns"].type == pa.timestamp("ns")
+        offset_ns = 19845 * 1_000_000_000
+        assert arrow_conv["conv_ns"].cast(pa.int64()).to_pylist() == [
+            -1 + offset_ns,
+            -1_000_000_001 + offset_ns,
+            123_456_789 + offset_ns,
+        ]
+        expected_us = [-1 - 19845_000_000, -1_000_001 - 19845_000_000, 123_456 - 19845_000_000]
+        assert arrow_conv["cast_us"].to_pylist() == expected_us
+        assert arrow_conv["nested_us"].to_pylist() == expected_us
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

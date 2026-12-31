@@ -5038,7 +5038,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 null_short_circuit,
                 mode,
                 output_timezone,
+                bijective_preimage,
+                target_field,
             }) => {
+                let target_field = target_field
+                    .as_deref()
+                    .map(try_decode_field_ref)
+                    .transpose()?;
                 let func = match r#gen::ConvertTzMode::try_from(mode)
                     .map_err(|_| plan_datafusion_err!("invalid convert_tz mode: {mode}"))?
                 {
@@ -5046,7 +5052,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     r#gen::ConvertTzMode::Cast => ConvertTz::cast(false),
                     r#gen::ConvertTzMode::TryCast => ConvertTz::cast(true),
                 }
-                .with_output_timezone(output_timezone.map(Arc::from));
+                .with_bijective_preimage(bijective_preimage)
+                .with_output_timezone(output_timezone.map(Arc::from))
+                .with_target_field(target_field);
                 let func = if null_short_circuit {
                     func.with_null_short_circuit()
                 } else {
@@ -5761,11 +5769,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ConvertTzMode::Cast => r#gen::ConvertTzMode::Cast,
                 ConvertTzMode::TryCast => r#gen::ConvertTzMode::TryCast,
             } as i32;
+            let target_field = func.target_field().map(try_encode_field_ref).transpose()?;
             UdfKind::ConvertTz(r#gen::ConvertTzUdf {
                 classic,
                 null_short_circuit,
                 mode,
                 output_timezone: func.output_timezone().map(|timezone| timezone.to_string()),
+                bijective_preimage: func.bijective_preimage(),
+                target_field,
             })
         } else if let Some(func) = node
             .inner()
@@ -13991,15 +14002,38 @@ mod tests {
 
     #[test]
     fn test_round_trip_convert_tz_preserves_cast_mode() -> Result<()> {
-        let udf = ConvertTz::cast(true).with_output_timezone(Some("America/Los_Angeles".into()));
+        let target = Arc::new(
+            Field::new(
+                "cast",
+                DataType::Struct(
+                    vec![Arc::new(Field::new(
+                        "ts",
+                        DataType::Timestamp(
+                            TimeUnit::Nanosecond,
+                            Some("America/Los_Angeles".into()),
+                        ),
+                        true,
+                    ))]
+                    .into(),
+                ),
+                true,
+            )
+            .with_metadata([("k".to_string(), "v".to_string())]),
+        );
+        let udf = ConvertTz::cast(true)
+            .with_bijective_preimage(true)
+            .with_output_timezone(Some("America/Los_Angeles".into()))
+            .with_target_field(Some(Arc::clone(&target)));
         let decoded = round_trip_udf(ScalarUDF::from(udf))?;
 
         let decoded = downcast_udf::<ConvertTz>(&decoded, "ConvertTz")?;
         assert_eq!(decoded.mode(), ConvertTzMode::TryCast);
+        assert!(decoded.bijective_preimage());
         assert_eq!(
             decoded.output_timezone().map(|timezone| timezone.as_ref()),
             Some("America/Los_Angeles")
         );
+        assert_eq!(decoded.target_field(), Some(&target));
 
         Ok(())
     }

@@ -11,22 +11,20 @@ use datafusion::arrow::array::{
     Array, ArrayRef, MapArray, StructArray, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{can_cast_types, cast_with_options, take};
+use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion_common::cast::as_map_array;
-use datafusion_common::format::DEFAULT_CAST_OPTIONS;
-use datafusion_common::{Result, ScalarValue, exec_err, plan_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
-use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively_with_options;
+use sail_common_datafusion::array::encoding::unpack_encoded_array;
+use sail_common_datafusion::array::record_batch::cast_array_for_coercion;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{coerced_type_field, field_with_type_metadata};
-use sail_common_datafusion::time_truncate::{
-    field_needs_time_truncation_for_coercion, truncate_array_time_to_field,
-};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 
 use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
@@ -209,6 +207,10 @@ impl HigherOrderUDFImpl for MapZipWith {
                 args.number_rows,
             )));
         }
+        let spark_tz = Some(
+            SparkTimeZone::parse(&self.session_timezone)
+                .map_err(|e| exec_datafusion_err!("{e}"))?,
+        );
         let right_array = match right {
             MapZipRight::Value(right) => right.to_array(args.number_rows)?,
             MapZipRight::Lambda(right) => {
@@ -223,6 +225,7 @@ impl HigherOrderUDFImpl for MapZipWith {
             left_map,
             right_map,
             args.return_field.data_type(),
+            spark_tz,
         )?;
         let DataType::Map(entries_field, ordered) = args.return_field.data_type() else {
             return exec_err!(
@@ -254,7 +257,7 @@ impl HigherOrderUDFImpl for MapZipWith {
         let values = if output_values.data_type() == value_field.data_type() {
             output_values
         } else {
-            cast_and_truncate_to_field(&output_values, None, value_field)?
+            cast_array_for_coercion(&output_values, None, value_field, spark_tz)?
         };
         let entries = StructArray::try_new(fields.clone(), vec![inputs.keys, values], None)?;
         Ok(ColumnarValue::Array(Arc::new(MapArray::try_new(
@@ -338,12 +341,7 @@ fn map_fields(name: &str, field: &FieldRef) -> Result<(FieldRef, FieldRef, bool)
 }
 
 fn unpack_map_array(array: ArrayRef) -> Result<ArrayRef> {
-    let leaf = unwrap_dictionary_and_ree(array.data_type());
-    if leaf == array.data_type() {
-        Ok(array)
-    } else {
-        Ok(cast_with_options(&array, leaf, &DEFAULT_CAST_OPTIONS)?)
-    }
+    unpack_encoded_array(&array)
 }
 
 fn map_fields_from_type(
@@ -421,18 +419,28 @@ struct MapLambdaInputs {
     nulls: Option<NullBuffer>,
 }
 
+fn offset_at(offsets: &OffsetBuffer<i32>, idx: usize) -> Result<usize> {
+    let raw = offsets
+        .get(idx)
+        .copied()
+        .ok_or_else(|| exec_datafusion_err!("map_zip_with offset index {idx} out of bounds"))?;
+    usize::try_from(raw)
+        .map_err(|_| exec_datafusion_err!("map_zip_with negative map offset: {raw}"))
+}
+
 fn build_lambda_inputs(
     name: &str,
     left: &MapArray,
     right: &MapArray,
     return_type: &DataType,
+    spark_tz: Option<SparkTimeZone>,
 ) -> Result<MapLambdaInputs> {
-    let left_rows = left.offsets().len() - 1;
-    let right_rows = right.offsets().len() - 1;
-    if left_rows != right_rows {
+    let row_count = left.offsets().len().saturating_sub(1);
+    let right_rows = right.offsets().len().saturating_sub(1);
+    if row_count != right_rows {
         return exec_err!(
             "{name} expected map arguments with the same row count, got {} and {}",
-            left_rows,
+            row_count,
             right_rows
         );
     }
@@ -449,12 +457,24 @@ fn build_lambda_inputs(
     let right_src_key_field = right.entries().fields().first().map(AsRef::as_ref);
     let left_value_type = left.values().data_type().clone();
     let right_value_type = right.values().data_type().clone();
+    let left_val_field = left
+        .entries()
+        .fields()
+        .get(1)
+        .map(|f| f.as_ref().clone().with_nullable(true))
+        .unwrap_or_else(|| Field::new(SAIL_MAP_VALUE_FIELD_NAME, left_value_type.clone(), true));
+    let right_val_field = right
+        .entries()
+        .fields()
+        .get(1)
+        .map(|f| f.as_ref().clone().with_nullable(true))
+        .unwrap_or_else(|| Field::new(SAIL_MAP_VALUE_FIELD_NAME, right_value_type.clone(), true));
+
     let mut keys = Vec::new();
     let mut left_values = Vec::new();
     let mut right_values = Vec::new();
     let mut offsets = vec![0i32];
     let mut current = 0i32;
-    let row_count = left.offsets().len() - 1;
     let mut nulls = Vec::with_capacity(row_count);
 
     for row in 0..row_count {
@@ -466,10 +486,10 @@ fn build_lambda_inputs(
             continue;
         }
         nulls.push(true);
-        let left_start = left.offsets()[row] as usize;
-        let left_end = left.offsets()[row + 1] as usize;
-        let right_start = right.offsets()[row] as usize;
-        let right_end = right.offsets()[row + 1] as usize;
+        let left_start = offset_at(left.offsets(), row)?;
+        let left_end = offset_at(left.offsets(), row + 1)?;
+        let right_start = offset_at(right.offsets(), row)?;
+        let right_end = offset_at(right.offsets(), row + 1)?;
         let mut seen = HashSet::new();
         let mut left_by_key = HashMap::new();
         let mut right_by_key = HashMap::new();
@@ -477,12 +497,13 @@ fn build_lambda_inputs(
 
         if left_end > left_start {
             let left_len = left_end - left_start;
-            let left_keys = cast_and_truncate_to_field(
+            let left_keys = cast_array_for_coercion(
                 &left.keys().slice(left_start, left_len),
                 left_src_key_field,
                 key_field,
+                spark_tz,
             )?;
-            if left_keys.null_count() > 0 {
+            if left_keys.logical_null_count() > 0 {
                 return exec_err!("[NULL_MAP_KEY] Cannot use null as map key.");
             }
             for offset in 0..left_len {
@@ -495,12 +516,13 @@ fn build_lambda_inputs(
         }
         if right_end > right_start {
             let right_len = right_end - right_start;
-            let right_keys = cast_and_truncate_to_field(
+            let right_keys = cast_array_for_coercion(
                 &right.keys().slice(right_start, right_len),
                 right_src_key_field,
                 key_field,
+                spark_tz,
             )?;
-            if right_keys.null_count() > 0 {
+            if right_keys.logical_null_count() > 0 {
                 return exec_err!("[NULL_MAP_KEY] Cannot use null as map key.");
             }
             for offset in 0..right_len {
@@ -538,62 +560,24 @@ fn build_lambda_inputs(
     }
 
     Ok(MapLambdaInputs {
-        keys: scalar_values_to_field_array(keys, key_field)?,
-        left_values: scalar_values_to_array(left_values, &left_value_type)?,
-        right_values: scalar_values_to_array(right_values, &right_value_type)?,
+        keys: scalar_values_to_field_array(keys, key_field, spark_tz)?,
+        left_values: scalar_values_to_field_array(left_values, &left_val_field, spark_tz)?,
+        right_values: scalar_values_to_field_array(right_values, &right_val_field, spark_tz)?,
         offsets: OffsetBuffer::new(offsets.into()),
         nulls: Some(NullBuffer::from(nulls)),
     })
 }
 
-fn scalar_values_to_field_array(values: Vec<ScalarValue>, field: &Field) -> Result<ArrayRef> {
+fn scalar_values_to_field_array(
+    values: Vec<ScalarValue>,
+    field: &Field,
+    spark_tz: Option<SparkTimeZone>,
+) -> Result<ArrayRef> {
     if values.is_empty() {
         Ok(new_empty_array(field.data_type()))
     } else {
         let array = ScalarValue::iter_to_array(values)?;
-        cast_and_truncate_to_field(&array, Some(field), field)
-    }
-}
-
-fn scalar_values_to_array(values: Vec<ScalarValue>, data_type: &DataType) -> Result<ArrayRef> {
-    if values.is_empty() {
-        Ok(new_empty_array(data_type))
-    } else {
-        cast_array(ScalarValue::iter_to_array(values)?, data_type)
-    }
-}
-
-fn cast_array(array: ArrayRef, data_type: &DataType) -> Result<ArrayRef> {
-    if array.data_type() == data_type {
-        Ok(array)
-    } else if can_cast_types(array.data_type(), data_type) {
-        Ok(cast_with_options(&array, data_type, &DEFAULT_CAST_OPTIONS)?)
-    } else {
-        cast_array_positionally_recursively_with_options(&array, data_type, &DEFAULT_CAST_OPTIONS)
-    }
-}
-
-fn cast_and_truncate_to_field(
-    array: &ArrayRef,
-    src_field: Option<&Field>,
-    target_field: &Field,
-) -> Result<ArrayRef> {
-    let target_type = target_field.data_type();
-    let leaf = unwrap_dictionary_and_ree(array.data_type());
-    let unpacked = if leaf != array.data_type()
-        && !matches!(
-            target_type,
-            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
-        ) {
-        cast_with_options(array, leaf, &DEFAULT_CAST_OPTIONS)?
-    } else {
-        Arc::clone(array)
-    };
-    let casted = cast_array(unpacked, target_type)?;
-    if field_needs_time_truncation_for_coercion(src_field, target_field) {
-        truncate_array_time_to_field(&casted, target_field)
-    } else {
-        Ok(casted)
+        cast_array_for_coercion(&array, Some(field), field, spark_tz)
     }
 }
 
@@ -606,13 +590,14 @@ fn repeat_captures(arrays: &[ArrayRef], offsets: &OffsetBuffer<i32>) -> Result<V
 }
 
 fn offsets_to_row_indices(offsets: &OffsetBuffer<i32>) -> datafusion::arrow::array::UInt32Array {
-    let total = offsets.last() as usize;
+    let total = usize::try_from(offsets.last()).unwrap_or(0);
     let mut indices = Vec::with_capacity(total);
-    for row in 0..offsets.len() - 1 {
-        indices.extend(std::iter::repeat_n(
-            row as u32,
-            (offsets[row + 1] - offsets[row]) as usize,
-        ));
+    for (row, window) in offsets.windows(2).enumerate() {
+        if let [start, end] = window {
+            let count = usize::try_from(end.saturating_sub(*start)).unwrap_or(0);
+            let row_u32 = u32::try_from(row).unwrap_or(u32::MAX);
+            indices.extend(std::iter::repeat_n(row_u32, count));
+        }
     }
     datafusion::arrow::array::UInt32Array::from(indices)
 }
@@ -712,7 +697,7 @@ mod tests {
     fn builds_union_inputs_with_typed_nulls() -> Result<()> {
         let left = string_i32_map(vec!["a", "b"], vec![1, 2], vec![2]);
         let right = string_i32_map(vec!["b", "c"], vec![3, 4], vec![2]);
-        let inputs = build_lambda_inputs("map_zip_with", &left, &right, &return_type())?;
+        let inputs = build_lambda_inputs("map_zip_with", &left, &right, &return_type(), None)?;
 
         assert_eq!(inputs.offsets.as_ref(), &[0, 3]);
         assert_eq!(inputs.nulls.unwrap().iter().collect::<Vec<_>>(), vec![true]);
@@ -743,7 +728,7 @@ mod tests {
     fn preserves_left_key_order_then_appends_right_only_keys() -> Result<()> {
         let left = string_i32_map(vec!["a", "c"], vec![1, 3], vec![2]);
         let right = string_i32_map(vec!["b", "c"], vec![2, 4], vec![2]);
-        let inputs = build_lambda_inputs("map_zip_with", &left, &right, &return_type())?;
+        let inputs = build_lambda_inputs("map_zip_with", &left, &right, &return_type(), None)?;
 
         assert_eq!(
             inputs.keys.as_any().downcast_ref::<StringArray>().unwrap(),
@@ -756,7 +741,7 @@ mod tests {
     fn keeps_first_duplicate_key() -> Result<()> {
         let left = string_i32_map(vec!["a", "a"], vec![1, 99], vec![2]);
         let right = string_i32_map(vec!["a", "a"], vec![2, 88], vec![2]);
-        let inputs = build_lambda_inputs("map_zip_with", &left, &right, &return_type())?;
+        let inputs = build_lambda_inputs("map_zip_with", &left, &right, &return_type(), None)?;
 
         assert_eq!(inputs.offsets.as_ref(), &[0, 1]);
         assert_eq!(

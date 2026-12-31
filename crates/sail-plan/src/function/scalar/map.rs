@@ -19,7 +19,7 @@ use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
-    coerce_time_array_element, coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
+    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
 };
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -232,14 +232,6 @@ fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         key,
         input.function_context.schema,
         &input.function_context.plan_config.session_timezone,
-    )?;
-    let tz_label = input.function_context.plan_config.session_timezone_label();
-    let (keys, key) = coerce_time_array_element(
-        keys,
-        key,
-        false,
-        input.function_context.schema,
-        Some(tz_label.as_ref()),
     )?;
     Ok(expr_fn::array_has(keys, key))
 }

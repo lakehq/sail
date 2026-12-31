@@ -8,10 +8,11 @@ use datafusion::arrow::array::{
     OffsetSizeTrait, PrimitiveArray, RunArray, StructArray, UInt64Array, downcast_integer,
     make_array, new_empty_array, new_null_array,
 };
-use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type, RunEndIndexType,
+    ArrowNativeType, DataType, Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type,
+    RunEndIndexType,
 };
 use datafusion::arrow::util::display::FormatOptions;
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
@@ -20,6 +21,7 @@ use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     TypeSignature, Volatility, cast, lit, try_cast,
 };
+use sail_common_datafusion::array::encoding::unpack_encoded_array;
 use sail_common_datafusion::data_type::{
     has_unique_field_names, list_element_field, struct_names_aligned_and_unique,
     struct_names_same_unique_set, unwrap_dictionary_and_ree,
@@ -317,6 +319,36 @@ fn rename_positionally(
                                 "spark_struct_rename: expected DictionaryArray".to_string(),
                             )
                         })?;
+                    if prepare_for_cast {
+                        let occ = src.occupancy();
+                        let used = occ.count_set_bits();
+                        if used < src.values().len() {
+                            type KeyNative =
+                                <$k as datafusion::arrow::datatypes::ArrowPrimitiveType>::Native;
+                            let mut keep_indices = Vec::with_capacity(used);
+                            let mut remap = vec![KeyNative::default(); src.values().len()];
+                            for old_idx in occ.set_indices() {
+                                let new_idx = keep_indices.len();
+                                if let Some(slot) = remap.get_mut(old_idx) {
+                                    *slot = KeyNative::usize_as(new_idx);
+                                }
+                                keep_indices.push(old_idx as u64);
+                            }
+                            let compacted_values = datafusion::arrow::compute::take(
+                                src.values().as_ref(),
+                                &UInt64Array::from(keep_indices),
+                                None,
+                            )?;
+                            let new_keys = src
+                                .keys()
+                                .unary(|k| remap.get(k.as_usize()).copied().unwrap_or_default());
+                            let new_values =
+                                rename_positionally(&compacted_values, tgt_val, prepare_for_cast)?;
+                            return Ok(Arc::new(DictionaryArray::<$k>::try_new(
+                                new_keys, new_values,
+                            )?) as ArrayRef);
+                        }
+                    }
                     let new_values = rename_positionally(src.values(), tgt_val, prepare_for_cast)?;
                     Ok(Arc::new(DictionaryArray::<$k>::try_new(
                         src.keys().clone(),
@@ -329,12 +361,8 @@ fn rename_positionally(
                 other => exec_err!("spark_struct_rename: unsupported dictionary key type: {other}")
             }
         }
-        (DataType::Dictionary(_, src_val), target_type) => {
-            const STRICT_CAST_OPTIONS: CastOptions<'static> = CastOptions {
-                safe: false,
-                format_options: FormatOptions::new(),
-            };
-            let unpacked = cast_with_options(arr, src_val.as_ref(), &STRICT_CAST_OPTIONS)?;
+        (DataType::Dictionary(_, _), target_type) => {
+            let unpacked = unpack_encoded_array(arr)?;
             rename_positionally(&unpacked, target_type, prepare_for_cast)
         }
         (DataType::RunEndEncoded(src_re, _), DataType::RunEndEncoded(tgt_re, tgt_val)) => {
@@ -358,12 +386,8 @@ fn rename_positionally(
                 other => exec_err!("spark_struct_rename: unsupported run_ends type: {other}"),
             }
         }
-        (DataType::RunEndEncoded(_, src_val), target_type) => {
-            const STRICT_CAST_OPTIONS: CastOptions<'static> = CastOptions {
-                safe: false,
-                format_options: FormatOptions::new(),
-            };
-            let unpacked = cast_with_options(arr, src_val.data_type(), &STRICT_CAST_OPTIONS)?;
+        (DataType::RunEndEncoded(_, _), target_type) => {
+            let unpacked = unpack_encoded_array(arr)?;
             rename_positionally(&unpacked, target_type, prepare_for_cast)
         }
         (source_type, target_type) if source_type == target_type => Ok(Arc::clone(arr)),
@@ -375,12 +399,7 @@ fn rename_positionally(
             }
         }
         (source_type, target_type)
-            if is_compatible_string_or_binary_storage(source_type, target_type)
-                || matches!(
-                    (source_type, target_type),
-                    (DataType::Timestamp(_, None), DataType::Int64)
-                        | (DataType::Int64, DataType::Timestamp(_, None))
-                ) =>
+            if is_compatible_string_or_binary_storage(source_type, target_type) =>
         {
             const STRICT_CAST_OPTIONS: CastOptions<'static> = CastOptions {
                 safe: false,
@@ -468,7 +487,47 @@ fn rename_list_view<O: OffsetSizeTrait>(
     prepare_for_cast: bool,
 ) -> Result<ArrayRef> {
     let src = arr.as_list_view::<O>();
-    let new_values = rename_positionally(src.values(), tgt_field.data_type(), prepare_for_cast)?;
+    let (offsets, sizes, values) = if prepare_for_cast {
+        let mut new_offsets = Vec::with_capacity(src.len());
+        let mut new_sizes = Vec::with_capacity(src.len());
+        let mut gather_indices = Vec::new();
+        let values_len = src.values().len();
+        for i in 0..src.len() {
+            if src.is_valid(i) {
+                let off = src.value_offset(i).as_usize();
+                let sz = src.value_size(i).as_usize();
+                let cur = O::from_usize(gather_indices.len()).ok_or_else(|| {
+                    datafusion_common::DataFusionError::Internal(
+                        "spark_struct_rename: ListView compacted offset overflow".to_string(),
+                    )
+                })?;
+                new_offsets.push(cur);
+                new_sizes.push(src.value_size(i));
+                let end = off.saturating_add(sz).min(values_len);
+                gather_indices.extend((off..end).map(|j| j as u64));
+            } else {
+                new_offsets.push(O::zero());
+                new_sizes.push(O::zero());
+            }
+        }
+        let compacted_values = datafusion::arrow::compute::take(
+            src.values().as_ref(),
+            &UInt64Array::from(gather_indices),
+            None,
+        )?;
+        (
+            ScalarBuffer::from(new_offsets),
+            ScalarBuffer::from(new_sizes),
+            compacted_values,
+        )
+    } else {
+        (
+            src.offsets().clone(),
+            src.sizes().clone(),
+            Arc::clone(src.values()),
+        )
+    };
+    let new_values = rename_positionally(&values, tgt_field.data_type(), prepare_for_cast)?;
     let new_field = Arc::new(
         tgt_field
             .as_ref()
@@ -477,8 +536,8 @@ fn rename_list_view<O: OffsetSizeTrait>(
     );
     let renamed = GenericListViewArray::<O>::try_new(
         new_field,
-        src.offsets().clone(),
-        src.sizes().clone(),
+        offsets,
+        sizes,
         new_values,
         src.nulls().cloned(),
     )?;
@@ -487,7 +546,7 @@ fn rename_list_view<O: OffsetSizeTrait>(
 
 fn has_hidden_children(arr: &ArrayRef) -> bool {
     fn uses_all_values<O: OffsetSizeTrait>(offsets: &OffsetBuffer<O>, len: usize) -> bool {
-        offsets[0].as_usize() == 0 && offsets[offsets.len() - 1].as_usize() == len
+        offsets.first().as_usize() == 0 && offsets.last().as_usize() == len
     }
 
     if arr.null_count() > 0 && arr.data_type().is_nested() {

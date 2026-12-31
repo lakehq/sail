@@ -1260,7 +1260,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     .map(|(arg, new_field)| match (&arg, new_field) {
                         (Expr::Lambda(_lambda), ValueOrLambda::Lambda(_)) => Ok(arg),
                         (Expr::Lambda(_lambda), ValueOrLambda::Value(_)) => internal_err!("value_fields_with_higher_order_udf returned a value for a lambda argument"),
-                        (_, ValueOrLambda::Value(new_field)) => cast_preserving_time_precision(arg, new_field.data_type(), self.schema),
+                        (_, ValueOrLambda::Value(new_field)) => arg.cast_to(new_field.data_type(), self.schema),
                         (_, ValueOrLambda::Lambda(_)) => internal_err!("value_fields_with_higher_order_udf returned a lambda for a value argument"),
                     })
                     .collect::<Result<_>>()?;
@@ -4650,7 +4650,7 @@ mod test {
             rule,
             plan,
             @r#"
-        Filter: convert_tz(Utf8("+05:30"), Utf8("UTC"), CAST(a AS Timestamp(µs))) <= TimestampMicrosecond(8210266876799999999, Some("+05:30"))
+        Filter: convert_tz(Utf8("+05:30"), Utf8("UTC"), a) <= TimestampMicrosecond(8210266876799999999, Some("+05:30"))
           EmptyRelation: rows=0
         "#,
         )
@@ -4692,7 +4692,7 @@ mod test {
             rule,
             plan,
             @r#"
-        Filter: convert_tz(Utf8("America/Los_Angeles"), Utf8("UTC"), CAST(ntz AS List(Timestamp(µs)))) = CAST(ltz AS List(Timestamp(µs, "America/Los_Angeles")))
+        Filter: convert_tz(Utf8("America/Los_Angeles"), Utf8("UTC"), ntz) = CAST(ltz AS List(Timestamp(µs, "America/Los_Angeles")))
           EmptyRelation: rows=0
         "#,
         )
@@ -4770,7 +4770,7 @@ mod test {
             @r#"
         Filter: CAST(a AS Timestamp(ns, "+08:00")) = ANY (<subquery>)
           Subquery:
-            Projection: CAST(convert_tz(Utf8("+08:00"), Utf8("UTC"), CAST(a AS Timestamp(µs))) AS Timestamp(ns, "+08:00")) AS a
+            Projection: convert_tz(Utf8("+08:00"), Utf8("UTC"), a) AS a
               EmptyRelation: rows=0
           EmptyRelation: rows=0
         "#,
