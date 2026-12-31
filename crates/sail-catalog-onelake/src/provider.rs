@@ -170,8 +170,7 @@ impl OneLakeCatalogProvider {
                             vended_credentials,
                         },
                     )?
-                    // OneLake's Iceberg REST endpoint rejects `stage-create: true` with HTTP 400.
-                    .with_stage_create_unsupported(),
+                    .with_onelake_compatibility(),
                 )
             }
         };

@@ -427,6 +427,7 @@ pub struct IcebergRestCatalogProvider {
     sigv4_state: OnceCell<SigV4State>,
     load_credentials_unsupported: AtomicBool,
     stage_create_unsupported: AtomicBool,
+    onelake: bool,
     table_s3_defaults: TableS3DefaultsCache,
 }
 
@@ -464,15 +465,15 @@ impl IcebergRestCatalogProvider {
             sigv4_state: OnceCell::new(),
             load_credentials_unsupported: AtomicBool::new(false),
             stage_create_unsupported: AtomicBool::new(false),
+            onelake: false,
             table_s3_defaults: TableS3DefaultsCache::default(),
         })
     }
 
-    /// Marks the remote Iceberg REST catalog as not supporting `stage-create: true`
-    /// (for example Microsoft Fabric OneLake, which returns HTTP 400 on staged creates),
-    /// allowing CTAS and `CREATE OR REPLACE TABLE` on new tables to use non-staged creation
-    /// while preserving in-place replacement of existing tables.
-    pub fn with_stage_create_unsupported(self) -> Self {
+    /// OneLake rejects staged creates and can temporarily reject table lookups
+    /// while a concurrent create is becoming visible.
+    pub fn with_onelake_compatibility(mut self) -> Self {
+        self.onelake = true;
         self.stage_create_unsupported.store(true, Ordering::Relaxed);
         self
     }
@@ -801,48 +802,57 @@ impl IcebergRestCatalogProvider {
         let namespace = catalog_config.namespace_string(database)?;
         let table_name = table.to_string();
         let access_delegation = access_delegation.map(ToOwned::to_owned);
-        let result = self
-            .with_auth_retry(|client| {
-                let prefix = prefix.clone();
-                let namespace = namespace.clone();
-                let table_name = table_name.clone();
-                let access_delegation = access_delegation.clone();
-                async move {
-                    client
-                        .load_table(prefix, namespace, table_name, access_delegation, None, None)
-                        .await
-                }
-            })
-            .await?
-            .map(|response| response.inner)
-            .map_err(|error| {
-                if error.status() == Some(reqwest::StatusCode::NOT_FOUND)
-                    && let Some(error_type) = error.error_type()
-                    && let Some(not_found) =
-                        Self::map_not_found_error(database, table, error_type, error.message())
-                {
-                    return not_found;
-                }
-                let message = format!(
-                    "Failed to load table {}.{}: {}",
-                    quote_namespace_if_needed(database),
-                    quote_name_if_needed(table),
-                    self.sanitized_api_error(&error)
-                );
-                // A Glue REST namespace rejection can identify a relation suffix.
-                // Other bad requests must not redirect a lookup to a different table.
-                if error.status() == Some(reqwest::StatusCode::BAD_REQUEST)
-                    && !database.tail.is_empty()
-                    && error.message().is_some_and(|message| {
-                        let message = message.trim().trim_end_matches('.');
-                        message.eq_ignore_ascii_case("invalid namespace name")
-                            || message.eq_ignore_ascii_case("invalid database name")
-                    })
-                {
-                    return CatalogError::InvalidNamespace(message);
-                }
-                Self::map_http_status_error(error.status(), message)
-            })?;
+        let load = |client: ApiClient| {
+            let prefix = prefix.clone();
+            let namespace = namespace.clone();
+            let table_name = table_name.clone();
+            let access_delegation = access_delegation.clone();
+            async move {
+                client
+                    .load_table(prefix, namespace, table_name, access_delegation, None, None)
+                    .await
+            }
+        };
+        let mut response = self.with_auth_retry(&load).await?;
+        // OneLake returns this specific 400 during concurrent creation. Retry only
+        // this read once, keeping the same table and access delegation.
+        if self.onelake
+            && let Err(error) = &response
+            && error.status() == Some(reqwest::StatusCode::BAD_REQUEST)
+            && error.error_type() == Some("BadRequestException")
+            && error.message() == Some("Malformed request")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            response = self.with_auth_retry(load).await?;
+        }
+        let result = response.map(|response| response.inner).map_err(|error| {
+            if error.status() == Some(reqwest::StatusCode::NOT_FOUND)
+                && let Some(error_type) = error.error_type()
+                && let Some(not_found) =
+                    Self::map_not_found_error(database, table, error_type, error.message())
+            {
+                return not_found;
+            }
+            let message = format!(
+                "Failed to load table {}.{}: {}",
+                quote_namespace_if_needed(database),
+                quote_name_if_needed(table),
+                self.sanitized_api_error(&error)
+            );
+            // A Glue REST namespace rejection can identify a relation suffix.
+            // Other bad requests must not redirect a lookup to a different table.
+            if error.status() == Some(reqwest::StatusCode::BAD_REQUEST)
+                && !database.tail.is_empty()
+                && error.message().is_some_and(|message| {
+                    let message = message.trim().trim_end_matches('.');
+                    message.eq_ignore_ascii_case("invalid namespace name")
+                        || message.eq_ignore_ascii_case("invalid database name")
+                })
+            {
+                return CatalogError::InvalidNamespace(message);
+            }
+            Self::map_http_status_error(error.status(), message)
+        })?;
         if self.options.vended_credentials && access_delegation.is_some() {
             self.table_s3_defaults
                 .record(database, table, result.config.as_ref());
@@ -7988,6 +7998,59 @@ mod tests {
             let mutations = view_mutations(&ctx).await;
             assert_eq!(mutations.len(), 1);
             view_commit(&mutations[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_onelake_retries_a_transient_malformed_table_lookup_once() {
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        for (onelake, message, recover, failures) in [
+            (false, "Malformed request", false, 1),
+            (true, "Other request error", false, 1),
+            (true, "Malformed request", false, 2),
+            (true, "Malformed request", true, 1),
+        ] {
+            let mut ctx = TestContext::new(Some("test")).await;
+            if onelake {
+                ctx.catalog = ctx.catalog.with_onelake_compatibility();
+            }
+            let lookup = || {
+                Mock::given(method("GET"))
+                    .and(path(ctx.path("/namespaces/db1/tables/table1")))
+                    .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
+            };
+            let failure = ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {"code": 400, "type": "BadRequestException", "message": message}
+            }));
+            lookup()
+                .respond_with(failure)
+                .up_to_n_times(failures)
+                .with_priority(1)
+                .expect(failures)
+                .mount(&ctx.server)
+                .await;
+            if recover {
+                lookup()
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(create_table_response_with_access_session_hints()),
+                    )
+                    .with_priority(2)
+                    .expect(1)
+                    .mount(&ctx.server)
+                    .await;
+            }
+            let result = ctx
+                .catalog
+                .load_table_result(&namespace, "table1", Some("vended-credentials"))
+                .await;
+            if recover {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(CatalogError::External(text)) if text.contains(message))
+                );
+            }
         }
     }
 
