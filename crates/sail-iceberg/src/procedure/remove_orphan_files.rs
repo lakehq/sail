@@ -23,7 +23,7 @@ use super::expire_snapshots::{
 };
 use super::table::ProcedureTable;
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
-use crate::io::{StoreContext, is_onelake_location};
+use crate::io::StoreContext;
 use crate::lake_source::metadata_location_from_properties;
 use crate::spec::TableMetadata;
 use crate::table::metadata_loader::{
@@ -615,26 +615,6 @@ async fn listed_candidates(
         .map(|field| field.name.as_str())
         .collect();
 
-    let authority = if url.scheme() == "file" && url.host_str().is_none() {
-        "file:"
-    } else {
-        &url[..url::Position::BeforePath]
-    };
-    let onelake_workspace_prefix = if url.scheme() == "https" && is_onelake_location(url) {
-        let decoded = sail_object_store::onelake_workspace(url)?;
-        let raw = url
-            .path()
-            .trim_start_matches('/')
-            .split('/')
-            .next()
-            .filter(|segment| !segment.is_empty())
-            .ok_or_else(|| {
-                DataFusionError::Plan("OneLake HTTPS URL missing workspace segment".into())
-            })?;
-        Some((Path::parse(&decoded)?, raw))
-    } else {
-        None
-    };
     let mut candidates = vec![];
     let mut listing = store.base.list(Some(prefix));
     while let Some(object) = listing.try_next().await? {
@@ -659,22 +639,11 @@ async fn listed_candidates(
                     "Orphan file scan exceeds the coordinator limit of {MAX_PATHS} candidates"
                 );
             }
-            let location =
-                if let Some((workspace_prefix, raw_workspace)) = &onelake_workspace_prefix {
-                    // The workspace in the listing is already decoded. Strip only that
-                    // workspace segment and preserve its original URI spelling.
-                    let Some(parts) = object.location.prefix_match(workspace_prefix) else {
-                        return plan_err!("OneLake listing outside the table workspace");
-                    };
-                    let relative: Path = parts.collect();
-                    if relative.as_ref().is_empty() {
-                        format!("{authority}/{raw_workspace}")
-                    } else {
-                        format!("{authority}/{raw_workspace}/{relative}")
-                    }
-                } else {
-                    format!("{authority}/{}", object.location)
-                };
+            let location = if url.scheme() == "file" && url.host_str().is_none() {
+                format!("file:/{}", object.location)
+            } else {
+                crate::io::listed_file_uri(url, &object.location)?
+            };
             candidates.push(Candidate {
                 path: object.location.clone(),
                 location,

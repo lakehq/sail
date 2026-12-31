@@ -496,7 +496,7 @@ pub(super) fn check_metadata_location(
     } else {
         // Match the decoded listing prefix and the literal remote manifest key.
         let prefix = object_store::path::Path::from_url_path(source_url.path())?;
-        let target = object_store::path::Path::parse(directory.path())?;
+        let target = crate::utils::url_to_object_path(directory)?;
         (
             std::path::PathBuf::from(prefix.as_ref()),
             std::path::PathBuf::from(target.as_ref()),
@@ -549,6 +549,19 @@ fn is_unknown_commit(error: &DataFusionError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_overlap_uses_the_decoded_onelake_workspace()
+    -> std::result::Result<(), url::ParseError> {
+        let source =
+            url::Url::parse("https://onelake.blob.fabric.microsoft.com/A%2520B/lake/src/")?;
+        let nested = source.join("metadata/")?;
+        assert!(check_metadata_location(SourceScan::Recursive, &source, &nested).is_err());
+        let other =
+            url::Url::parse("https://onelake.blob.fabric.microsoft.com/A%20B/lake/src/metadata/")?;
+        assert!(check_metadata_location(SourceScan::Recursive, &source, &other).is_ok());
+        Ok(())
+    }
 
     #[test]
     fn filtered_import_checks_storage_aliases() -> std::result::Result<(), url::ParseError> {

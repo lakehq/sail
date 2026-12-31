@@ -246,6 +246,30 @@ pub(crate) fn literal_file_url(raw_path: &str) -> Result<Url, DataFusionError> {
     Url::parse(&escaped).map_err(|error| DataFusionError::Plan(error.to_string()))
 }
 
+/// Convert a listed key back to a Hadoop path. Only the OneLake HTTPS
+/// workspace is decoded by the store. Keep the rest of the key literal.
+pub(crate) fn listed_file_uri(url: &Url, path: &ObjectPath) -> Result<String, DataFusionError> {
+    let authority = &url[..url::Position::BeforePath];
+    if url.scheme() == "https" && is_onelake_location(url) {
+        let workspace = sail_object_store::onelake_workspace(url)?;
+        let Some(suffix) = path
+            .as_ref()
+            .strip_prefix(&workspace)
+            .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        else {
+            return datafusion::common::plan_err!("OneLake listing outside the source workspace");
+        };
+        let raw = url
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        return Ok(format!("{authority}/{raw}{suffix}"));
+    }
+    Ok(format!("{authority}/{path}"))
+}
+
 pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
     // Hadoop Path strings in manifests contain literal object keys, including
     // spaces and Hive percent escapes. URL parsing would re-encode them.
@@ -581,6 +605,23 @@ pub(crate) async fn load_delete_file_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_onelake_paths_round_trip_workspace_and_hive_escapes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for (raw, decoded) in [("A%2520B", "A%20B"), ("A%20B", "A B"), ("A%23B", "A#B")] {
+            let source = Url::parse(&format!(
+                "https://onelake.blob.fabric.microsoft.com/{raw}/lake/src"
+            ))?;
+            let key = ObjectPath::parse(format!("{decoded}/lake/src/p=a%2Fb/data.parquet"))?;
+            let file = listed_file_uri(&source, &key)?;
+            assert_eq!(file, format!("{source}/p=a%2Fb/data.parquet"));
+            assert_eq!(literal_uri_path(&Url::parse(&file)?, &file)?, key);
+            let sibling = ObjectPath::parse(format!("{decoded}2/lake/src/data.parquet"))?;
+            assert!(listed_file_uri(&source, &sibling).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_normalization_preserves_literal_hadoop_names()
