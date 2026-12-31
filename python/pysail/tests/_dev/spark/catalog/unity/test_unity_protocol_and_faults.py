@@ -511,6 +511,41 @@ def test_managed_delta_ddl_rejection_and_conflict(
         unity_fault_proxy.reset()
 
 
+def test_unsupported_view_type_blocks_delta_creation_before_storage(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    database: str,
+    tmp_path: Path,
+) -> None:
+    view = f"{database}.geo"
+    info = {
+        "name": "geo",
+        "table_type": "VIEW",
+        "view_definition": "SELECT point FROM source",
+        "columns": [table_api_column("point", "GEOGRAPHY", 0)],
+    }
+    unity_fault_proxy.add_rule(
+        FaultRule(
+            "main",
+            "GET",
+            lambda p: p == f"/tables/{DEFAULT_CATALOG}.{view}",
+            "respond",
+            status=200,
+            body=json.dumps(info).encode(),
+            remaining=None,
+        )
+    )
+    try:
+        with pytest.raises(Exception, match="GEOGRAPHY"):
+            spark.table(view).collect()
+        location = tmp_path / "unused"
+        with pytest.raises(Exception, match="GEOGRAPHY"):
+            spark.sql(f"CREATE TABLE {view} (id INT) USING DELTA LOCATION '{location}'").collect()
+        assert not location.exists()
+    finally:
+        unity_fault_proxy.reset()
+
+
 def test_external_iceberg_alter_rejected_before_storage(
     spark: SparkSession,
     unity_fault_proxy: UnityFaultProxy,
@@ -3103,7 +3138,8 @@ def test_pagination_loop_guard_large_404_bearer_redaction_and_commit_errors(
                 action="respond",
                 status=200,
                 body=b'{"tables":[],"next_page_token":"p1"}',
-                remaining=2,
+                # SHOW TABLES paginates tables and views independently on this endpoint.
+                remaining=4,
             )
         )
         with pytest.raises(Exception, match=r"(?i)page token again|failed to list tables"):

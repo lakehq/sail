@@ -411,7 +411,7 @@ fn is_endpoint_not_found_type(error_type: Option<&str>) -> bool {
     error_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("ENDPOINT_NOT_FOUND"))
 }
 
-fn is_patch_rename_endpoint_unavailable<E>(error: &ApiError<E>) -> bool {
+pub(super) fn is_table_patch_unavailable<E>(error: &ApiError<E>) -> bool {
     match error.status() {
         Some(reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED) => {
             true
@@ -1297,9 +1297,9 @@ impl UnityCatalogProvider {
                 CatalogObject::Table,
                 quote_names_if_needed(&[dest_catalog, dest_schema, destination_table]),
             )),
-            Err(e) if is_patch_rename_endpoint_unavailable(&e) => Err(CatalogError::NotSupported(
-                format!("Unity Catalog server does not support RENAME TABLE: {e}"),
-            )),
+            Err(e) if is_table_patch_unavailable(&e) => Err(CatalogError::NotSupported(format!(
+                "Unity Catalog server does not support RENAME TABLE: {e}"
+            ))),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
                 Err(delta_not_found_error(
                     &e,

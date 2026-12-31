@@ -74,6 +74,19 @@ Feature: Unity Catalog protocol edge cases against real Unity Catalog servers
       """
     Then query error (?i)GEOGRAPHY|unsupported|unknown
 
+  Scenario: A Unity Catalog view without a SQL definition cannot expose its backing table
+    Given real Unity Catalog table "obj_view" in schema "bdd_nontable" has proxied table_type "VIEW"
+    When query
+      """
+      SELECT * FROM bdd_nontable.obj_view
+      """
+    Then query error (?i)has no SQL definition
+    When query
+      """
+      INSERT INTO bdd_nontable.obj_view VALUES (1)
+      """
+    Then query error TABLE_OR_VIEW_NOT_FOUND
+
   Scenario Outline: Non-table Unity Catalog objects are refused for SELECT and INSERT
     Given real Unity Catalog table "<name>" in schema "bdd_nontable" has proxied table_type "<object_type>"
     When query
@@ -89,7 +102,6 @@ Feature: Unity Catalog protocol edge cases against real Unity Catalog servers
 
     Examples:
       | name        | object_type       |
-      | obj_view    | VIEW              |
       | obj_mv      | MATERIALIZED_VIEW |
       | obj_stream  | STREAMING_TABLE   |
       | obj_metric  | METRIC_VIEW       |

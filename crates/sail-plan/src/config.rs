@@ -10,6 +10,8 @@ use sail_python_udf::config::PySparkUdfConfig;
 
 use crate::error::PlanResult;
 
+mod view;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
 pub enum DefaultTimestampType {
     TimestampLtz,

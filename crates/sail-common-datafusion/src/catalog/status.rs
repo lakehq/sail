@@ -128,6 +128,31 @@ impl FunctionStatus {
 pub struct ViewResolutionContext {
     pub catalog: String,
     pub namespace: Vec<String>,
+    /// Saved catalog prefix for dependencies written as `schema.table`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_catalog: Option<String>,
+    /// SQL settings saved by the creator. Only view-scoped planner options apply.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sql_configs: std::collections::BTreeMap<String, String>,
+    /// Explicit view schema policy, validated when the view is expanded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_mode: Option<String>,
+    /// Original query output names, before the view's column aliases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_column_names: Vec<String>,
+}
+
+impl ViewResolutionContext {
+    pub fn new(catalog: String, namespace: Vec<String>) -> Self {
+        Self {
+            catalog,
+            namespace,
+            schema_catalog: None,
+            sql_configs: Default::default(),
+            schema_mode: None,
+            query_column_names: vec![],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -723,6 +723,17 @@ impl CatalogCommand {
                 let existed_before = if options.mode.ignore_if_exists() || options.mode.is_replace()
                 {
                     match manager.get_catalog_table_or_view(&table).await {
+                        // A table-only lookup can miss a view in the shared namespace.
+                        // A successful write precondition would also release the writer.
+                        Ok(existing)
+                            if (options.mode.is_replace() || options.is_write_precondition)
+                                && matches!(existing.kind, TableKind::View { .. }) =>
+                        {
+                            return Err(CatalogError::NotSupported(format!(
+                                "Cannot write a table over view {}",
+                                quote_names_if_needed(&table)
+                            )));
+                        }
                         Ok(_) => true,
                         Err(CatalogError::NotFound(_, _)) => false,
                         Err(e) => return Err(e),

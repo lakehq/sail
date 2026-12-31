@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion_common::TableReference;
@@ -12,8 +13,10 @@ use sail_catalog::provider::{
     CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
 use sail_common::spec;
-use sail_common_datafusion::catalog::{TableKind, TemporaryViewSource};
+use sail_common::utils::string::spark_case_insensitive_name_key;
+use sail_common_datafusion::catalog::TemporaryViewSource;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use crate::error::{PlanError, PlanResult};
@@ -40,7 +43,8 @@ impl PlanResolver<'_> {
         // A concurrent USE may change the session while the input is being analyzed.
         // Bind the destination, dependencies and saved SQL to the same defaults.
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let context = manager.view_resolution_context()?;
+        let mut context = manager.view_resolution_context()?;
+        context.sql_configs = self.config.view_sql_configs();
         let view = manager.resolve_view_dependency(&context, &Vec::<String>::from(view))?;
         let resolved_input = {
             let mut scope = state.enter_config_scope();
@@ -49,51 +53,70 @@ impl PlanResolver<'_> {
         };
         // Expanding the query populates the statement cache with fully qualified
         // dependencies, including those reached through nested views and subqueries.
-        if replace
-            && state
-                .get_catalog_table_lookup(None, &view)
-                .is_some_and(|lookup| matches!(lookup.0.kind, TableKind::View { .. }))
-        {
-            return Err(PlanError::analysis(format!(
-                "Recursive cycle in view detected: {}",
-                view.join(".")
-            )));
+        if replace {
+            let target = manager.view_identity(&view)?;
+            for dependency in state.catalog_view_references() {
+                if manager.view_identity(dependency)? == target {
+                    return Err(PlanError::analysis(format!(
+                        "Recursive cycle in view detected: {}",
+                        view.join(".")
+                    )));
+                }
+            }
         }
         let schema = resolved_input.schema();
-        let columns = if let Some(columns) = columns {
-            let field_count = schema.fields().len();
-            if columns.len() != field_count {
-                return Err(PlanError::AnalysisError(format!(
-                    "CREATE VIEW column list has {} columns, but the query produces {} columns",
-                    columns.len(),
-                    field_count
-                )));
-            }
-            columns
-                .into_iter()
-                .zip(schema.fields().iter())
-                .map(|(x, field)| {
-                    let spec::ViewColumnDefinition { name, comment } = x;
-                    CreateViewColumnOptions {
-                        name,
-                        data_type: field.data_type().clone(),
-                        nullable: field.is_nullable(),
-                        comment,
-                    }
-                })
-                .collect()
-        } else {
-            Self::get_field_names(schema, state)?
-                .into_iter()
-                .zip(schema.fields().iter())
-                .map(|(name, field)| CreateViewColumnOptions {
+        if let Some(columns) = &columns
+            && columns.len() != schema.fields().len()
+        {
+            return Err(PlanError::AnalysisError(format!(
+                "CREATE VIEW column list has {} columns, but the query produces {} columns",
+                columns.len(),
+                schema.fields().len(),
+            )));
+        }
+        let mut declared = columns.into_iter().flatten();
+        let columns = Self::get_field_names(schema, state)?
+            .into_iter()
+            .zip(schema.fields().iter())
+            .map(|(query_name, field)| {
+                let (name, comment) = declared
+                    .next()
+                    .map(|col| (col.name, col.comment))
+                    .unwrap_or_else(|| (query_name.clone(), None));
+                CreateViewColumnOptions {
                     name,
+                    query_name: Some(query_name),
+                    type_metadata: TYPE_METADATA_KEYS
+                        .into_iter()
+                        .filter_map(|key| {
+                            field
+                                .metadata()
+                                .get(key)
+                                .map(|v| (key.to_string(), v.clone()))
+                        })
+                        .collect(),
                     data_type: field.data_type().clone(),
                     nullable: field.is_nullable(),
-                    comment: None,
-                })
-                .collect()
-        };
+                    comment,
+                }
+            })
+            .collect::<Vec<_>>();
+        // Check the declared output, since aliases can disambiguate a query
+        // that produces multiple columns with the same name.
+        let mut names = HashSet::new();
+        for column in &columns {
+            let key = if self.config.case_sensitive {
+                column.name.clone()
+            } else {
+                spark_case_insensitive_name_key(&column.name)
+            };
+            if !names.insert(key) {
+                return Err(PlanError::analysis(format!(
+                    "[COLUMN_ALREADY_EXISTS] The column `{}` already exists",
+                    column.name
+                )));
+            }
+        }
         let command = CatalogCommand::CreateView {
             view,
             options: CreateViewOptions {

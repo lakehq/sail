@@ -738,10 +738,35 @@ impl PlanResolverState {
             )));
         }
         self.active_views.push(Arc::clone(view));
+        // A persistent view is an independent query, even when referenced
+        // within a correlated subquery. Never capture the caller's bindings.
         Ok(ViewScope {
+            previous_outer_query_schema: self.outer_query_schema.take(),
+            previous_aggregate_state: std::mem::take(&mut self.aggregate_state),
+            previous_windows: std::mem::take(&mut self.windows),
             previous_ctes: std::mem::take(&mut self.ctes),
             state: self,
         })
+    }
+
+    // A stored definition must never bind the reader's session functions, even
+    // if one of them has the same name as a built-in used by the view.
+    pub fn visible_temporary_function<T>(
+        &self,
+        name: &str,
+        function: Option<T>,
+    ) -> PlanResult<Option<T>> {
+        if self.view_context().is_some() {
+            return Ok(None);
+        }
+        if function.is_some()
+            && let Some((view, _)) = &self.config().persistent_view
+        {
+            return Err(PlanError::analysis(format!(
+                "Cannot create view {view} that references temporary function: [{name}]"
+            )));
+        }
+        Ok(function)
     }
 
     pub fn view_context(&self) -> Option<&ViewResolutionContext> {
@@ -829,6 +854,15 @@ impl PlanResolverState {
 
     pub fn insert_written_lookup(&mut self, key: WrittenLookupKey, lookup: CatalogTableLookup) {
         self.written_lookups.insert(key, lookup);
+    }
+
+    pub fn catalog_view_references(&self) -> impl Iterator<Item = &[String]> {
+        self.catalog_table_lookups
+            .iter()
+            .filter_map(|((session, name), lookup)| {
+                (session.is_none() && matches!(lookup.0.kind, TableKind::View { .. }))
+                    .then_some(name.as_slice())
+            })
     }
 
     pub fn get_catalog_table_lookup(
@@ -1181,6 +1215,9 @@ impl Drop for CteScope<'_> {
 
 pub(crate) struct ViewScope<'a> {
     state: &'a mut PlanResolverState,
+    previous_outer_query_schema: Option<DFSchemaRef>,
+    previous_aggregate_state: AggregateState,
+    previous_windows: std::collections::HashMap<String, spec::Window>,
     previous_ctes: HashMap<TableReference, Arc<CteInfo>>,
 }
 
@@ -1193,6 +1230,9 @@ impl ViewScope<'_> {
 impl Drop for ViewScope<'_> {
     fn drop(&mut self) {
         self.state.active_views.pop();
+        self.state.outer_query_schema = self.previous_outer_query_schema.take();
+        self.state.aggregate_state = std::mem::take(&mut self.previous_aggregate_state);
+        self.state.windows = std::mem::take(&mut self.previous_windows);
         self.state.ctes = std::mem::take(&mut self.previous_ctes);
     }
 }

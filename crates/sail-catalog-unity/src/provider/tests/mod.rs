@@ -3,7 +3,9 @@
 #![expect(clippy::unwrap_used)]
 
 mod commit;
+mod credentials;
 mod delta_api;
+mod view;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -332,6 +334,7 @@ async fn test_table_requests_do_not_quote_names() {
         vec![
             "GET /tables/lakehouse.Lakehouse.a12b34cd-5678.dash-table",
             "GET /tables?catalog_name=lakehouse.Lakehouse&schema_name=a12b34cd-5678",
+            "GET /tables/lakehouse.Lakehouse.a12b34cd-5678.dash-table",
             "DELETE /tables/lakehouse.Lakehouse.a12b34cd-5678.dash-table",
         ]
     );

@@ -1347,6 +1347,8 @@ impl CatalogProvider for MemoryCatalogProvider {
             .into_iter()
             .map(|x| {
                 let CreateViewColumnOptions {
+                    type_metadata: _,
+                    query_name: _,
                     name,
                     data_type,
                     nullable,
@@ -2024,10 +2026,8 @@ mod tests {
                 },
             )
             .await?;
-        let expected_context = ViewResolutionContext {
-            catalog: "mem".to_string(),
-            namespace: vec!["db_a".to_string()],
-        };
+        let expected_context =
+            ViewResolutionContext::new("mem".to_string(), vec!["db_a".to_string()]);
         let created = provider
             .create_view(
                 &db,

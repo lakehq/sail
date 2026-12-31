@@ -1026,6 +1026,37 @@ pub struct IcebergRestOAuthConfig {
     pub oauth_resource: Option<String>,
 }
 
+/// Credentials for a single Unity Catalog provider.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnityCatalogAuth {
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_secret"
+    )]
+    pub token: Option<SecretString>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_secret"
+    )]
+    pub client_secret: Option<SecretString>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub federated_token_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msi_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msi_resource_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_azure_cli: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1122,11 +1153,8 @@ pub enum CatalogType {
         uri: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         default_catalog: Option<String>,
-        #[serde(
-            skip_serializing_if = "Option::is_none",
-            serialize_with = "serialize_optional_secret"
-        )]
-        token: Option<SecretString>,
+        #[serde(flatten)]
+        auth: UnityCatalogAuth,
         /// The value of the `User-Agent` header of the requests to the catalog.
         /// Defaults to `Sail/<version> Delta Spark`.
         #[serde(skip_serializing_if = "Option::is_none")]

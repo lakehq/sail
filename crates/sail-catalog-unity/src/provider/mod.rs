@@ -4,6 +4,7 @@ mod commit;
 mod credentials;
 mod delta_api;
 mod staging;
+mod view;
 
 #[cfg(test)]
 mod tests;
@@ -423,7 +424,7 @@ impl UnityCatalogProvider {
             })
             .collect::<CatalogResult<Vec<_>>>();
 
-        let is_view = matches!(table_type.as_deref(), Some(r#gen::TableType::View));
+        let is_view = is_view_type(table_type.as_deref());
         let format = data_source_format
             .map(|f| f.to_string().to_lowercase())
             .unwrap_or_else(|| "delta".to_string());
@@ -442,11 +443,16 @@ impl UnityCatalogProvider {
             // The schema of a Delta table is in its transaction log, and the table is
             // resolved with the schema of the log if the catalog columns are missing.
             // Clear `partition_by` alongside `columns` so status never references missing columns.
-            Err(_) if format == "delta" || is_view || !require_columns => (vec![], vec![]),
+            Err(_) if (!is_view && format == "delta") || !require_columns => (vec![], vec![]),
+            // The manager treats NotSupported from get_view as a catalog without views.
+            // A known view must still block same-name table writes even if its type is unknown.
+            Err(CatalogError::NotSupported(reason)) if is_view => {
+                return Err(CatalogError::UnsupportedCapability(reason));
+            }
             Err(e) => return Err(e),
         };
 
-        let user_properties: HashMap<String, String> = properties
+        let mut user_properties: HashMap<String, String> = properties
             .map(|p| p.0.into_iter().collect())
             .unwrap_or_default();
         let comment = comment
@@ -476,19 +482,30 @@ impl UnityCatalogProvider {
             catalog_metadata.push(("updated_by".to_string(), updated_by));
         }
 
-        let properties: Vec<_> = user_properties.into_iter().collect();
-
         if is_view {
+            let resolution_context = view::extract_creation_context(
+                &self.name,
+                &database,
+                &mut user_properties,
+                &columns,
+                require_columns,
+            )?;
+            let definition = view_definition.unwrap_or_default();
+            if require_columns && definition.trim().is_empty() {
+                return Err(CatalogError::RemoteProtocol(format!(
+                    "Unity Catalog view {name} has no SQL definition"
+                )));
+            }
             return Ok(TableStatus {
                 catalog: Some(self.name.clone()),
                 database,
                 name,
                 kind: TableKind::View {
-                    resolution_context: None,
-                    definition: view_definition.unwrap_or_default(),
+                    resolution_context,
+                    definition,
                     columns,
                     comment,
-                    properties,
+                    properties: user_properties.into_iter().collect(),
                 },
                 catalog_metadata,
             });
@@ -518,20 +535,230 @@ impl UnityCatalogProvider {
                 partition_by: identity_partition_fields(&partition_by),
                 sort_by: vec![],
                 bucket_by: None,
-                properties,
+                properties: user_properties.into_iter().collect(),
                 is_external,
             },
             catalog_metadata,
         })
     }
 
-    async fn resolve_lakehouse_table_with_prefetched(
+    async fn get_relation(
         &self,
         database: &Namespace,
         table: &str,
+        kind: CatalogObject,
+    ) -> CatalogResult<TableStatus> {
+        let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
+        let resolution = self.next_credential_resolution();
+        let info = self
+            .get_relation_info(&catalog_name, &schema_name, table, kind)
+            .await?;
+        let mut status =
+            self.table_info_to_table_status(info, &catalog_name, &schema_name, true)?;
+        credentials::record_resolution(&mut status, resolution);
+        Ok(status)
+    }
+
+    // IF NOT EXISTS can reuse a table, but a view still occupies the name.
+    // Check the raw kind before allocating a managed staging location or
+    // interpreting a create conflict as an idempotent success.
+    async fn get_table_for_create(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> CatalogResult<TableStatus> {
+        let resolution = self.next_credential_resolution();
+        let info = self
+            .fetch_relation_info(catalog, schema, table, &CatalogObject::Table)
+            .await?;
+        if is_view_type(info.table_type.as_deref()) {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::Table,
+                quote_names_if_needed(&[catalog, schema, table]),
+            ));
+        }
+        let mut status = self.table_info_to_table_status(info, catalog, schema, true)?;
+        credentials::record_resolution(&mut status, resolution);
+        Ok(status)
+    }
+
+    async fn get_relation_info(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table: &str,
+        kind: CatalogObject,
+    ) -> CatalogResult<r#gen::TableInfo> {
+        let info = self
+            .fetch_relation_info(catalog_name, schema_name, table, &kind)
+            .await?;
+        if is_non_sql_view(info.table_type.as_deref()) {
+            return Err(CatalogError::NotSupported(format!(
+                "Unity Catalog object {} cannot be read or written as a table or SQL view",
+                quote_names_if_needed(&[catalog_name, schema_name, table])
+            )));
+        }
+        if !matches_relation(&info, &kind) {
+            return Err(CatalogError::NotFound(
+                kind,
+                quote_names_if_needed(&[catalog_name, schema_name, table]),
+            ));
+        }
+        Ok(info)
+    }
+
+    async fn fetch_relation_info(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table: &str,
+        kind: &CatalogObject,
+    ) -> CatalogResult<r#gen::TableInfo> {
+        let full_name = Self::full_name(&[catalog_name, schema_name, table]);
+
+        let result = self
+            .send_legacy_with_resends(|client| {
+                let full_name = full_name.clone();
+                async move { client.get_table(full_name, None, None, None).await }
+            })
+            .await?;
+
+        match result {
+            Ok(response) => Ok(response.inner),
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                Err(CatalogError::NotFound(
+                    kind.clone(),
+                    quote_names_if_needed(&[catalog_name, schema_name, table]),
+                ))
+            }
+            Err(e) => Err(request_error(
+                e.status(),
+                legacy_error_code(&e).as_deref(),
+                format!("Failed to get {}: {e}", kind.to_string().to_lowercase()),
+            )),
+        }
+    }
+
+    async fn list_relations(
+        &self,
+        database: &Namespace,
+        kind: CatalogObject,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
+
+        let resolution = self.next_credential_resolution();
+        let mut output = vec![];
+        let mut page_tokens = PageTokens::default();
+        let mut page_token = None;
+        loop {
+            let response = self
+                .send_legacy_with_resends(|client| {
+                    let catalog_name = catalog_name.clone();
+                    let schema_name = schema_name.clone();
+                    let page_token = page_token.clone();
+                    async move {
+                        client
+                            .list_tables(catalog_name, schema_name, None, page_token, None)
+                            .await
+                    }
+                })
+                .await?
+                .map_err(|e| {
+                    request_error(
+                        e.status(),
+                        legacy_error_code(&e).as_deref(),
+                        format!("Failed to list tables: {e}"),
+                    )
+                })?
+                .inner;
+            for table_info in response.tables.unwrap_or_default() {
+                if !matches_relation(&table_info, &kind) {
+                    continue;
+                }
+                let mut status = self.table_info_to_table_status(
+                    table_info,
+                    &catalog_name,
+                    &schema_name,
+                    false,
+                )?;
+                credentials::record_resolution(&mut status, resolution);
+                output.push(status);
+            }
+            page_token = page_tokens.next(response.next_page_token, "tables")?;
+            if page_token.is_none() {
+                return Ok(output);
+            }
+        }
+    }
+
+    async fn drop_relation(
+        &self,
+        database: &Namespace,
+        table: &str,
+        kind: CatalogObject,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
+        // DELETE is shared by tables and views and has no type precondition.
+        match self
+            .fetch_relation_info(&catalog_name, &schema_name, table, &kind)
+            .await
+        {
+            Ok(info)
+                if matches_relation(&info, &kind)
+                    && !is_non_sql_view(info.table_type.as_deref()) => {}
+            Ok(_) if if_exists => return Ok(()),
+            Ok(_) => {
+                return Err(CatalogError::NotFound(
+                    kind,
+                    quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+                ));
+            }
+            Err(CatalogError::NotFound(_, _)) if if_exists => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let full_name = Self::full_name(&[&catalog_name, &schema_name, table]);
+
+        let result = self
+            .send_legacy_with_auth_refresh(|client| {
+                let full_name = full_name.clone();
+                async move { client.delete_table(full_name).await }
+            })
+            .await?;
+
+        match result {
+            Ok(_) => Ok(()),
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                if if_exists {
+                    Ok(())
+                } else {
+                    Err(CatalogError::NotFound(
+                        kind,
+                        quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+                    ))
+                }
+            }
+            Err(e) => {
+                let message = format!("Failed to drop {kind}: {e}");
+                let code = legacy_error_code(&e);
+                if kind == CatalogObject::View {
+                    Err(view::view_mutation_error(
+                        e.status(),
+                        code.as_deref(),
+                        message,
+                    ))
+                } else {
+                    Err(request_error(e.status(), code.as_deref(), message))
+                }
+            }
+        }
+    }
+
+    fn resolve_table_status(
+        &self,
         status: &TableStatus,
         request: ResolveLakehouseTableRequest,
-        prefetched_table: Option<ProbedTable>,
     ) -> CatalogResult<LakehouseResolvedTable> {
         ensure_table_access(status)?;
         let mut resolved = resolve_lakehouse_table_status(
@@ -541,6 +768,20 @@ impl UnityCatalogProvider {
             request.operation,
             &self.lakehouse_capabilities(),
         );
+        if resolved.execution.commit != CommitAuthority::DeltaRatifiedCommit {
+            // Use only the UC table ID, never a user property or the Iceberg UUID.
+            resolved.initial_credentials = credentials::credentials_by_id(status);
+        }
+        Ok(resolved)
+    }
+
+    async fn resolve_lakehouse_table_with_prefetched(
+        &self,
+        database: &Namespace,
+        table: &str,
+        mut resolved: LakehouseResolvedTable,
+        prefetched_table: Option<ProbedTable>,
+    ) -> CatalogResult<LakehouseResolvedTable> {
         // A managed Delta table of Unity Catalog may be catalog-managed, which is decided
         // here once for the statement.
         if resolved.execution.commit == CommitAuthority::DeltaRatifiedCommit {
@@ -818,7 +1059,10 @@ impl CatalogProvider for UnityCatalogProvider {
 
         // Avoid allocating an orphaned legacy staging location if the table already exists.
         if !is_external && mode.ignore_if_exists() {
-            match self.get_table(database, table).await {
+            match self
+                .get_table_for_create(&catalog_name, &schema_name, table)
+                .await
+            {
                 Ok(status) => return Ok(status),
                 Err(CatalogError::NotFound(_, _)) => {}
                 Err(e) => return Err(e),
@@ -869,11 +1113,6 @@ impl CatalogProvider for UnityCatalogProvider {
                     &col_metadata,
                     variant_type,
                 )?;
-                let position = i32::try_from(idx).map_err(|_| {
-                    CatalogError::InvalidArgument(format!(
-                        "Unity Catalog column position {idx} exceeds i32::MAX"
-                    ))
-                })?;
                 let partition_index = partition_by
                     .iter()
                     .position(|p| p.column.trim().eq_ignore_ascii_case(col.name.trim()))
@@ -885,19 +1124,14 @@ impl CatalogProvider for UnityCatalogProvider {
                         })
                     })
                     .transpose()?;
-                Ok(r#gen::ColumnInfo {
-                    comment: col.comment.clone(),
-                    name: Some(col.name.clone()),
-                    nullable: Some(col.nullable),
+                column_info(
+                    col.name.clone(),
+                    col.comment.clone(),
+                    col.nullable,
+                    idx,
                     partition_index,
-                    position: Some(position),
-                    type_interval_type: unity_type.type_interval_type,
-                    type_json: Some(unity_type.type_json),
-                    type_name: Some(Box::new(unity_type.type_name)),
-                    type_precision: unity_type.type_precision,
-                    type_scale: unity_type.type_scale,
-                    type_text: Some(unity_type.type_text),
-                })
+                    unity_type,
+                )
             })
             .collect::<CatalogResult<Vec<_>>>()?;
 
@@ -936,7 +1170,9 @@ impl CatalogProvider for UnityCatalogProvider {
                     location
                 }
                 Err(CatalogError::AlreadyExists(_, _)) if mode.ignore_if_exists() => {
-                    return self.get_table(database, table).await;
+                    return self
+                        .get_table_for_create(&catalog_name, &schema_name, table)
+                        .await;
                 }
                 Err(e) => return Err(e),
             }
@@ -962,6 +1198,7 @@ impl CatalogProvider for UnityCatalogProvider {
             view_dependencies: None,
         };
 
+        let resolution = self.next_credential_resolution();
         let result = self
             .send_legacy_with_auth_refresh(|client| {
                 let request = request.clone();
@@ -971,12 +1208,19 @@ impl CatalogProvider for UnityCatalogProvider {
 
         match result {
             Ok(response) => {
-                let table_info = response.inner;
-                self.table_info_to_table_status(table_info, &catalog_name, &schema_name, true)
+                let mut status = self.table_info_to_table_status(
+                    response.inner,
+                    &catalog_name,
+                    &schema_name,
+                    true,
+                )?;
+                credentials::record_resolution(&mut status, resolution);
+                Ok(status)
             }
             Err(e) if is_already_exists_error(&e, "TABLE_ALREADY_EXISTS") => {
                 if mode.ignore_if_exists() {
-                    self.get_table(database, table).await
+                    self.get_table_for_create(&catalog_name, &schema_name, table)
+                        .await
                 } else {
                     Err(CatalogError::AlreadyExists(
                         CatalogObject::Table,
@@ -990,6 +1234,24 @@ impl CatalogProvider for UnityCatalogProvider {
                 format!("Failed to create table: {e}"),
             )),
         }
+    }
+
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        // CTAS registers the table before the writer runs. Only the registration
+        // response identifies the table that the writer will access.
+        let writing = options.is_write_precondition;
+        let status = self.create_table(database, table, options).await?;
+        let update = if writing {
+            credentials::credentials_by_id(&status)
+        } else {
+            TableStorageCredentialsUpdate::NotLoaded
+        };
+        Ok((status, update))
     }
 
     async fn register_staged_delta_table(
@@ -1013,75 +1275,12 @@ impl CatalogProvider for UnityCatalogProvider {
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
-        let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
-        let full_name = Self::full_name(&[&catalog_name, &schema_name, table]);
-
-        let result = self
-            .send_legacy_with_resends(|client| {
-                let full_name = full_name.clone();
-                async move { client.get_table(full_name, None, None, None).await }
-            })
-            .await?;
-
-        match result {
-            Ok(response) => {
-                let table_info = response.inner;
-                self.table_info_to_table_status(table_info, &catalog_name, &schema_name, true)
-            }
-            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
-                Err(CatalogError::NotFound(
-                    CatalogObject::Table,
-                    quote_names_if_needed(&[&catalog_name, &schema_name, table]),
-                ))
-            }
-            Err(e) => Err(request_error(
-                e.status(),
-                legacy_error_code(&e).as_deref(),
-                format!("Failed to get table: {e}"),
-            )),
-        }
+        self.get_relation(database, table, CatalogObject::Table)
+            .await
     }
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
-        let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
-
-        let mut output = vec![];
-        let mut page_tokens = PageTokens::default();
-        let mut page_token = None;
-        loop {
-            let response = self
-                .send_legacy_with_resends(|client| {
-                    let catalog_name = catalog_name.clone();
-                    let schema_name = schema_name.clone();
-                    let page_token = page_token.clone();
-                    async move {
-                        client
-                            .list_tables(catalog_name, schema_name, None, page_token, None)
-                            .await
-                    }
-                })
-                .await?
-                .map_err(|e| {
-                    request_error(
-                        e.status(),
-                        legacy_error_code(&e).as_deref(),
-                        format!("Failed to list tables: {e}"),
-                    )
-                })?
-                .inner;
-            for table_info in response.tables.unwrap_or_default() {
-                output.push(self.table_info_to_table_status(
-                    table_info,
-                    &catalog_name,
-                    &schema_name,
-                    false,
-                )?);
-            }
-            page_token = page_tokens.next(response.next_page_token, "tables")?;
-            if page_token.is_none() {
-                return Ok(output);
-            }
-        }
+        self.list_relations(database, CatalogObject::Table).await
     }
 
     async fn drop_table(
@@ -1090,33 +1289,13 @@ impl CatalogProvider for UnityCatalogProvider {
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()> {
-        let DropTableOptions { if_exists, purge } = options;
-
-        if purge {
+        if options.purge {
             return Err(CatalogError::NotSupported(
                 "Open source Unity Catalog does not support PURGE option".to_string(),
             ));
         }
-
-        let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
-        let full_name = Self::full_name(&[&catalog_name, &schema_name, table]);
-
-        let result = self
-            .send_legacy_with_auth_refresh(|client| {
-                let full_name = full_name.clone();
-                async move { client.delete_table(full_name).await }
-            })
-            .await?;
-
-        match result {
-            Ok(_) => Ok(()),
-            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
-            Err(e) => Err(request_error(
-                e.status(),
-                legacy_error_code(&e).as_deref(),
-                format!("Failed to drop table: {e}"),
-            )),
-        }
+        self.drop_relation(database, table, CatalogObject::Table, options.if_exists)
+            .await
     }
 
     fn validate_alter_table(
@@ -1192,14 +1371,7 @@ impl CatalogProvider for UnityCatalogProvider {
                     }
                 }
             };
-            ensure_table_access(&status)?;
-            let preview = resolve_lakehouse_table_status(
-                self.get_name(),
-                request.catalog_table.clone(),
-                &status,
-                request.operation,
-                &self.lakehouse_capabilities(),
-            );
+            let preview = self.resolve_table_status(&status, request)?;
             if preview.execution.commit != CommitAuthority::DeltaRatifiedCommit {
                 // Drop `load_fut` immediately without awaiting it for non-Delta or external tables.
                 return Ok((status, preview));
@@ -1215,16 +1387,14 @@ impl CatalogProvider for UnityCatalogProvider {
                 Err(err) => ProbedTable::Error(Box::new(err)),
             });
             let resolved = self
-                .resolve_lakehouse_table_with_prefetched(
-                    database, table, &status, request, prefetched,
-                )
+                .resolve_lakehouse_table_with_prefetched(database, table, preview, prefetched)
                 .await?;
             return Ok((status, resolved));
         }
 
         let status = self.get_table(database, table).await?;
         let resolved = self
-            .resolve_lakehouse_table_with_prefetched(database, table, &status, request, None)
+            .resolve_lakehouse_table(database, table, &status, request)
             .await?;
         Ok((status, resolved))
     }
@@ -1236,7 +1406,8 @@ impl CatalogProvider for UnityCatalogProvider {
         status: &TableStatus,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<LakehouseResolvedTable> {
-        self.resolve_lakehouse_table_with_prefetched(database, table, status, request, None)
+        let resolved = self.resolve_table_status(status, request)?;
+        self.resolve_lakehouse_table_with_prefetched(database, table, resolved, None)
             .await
     }
 
@@ -1349,37 +1520,69 @@ impl CatalogProvider for UnityCatalogProvider {
 
     async fn create_view(
         &self,
-        _database: &Namespace,
-        _view: &str,
-        _options: CreateViewOptions,
+        database: &Namespace,
+        view: &str,
+        options: CreateViewOptions,
     ) -> CatalogResult<TableStatus> {
-        Err(CatalogError::NotSupported(
-            "Open source Unity Catalog does not support creating views".to_string(),
-        ))
+        self.create_view_impl(database, view, options).await
     }
 
-    async fn get_view(&self, _database: &Namespace, _view: &str) -> CatalogResult<TableStatus> {
-        Err(CatalogError::NotSupported(
-            "Open source Unity Catalog does not support getting views".to_string(),
-        ))
+    async fn get_view(&self, database: &Namespace, view: &str) -> CatalogResult<TableStatus> {
+        self.get_relation(database, view, CatalogObject::View).await
     }
 
-    async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
-        Err(CatalogError::NotSupported(
-            "Open source Unity Catalog does not support listing views".to_string(),
-        ))
+    async fn list_views(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+        self.list_relations(database, CatalogObject::View).await
+    }
+
+    async fn rename_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        destination_database: &Namespace,
+        destination_view: &str,
+    ) -> CatalogResult<()> {
+        self.rename_view_impl(database, view, destination_database, destination_view)
+            .await
     }
 
     async fn drop_view(
         &self,
-        _database: &Namespace,
-        _view: &str,
-        _options: DropViewOptions,
+        database: &Namespace,
+        view: &str,
+        options: DropViewOptions,
     ) -> CatalogResult<()> {
-        Err(CatalogError::NotSupported(
-            "Open source Unity Catalog does not support dropping views".to_string(),
-        ))
+        self.drop_relation(database, view, CatalogObject::View, options.if_exists)
+            .await
     }
+}
+
+fn column_info(
+    name: String,
+    comment: Option<String>,
+    nullable: bool,
+    index: usize,
+    partition_index: Option<i32>,
+    ty: crate::data_type::UnityColumnType,
+) -> CatalogResult<r#gen::ColumnInfo> {
+    let position = i32::try_from(index).map_err(|_| {
+        CatalogError::InvalidArgument(format!(
+            "Unity Catalog column position {index} exceeds i32::MAX"
+        ))
+    })?;
+    Ok(r#gen::ColumnInfo {
+        comment,
+        name: Some(name),
+        nullable: Some(nullable),
+        partition_index,
+        position: Some(position),
+        type_interval_type: ty.type_interval_type,
+        type_json: Some(ty.type_json),
+        type_name: Some(Box::new(ty.type_name)),
+        type_precision: ty.type_precision,
+        type_scale: ty.type_scale,
+        type_text: Some(ty.type_text),
+    })
 }
 
 /// Enriches top-level column metadata with `comment`, `CURRENT_DEFAULT`,
@@ -1504,6 +1707,22 @@ pub(super) fn legacy_error_code<E>(error: &ApiError<E>) -> Option<String> {
         .map(str::trim)
         .filter(|code| !code.is_empty())
         .map(str::to_string)
+}
+
+fn matches_relation(info: &r#gen::TableInfo, kind: &CatalogObject) -> bool {
+    is_view_type(info.table_type.as_deref()) == (*kind == CatalogObject::View)
+}
+
+fn is_view_type(ty: Option<&r#gen::TableType>) -> bool {
+    matches!(ty, Some(r#gen::TableType::View)) || is_non_sql_view(ty)
+}
+
+// These are listed with views, but Sail cannot interpret or modify their definitions.
+fn is_non_sql_view(ty: Option<&r#gen::TableType>) -> bool {
+    matches!(
+        ty,
+        Some(r#gen::TableType::MaterializedView | r#gen::TableType::MetricView)
+    )
 }
 
 /// Fails for the Unity Catalog objects that are not accessible as tables.

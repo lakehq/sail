@@ -4,14 +4,15 @@ use std::ops::{Div, Mul};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
-use datafusion_common::DFSchemaRef;
+use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::spec;
 use sail_common::utils::datetime::time_unit_to_multiplier;
+use sail_common_datafusion::catalog::TableColumnStatus;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_common_datafusion::variant::is_variant_storage_field;
+use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -146,19 +147,6 @@ impl PlanResolver<'_> {
             return Ok(NamedExpr::new(name, expr));
         }
 
-        // Extract the DayTimeInterval field unit before resolving to Arrow type,
-        // since it determines the multiplier for numeric-to-interval casts.
-        // Spark uses the end field (or start field for single-field intervals)
-        // to interpret the numeric value: e.g. DayTimeIntervalType(DAY, DAY) treats
-        // the value as days, while DayTimeIntervalType(DAY, SECOND) treats it as seconds.
-        let day_time_interval_field = match &cast_to_type {
-            spec::DataType::Interval {
-                interval_unit: spec::IntervalUnit::DayTime,
-                start_field,
-                end_field,
-            } => end_field.or(*start_field),
-            _ => None,
-        };
         let spark_interval_metadata = match &cast_to_type {
             spec::DataType::Interval {
                 interval_unit,
@@ -170,9 +158,6 @@ impl PlanResolver<'_> {
         let cast_to_type = self.resolve_data_type(&cast_to_type, state)?;
         let NamedExpr { expr, name, .. } =
             self.resolve_named_expression(expr, schema, state).await?;
-        let expr_field = expr.to_field(schema)?.1;
-        let expr_type = expr_field.data_type().clone();
-        let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
         let name = if need_rename_cast(naming, &expr) {
             let service = self.ctx.extension::<PlanService>()?;
             let data_type_string = service
@@ -187,6 +172,142 @@ impl PlanResolver<'_> {
         } else {
             name
         };
+        let expr = self.cast_resolved_expression(
+            expr,
+            cast_to_type,
+            schema,
+            is_try,
+            self.config.ansi_mode,
+            spark_interval_metadata,
+        )?;
+        Ok(match spark_interval_metadata {
+            Some(metadata) => {
+                let metadata = metadata.to_json()?;
+                // Nested expressions consume the Expr without its NamedExpr metadata.
+                // Keep the target qualifier on the cast field as well as the projection.
+                let field = expr.to_field(schema)?.1;
+                let mut field_metadata = field.metadata().clone();
+                field_metadata.insert(
+                    spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                    metadata.clone(),
+                );
+                let field = Arc::new(field.as_ref().clone().with_metadata(field_metadata));
+                let expr = match expr {
+                    expr::Expr::Cast(cast) => {
+                        expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
+                    }
+                    expr::Expr::TryCast(cast) => {
+                        expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
+                    }
+                    expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
+                };
+                NamedExpr::new(name, expr).with_metadata(vec![(
+                    spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                    metadata,
+                )])
+            }
+            None => NamedExpr::new(name, expr),
+        })
+    }
+
+    /// Spark's view schema compensation uses ANSI CAST even in non-ANSI sessions.
+    pub(in crate::resolver) fn cast_view_column(
+        &self,
+        expr: expr::Expr,
+        column: &TableColumnStatus,
+        schema: &DFSchemaRef,
+    ) -> PlanResult<expr::Expr> {
+        let source = expr.get_type(schema)?;
+        if !can_compensate_view_type(&source, &column.data_type) {
+            return Err(PlanError::analysis(format!(
+                "View column {} has an incompatible schema change: cannot cast {source} to {}",
+                column.name, column.data_type
+            )));
+        }
+        // UC represents VARIANT using its marked Arrow storage struct.
+        if is_marked_variant_storage_type(&column.data_type) {
+            return Ok(ScalarUDF::new_from_impl(CastToVariant::new()).call(vec![expr]));
+        }
+        let interval = column
+            .metadata
+            .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+            .map(|value| spec::SparkIntervalMetadata::from_json(value))
+            .transpose()?;
+        // A catalog LTZ field has a UTC storage label, independent of the
+        // creation zone used to interpret a local wall-clock value.
+        let target = match &column.data_type {
+            DataType::Timestamp(unit, Some(_)) => {
+                DataType::Timestamp(*unit, Some(self.config.session_timezone_label()))
+            }
+            _ => column.data_type.clone(),
+        };
+        // A change between interval qualifiers needs a conversion even if the
+        // Arrow types are identical. Discard smaller units towards zero.
+        match (source, &target) {
+            (DataType::Timestamp(TimeUnit::Microsecond, Some(_)), to) if to.is_decimal() => {
+                let micros = cast(expr, DataType::Int64);
+                return Ok(cast(decimal_seconds(micros), target));
+            }
+            (from, DataType::Timestamp(TimeUnit::Microsecond, Some(_))) if from.is_decimal() => {
+                let micros = expr * lit(ScalarValue::Decimal128(Some(1_000_000), 7, 0));
+                return Ok(cast(cast(micros, DataType::Int64), target));
+            }
+            (DataType::Timestamp(unit, Some(_)), to) if to.is_integer() => {
+                // Spark floors epoch seconds, including instants just before 1970.
+                let ticks = cast(expr, DataType::Int64);
+                let scale = lit(time_unit_to_multiplier(&unit));
+                let seconds = ticks.clone() / scale.clone();
+                let correction = cast((ticks % scale).lt(lit(0_i64)), DataType::Int64);
+                return Ok(cast(seconds - correction, target));
+            }
+            (
+                DataType::Duration(TimeUnit::Microsecond),
+                DataType::Duration(TimeUnit::Microsecond),
+            ) => {
+                let micros = cast(expr, DataType::Int64);
+                let micros = match interval.map(|i| i.end_field()) {
+                    Some(
+                        unit @ (spec::IntervalFieldType::Day
+                        | spec::IntervalFieldType::Hour
+                        | spec::IntervalFieldType::Minute),
+                    ) => {
+                        let step = lit(day_time_field_to_microseconds(unit));
+                        micros.clone() - micros % step
+                    }
+                    _ => micros,
+                };
+                return Ok(cast(micros, target));
+            }
+            (
+                DataType::Interval(IntervalUnit::YearMonth),
+                DataType::Interval(IntervalUnit::YearMonth),
+            ) => {
+                let months = ScalarUDF::from(YearMonthIntervalMonths::new()).call(vec![expr]);
+                let months =
+                    if interval.is_some_and(|i| i.end_field() == spec::IntervalFieldType::Year) {
+                        months.clone() - months % lit(12_i32)
+                    } else {
+                        months
+                    };
+                return Ok(cast(months, target));
+            }
+            _ => {}
+        }
+        self.cast_resolved_expression(expr, target, schema, false, true, interval)
+    }
+
+    fn cast_resolved_expression(
+        &self,
+        expr: expr::Expr,
+        cast_to_type: DataType,
+        schema: &DFSchemaRef,
+        is_try: bool,
+        ansi_mode: bool,
+        spark_interval_metadata: Option<spec::SparkIntervalMetadata>,
+    ) -> PlanResult<expr::Expr> {
+        let expr_field = expr.to_field(schema)?.1;
+        let expr_type = expr_field.data_type().clone();
+        let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
         let override_string_cast = matches!(
             expr_type,
             DataType::Date32
@@ -248,18 +369,79 @@ impl PlanResolver<'_> {
                 ])
             }
             (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Int32, false)
-                if !self.config.ansi_mode =>
+                if !ansi_mode =>
             {
                 ScalarUDF::new_from_impl(CastStringToInt32::new()).call(vec![expr])
+            }
+            (
+                from,
+                DataType::Duration(TimeUnit::Microsecond)
+                | DataType::Interval(IntervalUnit::YearMonth),
+                false,
+            ) if from.is_decimal() => {
+                // Scale before rounding. Reducing the decimal scale to zero rounds
+                // halfway values away from zero, as Spark's IntervalUtils requires.
+                let unit = spark_interval_metadata.map(|i| i.end_field());
+                let (multiplier, storage) = match cast_to_type {
+                    DataType::Duration(_) => (
+                        day_time_field_to_microseconds(
+                            unit.unwrap_or(spec::IntervalFieldType::Second),
+                        ),
+                        DataType::Int64,
+                    ),
+                    _ => (
+                        if unit == Some(spec::IntervalFieldType::Year) {
+                            12
+                        } else {
+                            1
+                        },
+                        DataType::Int32,
+                    ),
+                };
+                let rounded = cast(expr * lit(multiplier), DataType::Decimal128(19, 0));
+                cast(cast(rounded, storage), cast_to_type)
             }
             (from, DataType::Timestamp(time_unit, _) | DataType::Duration(time_unit), _)
                 if from.is_numeric() =>
             {
-                let multiplier = match (day_time_interval_field, &cast_to_type) {
-                    (Some(field), DataType::Duration(_)) => day_time_field_to_microseconds(field),
+                // Spark uses the interval end field as the unit of the numeric input.
+                let multiplier = match (spark_interval_metadata, &cast_to_type) {
+                    (Some(interval), DataType::Duration(_)) => {
+                        day_time_field_to_microseconds(interval.end_field())
+                    }
                     _ => time_unit_to_multiplier(&time_unit),
                 };
                 cast(expr.mul(lit(multiplier)), cast_to_type)
+            }
+            (from, DataType::Interval(IntervalUnit::YearMonth), false) if from.is_integer() => {
+                // Arrow stores year-month intervals in months, even for INTERVAL YEAR.
+                let value = cast(expr, DataType::Int32);
+                let months = if spark_interval_metadata
+                    .is_some_and(|i| i.end_field() == spec::IntervalFieldType::Year)
+                {
+                    value * lit(12_i32)
+                } else {
+                    value
+                };
+                cast(months, cast_to_type)
+            }
+            (DataType::Duration(TimeUnit::Microsecond), to, is_try)
+                if to.is_integer() || to.is_decimal() =>
+            {
+                let unit = spark_interval_metadata_for_expression(&expr, schema)?
+                    .map(|i| i.end_field())
+                    .unwrap_or(spec::IntervalFieldType::Second);
+                let micros = cast(expr, DataType::Int64);
+                let value = if to.is_decimal() && unit == spec::IntervalFieldType::Second {
+                    decimal_seconds(micros)
+                } else {
+                    micros / lit(day_time_field_to_microseconds(unit))
+                };
+                if is_try {
+                    try_cast(value, to)
+                } else {
+                    cast(value, to)
+                }
             }
             (DataType::Timestamp(time_unit, _) | DataType::Duration(time_unit), to, _)
                 if to.is_numeric() =>
@@ -271,7 +453,9 @@ impl PlanResolver<'_> {
                     to,
                 )
             }
-            (DataType::Interval(IntervalUnit::YearMonth), to, is_try) if to.is_integer() => {
+            (DataType::Interval(IntervalUnit::YearMonth), to, is_try)
+                if to.is_integer() || to.is_decimal() =>
+            {
                 let interval_metadata = expr_field
                     .metadata()
                     .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
@@ -316,15 +500,14 @@ impl PlanResolver<'_> {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 DataType::Date32,
                 is_try,
-            ) => ScalarUDF::new_from_impl(Date::new(is_try || !self.config.ansi_mode))
-                .call(vec![expr]),
+            ) => ScalarUDF::new_from_impl(Date::new(is_try || !ansi_mode)).call(vec![expr]),
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 DataType::Timestamp(TimeUnit::Microsecond, tz),
                 is_try,
             ) => Arc::new(ScalarUDF::new_from_impl(Timestamp::try_new(
                 tz.map(|_| Arc::clone(&self.config.session_timezone)),
-                self.config.ansi_mode,
+                ansi_mode,
                 is_try,
             )?))
             .call(vec![expr]),
@@ -350,7 +533,7 @@ impl PlanResolver<'_> {
                 ScalarUDF::new_from_impl(FloatToDecimal::new(
                     precision,
                     scale,
-                    is_try || !self.config.ansi_mode,
+                    is_try || !ansi_mode,
                 ))
                 .call(vec![expr])
             }
@@ -359,7 +542,7 @@ impl PlanResolver<'_> {
                 DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale),
                 _,
             ) if from.is_numeric()
-                && !self.config.ansi_mode
+                && !ansi_mode
                 && (is_try || decimal_cast_can_overflow(&from, precision, scale)) =>
             {
                 try_cast(expr, cast_to_type)
@@ -368,38 +551,83 @@ impl PlanResolver<'_> {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 DataType::Decimal128(..) | DataType::Decimal256(..),
                 _,
-            ) if !self.config.ansi_mode => try_cast(expr, cast_to_type),
+            ) if !ansi_mode => try_cast(expr, cast_to_type),
             (_, to, true) => try_cast(expr, to),
             (_, to, _) => cast(expr, to),
         };
-        Ok(match spark_interval_metadata {
-            Some(metadata) => {
-                let metadata = metadata.to_json()?;
-                // Nested expressions consume the Expr without its NamedExpr metadata.
-                // Keep the target qualifier on the cast field as well as the projection.
-                let field = expr.to_field(schema)?.1;
-                let mut field_metadata = field.metadata().clone();
-                field_metadata.insert(
-                    spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-                    metadata.clone(),
-                );
-                let field = Arc::new(field.as_ref().clone().with_metadata(field_metadata));
-                let expr = match expr {
-                    expr::Expr::Cast(cast) => {
-                        expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
-                    }
-                    expr::Expr::TryCast(cast) => {
-                        expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
-                    }
-                    expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
-                };
-                NamedExpr::new(name, expr).with_metadata(vec![(
-                    spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-                    metadata,
-                )])
-            }
-            None => NamedExpr::new(name, expr),
-        })
+        Ok(expr)
+    }
+}
+
+/// Spark uses ANSI casts for persistent view compensation. Arrow also accepts
+/// physical reinterpretations such as dates as epoch days, which would silently
+/// change the meaning of a column after a source schema change.
+fn can_compensate_view_type(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    if from == to || *from == Null || to.is_string() || is_marked_variant_storage_type(from) {
+        return true;
+    }
+    if is_marked_variant_storage_type(to) {
+        return !matches!(from, Struct(_) | Map(..) | Interval(_) | Duration(_));
+    }
+    let numeric_interval = |t: &DataType| t.is_integer() || t.is_decimal();
+    let compatible_field = |a: &Field, b: &Field| {
+        if !b.is_nullable() && (a.is_nullable() || is_variant_storage_field(a)) {
+            return false;
+        }
+        // Arrow casts nested children directly, without the Spark conversions
+        // for time zones, units and variants used on top-level columns.
+        let needs_conversion =
+            |field: &Field| field.data_type().is_temporal() || is_variant_storage_field(field);
+        // UC stores LTZ as UTC even when the query resolved it in another zone.
+        if let (Timestamp(left, Some(_)), Timestamp(right, Some(_))) =
+            (a.data_type(), b.data_type())
+        {
+            return left == right;
+        }
+        if needs_conversion(a) || needs_conversion(b) {
+            return a.data_type() == b.data_type()
+                && a.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    == b.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY);
+        }
+        can_compensate_view_type(a.data_type(), b.data_type())
+    };
+    match (from, to) {
+        (Dictionary(_, value), _) => can_compensate_view_type(value, to),
+        (_, Dictionary(_, value)) => can_compensate_view_type(from, value),
+        (_, Boolean) => from.is_string() || from.is_numeric(),
+        (_, Date32 | Date64) => from.is_string() || matches!(from, Date32 | Date64 | Timestamp(..)),
+        (_, Timestamp(_, zone)) => {
+            from.is_string()
+                || matches!(
+                    from,
+                    Date32 | Date64 | Timestamp(..) | Time32(_) | Time64(_)
+                )
+                || (zone.is_some() && from.is_numeric())
+        }
+        (_, Time32(_) | Time64(_)) => {
+            from.is_string() || matches!(from, Time32(_) | Time64(_) | Timestamp(..))
+        }
+        (_, Duration(_)) => {
+            from.is_string() || numeric_interval(from) || matches!(from, Duration(_))
+        }
+        (_, Interval(IntervalUnit::YearMonth)) => from.is_string() || numeric_interval(from),
+        (Duration(_) | Interval(IntervalUnit::YearMonth) | Time32(_) | Time64(_), _) => {
+            numeric_interval(to)
+        }
+        _ if to.is_numeric() => {
+            from.is_string() || from.is_numeric() || matches!(from, Boolean | Timestamp(_, Some(_)))
+        }
+        _ if to.is_binary() => from.is_string() || from.is_binary(),
+        (Struct(a), Struct(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| compatible_field(a, b))
+        }
+        (Map(a, _), Map(b, _)) => can_compensate_view_type(a.data_type(), b.data_type()),
+        (
+            List(a) | LargeList(a) | FixedSizeList(a, _) | ListView(a) | LargeListView(a),
+            List(b) | LargeList(b) | FixedSizeList(b, _) | ListView(b) | LargeListView(b),
+        ) => compatible_field(a, b),
+        _ => false,
     }
 }
 
@@ -601,6 +829,11 @@ fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
         // Leaves: keep the source data type unchanged.
         _ => from.clone(),
     }
+}
+
+// Keep fractional seconds exact, including values outside f64's integer range.
+fn decimal_seconds(micros: expr::Expr) -> expr::Expr {
+    cast(micros, DataType::Decimal128(19, 0)) * lit(ScalarValue::Decimal128(Some(1), 6, 6))
 }
 
 fn day_time_field_to_microseconds(field: spec::IntervalFieldType) -> i64 {

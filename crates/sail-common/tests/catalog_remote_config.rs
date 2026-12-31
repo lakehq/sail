@@ -450,3 +450,40 @@ fn test_iceberg_rest_page_size_parses() {
         other => panic!("unexpected catalog type: {other:?}"),
     }
 }
+
+#[test]
+fn unity_auth_is_per_catalog_and_redacts_secrets() {
+    let catalog: CatalogType = toml::from_str(
+        r#"
+        type = "unity"
+        name = "first"
+        client_id = "application"
+        client_secret = "private-value"
+        authority_id = "tenant"
+        authority_host = "https://login.example.org"
+        table_cache_type = "session"
+    "#,
+    )
+    .unwrap();
+    let CatalogType::Unity { auth, cache, .. } = &catalog else {
+        panic!()
+    };
+    assert!(matches!(cache.table_cache_type, CacheType::Session));
+    assert_eq!(auth.client_id.as_deref(), Some("application"));
+    assert_eq!(auth.authority_id.as_deref(), Some("tenant"));
+    assert_eq!(
+        auth.client_secret.as_ref().unwrap().expose_secret(),
+        "private-value"
+    );
+    assert_eq!(
+        serde_json::to_value(&catalog).unwrap()["client_secret"],
+        "[REDACTED]"
+    );
+    assert!(!format!("{catalog:?}").contains("private-value"));
+    assert!(
+        serde_json::from_str::<CatalogType>(
+            r#"{"type":"unity","name":"uc","client_secert":"typo"}"#
+        )
+        .is_err()
+    );
+}

@@ -2359,12 +2359,14 @@ impl IcebergRestCatalogProvider {
             database: database.clone().into(),
             name: view.to_string(),
             kind: TableKind::View {
-                resolution_context: current_version.map(|version| ViewResolutionContext {
-                    catalog: version
-                        .default_catalog
-                        .clone()
-                        .unwrap_or_else(|| catalog.to_owned()),
-                    namespace: version.default_namespace.0.clone(),
+                resolution_context: current_version.map(|version| {
+                    ViewResolutionContext::new(
+                        version
+                            .default_catalog
+                            .clone()
+                            .unwrap_or_else(|| catalog.to_owned()),
+                        version.default_namespace.0.clone(),
+                    )
                 }),
                 definition,
                 columns,
@@ -4241,6 +4243,8 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let mut fields = Vec::new();
         for col in columns.iter() {
             let CreateViewColumnOptions {
+                type_metadata: _,
+                query_name: _,
                 name,
                 data_type,
                 nullable,
@@ -8228,6 +8232,8 @@ mod tests {
         CreateViewOptions {
             resolution_context: None,
             columns: vec![CreateViewColumnOptions {
+                type_metadata: vec![],
+                query_name: None,
                 name: "x".to_string(),
                 data_type: DataType::Int64,
                 nullable: false,

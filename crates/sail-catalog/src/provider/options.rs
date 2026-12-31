@@ -289,6 +289,12 @@ pub struct CreateViewOptions {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CreateViewColumnOptions {
     pub name: String,
+    /// Name produced by the query before applying the view's declared column list.
+    #[serde(default)]
+    pub query_name: Option<String>,
+    /// Metadata needed to distinguish logical types sharing the same Arrow representation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_metadata: Vec<(String, String)>,
     pub data_type: DataType,
     pub nullable: bool,
     pub comment: Option<String>,

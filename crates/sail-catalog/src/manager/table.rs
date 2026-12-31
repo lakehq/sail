@@ -500,7 +500,7 @@ impl CatalogManager {
                 self.list_views(database, pattern),
             );
             let mut tables = tables_res?;
-            // Catalogs like OneLake and open-source Unity return NotSupported from
+            // Some catalogs return NotSupported from
             // list_views; treat that as "no views" so SHOW TABLES still works there.
             let views = match views_res {
                 Ok(v) => v,

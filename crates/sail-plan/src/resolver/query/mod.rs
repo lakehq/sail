@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use async_recursion::async_recursion;
 use datafusion::arrow::datatypes::Schema;
+use datafusion_common::config::ConfigOptions;
 use datafusion_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder};
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_logical_plan::remote_checkpoint::RemoteCheckpointRelationNode;
 
 use crate::error::{PlanError, PlanResult};
@@ -55,6 +57,17 @@ pub(super) use missing_input::{MissingInputBoundaries, MissingInputResolution};
 pub(super) use temp_view::{CatalogTableOrigin, LakePathOrigin, TableOrigin};
 
 impl PlanResolver<'_> {
+    fn coercion_options(&self) -> PlanResult<Arc<ConfigOptions>> {
+        let mut options = Arc::clone(self.ctx.state_ref().read().config_options());
+        if self.view_timezone {
+            set_spark_session_time_zone(
+                Arc::make_mut(&mut options),
+                &self.config.session_timezone,
+            )?;
+        }
+        Ok(options)
+    }
+
     /// Resolve query plan.
     /// No hidden fields are kept in the resolved plan.
     #[async_recursion]

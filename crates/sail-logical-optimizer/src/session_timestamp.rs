@@ -9,6 +9,7 @@ use chrono::{DateTime, Offset, TimeZone, Utc};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::{DataType, FieldRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
+use datafusion::functions::datetime::current_date::CurrentDateFunc;
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, Result, ScalarValue};
@@ -24,6 +25,8 @@ use sail_common_datafusion::utils::datetime::{SparkZone, arrow_timezone_label};
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::convert_tz::{ConvertTz, has_timestamp_ntz};
 use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use sail_function::scalar::datetime::timestamp_now::TimestampNow;
 
 /// Converts the casts of TIMESTAMP_NTZ to TIMESTAMP, which type coercion adds, like Spark.
 ///
@@ -63,15 +66,49 @@ pub(crate) fn convert_session_timestamp_casts(
         config,
         simplifier: OnceCell::new(),
     };
+    rewrite_timestamp_casts(plan, |expr, schema| rewriter.rewrite(expr, schema))
+}
+
+/// Bind dates in a persistent view before the outer optimizer applies the reader's time zone.
+pub fn bind_view_dates(plan: LogicalPlan, timezone: &str) -> Result<LogicalPlan> {
+    rewrite_timestamp_casts(plan, |expr, schema| {
+        // DataFusion folds current_date using the outer session. Use the same query
+        // start time as current_timestamp, converted to the view's local date.
+        if is_current_date(&expr) {
+            let now = ScalarUDF::from(TimestampNow::new(timezone.into(), TimeUnit::Microsecond));
+            return Ok(Transformed::yes(session_wall_clock(
+                now.call(vec![]),
+                &DataType::Date32,
+                timezone,
+            )));
+        }
+        if let Expr::Cast(Cast { expr: value, field }) = &expr
+            && *field.data_type() == DataType::Date32
+            && matches!(value.get_type(schema)?, DataType::Timestamp(_, Some(_)))
+        {
+            return Ok(Transformed::yes(session_wall_clock(
+                value.as_ref().clone(),
+                field.data_type(),
+                timezone,
+            )));
+        }
+        Ok(Transformed::no(expr))
+    })
+}
+
+fn rewrite_timestamp_casts(
+    plan: LogicalPlan,
+    rewrite_expr: impl Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>,
+) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|plan| {
-        if !has_timestamp_cast(&plan)? {
+        if !needs_timestamp_rewrite(&plan)? {
             return Ok(Transformed::no(plan));
         }
         let schema = merge_schema(&plan.inputs());
         let name_preserver = NamePreserver::new(&plan);
         let rewrite = |expr: Expr| {
             let name = name_preserver.save(&expr);
-            expr.transform_down(|expr| rewriter.rewrite(expr, &schema))
+            expr.transform_down(|expr| rewrite_expr(expr, &schema))
                 .map(|expr| expr.update_data(|expr| name.restore(expr)))
         };
         plan.map_expressions(|expr| {
@@ -400,13 +437,15 @@ impl Rewriter<'_> {
     }
 }
 
-/// Whether the plan node has a cast to TIMESTAMP, which type coercion adds when TIMESTAMP_NTZ
-/// meets TIMESTAMP.
-fn has_timestamp_cast(plan: &LogicalPlan) -> Result<bool> {
+fn is_current_date(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(call) if call.func.inner().is::<CurrentDateFunc>())
+}
+
+fn needs_timestamp_rewrite(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
     plan.apply_expressions(|expr| {
         expr.apply(|expr| {
-            found = matches!(
+            found = is_current_date(expr) || matches!(
                 expr,
                 Expr::Cast(Cast { field, .. })
                     if has_timestamp(field.data_type()) || field.data_type().is_string() || *field.data_type() == DataType::Date32

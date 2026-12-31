@@ -26,6 +26,8 @@ pub struct PlanResolver<'a> {
     config: Arc<PlanConfig>,
     /// Whether the repeated references to a CTE are resolved as scans of the CTE.
     share_ctes: bool,
+    /// A persistent view may use a different time zone from the outer optimizer.
+    view_timezone: bool,
 }
 
 impl<'a> PlanResolver<'a> {
@@ -34,6 +36,7 @@ impl<'a> PlanResolver<'a> {
             ctx,
             config,
             share_ctes: false,
+            view_timezone: false,
         }
     }
 

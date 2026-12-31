@@ -89,7 +89,7 @@ impl CatalogManager {
         let mut output = if self.state()?.is_global_temporary_view_database(database) {
             self.list_global_temporary_views(pattern).await?
         } else {
-            // Catalogs like OneLake and open-source Unity return NotSupported here;
+            // Some catalogs return NotSupported here;
             // treat that as "no views" so ListViews keeps working on those catalogs.
             match self.list_views(database, pattern).await {
                 Ok(v) => v,
@@ -284,10 +284,10 @@ impl CatalogManager {
 
     pub fn view_resolution_context(&self) -> CatalogResult<ViewResolutionContext> {
         let state = self.state()?;
-        Ok(ViewResolutionContext {
-            catalog: state.default_catalog.to_string(),
-            namespace: state.default_database.clone().into(),
-        })
+        Ok(ViewResolutionContext::new(
+            state.default_catalog.to_string(),
+            state.default_database.clone().into(),
+        ))
     }
 
     /// Qualify a persistent view dependency using the defaults saved with its SQL.
@@ -297,17 +297,39 @@ impl CatalogManager {
         reference: &[String],
     ) -> CatalogResult<Vec<String>> {
         let state = self.state()?;
-        if let [first, _, ..] = reference
-            && state.catalogs.contains_key(first.as_str())
-        {
-            return Ok(reference.to_vec());
-        }
+        let reference = match reference {
+            [first, rest @ ..] if rest.len() >= 2 && first == &context.catalog => rest,
+            [first, _, ..] if state.catalogs.contains_key(first.as_str()) => {
+                return Ok(reference.to_vec());
+            }
+            _ => reference,
+        };
         state.get_catalog(&context.catalog)?;
         let mut parts = vec![context.catalog.clone()];
         if reference.len() == 1 {
             parts.extend_from_slice(&context.namespace);
+        } else if reference.len() == 2
+            && let Some(catalog) = &context.schema_catalog
+        {
+            parts.push(catalog.clone());
         }
         parts.extend_from_slice(reference);
+        Ok(parts)
+    }
+
+    /// Compare aliases of the same fully qualified view before replacing it.
+    pub fn view_identity(&self, view: &[String]) -> CatalogResult<Vec<String>> {
+        let state = self.state()?;
+        let (catalog, database, name) = state.resolve_object_reference(view)?;
+        let provider = state.get_catalog(&catalog)?;
+        let mut parts: Vec<String> = provider.canonical_namespace(&database).into();
+        parts.push(name.to_string());
+        if provider.case_insensitive_identifiers() {
+            for part in &mut parts {
+                part.make_ascii_lowercase();
+            }
+        }
+        parts.insert(0, catalog.to_string());
         Ok(parts)
     }
 

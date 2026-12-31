@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ruff: noqa: S106, S608
-"""Managed Delta tables on storage that Sail reaches only with the credentials that Unity Catalog issues."""
+"""Unity Catalog tables on storage that Sail reaches only with the credentials that Unity Catalog issues."""
 
 from __future__ import annotations
 
@@ -1125,13 +1125,32 @@ def test_vended_credentials_default_disabled_skips_uc_vending_and_uses_ambient_c
         assert proxy_no_ambient.snapshot_credential_requests() == [], proxy_no_ambient.snapshot_credential_requests()
 
 
-def test_external_delta_empty_replace_skips_vended_credentials_request(
+def test_external_parquet_credentials(spark: SparkSession, new_session: SparkSession, vended_storage: VendedStorage):
+    table = _table()
+    prefix = f"ext/parquet_{uuid.uuid4().hex[:8]}/"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING PARQUET LOCATION 's3://unity/{prefix}'").collect()
+    try:
+        mark = _mark(vended_storage)
+        spark.sql(f"INSERT INTO {table} VALUES (17)")
+        issued, sent = _usage(vended_storage, prefix, mark)
+        assert len(issued) == 1
+        assert "s3:PutObject" in issued[0][1]
+        assert {key for op, _, _, key in sent if op == "PutObject"} == {issued[0][0]}
+        mark = _mark(vended_storage)
+        assert new_session.sql(f"SELECT id FROM {table}").collect() == [(17,)]
+        issued, sent = _usage(vended_storage, prefix, mark)
+        assert [actions for _, actions, _ in issued] == [READ]
+        assert {key for op, _, _, key in sent if op == "GetObject"} == {issued[0][0]}
+    finally:
+        spark.sql(f"DROP TABLE {table}").collect()
+
+
+def test_external_delta_replace_reuses_vended_credentials(
     sail_mode: SailMode,
     vended_storage: VendedStorage,
     vended_unity_url: str,
 ):
-    """Empty DDL CREATE OR REPLACE TABLE / REPLACE TABLE on an external Unity Catalog Delta table
-    with `vended_credentials = true` must issue 0 `/credentials` requests and use ambient credentials."""
+    """A registered external table reuses its ID-bound write credential across in-place replacements."""
     table = _table()
     ext_prefix = f"ext/replace_ext_{uuid.uuid4().hex[:8]}"
     location = f"s3://unity/{ext_prefix}"
@@ -1152,8 +1171,12 @@ def test_external_delta_empty_replace_skips_vended_credentials_request(
         session.sql(f"INSERT INTO {table} VALUES (1, 'init')").collect()
         assert session.sql(f"SELECT id, val FROM {table}").collect() == [(1, "init")]
 
-        # Empty DDL CREATE OR REPLACE TABLE and REPLACE TABLE on the external table must not
-        # request storage credentials from Unity Catalog.
+        assert [(path.split("/")[-1], op, status) for path, op, status in proxy.snapshot_credential_requests()] == [
+            ("temporary-table-credentials", "READ_WRITE", requests.codes.ok)
+        ]
+        issued, _ = _usage(vended_storage, f"{ext_prefix}/")
+        write_keys = {key for key, actions, _ in issued if "s3:PutObject" in actions}
+        assert len(write_keys) == 1
         proxy.clear_requests()
         mark = _mark(vended_storage)
         session.sql(
@@ -1173,8 +1196,8 @@ def test_external_delta_empty_replace_skips_vended_credentials_request(
 
         issued, sent = _usage(vended_storage, f"{ext_prefix}/", mark)
         assert issued == [], f"expected no STS credentials issued for external table {table}, got {issued}"
-        assert sent, f"expected ambient storage requests for external table {table}"
-        assert {entry[3] for entry in sent} == {STORE_USER}, sent
+        assert sent
+        assert {entry[3] for entry in sent} == write_keys
         session.sql(f"DROP TABLE {table}").collect()
 
 

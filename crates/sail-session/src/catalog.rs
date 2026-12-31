@@ -150,7 +150,7 @@ pub fn create_catalog_manager(
                     name,
                     uri,
                     default_catalog,
-                    token,
+                    auth,
                     user_agent,
                     vended_credentials,
                     cache,
@@ -160,10 +160,7 @@ pub fn create_catalog_manager(
                     &cache_manager,
                     &runtime,
                     || {
-                        let options = user_agent.as_ref().map(|user_agent| {
-                            HashMap::from([("user_agent".to_string(), user_agent.clone())])
-                        });
-                        let config = UnityCatalogConfig::new(uri.clone(), token, options)?;
+                        let config = UnityCatalogConfig::from_catalog(uri.clone(), auth, user_agent.clone())?;
                         let credentials = config
                             .get_credential_provider()
                             .map(|credentials| {

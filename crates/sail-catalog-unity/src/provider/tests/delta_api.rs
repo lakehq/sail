@@ -1504,7 +1504,8 @@ async fn test_delta_config_advertised_endpoints_gate_credentials_staging_load_an
             "events",
             TableStorageCredentialsRequest {
                 format: LakehouseFormat::Delta,
-                table_id: Some(DELTA_TABLE_ID.to_string()),
+                // Managed Delta credentials are fetched by name.
+                table_id: None,
                 location: DELTA_TABLE_URI.to_string(),
                 access: StorageAccess::Read,
                 staging_table_id: None,
