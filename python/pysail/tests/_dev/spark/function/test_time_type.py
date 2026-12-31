@@ -2915,13 +2915,28 @@ def test_constant_folded_nullable_struct_children_in_intersect_and_predicates(sp
             ).collect()
         ]
         assert partial_rows == [(0,)]
+
+        const_cmp_row = spark.sql(
+            """
+            SELECT
+                named_struct('a', TRY_CAST('1' AS INT), 'b', 2)
+                    = named_struct('a', CAST(NULL AS INT), 'b', 2) AS eq_null,
+                named_struct('a', TRY_CAST('1' AS INT), 'b', 2)
+                    IN (named_struct('a', CAST(NULL AS INT), 'b', 2), named_struct('a', 1, 'b', 2)) AS in_match,
+                size(array(
+                    named_struct('a', TRY_CAST('1' AS INT), 'b', 2),
+                    named_struct('a', CASE WHEN 1 = 0 THEN 1 END, 'b', 2)
+                )) AS arr_len
+            """
+        ).collect()[0]
+        assert tuple(const_cmp_row) == (False, True, 2)
     finally:
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
 
 
 @pytest.mark.spark(
     skip_if_jvm=True,
-    reason="Tests Arrow Dictionary, RunEndEncoded, LargeUtf8, and Utf8View keys in map_zip_with temporal/string coercion",
+    reason="Tests Arrow Dictionary, RunEndEncoded, LargeUtf8, and Utf8View keys and outer-encoded maps in map_zip_with",
 )
 def test_map_zip_with_encoded_and_large_string_temporal_keys(spark, tmp_path):
     orig_tz = spark.conf.get("spark.sql.session.timeZone")
@@ -2953,6 +2968,18 @@ def test_map_zip_with_encoded_and_large_string_temporal_keys(spark, tmp_path):
         )
         large_s = pa.array(["09:15:30.1", "09:15:30.12"], type=pa.large_string())
         view_s = pa.array(["2024-07-15 12:00:00", "2024-03-10 01:00:00"], type=pa.string_view())
+        outer_dict_t3 = pa.DictionaryArray.from_arrays(
+            idx,
+            pa.array([[(33_330_100, 10)], [(33_330_123, 10)]], type=pa.map_(pa.time32("ms"), pa.int32())),
+        )
+        outer_dict_str = pa.DictionaryArray.from_arrays(
+            idx,
+            pa.array([[("09:15:30.1", 20)], [("09:15:30.1", 20)]], type=pa.map_(pa.string(), pa.int32())),
+        )
+        outer_ree_int = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 2], type=pa.int32()),
+            pa.array([[(1, 10)], [(2, 30)]], type=pa.map_(pa.int32(), pa.int32())),
+        )
 
         schema = pa.schema(
             [
@@ -2963,6 +2990,9 @@ def test_map_zip_with_encoded_and_large_string_temporal_keys(spark, tmp_path):
                 pa.field("ds", dict_s.type),
                 pa.field("ls", pa.large_string()),
                 pa.field("vs", pa.string_view()),
+                pa.field("od_t3", outer_dict_t3.type),
+                pa.field("od_str", outer_dict_str.type),
+                pa.field("or_int", outer_ree_int.type),
             ]
         )
         ipc_path = tmp_path / "map_zip_encoded_keys.arrow"
@@ -2975,6 +3005,9 @@ def test_map_zip_with_encoded_and_large_string_temporal_keys(spark, tmp_path):
                 "ds": dict_s,
                 "ls": large_s,
                 "vs": view_s,
+                "od_t3": outer_dict_t3,
+                "od_str": outer_dict_str,
+                "or_int": outer_ree_int,
             },
             schema=schema,
         )
@@ -2992,15 +3025,34 @@ def test_map_zip_with_encoded_and_large_string_temporal_keys(spark, tmp_path):
                     id,
                     CAST(map_zip_with(map(t2, 10), map(ls, 20), (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_t2_ls,
                     CAST(map_zip_with(map(ree_t3, 10), map('09:15:30.1', 20), (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_ree,
-                    CAST(map_zip_with(map(ts, 10), map(vs, 20), (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_ts_vs
+                    CAST(map_zip_with(map(ts, 10), map(vs, 20), (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_ts_vs,
+                    CAST(map_zip_with(od_t3, od_str, (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_outer_dict_lambda,
+                    CAST(map_zip_with(od_t3, od_str, 99) AS STRING) AS m_outer_dict_val,
+                    CAST(map_zip_with(or_int, map(1, 5), (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)) AS STRING) AS m_outer_ree_int
                 FROM v_mzk
                 ORDER BY id
                 """
             ).collect()
         ]
         assert non_ansi_rows == [
-            (1, "{09:15:30.1 -> 30}", "{09:15:30.1 -> 30}", "{2024-07-15 12:00:00 -> 30}"),
-            (2, "{09:15:30.12 -> 30}", "{09:15:30.123 -> 10, 09:15:30.1 -> 20}", "{2024-03-10 01:00:00 -> 30}"),
+            (
+                1,
+                "{09:15:30.1 -> 30}",
+                "{09:15:30.1 -> 30}",
+                "{2024-07-15 12:00:00 -> 30}",
+                "{09:15:30.1 -> 30}",
+                "{09:15:30.1 -> 99}",
+                "{1 -> 15}",
+            ),
+            (
+                2,
+                "{09:15:30.12 -> 30}",
+                "{09:15:30.123 -> 10, 09:15:30.1 -> 20}",
+                "{2024-03-10 01:00:00 -> 30}",
+                "{09:15:30.123 -> 10, 09:15:30.1 -> 20}",
+                "{09:15:30.123 -> 99, 09:15:30.1 -> 99}",
+                "{2 -> 30, 1 -> 5}",
+            ),
         ]
 
         spark.conf.set("spark.sql.ansi.enabled", "true")

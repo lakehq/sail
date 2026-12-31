@@ -948,5 +948,150 @@ def test_nested_dictionary_and_ree_struct_coercion_and_to_schema(spark, tmp_path
             (10, "struct<k:int,d_sub:struct<a:int,extra:int>>", "{10, {10, null}}"),
             (20, "struct<k:int,d_sub:struct<a:int,extra:int>>", "{20, {20, null}}"),
         ]
+
+        # Top-level Dictionary- and RunEndEncoded-wrapped Struct columns must also unpack before
+        # name-based df.to(schema) projection (filling missing `extra` with NULL rather than
+        # mapping `b=999` positionally, and supporting 3-field target schemas).
+        b_vals = pa.array([999, 888], type=pa.int32())
+        top_dict = pa.DictionaryArray.from_arrays(idx, pa.StructArray.from_arrays([ints, b_vals], names=["a", "b"]))
+        top_ree = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 2], type=pa.int32()),
+            pa.StructArray.from_arrays([ints, b_vals], names=["a", "b"]),
+        )
+        top_ipc_path = tmp_path / "top_encoded_struct.arrow"
+        top_tbl = pa.table({"id": ints, "top_dict": top_dict, "top_ree": top_ree})
+        with pa.OSFile(str(top_ipc_path), "wb") as sink, pa.ipc.new_file(sink, top_tbl.schema) as writer:
+            writer.write_table(top_tbl)
+        top_df = spark.read.format("arrow").load(str(top_ipc_path))
+
+        for col_name in ["top_dict", "top_ree"]:
+            two_field_schema = StructType(
+                [
+                    StructField("id", IntegerType(), True),
+                    StructField(
+                        col_name,
+                        StructType(
+                            [
+                                StructField("a", IntegerType(), True),
+                                StructField("extra", IntegerType(), True),
+                            ]
+                        ),
+                        True,
+                    ),
+                ]
+            )
+            two_field_rows = sorted(
+                (
+                    tuple(r)
+                    for r in top_df.select("id", col_name)
+                    .to(two_field_schema)
+                    .selectExpr("id", f"typeof({col_name})", f"CAST({col_name} AS STRING)")
+                    .collect()
+                ),
+                key=lambda r: r[0],
+            )
+            assert two_field_rows == [
+                (10, "struct<a:int,extra:int>", "{10, null}"),
+                (20, "struct<a:int,extra:int>", "{20, null}"),
+            ]
+
+            three_field_schema = StructType(
+                [
+                    StructField("id", IntegerType(), True),
+                    StructField(
+                        col_name,
+                        StructType(
+                            [
+                                StructField("a", IntegerType(), True),
+                                StructField("b", IntegerType(), True),
+                                StructField("extra", IntegerType(), True),
+                            ]
+                        ),
+                        True,
+                    ),
+                ]
+            )
+            three_field_rows = sorted(
+                (
+                    tuple(r)
+                    for r in top_df.select("id", col_name)
+                    .to(three_field_schema)
+                    .selectExpr("id", f"typeof({col_name})", f"CAST({col_name} AS STRING)")
+                    .collect()
+                ),
+                key=lambda r: r[0],
+            )
+            assert three_field_rows == [
+                (10, "struct<a:int,b:int,extra:int>", "{10, 999, null}"),
+                (20, "struct<a:int,b:int,extra:int>", "{20, 888, null}"),
+            ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_populated_map_with_timestamp_ntz_and_struct_in_session_timezone_struct_cast(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        cases = [
+            (
+                "America/New_York",
+                "TIMESTAMP_NTZ '2024-11-03 01:30:00'",
+                "DATE '2024-11-03'",
+                ("2024-11-03 01:30:00", 1730611800, "2024-11-03 00:00:00", 1730606400),
+            ),
+            (
+                "+05:30:45",
+                "TIMESTAMP_NTZ '2024-03-10 00:30:00'",
+                "DATE '2024-03-10'",
+                ("2024-03-10 00:30:00", 1710010755, "2024-03-10 00:00:00", 1710008955),
+            ),
+            (
+                "SystemV/EST5EDT",
+                "TIMESTAMP_NTZ '2024-03-10 02:30:00'",
+                "DATE '2024-03-10'",
+                ("2024-03-10 02:30:00", 1710055800, "2024-03-10 00:00:00", 1710046800),
+            ),
+        ]
+        map_shapes = [
+            (
+                "map(TIMESTAMP_NTZ '2024-01-01 00:00:00', named_struct('x', 1))",
+                "MAP<TIMESTAMP_NTZ, STRUCT<x: INT>>",
+                "{2024-01-01 00:00:00 -> {1}}",
+            ),
+            (
+                "map(1, named_struct('x', 1, 'ntz', TIMESTAMP_NTZ '2024-01-01 00:00:00'))",
+                "MAP<INT, STRUCT<x: INT, ntz: TIMESTAMP_NTZ>>",
+                "{1 -> {1, 2024-01-01 00:00:00}}",
+            ),
+            (
+                "map(named_struct('x', 1, 'ntz', TIMESTAMP_NTZ '2024-01-01 00:00:00'), 1)",
+                "MAP<STRUCT<x: INT, ntz: TIMESTAMP_NTZ>, INT>",
+                "{{1, 2024-01-01 00:00:00} -> 1}",
+            ),
+            (
+                "map()",
+                "MAP<TIMESTAMP_NTZ, STRUCT<x: INT>>",
+                "{}",
+            ),
+        ]
+        for tz, ntz_lit, d_lit, exp_prefix in cases:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            for map_expr, map_ddl, exp_map in map_shapes:
+                query = f"""
+                    SELECT
+                        CAST(s.ts AS STRING) AS sts,
+                        unix_seconds(s.ts) AS ts_sec,
+                        CAST(s.d AS STRING) AS sd,
+                        unix_seconds(s.d) AS d_sec,
+                        CAST(s.m AS STRING) AS sm
+                    FROM (
+                        SELECT CAST(
+                            named_struct('ts', {ntz_lit}, 'd', {d_lit}, 'm', {map_expr})
+                            AS STRUCT<ts: TIMESTAMP, d: TIMESTAMP, m: {map_ddl}>
+                        ) AS s
+                    )
+                """  # noqa: S608
+                row = spark.sql(query).collect()[0]
+                assert tuple(row) == (*exp_prefix, exp_map)
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)

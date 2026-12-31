@@ -410,3 +410,33 @@ def test_insert_rejects_mismatched_nested_struct_arity_and_incompatible_struct_c
     finally:
         spark.sql("DROP TABLE IF EXISTS t_ins_top_struct")
         spark.sql("DROP TABLE IF EXISTS t_ins_nested_struct")
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Asserts Sail DataFusion physical EXPLAIN plan for multi-level Parquet nested leaf pruning, predicate pushdown, and spark_concat flattening",
+)
+def test_parquet_nested_struct_pruning_pushdown_and_concat_flattening(spark, tmp_path):
+    pq_dir = tmp_path / "nested_pruning_pq"
+    spark.sql(
+        """
+        SELECT
+            named_struct('sub', named_struct('leaf', id * 100 + 42, 'b', id * 10)) AS s
+        FROM RANGE(3)
+        """
+    ).write.parquet(str(pq_dir))
+    spark.read.parquet(str(pq_dir)).createOrReplaceTempView("v_nested_pq_prune")
+
+    query = "SELECT s.sub.leaf FROM v_nested_pq_prune WHERE s.sub.b = 10"
+    assert [tuple(r) for r in spark.sql(query).collect()] == [(142,)]
+
+    explain_pq = "\n".join(r[0] for r in spark.sql(f"EXPLAIN {query}").collect())
+    assert "spark_struct_rename" not in explain_pq, explain_pq
+    assert "get_field(s@0, sub, leaf)" in explain_pq, explain_pq
+    assert "predicate=get_field(s@0, sub, b) = 10" in explain_pq, explain_pq
+
+    concat_query = "SELECT concat(concat(array(CASE WHEN id = 0 THEN 1 END), array(1)), array(2)) FROM RANGE(2)"
+    assert [r[0] for r in spark.sql(concat_query).collect()] == [[1, 1, 2], [None, 1, 2]]
+    explain_concat = "\n".join(r[0] for r in spark.sql(f"EXPLAIN {concat_query}").collect())
+    physical_section = explain_concat.split("physical_plan")[-1]
+    assert physical_section.count("spark_concat(") == 1, explain_concat

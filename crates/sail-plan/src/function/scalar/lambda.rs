@@ -13,7 +13,7 @@ use datafusion_expr::{
 };
 use datafusion_functions_nested::expr_fn;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::coerced_type_field;
+use sail_common_datafusion::metadata::{cast_output_nullable, coerced_type_field};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_aggregate::{ArrayAggregate, accumulator_field};
@@ -647,7 +647,23 @@ fn map_key_type(data_type: &DataType) -> Option<&DataType> {
     let DataType::Struct(fields) = entries.data_type() else {
         return None;
     };
-    fields.first().map(|field| field.data_type())
+    fields
+        .first()
+        .map(|field| unwrap_dictionary_and_ree(field.data_type()))
+}
+
+fn unpack_outer_encoded_map(map: expr::Expr, schema: &DFSchema) -> PlanResult<expr::Expr> {
+    let (_, src_field) = map.to_field(schema)?;
+    let leaf = unwrap_dictionary_and_ree(src_field.data_type());
+    if src_field.data_type() != leaf && matches!(leaf, DataType::Map(..)) {
+        let out_nullable = cast_output_nullable(src_field.as_ref(), leaf);
+        Ok(expr::Expr::Cast(datafusion_expr::Cast::new_from_field(
+            Box::new(map),
+            Arc::new(Field::new("cast", leaf.clone(), out_nullable)),
+        )))
+    } else {
+        Ok(map)
+    }
 }
 
 fn rewrite_map_zip_with_temporal_key(
@@ -658,8 +674,7 @@ fn rewrite_map_zip_with_temporal_key(
     session_timezone: &Arc<str>,
 ) -> PlanResult<expr::Expr> {
     let map_type = map.get_type(schema.as_ref())?;
-    let map_leaf = unwrap_dictionary_and_ree(&map_type);
-    let DataType::Map(entries, _) = map_leaf else {
+    let DataType::Map(entries, _) = &map_type else {
         return Ok(map);
     };
     let DataType::Struct(fields) = entries.data_type() else {
@@ -742,11 +757,6 @@ fn rewrite_map_zip_with_temporal_key(
         }
         _ => return Ok(map),
     };
-    let map = if &map_type == map_leaf {
-        map
-    } else {
-        cast(map, map_leaf.clone())
-    };
     let lambda = expr::Expr::Lambda(Lambda::new(
         vec![key_parameter.to_owned(), value_parameter.to_owned()],
         body,
@@ -764,6 +774,8 @@ fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let plan_config = input.function_context.plan_config;
     let (left, right, function) = input.arguments.three()?;
+    let left = unpack_outer_encoded_map(left, schema.as_ref())?;
+    let right = unpack_outer_encoded_map(right, schema.as_ref())?;
     let (mut left, mut right, function) = bind_zip_function(
         "map_zip_with",
         left,

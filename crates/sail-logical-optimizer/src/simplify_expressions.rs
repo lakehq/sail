@@ -2,20 +2,26 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion::optimizer::simplify_expressions::SimplifyExpressions as DataFusionSimplifyExpressions;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::optimizer::simplify_expressions::{
+    ExprSimplifier, SimplifyContext, SimplifyExpressions as DataFusionSimplifyExpressions,
+};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchema, Result, ScalarValue};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, ScalarValue};
+use datafusion_expr::expr::{Cast, ScalarFunction};
 use datafusion_expr::expr_rewriter::NamePreserver;
+use datafusion_expr::logical_plan::{Aggregate, Distinct, DistinctOn, Projection, Window};
+use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF,
-    WindowFunctionDefinition, lit,
+    WindowFunctionDefinition, WriteOp, lit,
 };
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
-use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::r#struct::struct_rename::{StructRename, retype_scalar_nested_fields};
 
 use crate::nested_cast::rewrite_plan_casts;
 
@@ -40,9 +46,14 @@ impl OptimizerRule for SimplifyExpressions {
         // Folding first exposes constants written as casts or constant expressions.
         rewrite_plan_casts(plan)?
             .transform_data(|plan| {
-                preserve_nested_nullability_across_simplify(plan, |plan| {
-                    self.0.rewrite(plan, config)
-                })
+                let pre_output_schema = Arc::clone(plan.schema());
+                let simplified = self.0.rewrite(plan, config)?;
+                if !simplified.transformed {
+                    return Ok(simplified);
+                }
+                let plan = harmonize_plan_nested_nullability(simplified.data, config)?.data;
+                let plan = restore_plan_output_nested_nullability(plan, &pre_output_schema)?.data;
+                Ok(Transformed::yes(plan))
             })?
             .transform_data(|plan| {
                 let mut candidate = false;
@@ -116,111 +127,699 @@ fn has_nullable_nested_field(data_type: &DataType) -> bool {
     }
 }
 
-fn is_pinnable_nested_constructor(expr: &Expr) -> bool {
-    match expr {
-        Expr::ScalarFunction(func) => !func.func.inner().is::<StructRename>(),
-        Expr::HigherOrderFunction(_) => true,
-        _ => false,
-    }
+fn is_nested_field_tightening_or_eq(source: &Field, target: &Field) -> bool {
+    source.name() == target.name()
+        && source.metadata() == target.metadata()
+        && (!source.is_nullable() || target.is_nullable())
+        && is_nested_nullability_tightening_or_eq(source.data_type(), target.data_type())
 }
 
-fn plan_schema_for_simplify(plan: &LogicalPlan) -> Result<DFSchema> {
-    match plan {
-        LogicalPlan::TableScan(scan) => {
-            DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())
+fn is_nested_nullability_tightening_or_eq(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        (DataType::Struct(sa), DataType::Struct(ta)) => {
+            sa.len() == ta.len()
+                && sa
+                    .iter()
+                    .zip(ta.iter())
+                    .all(|(sf, tf)| is_nested_field_tightening_or_eq(sf, tf))
         }
-        _ => Ok(merge_schema(&plan.inputs())),
+        (DataType::List(sf), DataType::List(tf))
+        | (DataType::LargeList(sf), DataType::LargeList(tf))
+        | (DataType::ListView(sf), DataType::ListView(tf))
+        | (DataType::LargeListView(sf), DataType::LargeListView(tf)) => {
+            is_nested_field_tightening_or_eq(sf, tf)
+        }
+        (DataType::FixedSizeList(sf, sn), DataType::FixedSizeList(tf, tn)) => {
+            sn == tn && is_nested_field_tightening_or_eq(sf, tf)
+        }
+        (DataType::Map(sf, ss), DataType::Map(tf, ts)) => {
+            ss == ts && is_nested_field_tightening_or_eq(sf, tf)
+        }
+        (DataType::Dictionary(sk, sv), DataType::Dictionary(tk, tv)) => {
+            sk == tk && is_nested_nullability_tightening_or_eq(sv, tv)
+        }
+        (DataType::RunEndEncoded(sr, sv), DataType::RunEndEncoded(tr, tv)) => {
+            sr == tr && is_nested_field_tightening_or_eq(sv, tv)
+        }
+        _ => source == target,
     }
 }
 
-/// Preserves nested child nullability across DataFusion's constant folder (`ConstEvaluator`),
-/// which otherwise replaces nullable child expressions inside `StructFromFields`, array/map
-/// constructors, and higher-order functions with non-null `Expr::Literal`s and tightens the
-/// enclosing container's `DataType` after `TypeCoercion` has already completed.
-fn preserve_nested_nullability_across_simplify(
-    plan: LogicalPlan,
-    simplify: impl FnOnce(LogicalPlan) -> Result<Transformed<LogicalPlan>>,
-) -> Result<Transformed<LogicalPlan>> {
-    let mut has_candidate = false;
-    plan.apply_expressions(|expr| {
-        has_candidate = expr.exists(|e| Ok(is_pinnable_nested_constructor(e)))?;
-        Ok(if has_candidate {
-            TreeNodeRecursion::Stop
-        } else {
-            TreeNodeRecursion::Continue
-        })
-    })?;
-    if !has_candidate {
-        return simplify(plan);
-    }
+fn differs_only_by_nested_nullability(source: &DataType, target: &DataType) -> bool {
+    source != target && is_nested_nullability_tightening_or_eq(source, target)
+}
 
-    let schema = plan_schema_for_simplify(&plan)?;
-    let names = NamePreserver::new(&plan);
-    let pin = |expr: Expr| {
-        let name = names.save(&expr);
-        expr.transform_up(|e| {
-            if !is_pinnable_nested_constructor(&e) {
-                return Ok(Transformed::no(e));
-            }
-            let Ok((_, field)) = e.to_field(&schema) else {
-                return Ok(Transformed::no(e));
-            };
-            if !field.metadata().is_empty() || !has_nullable_nested_field(field.data_type()) {
-                return Ok(Transformed::no(e));
-            }
-            let dt = field.data_type().clone();
-            Ok(Transformed::yes(
-                ScalarUDF::from(StructRename::new(dt)).call(vec![e]),
-            ))
-        })
-        .map(|res| res.update_data(|e| name.restore(e)))
+fn union_nested_field_nullability(a: &Field, b: &Field) -> Option<FieldRef> {
+    if a.name() != b.name() || a.metadata() != b.metadata() {
+        return None;
+    }
+    let dt = union_nested_nullability(a.data_type(), b.data_type())?;
+    Some(Arc::new(
+        Field::new(a.name(), dt, a.is_nullable() || b.is_nullable())
+            .with_metadata(a.metadata().clone()),
+    ))
+}
+
+fn union_nested_nullability(a: &DataType, b: &DataType) -> Option<DataType> {
+    if a == b {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        (DataType::Struct(fa), DataType::Struct(fb)) if fa.len() == fb.len() => {
+            let fields = fa
+                .iter()
+                .zip(fb.iter())
+                .map(|(sa, sb)| union_nested_field_nullability(sa, sb))
+                .collect::<Option<Vec<_>>>()?;
+            Some(DataType::Struct(fields.into()))
+        }
+        (DataType::List(fa), DataType::List(fb)) => {
+            Some(DataType::List(union_nested_field_nullability(fa, fb)?))
+        }
+        (DataType::LargeList(fa), DataType::LargeList(fb)) => {
+            Some(DataType::LargeList(union_nested_field_nullability(fa, fb)?))
+        }
+        (DataType::FixedSizeList(fa, sa), DataType::FixedSizeList(fb, sb)) if sa == sb => Some(
+            DataType::FixedSizeList(union_nested_field_nullability(fa, fb)?, *sa),
+        ),
+        (DataType::ListView(fa), DataType::ListView(fb)) => {
+            Some(DataType::ListView(union_nested_field_nullability(fa, fb)?))
+        }
+        (DataType::LargeListView(fa), DataType::LargeListView(fb)) => Some(
+            DataType::LargeListView(union_nested_field_nullability(fa, fb)?),
+        ),
+        (DataType::Map(fa, sa), DataType::Map(fb, sb)) if sa == sb => {
+            Some(DataType::Map(union_nested_field_nullability(fa, fb)?, *sa))
+        }
+        (DataType::Dictionary(ka, va), DataType::Dictionary(kb, vb)) if ka == kb => Some(
+            DataType::Dictionary(ka.clone(), Box::new(union_nested_nullability(va, vb)?)),
+        ),
+        (DataType::RunEndEncoded(ra, va), DataType::RunEndEncoded(rb, vb)) if ra == rb => Some(
+            DataType::RunEndEncoded(Arc::clone(ra), union_nested_field_nullability(va, vb)?),
+        ),
+        _ => None,
+    }
+}
+
+fn union_all_nested_nullability(types: &[DataType]) -> Option<DataType> {
+    let first = types.first()?;
+    if !first.is_nested() {
+        return None;
+    }
+    let mut acc = first.clone();
+    for dt in types.iter().skip(1) {
+        acc = union_nested_nullability(&acc, dt)?;
+    }
+    types.iter().any(|dt| dt != &acc).then_some(acc)
+}
+
+fn restore_nested_type(
+    expr: Expr,
+    current_dt: &DataType,
+    target_dt: &DataType,
+    target_field: Option<&FieldRef>,
+) -> Expr {
+    if !differs_only_by_nested_nullability(current_dt, target_dt) {
+        return expr;
+    }
+    if let Expr::Literal(ref scalar, ref lit_meta) = expr
+        && let Ok(retyped) = retype_scalar_nested_fields(scalar, target_dt)
+        && &retyped.data_type() == target_dt
+    {
+        let meta = match target_field {
+            Some(tf) if !tf.metadata().is_empty() => Some(FieldMetadata::from(tf.metadata())),
+            _ => lit_meta.clone(),
+        };
+        return Expr::Literal(retyped, meta);
+    }
+    let renamed = ScalarUDF::from(StructRename::new(target_dt.clone())).call(vec![expr]);
+    match target_field {
+        Some(tf) if !tf.metadata().is_empty() => {
+            Expr::Cast(Cast::new_from_field(Box::new(renamed), Arc::clone(tf)))
+        }
+        _ => renamed,
+    }
+}
+
+fn plan_schema_for_simplify(plan: &LogicalPlan) -> Result<DFSchemaRef> {
+    if let LogicalPlan::Dml(dml) = plan
+        && let WriteOp::MergeInto(_) = &dml.op
+    {
+        return Ok(Arc::new(dml.merge_schema()?));
+    }
+    if !plan.inputs().is_empty() {
+        return Ok(Arc::new(merge_schema(&plan.inputs())));
+    }
+    if let LogicalPlan::TableScan(scan) = plan {
+        return Ok(Arc::new(DFSchema::try_from_qualified_schema(
+            scan.table_name.clone(),
+            &scan.source.schema(),
+        )?));
+    }
+    Ok(Arc::new(DFSchema::empty()))
+}
+
+fn harmonize_expr_slots(slots: &mut [&mut Expr], schema: &DFSchema) -> bool {
+    if slots.len() < 2 {
+        return false;
+    }
+    let Some(types) = slots
+        .iter()
+        .map(|e| e.get_type(schema).ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
     };
-    let pinned_result = plan.clone().map_expressions(|expr| {
-        if matches!(expr, Expr::GroupingSet(_)) {
-            expr.map_children(pin)
-        } else {
-            pin(expr)
+    let Some(common) = union_all_nested_nullability(&types) else {
+        return false;
+    };
+    let mut changed = false;
+    for (slot, dt) in slots.iter_mut().zip(types) {
+        if differs_only_by_nested_nullability(&dt, &common) {
+            let prev = std::mem::replace(*slot, Expr::Literal(ScalarValue::Null, None));
+            **slot = restore_nested_type(prev, &dt, &common, None);
+            changed = true;
         }
-    })?;
-    if !pinned_result.transformed {
-        return simplify(plan);
     }
+    changed
+}
 
-    let simplified = simplify(pinned_result.data)?;
-    if !simplified.transformed {
+fn harmonize_cross_schema_pair(
+    lhs: &mut Expr,
+    left_schema: &DFSchema,
+    rhs: &mut Expr,
+    right_schema: &DFSchema,
+) -> bool {
+    let (Ok(lt), Ok(rt)) = (lhs.get_type(left_schema), rhs.get_type(right_schema)) else {
+        return false;
+    };
+    if lt == rt {
+        return false;
+    }
+    let Some(common) = union_nested_nullability(&lt, &rt) else {
+        return false;
+    };
+    let prev_l = std::mem::replace(lhs, Expr::Literal(ScalarValue::Null, None));
+    *lhs = restore_nested_type(prev_l, &lt, &common, None);
+    let prev_r = std::mem::replace(rhs, Expr::Literal(ScalarValue::Null, None));
+    *rhs = restore_nested_type(prev_r, &rt, &common, None);
+    true
+}
+
+fn harmonize_udf_args<F: datafusion_expr::type_coercion::functions::UDFCoercionExt>(
+    args: Vec<Expr>,
+    udf: &F,
+    schema: &DFSchema,
+) -> (Vec<Expr>, bool) {
+    if args.len() < 2 {
+        return (args, false);
+    }
+    let Some(arg_fields) = args
+        .iter()
+        .map(|a| a.to_field(schema).ok().map(|(_, f)| f))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return (args, false);
+    };
+    if arg_fields
+        .iter()
+        .filter(|f| f.data_type().is_nested())
+        .count()
+        < 2
+    {
+        return (args, false);
+    }
+    let Ok(target_fields) = fields_with_udf(&arg_fields, udf) else {
+        return (args, false);
+    };
+    if target_fields.len() != args.len() {
+        return (args, false);
+    }
+    let mut changed = false;
+    let out = args
+        .into_iter()
+        .zip(arg_fields.iter().zip(target_fields.iter()))
+        .map(|(arg, (cur, tgt))| {
+            if differs_only_by_nested_nullability(cur.data_type(), tgt.data_type()) {
+                changed = true;
+                restore_nested_type(arg, cur.data_type(), tgt.data_type(), None)
+            } else {
+                arg
+            }
+        })
+        .collect();
+    (out, changed)
+}
+
+fn harmonize_expr_node(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let (out, changed) = match expr {
+        Expr::BinaryExpr(mut binary) => {
+            let changed = harmonize_expr_slots(&mut [&mut binary.left, &mut binary.right], schema);
+            (Expr::BinaryExpr(binary), changed)
+        }
+        Expr::Case(mut case) => {
+            let mut changed = false;
+            if let Some(ref mut base) = case.expr {
+                let mut when_slots: Vec<&mut Expr> =
+                    Vec::with_capacity(1 + case.when_then_expr.len());
+                when_slots.push(base.as_mut());
+                for (w, _) in &mut case.when_then_expr {
+                    when_slots.push(w.as_mut());
+                }
+                changed |= harmonize_expr_slots(&mut when_slots, schema);
+            }
+            let mut then_slots: Vec<&mut Expr> = Vec::with_capacity(1 + case.when_then_expr.len());
+            for (_, t) in &mut case.when_then_expr {
+                then_slots.push(t.as_mut());
+            }
+            if let Some(ref mut else_expr) = case.else_expr {
+                then_slots.push(else_expr.as_mut());
+            }
+            changed |= harmonize_expr_slots(&mut then_slots, schema);
+            (Expr::Case(case), changed)
+        }
+        Expr::InList(mut in_list) => {
+            let mut slots: Vec<&mut Expr> = Vec::with_capacity(1 + in_list.list.len());
+            slots.push(in_list.expr.as_mut());
+            for item in &mut in_list.list {
+                slots.push(item);
+            }
+            let changed = harmonize_expr_slots(&mut slots, schema);
+            (Expr::InList(in_list), changed)
+        }
+        Expr::Between(mut between) => {
+            let changed = harmonize_expr_slots(
+                &mut [&mut between.expr, &mut between.low, &mut between.high],
+                schema,
+            );
+            (Expr::Between(between), changed)
+        }
+        Expr::ScalarFunction(ScalarFunction { func, args }) => {
+            let (new_args, changed) = harmonize_udf_args(args, func.as_ref(), schema);
+            (
+                Expr::ScalarFunction(ScalarFunction::new_udf(func, new_args)),
+                changed,
+            )
+        }
+        Expr::AggregateFunction(mut agg) => {
+            let (new_args, changed) =
+                harmonize_udf_args(agg.params.args, agg.func.as_ref(), schema);
+            agg.params.args = new_args;
+            (Expr::AggregateFunction(agg), changed)
+        }
+        Expr::WindowFunction(mut win) => {
+            let (new_args, changed) = match &win.fun {
+                WindowFunctionDefinition::AggregateUDF(func) => {
+                    harmonize_udf_args(win.params.args, func.as_ref(), schema)
+                }
+                WindowFunctionDefinition::WindowUDF(func) => {
+                    harmonize_udf_args(win.params.args, func.as_ref(), schema)
+                }
+            };
+            win.params.args = new_args;
+            (Expr::WindowFunction(win), changed)
+        }
+        other => (other, false),
+    };
+    Ok(if changed {
+        Transformed::yes(out)
+    } else {
+        Transformed::no(out)
+    })
+}
+
+/// Harmonizes sibling nested container expressions whose child nullability tightened asymmetrically
+/// during `ConstEvaluator` (for example `WHERE s_const_folded = s_col` or `CASE` / `IN` / `JOIN ON`).
+fn harmonize_plan_nested_nullability(
+    plan: LogicalPlan,
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<LogicalPlan>> {
+    let schema = plan_schema_for_simplify(&plan)?;
+    let is_join = matches!(plan, LogicalPlan::Join(_));
+    let names = NamePreserver::new(&plan);
+    let harmonize_one = |expr: Expr| -> Result<Transformed<Expr>> {
+        let name = names.save(&expr);
+        let has_hof = expr.exists(|e| Ok(matches!(e, Expr::HigherOrderFunction(_))))?;
+        let (resolved, hof_changed) = if has_hof {
+            let res = expr.resolve_lambda_variables(schema.as_ref())?;
+            (res.data, res.transformed)
+        } else {
+            (expr, false)
+        };
+        let harmonized = resolved.transform_up(|e| harmonize_expr_node(e, schema.as_ref()))?;
+        if !harmonized.transformed && !hof_changed {
+            return Ok(Transformed::no(name.restore(harmonized.data)));
+        }
+        let mut data = harmonized.data;
+        if harmonized.transformed {
+            // If harmonizing two constant nested literals made an enclosing constant expression
+            // evaluatable, fold it cleanly.
+            let info = SimplifyContext::builder()
+                .with_schema(Arc::clone(&schema))
+                .with_config_options(config.options())
+                .with_query_execution_start_time(config.query_execution_start_time())
+                .build();
+            let simplifier = ExprSimplifier::new(info).with_canonicalize(!is_join);
+            if let Ok(folded) = simplifier.simplify(data.clone()) {
+                data = folded;
+            }
+        }
+        Ok(Transformed::yes(name.restore(data)))
+    };
+
+    plan.map_expressions(|expr| {
+        if matches!(expr, Expr::GroupingSet(_)) {
+            expr.map_children(&harmonize_one)
+        } else {
+            harmonize_one(expr)
+        }
+    })?
+    .transform_data(|plan| match plan {
+        LogicalPlan::Join(mut join) => {
+            let mut changed = false;
+            for (lhs, rhs) in &mut join.on {
+                changed |=
+                    harmonize_cross_schema_pair(lhs, join.left.schema(), rhs, join.right.schema());
+            }
+            Ok(if changed {
+                Transformed::yes(LogicalPlan::Join(join))
+            } else {
+                Transformed::no(LogicalPlan::Join(join))
+            })
+        }
+        LogicalPlan::AsOfJoin(mut join) => {
+            let mut changed = false;
+            for (lhs, rhs) in &mut join.on {
+                changed |=
+                    harmonize_cross_schema_pair(lhs, join.left.schema(), rhs, join.right.schema());
+            }
+            changed |= harmonize_cross_schema_pair(
+                &mut join.match_condition.left,
+                join.left.schema(),
+                &mut join.match_condition.right,
+                join.right.schema(),
+            );
+            Ok(if changed {
+                Transformed::yes(LogicalPlan::AsOfJoin(join))
+            } else {
+                Transformed::no(LogicalPlan::AsOfJoin(join))
+            })
+        }
+        other => Ok(Transformed::no(other)),
+    })
+}
+
+fn project_to_pre_output_schema(
+    plan: LogicalPlan,
+    pre_output_schema: &DFSchemaRef,
+) -> Result<LogicalPlan> {
+    let proj_exprs = pre_output_schema
+        .iter()
+        .zip(plan.schema().iter())
+        .map(|((pre_qual, pre_field), (cur_qual, cur_field))| {
+            let col_expr = Expr::Column(Column::from((cur_qual, cur_field)));
+            if differs_only_by_nested_nullability(cur_field.data_type(), pre_field.data_type()) {
+                restore_nested_type(
+                    col_expr,
+                    cur_field.data_type(),
+                    pre_field.data_type(),
+                    Some(pre_field),
+                )
+                .alias_qualified(pre_qual.cloned(), pre_field.name())
+            } else if cur_qual == pre_qual && cur_field.name() == pre_field.name() {
+                col_expr
+            } else {
+                col_expr.alias_qualified(pre_qual.cloned(), pre_field.name())
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(LogicalPlan::Projection(Projection::try_new(
+        proj_exprs,
+        Arc::new(plan),
+    )?))
+}
+
+/// Restores nested child nullability on a plan node's output expressions when constant folding
+/// inside `SimplifyExpressions` tightened a nested `Field`'s `nullable` flag from `true` to `false`.
+fn restore_plan_output_nested_nullability(
+    plan: LogicalPlan,
+    pre_output_schema: &DFSchemaRef,
+) -> Result<Transformed<LogicalPlan>> {
+    if !pre_output_schema
+        .fields()
+        .iter()
+        .any(|f| has_nullable_nested_field(f.data_type()))
+    {
         return Ok(Transformed::no(plan));
     }
 
-    let post_schema = plan_schema_for_simplify(&simplified.data)?;
-    let post_names = NamePreserver::new(&simplified.data);
-    let unpin = |expr: Expr| {
-        let name = post_names.save(&expr);
-        expr.transform_up(|e| {
-            if let Expr::ScalarFunction(ref sf) = e
-                && let Some(rename) = sf.func.inner().downcast_ref::<StructRename>()
-                && sf.args.len() == 1
-                && let Some(inner) = sf.args.first()
-                && inner
-                    .get_type(&post_schema)
-                    .is_ok_and(|dt| &dt == rename.target_type())
-            {
-                return Ok(Transformed::yes(inner.clone()));
+    match plan {
+        LogicalPlan::Projection(proj) => {
+            if proj.expr.len() != pre_output_schema.fields().len() {
+                return Ok(Transformed::no(LogicalPlan::Projection(proj)));
             }
-            Ok(Transformed::no(e))
-        })
-        .map(|res| res.update_data(|e| name.restore(e)))
-    };
-    let unpinned = simplified
-        .data
-        .map_expressions(|expr| {
-            if matches!(expr, Expr::GroupingSet(_)) {
-                expr.map_children(unpin)
+            let Projection {
+                expr,
+                input,
+                schema,
+                ..
+            } = proj;
+            let names = NamePreserver::new_for_projection();
+            let mut changed = false;
+            let new_exprs = expr
+                .into_iter()
+                .zip(pre_output_schema.fields())
+                .map(|(e, pre_field)| {
+                    if has_nullable_nested_field(pre_field.data_type())
+                        && let Ok(post_dt) = e.get_type(input.schema())
+                        && differs_only_by_nested_nullability(&post_dt, pre_field.data_type())
+                    {
+                        changed = true;
+                        let saved = names.save(&e);
+                        saved.restore(restore_nested_type(
+                            e,
+                            &post_dt,
+                            pre_field.data_type(),
+                            Some(pre_field),
+                        ))
+                    } else {
+                        e
+                    }
+                })
+                .collect::<Vec<_>>();
+            if changed {
+                Ok(Transformed::yes(LogicalPlan::Projection(
+                    Projection::try_new(new_exprs, input)?,
+                )))
             } else {
-                unpin(expr)
+                Ok(Transformed::no(LogicalPlan::Projection(
+                    Projection::try_new_with_schema(new_exprs, input, schema)?,
+                )))
             }
-        })?
-        .data;
-    Ok(Transformed::yes(unpinned))
+        }
+        LogicalPlan::Values(mut vals) => {
+            let empty = DFSchema::empty();
+            let mut changed = false;
+            let schema = Arc::clone(&vals.schema);
+            vals.values = vals
+                .values
+                .into_iter()
+                .map(|row| {
+                    if row.len() != schema.fields().len() {
+                        return row;
+                    }
+                    row.into_iter()
+                        .zip(schema.fields())
+                        .map(|(e, pre_field)| {
+                            if has_nullable_nested_field(pre_field.data_type())
+                                && let Ok(post_dt) = e.get_type(&empty)
+                                && differs_only_by_nested_nullability(
+                                    &post_dt,
+                                    pre_field.data_type(),
+                                )
+                            {
+                                changed = true;
+                                restore_nested_type(
+                                    e,
+                                    &post_dt,
+                                    pre_field.data_type(),
+                                    Some(pre_field),
+                                )
+                            } else {
+                                e
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let out = LogicalPlan::Values(vals);
+            Ok(if changed {
+                Transformed::yes(out)
+            } else {
+                Transformed::no(out)
+            })
+        }
+        LogicalPlan::Distinct(Distinct::On(mut dist)) => {
+            if dist.select_expr.len() != pre_output_schema.fields().len() {
+                return Ok(Transformed::no(LogicalPlan::Distinct(Distinct::On(dist))));
+            }
+            let names = NamePreserver::new_for_projection();
+            let mut changed = false;
+            let input_schema = Arc::clone(dist.input.schema());
+            dist.select_expr = dist
+                .select_expr
+                .into_iter()
+                .zip(pre_output_schema.fields())
+                .map(|(e, pre_field)| {
+                    if has_nullable_nested_field(pre_field.data_type())
+                        && let Ok(post_dt) = e.get_type(&input_schema)
+                        && differs_only_by_nested_nullability(&post_dt, pre_field.data_type())
+                    {
+                        changed = true;
+                        let saved = names.save(&e);
+                        saved.restore(restore_nested_type(
+                            e,
+                            &post_dt,
+                            pre_field.data_type(),
+                            Some(pre_field),
+                        ))
+                    } else {
+                        e
+                    }
+                })
+                .collect::<Vec<_>>();
+            if changed {
+                Ok(Transformed::yes(LogicalPlan::Distinct(Distinct::On(
+                    DistinctOn::try_new(
+                        dist.on_expr,
+                        dist.select_expr,
+                        dist.sort_expr,
+                        dist.input,
+                    )?,
+                ))))
+            } else {
+                Ok(Transformed::no(LogicalPlan::Distinct(Distinct::On(dist))))
+            }
+        }
+        LogicalPlan::Aggregate(Aggregate {
+            input,
+            group_expr,
+            aggr_expr,
+            schema,
+            ..
+        }) => {
+            let mut group_changed = false;
+            let has_grouping_set = matches!(group_expr.as_slice(), [Expr::GroupingSet(_)]);
+            let group_expr = if !has_grouping_set
+                && group_expr.len() + aggr_expr.len() == pre_output_schema.fields().len()
+            {
+                let temp_plan = LogicalPlan::Aggregate(Aggregate::try_new_with_schema(
+                    Arc::clone(&input),
+                    group_expr,
+                    aggr_expr.clone(),
+                    Arc::clone(&schema),
+                )?);
+                let names = NamePreserver::new(&temp_plan);
+                let LogicalPlan::Aggregate(Aggregate { group_expr, .. }) = temp_plan else {
+                    return Ok(Transformed::no(temp_plan));
+                };
+                group_expr
+                    .into_iter()
+                    .zip(pre_output_schema.fields())
+                    .map(|(e, pre_field)| {
+                        if has_nullable_nested_field(pre_field.data_type())
+                            && let Ok(post_dt) = e.get_type(input.schema())
+                            && differs_only_by_nested_nullability(&post_dt, pre_field.data_type())
+                        {
+                            group_changed = true;
+                            let saved = names.save(&e);
+                            saved.restore(restore_nested_type(
+                                e,
+                                &post_dt,
+                                pre_field.data_type(),
+                                Some(pre_field),
+                            ))
+                        } else {
+                            e
+                        }
+                    })
+                    .collect()
+            } else {
+                group_expr
+            };
+            let derived =
+                Aggregate::try_new(Arc::clone(&input), group_expr.clone(), aggr_expr.clone())?;
+            let needs_outer_proj = derived.schema.fields().len()
+                == pre_output_schema.fields().len()
+                && derived
+                    .schema
+                    .fields()
+                    .iter()
+                    .zip(pre_output_schema.fields())
+                    .any(|(cur, pre)| {
+                        differs_only_by_nested_nullability(cur.data_type(), pre.data_type())
+                    });
+            if needs_outer_proj {
+                Ok(Transformed::yes(project_to_pre_output_schema(
+                    LogicalPlan::Aggregate(derived),
+                    pre_output_schema,
+                )?))
+            } else {
+                let out = LogicalPlan::Aggregate(Aggregate::try_new_with_schema(
+                    input, group_expr, aggr_expr, schema,
+                )?);
+                Ok(if group_changed {
+                    Transformed::yes(out)
+                } else {
+                    Transformed::no(out)
+                })
+            }
+        }
+        LogicalPlan::Window(win) => {
+            let offset = win.input.schema().fields().len();
+            let needs_outer_proj = offset + win.window_expr.len()
+                == pre_output_schema.fields().len()
+                && win
+                    .window_expr
+                    .iter()
+                    .zip(pre_output_schema.fields().iter().skip(offset))
+                    .any(|(e, pre_field)| {
+                        has_nullable_nested_field(pre_field.data_type())
+                            && e.get_type(win.input.schema()).is_ok_and(|dt| {
+                                differs_only_by_nested_nullability(&dt, pre_field.data_type())
+                            })
+                    });
+            if needs_outer_proj {
+                let inner = LogicalPlan::Window(Window::try_new(win.window_expr, win.input)?);
+                Ok(Transformed::yes(project_to_pre_output_schema(
+                    inner,
+                    pre_output_schema,
+                )?))
+            } else {
+                Ok(Transformed::no(LogicalPlan::Window(win)))
+            }
+        }
+        other => {
+            let needs_outer_proj = other.schema().fields().len()
+                == pre_output_schema.fields().len()
+                && other
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(pre_output_schema.fields())
+                    .any(|(cur, pre)| {
+                        differs_only_by_nested_nullability(cur.data_type(), pre.data_type())
+                    });
+            if needs_outer_proj {
+                Ok(Transformed::yes(project_to_pre_output_schema(
+                    other,
+                    pre_output_schema,
+                )?))
+            } else {
+                Ok(Transformed::no(other))
+            }
+        }
+    }
 }
 
 fn is_unbound_sketch_udaf(func: &AggregateUDF) -> bool {

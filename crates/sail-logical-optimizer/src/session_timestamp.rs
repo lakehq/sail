@@ -297,13 +297,19 @@ impl Rewriter<'_> {
         }
 
         if !is_try && self.converts {
+            let (unpacked, unpacked_type) = unpack_nested_encoded_structs_for_target(
+                unpack_top(value.clone()),
+                value_leaf,
+                field.data_type(),
+            );
             let unique_to = unique_struct_field_names(field.data_type());
-            let unique_from = unique_struct_field_names(value_leaf);
-            let has_duplicate_names = unique_to != *field.data_type() || unique_from != *value_leaf;
+            let unique_from = unique_struct_field_names(&unpacked_type);
+            let has_duplicate_names =
+                unique_to != *field.data_type() || unique_from != unpacked_type;
             let cast_types = if !has_duplicate_names {
-                nested_session_cast_types(value_leaf, field.data_type(), self.timezone)
-            } else if value_leaf.is_null()
-                || data_types_have_aligned_struct_names(value_leaf, field.data_type())
+                nested_session_cast_types(&unpacked_type, field.data_type(), self.timezone)
+            } else if unpacked_type.is_null()
+                || data_types_have_aligned_struct_names(&unpacked_type, field.data_type())
             {
                 nested_session_cast_types(&unique_from, &unique_to, self.timezone)
             } else {
@@ -313,37 +319,43 @@ impl Rewriter<'_> {
                 && types.converted
             {
                 // The TIMESTAMP_NTZ and DATE values convert in a nested value too, and the other
-                // values cast to their target type first.
-                let (unpacked, unpacked_type) = unpack_nested_encoded_structs_for_target(
-                    unpack_top(value),
-                    value_leaf,
-                    field.data_type(),
-                );
+                // values cast to their target type first. Untouched TIMESTAMP_NTZ leaves stay
+                // TIMESTAMP_NTZ across the pre-conversion cast (satisfying Map key evolution rules)
+                // and are masked as Int64 via StructRename right around ConvertTz.
                 let input = if has_duplicate_names && !unpacked_type.is_null() {
-                    let unique_unpacked = unique_struct_field_names(&unpacked_type);
-                    ScalarUDF::from(StructRename::new(unique_unpacked))
-                        .call(vec![unpacked, lit(true)])
+                    ScalarUDF::from(StructRename::new(unique_from)).call(vec![unpacked, lit(true)])
                 } else {
                     unpacked
                 };
+                let pre_cast = cast(input, types.pre_cast.clone());
+                let masked = if types.pre_cast == types.masked_ntz {
+                    pre_cast
+                } else {
+                    ScalarUDF::from(StructRename::new(types.masked_ntz)).call(vec![pre_cast])
+                };
                 let instant = self.session_timestamp(
-                    cast(input, types.timestamp_ntz),
+                    masked,
                     &Arc::from(self.timezone),
                     false,
                     types.has_date,
                 );
+                let unmasked = if types.has_int64_mask {
+                    ScalarUDF::from(StructRename::new(types.unmasked_out)).call(vec![instant])
+                } else {
+                    instant
+                };
                 let out = if has_duplicate_names {
                     let converted = if types.timestamp_is_target {
-                        instant
+                        unmasked
                     } else {
-                        cast(instant, unique_to)
+                        cast(unmasked, unique_to)
                     };
                     ScalarUDF::from(StructRename::new(field.data_type().clone()))
                         .call(vec![converted])
                 } else if types.timestamp_is_target && field.metadata().is_empty() {
-                    instant
+                    unmasked
                 } else {
-                    Expr::Cast(Cast::new_from_field(Box::new(instant), field))
+                    Expr::Cast(Cast::new_from_field(Box::new(unmasked), field))
                 };
                 return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
             }
@@ -526,14 +538,17 @@ fn has_timestamp(data_type: &DataType) -> bool {
 }
 
 struct NestedSessionCastTypes {
-    timestamp_ntz: DataType,
+    pre_cast: DataType,
+    masked_ntz: DataType,
+    unmasked_out: DataType,
     converted: bool,
     has_date: bool,
+    has_int64_mask: bool,
     timestamp_is_target: bool,
 }
 
 /// Returns `None` when a value becomes TIMESTAMP_NTZ, which `ConvertTz` would convert, unless it is
-/// a TIMESTAMP_NTZ value of the same unit (or NULL), which passes the conversion as its integer.
+/// an untouched TIMESTAMP_NTZ value (or NULL), which is masked as `Int64` around `ConvertTz`.
 fn nested_session_cast_types(
     from: &DataType,
     to: &DataType,
@@ -545,35 +560,164 @@ fn nested_session_cast_types(
     nested_session_cast_types_inner(from, to, timezone)
 }
 
+fn with_field_data_type(field: &FieldRef, data_type: DataType) -> FieldRef {
+    Arc::new(field.as_ref().clone().with_data_type(data_type))
+}
+
+fn null_target_session_cast_types(to: &DataType, timezone: &str) -> Option<NestedSessionCastTypes> {
+    let wrap_nested = |to_field: &FieldRef, f: &dyn Fn(FieldRef) -> DataType| {
+        let inner = null_target_session_cast_types(to_field.data_type(), timezone)?;
+        Some(NestedSessionCastTypes {
+            pre_cast: f(with_field_data_type(to_field, inner.pre_cast)),
+            masked_ntz: f(with_field_data_type(to_field, inner.masked_ntz)),
+            unmasked_out: f(with_field_data_type(to_field, inner.unmasked_out)),
+            converted: false,
+            has_date: false,
+            has_int64_mask: inner.has_int64_mask,
+            timestamp_is_target: inner.timestamp_is_target,
+        })
+    };
+    match to {
+        DataType::Timestamp(unit, Some(label)) if label.as_ref() == timezone => {
+            Some(NestedSessionCastTypes {
+                pre_cast: DataType::Timestamp(TimeUnit::Microsecond, None),
+                masked_ntz: DataType::Timestamp(TimeUnit::Microsecond, None),
+                unmasked_out: DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(timezone))),
+                converted: false,
+                has_date: false,
+                has_int64_mask: false,
+                timestamp_is_target: *unit == TimeUnit::Microsecond,
+            })
+        }
+        DataType::Timestamp(unit, None) => Some(NestedSessionCastTypes {
+            pre_cast: DataType::Timestamp(*unit, None),
+            masked_ntz: DataType::Int64,
+            unmasked_out: DataType::Timestamp(*unit, None),
+            converted: false,
+            has_date: false,
+            has_int64_mask: true,
+            timestamp_is_target: true,
+        }),
+        DataType::List(field) => wrap_nested(field, &DataType::List),
+        DataType::LargeList(field) => wrap_nested(field, &DataType::LargeList),
+        DataType::FixedSizeList(field, size) => {
+            wrap_nested(field, &|f| DataType::FixedSizeList(f, *size))
+        }
+        DataType::Map(entries, sorted) => {
+            let DataType::Struct(kv) = entries.data_type() else {
+                return None;
+            };
+            let [k, v] = kv.as_ref() else {
+                return None;
+            };
+            let kt = null_target_session_cast_types(k.data_type(), timezone)?;
+            let vt = null_target_session_cast_types(v.data_type(), timezone)?;
+            let build_map = |kd: DataType, vd: DataType| {
+                DataType::Map(
+                    with_field_data_type(
+                        entries,
+                        DataType::Struct(
+                            vec![with_field_data_type(k, kd), with_field_data_type(v, vd)].into(),
+                        ),
+                    ),
+                    *sorted,
+                )
+            };
+            Some(NestedSessionCastTypes {
+                pre_cast: build_map(kt.pre_cast, vt.pre_cast),
+                masked_ntz: build_map(kt.masked_ntz, vt.masked_ntz),
+                unmasked_out: build_map(kt.unmasked_out, vt.unmasked_out),
+                converted: false,
+                has_date: false,
+                has_int64_mask: kt.has_int64_mask || vt.has_int64_mask,
+                timestamp_is_target: kt.timestamp_is_target && vt.timestamp_is_target,
+            })
+        }
+        DataType::Struct(fields) => {
+            let typed = fields
+                .iter()
+                .map(|f| null_target_session_cast_types(f.data_type(), timezone).map(|t| (f, t)))
+                .collect::<Option<Vec<_>>>()?;
+            Some(NestedSessionCastTypes {
+                pre_cast: DataType::Struct(
+                    typed
+                        .iter()
+                        .map(|(f, t)| with_field_data_type(f, t.pre_cast.clone()))
+                        .collect(),
+                ),
+                masked_ntz: DataType::Struct(
+                    typed
+                        .iter()
+                        .map(|(f, t)| with_field_data_type(f, t.masked_ntz.clone()))
+                        .collect(),
+                ),
+                unmasked_out: DataType::Struct(
+                    typed
+                        .iter()
+                        .map(|(f, t)| with_field_data_type(f, t.unmasked_out.clone()))
+                        .collect(),
+                ),
+                converted: false,
+                has_date: false,
+                has_int64_mask: typed.iter().any(|(_, t)| t.has_int64_mask),
+                timestamp_is_target: typed.iter().all(|(_, t)| t.timestamp_is_target),
+            })
+        }
+        _ if has_timestamp_ntz(to) => None,
+        _ => Some(NestedSessionCastTypes {
+            pre_cast: to.clone(),
+            masked_ntz: to.clone(),
+            unmasked_out: to.clone(),
+            converted: false,
+            has_date: false,
+            has_int64_mask: false,
+            timestamp_is_target: true,
+        }),
+    }
+}
+
 fn nested_session_cast_types_inner(
     from: &DataType,
     to: &DataType,
     timezone: &str,
 ) -> Option<NestedSessionCastTypes> {
-    let with_type = |field: &FieldRef, data_type: DataType| {
-        Arc::new(field.as_ref().clone().with_data_type(data_type))
-    };
     let nested = |from: &DataType, to: &FieldRef, f: &dyn Fn(FieldRef) -> DataType| {
         if from.is_null() && !to.is_nullable() {
             return None;
         }
         let types = nested_session_cast_types_inner(from, to.data_type(), timezone)?;
         Some(NestedSessionCastTypes {
-            timestamp_ntz: f(with_type(to, types.timestamp_ntz)),
+            pre_cast: f(with_field_data_type(to, types.pre_cast)),
+            masked_ntz: f(with_field_data_type(to, types.masked_ntz)),
+            unmasked_out: f(with_field_data_type(to, types.unmasked_out)),
             converted: types.converted,
             has_date: types.has_date,
+            has_int64_mask: types.has_int64_mask,
             timestamp_is_target: types.timestamp_is_target,
         })
     };
     let struct_types = |fields: Vec<(&FieldRef, NestedSessionCastTypes)>| NestedSessionCastTypes {
-        timestamp_ntz: DataType::Struct(
+        pre_cast: DataType::Struct(
             fields
                 .iter()
-                .map(|(to_field, types)| with_type(to_field, types.timestamp_ntz.clone()))
+                .map(|(to_field, types)| with_field_data_type(to_field, types.pre_cast.clone()))
+                .collect(),
+        ),
+        masked_ntz: DataType::Struct(
+            fields
+                .iter()
+                .map(|(to_field, types)| with_field_data_type(to_field, types.masked_ntz.clone()))
+                .collect(),
+        ),
+        unmasked_out: DataType::Struct(
+            fields
+                .iter()
+                .map(|(to_field, types)| with_field_data_type(to_field, types.unmasked_out.clone()))
                 .collect(),
         ),
         converted: fields.iter().any(|(_, types)| types.converted),
         has_date: fields.iter().any(|(_, types)| types.has_date),
+        has_int64_mask: fields.iter().any(|(_, types)| types.has_int64_mask),
         timestamp_is_target: fields.iter().all(|(_, types)| types.timestamp_is_target),
     };
     let from_leaf = unwrap_dictionary_and_ree(from);
@@ -582,28 +726,28 @@ fn nested_session_cast_types_inner(
             DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64,
             DataType::Timestamp(unit, Some(label)),
         ) if label.as_ref() == timezone => Some(NestedSessionCastTypes {
-            timestamp_ntz: DataType::Timestamp(TimeUnit::Microsecond, None),
+            pre_cast: DataType::Timestamp(TimeUnit::Microsecond, None),
+            masked_ntz: DataType::Timestamp(TimeUnit::Microsecond, None),
+            unmasked_out: DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(timezone))),
             converted: true,
             has_date: matches!(from_leaf, DataType::Date32 | DataType::Date64),
+            has_int64_mask: false,
             timestamp_is_target: *unit == TimeUnit::Microsecond,
         }),
-        // An untyped NULL contains no TIMESTAMP_NTZ values; keep it as Null across ConvertTz and
-        // cast directly to `to` afterwards.
-        (DataType::Null, to) if has_timestamp_ntz(to) => Some(NestedSessionCastTypes {
-            timestamp_ntz: DataType::Null,
-            converted: false,
-            has_date: false,
-            timestamp_is_target: false,
-        }),
-        // A TIMESTAMP_NTZ value that stays TIMESTAMP_NTZ passes the conversion as its integer.
-        (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, None))
-            if from_unit == to_unit =>
-        {
+        (DataType::Null, to) if has_timestamp_ntz(to) || has_timestamp(to) => {
+            null_target_session_cast_types(to, timezone)
+        }
+        // An untouched TIMESTAMP_NTZ value stays TIMESTAMP_NTZ across the pre-conversion cast and
+        // is masked as Int64 via StructRename around ConvertTz.
+        (DataType::Timestamp(_, None), DataType::Timestamp(to_unit, None)) => {
             Some(NestedSessionCastTypes {
-                timestamp_ntz: DataType::Int64,
+                pre_cast: DataType::Timestamp(*to_unit, None),
+                masked_ntz: DataType::Int64,
+                unmasked_out: DataType::Timestamp(*to_unit, None),
                 converted: false,
                 has_date: false,
-                timestamp_is_target: false,
+                has_int64_mask: true,
+                timestamp_is_target: true,
             })
         }
         (
@@ -630,42 +774,52 @@ fn nested_session_cast_types_inner(
             let ([from_k, from_v], [to_k, to_v]) = (from_kv.as_ref(), to_kv.as_ref()) else {
                 return None;
             };
-            if from_k.data_type().is_null()
-                && from_v.data_type().is_null()
-                && has_timestamp_ntz(to.data_type())
-            {
-                return Some(NestedSessionCastTypes {
-                    timestamp_ntz: DataType::Map(Arc::clone(from), *sorted),
-                    converted: false,
-                    has_date: false,
-                    timestamp_is_target: false,
-                });
+            let from_map = DataType::Map(Arc::clone(from), *sorted);
+            let target_map = DataType::Map(Arc::clone(to), *sorted);
+            if from_k.data_type().is_null() && from_v.data_type().is_null() {
+                let mut null_map = null_target_session_cast_types(&target_map, timezone)?;
+                // Keep empty `Map<Null, Null>` untouched across DataFusion's pre-conversion
+                // `Expr::Cast` (whose `validate_map_key_data_type` rejects `Null -> K` when `V`
+                // contains a Struct), then retype its 0-entry schema via `StructRename`.
+                null_map.pre_cast = from_map;
+                return Some(null_map);
             }
             let k_types =
                 nested_session_cast_types_inner(from_k.data_type(), to_k.data_type(), timezone)?;
             let v_types =
                 nested_session_cast_types_inner(from_v.data_type(), to_v.data_type(), timezone)?;
-            let entries = DataType::Struct(
-                vec![
-                    with_type(to_k, k_types.timestamp_ntz),
-                    with_type(to_v, v_types.timestamp_ntz),
-                ]
-                .into(),
-            );
-            let from_map = DataType::Map(Arc::clone(from), *sorted);
-            let ntz_map = DataType::Map(with_type(to, entries), *sorted);
-            let target_map = DataType::Map(Arc::clone(to), *sorted);
-            if (requires_nested_struct_cast(&from_map, &ntz_map)
-                && validate_data_type_compatibility("", &from_map, &ntz_map).is_err())
+            let build_map = |kd: DataType, vd: DataType| {
+                DataType::Map(
+                    with_field_data_type(
+                        to,
+                        DataType::Struct(
+                            vec![
+                                with_field_data_type(to_k, kd),
+                                with_field_data_type(to_v, vd),
+                            ]
+                            .into(),
+                        ),
+                    ),
+                    *sorted,
+                )
+            };
+            let pre_cast_map = build_map(k_types.pre_cast, v_types.pre_cast);
+            let masked_map = build_map(k_types.masked_ntz, v_types.masked_ntz);
+            let unmasked_map = build_map(k_types.unmasked_out, v_types.unmasked_out);
+            if (requires_nested_struct_cast(&from_map, &pre_cast_map)
+                && validate_data_type_compatibility("", &from_map, &pre_cast_map).is_err())
                 || (!k_types.timestamp_is_target
-                    && requires_nested_struct_cast(&ntz_map, &target_map))
+                    && requires_nested_struct_cast(&unmasked_map, &target_map))
             {
                 return None;
             }
             Some(NestedSessionCastTypes {
-                timestamp_ntz: ntz_map,
+                pre_cast: pre_cast_map,
+                masked_ntz: masked_map,
+                unmasked_out: unmasked_map,
                 converted: k_types.converted || v_types.converted,
                 has_date: k_types.has_date || v_types.has_date,
+                has_int64_mask: k_types.has_int64_mask || v_types.has_int64_mask,
                 timestamp_is_target: k_types.timestamp_is_target && v_types.timestamp_is_target,
             })
         }
@@ -702,9 +856,12 @@ fn nested_session_cast_types_inner(
         }
         (_, to) if has_timestamp_ntz(to) => None,
         (_, to) => Some(NestedSessionCastTypes {
-            timestamp_ntz: to.clone(),
+            pre_cast: to.clone(),
+            masked_ntz: to.clone(),
+            unmasked_out: to.clone(),
             converted: false,
             has_date: false,
+            has_int64_mask: false,
             timestamp_is_target: true,
         }),
     }

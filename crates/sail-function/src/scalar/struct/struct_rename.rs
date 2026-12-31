@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListViewArray,
     OffsetSizeTrait, PrimitiveArray, RunArray, StructArray, UInt64Array, downcast_integer,
-    make_array,
+    make_array, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
@@ -21,9 +21,10 @@ use datafusion_expr::{
     TypeSignature, Volatility, cast, lit, try_cast,
 };
 use sail_common_datafusion::data_type::{
-    list_element_field, struct_names_aligned_and_unique, struct_names_same_unique_set,
-    unwrap_dictionary_and_ree,
+    has_unique_field_names, list_element_field, struct_names_aligned_and_unique,
+    struct_names_same_unique_set, unwrap_dictionary_and_ree,
 };
+use sail_common_datafusion::utils::scalar::scalar_from_array;
 
 /// Returns whether two Arrow data types are compatible physical representations of
 /// UTF-8 string or binary data that can be converted without changing logical values.
@@ -250,7 +251,7 @@ fn rename_positionally(
             )?;
             Ok(Arc::new(renamed))
         }
-        (DataType::Map(_, src_sorted), DataType::Map(tgt_entry, tgt_sorted)) => {
+        (DataType::Map(src_entry, src_sorted), DataType::Map(tgt_entry, tgt_sorted)) => {
             if src_sorted != tgt_sorted {
                 return exec_err!(
                     "spark_struct_rename: map sortedness mismatch: {} vs {}",
@@ -258,8 +259,22 @@ fn rename_positionally(
                     tgt_sorted
                 );
             }
+            let compacted;
+            let src = if let DataType::Struct(src_kv) = src_entry.data_type()
+                && let [sk, sv] = src_kv.as_ref()
+                && sk.data_type().is_null()
+                && sv.data_type().is_null()
+                && !arr.as_map().entries().is_empty()
+            {
+                let indices = UInt64Array::from_iter(
+                    (0..arr.len()).map(|i| arr.is_valid(i).then_some(i as u64)),
+                );
+                compacted = datafusion::arrow::compute::take(arr.as_ref(), &indices, None)?;
+                compacted.as_map()
+            } else {
+                arr.as_map()
+            };
             // Maps are list-of-struct under the hood; recurse into the entries struct.
-            let src = arr.as_map();
             let entries = src.entries();
             let new_entries_arr = rename_positionally(
                 &(Arc::new(entries.clone()) as ArrayRef),
@@ -361,8 +376,20 @@ fn rename_positionally(
             rename_positionally(&unpacked, target_type, prepare_for_cast)
         }
         (source_type, target_type) if source_type == target_type => Ok(Arc::clone(arr)),
+        (DataType::Null, target_type) => {
+            if arr.is_empty() {
+                Ok(new_empty_array(target_type))
+            } else {
+                Ok(new_null_array(target_type, arr.len()))
+            }
+        }
         (source_type, target_type)
-            if is_compatible_string_or_binary_storage(source_type, target_type) =>
+            if is_compatible_string_or_binary_storage(source_type, target_type)
+                || matches!(
+                    (source_type, target_type),
+                    (DataType::Timestamp(_, None), DataType::Int64)
+                        | (DataType::Int64, DataType::Timestamp(_, None))
+                ) =>
         {
             const STRICT_CAST_OPTIONS: CastOptions<'static> = CastOptions {
                 safe: false,
@@ -488,11 +515,16 @@ fn all_nested_structs_native_castable(
 fn all_nested_structs_native_castable_inner(
     from: &DataType,
     to: &DataType,
-    allow_reorder_by_name: bool,
+    mut allow_reorder_by_name: bool,
     inside_nested: bool,
 ) -> bool {
-    if inside_nested && is_encoded_to_unencoded_struct_cast(from, to) {
-        return false;
+    if is_encoded_to_unencoded_struct_cast(from, to) {
+        if inside_nested {
+            return false;
+        }
+        // DataFusion's `requires_nested_struct_cast` is `false` when `from` is `Dictionary` or
+        // `RunEndEncoded`, so Arrow unpacks and casts `Struct` fields positionally rather than by name.
+        allow_reorder_by_name = false;
     }
     if let (DataType::Dictionary(_, a), DataType::Dictionary(_, b)) = (from, to) {
         return all_nested_structs_native_castable_inner(
@@ -872,6 +904,13 @@ fn build_rename_target_type_with_mode(
                 && let ([sk, sv], [ok, ov], [uk, uv]) =
                     (src_kv.as_ref(), orig_kv.as_ref(), uniq_kv.as_ref())
             {
+                if sk.data_type().is_null()
+                    && sv.data_type().is_null()
+                    && (data_type_contains_struct(ok.data_type())
+                        || data_type_contains_struct(ov.data_type()))
+                {
+                    return DataType::Map(Arc::clone(uniq_tgt), *sorted);
+                }
                 let new_entries_dt = DataType::Struct(
                     vec![
                         rebuild_child(sk, ok, uk, uk.name(), false),
@@ -974,16 +1013,28 @@ pub fn can_cast_struct_for_coercion(from: &DataType, to: &DataType) -> bool {
     can_cast_types(&renamed_type, &unique_to)
 }
 
-/// Unpacks any nested `Dictionary` or `RunEndEncoded` fields in `from` that wrap a `Struct` (or
-/// container of `Struct`) where `to` has an unencoded target type, preserving all struct field
-/// names and counts from `from` so a subsequent name-based `Expr::Cast` (including `df.to(schema)`
-/// schema evolution) never hits DataFusion's `cast_struct_column` encoding limitation.
+/// Rewrites nested container field metadata and nullability of a [`ScalarValue`] in-place at
+/// compile time when `scalar.data_type()` and `target_type` have compatible physical storage.
+pub fn retype_scalar_nested_fields(
+    scalar: &ScalarValue,
+    target_type: &DataType,
+) -> Result<ScalarValue> {
+    let arr = scalar.to_array_of_size(1)?;
+    let renamed = rename_positionally(&arr, target_type, false)?;
+    scalar_from_array(&renamed, 0)
+}
+
+/// Unpacks any top-level or nested `Dictionary` or `RunEndEncoded` containers in `from` that wrap
+/// a `Struct` (or container of `Struct`) where `to` has an unencoded target type, preserving all
+/// struct field names and counts from `from` so a subsequent name-based `Expr::Cast` (including
+/// `df.to(schema)` schema evolution) never hits DataFusion's `cast_struct_column` encoding
+/// limitation or falls back to raw positional Arrow struct casts.
 pub fn unpack_nested_encoded_structs_for_target(
     expr: Expr,
     from: &DataType,
     to: &DataType,
 ) -> (Expr, DataType) {
-    let unpacked_type = unpacked_source_struct_type_for_target(from, to, false).0;
+    let unpacked_type = unpacked_source_struct_type_for_target(from, to).0;
     if &unpacked_type == from {
         (expr, from.clone())
     } else {
@@ -993,14 +1044,9 @@ pub fn unpack_nested_encoded_structs_for_target(
     }
 }
 
-fn unpacked_source_struct_type_for_target(
-    from: &DataType,
-    to: &DataType,
-    inside_nested: bool,
-) -> (DataType, bool) {
+fn unpacked_source_struct_type_for_target(from: &DataType, to: &DataType) -> (DataType, bool) {
     let unpack_field = |src: &FieldRef, tgt: &DataType, promote: bool| {
-        let (child_dt, unpacked) =
-            unpacked_source_struct_type_for_target(src.data_type(), tgt, true);
+        let (child_dt, unpacked) = unpacked_source_struct_type_for_target(src.data_type(), tgt);
         let nullable = src.is_nullable()
             || (promote
                 && unpacked
@@ -1016,22 +1062,18 @@ fn unpacked_source_struct_type_for_target(
                 .with_nullable(nullable),
         )
     };
-    if inside_nested && is_encoded_to_unencoded_struct_cast(from, to) {
+    if is_encoded_to_unencoded_struct_cast(from, to) {
         let leaf = unwrap_dictionary_and_ree(from);
-        let (inner, _) = unpacked_source_struct_type_for_target(leaf, to, true);
+        let (inner, _) = unpacked_source_struct_type_for_target(leaf, to);
         return (inner, true);
     }
     match (from, to) {
         (DataType::Dictionary(k, sv), DataType::Dictionary(_, tv)) => {
-            let (inner, u) = unpacked_source_struct_type_for_target(sv, tv, inside_nested);
+            let (inner, u) = unpacked_source_struct_type_for_target(sv, tv);
             (DataType::Dictionary(k.clone(), Box::new(inner)), u)
         }
         (DataType::RunEndEncoded(re, sv), DataType::RunEndEncoded(_, tv)) => {
-            let (inner, u) = unpacked_source_struct_type_for_target(
-                sv.data_type(),
-                tv.data_type(),
-                inside_nested,
-            );
+            let (inner, u) = unpacked_source_struct_type_for_target(sv.data_type(), tv.data_type());
             (
                 DataType::RunEndEncoded(
                     Arc::clone(re),
@@ -1041,15 +1083,18 @@ fn unpacked_source_struct_type_for_target(
             )
         }
         (DataType::Struct(sf), DataType::Struct(tf)) => {
-            let tf_by_name: BTreeMap<&str, &FieldRef> =
-                tf.iter().map(|f| (f.name().as_str(), f)).collect();
+            let tf_by_name = has_unique_field_names(tf).then(|| {
+                tf.iter()
+                    .map(|f| (f.name().as_str(), f))
+                    .collect::<BTreeMap<&str, &FieldRef>>()
+            });
             let fields = sf
                 .iter()
                 .enumerate()
                 .map(|(idx, f)| {
                     let matched_tgt = tf_by_name
-                        .get(f.name().as_str())
-                        .copied()
+                        .as_ref()
+                        .and_then(|by_name| by_name.get(f.name().as_str()).copied())
                         .or_else(|| (sf.len() == tf.len()).then(|| tf.get(idx)).flatten());
                     match matched_tgt {
                         Some(tf_field) => unpack_field(f, tf_field.data_type(), true),

@@ -20,6 +20,7 @@ use datafusion_expr::{
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
 use sail_common::spec::{SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{coerced_type_field, field_with_type_metadata};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 
@@ -182,13 +183,16 @@ impl HigherOrderUDFImpl for MapZipWith {
                 )),
                 false,
             ),
-            left.is_nullable() || right.is_nullable(),
+            left.is_nullable()
+                || unpacked_values_nullable(left.data_type())
+                || right.is_nullable()
+                || unpacked_values_nullable(right.data_type()),
         )))
     }
 
     fn invoke_with_args(&self, args: HigherOrderFunctionArgs) -> Result<ColumnarValue> {
         let (left, right, lambda) = map_zip_args(self.name(), &args.args)?;
-        let left_array = left.to_array(args.number_rows)?;
+        let left_array = unpack_map_array(left.to_array(args.number_rows)?)?;
         let left_map = as_map_array(&left_array)?;
         let active_rows = (0..left_map.len())
             .filter(|row| left_map.nulls().is_none_or(|nulls| nulls.is_valid(*row)))
@@ -207,6 +211,7 @@ impl HigherOrderUDFImpl for MapZipWith {
                 scatter_active_rows(right_active, &active_rows, left_array.len())?
             }
         };
+        let right_array = unpack_map_array(right_array)?;
         let right_map = as_map_array(&right_array)?;
         let inputs = build_lambda_inputs(
             self.name(),
@@ -321,12 +326,21 @@ fn map_fields(name: &str, field: &FieldRef) -> Result<(FieldRef, FieldRef, bool)
     map_fields_from_type(name, field.data_type(), "argument")
 }
 
+fn unpack_map_array(array: ArrayRef) -> Result<ArrayRef> {
+    let leaf = unwrap_dictionary_and_ree(array.data_type());
+    if leaf == array.data_type() {
+        Ok(array)
+    } else {
+        Ok(cast(&array, leaf)?)
+    }
+}
+
 fn map_fields_from_type(
     name: &str,
     data_type: &DataType,
     position: &str,
 ) -> Result<(FieldRef, FieldRef, bool)> {
-    let DataType::Map(entries, ordered) = data_type else {
+    let DataType::Map(entries, ordered) = unwrap_dictionary_and_ree(data_type) else {
         return plan_err!("{name} expected a map as the {position} argument, got {data_type}");
     };
     let DataType::Struct(fields) = entries.data_type() else {
@@ -350,8 +364,8 @@ fn common_map_key_type(
     session_timezone: &str,
 ) -> Result<DataType> {
     set_operation_coercion(
-        left.data_type(),
-        right.data_type(),
+        unwrap_dictionary_and_ree(left.data_type()),
+        unwrap_dictionary_and_ree(right.data_type()),
         ansi_mode,
         session_timezone,
     )
@@ -370,7 +384,7 @@ fn map_type_with_key_type(
     key_type: &DataType,
 ) -> Result<DataType> {
     let (key, value, ordered) = map_fields_from_type(name, data_type, "argument")?;
-    let DataType::Map(entries, _) = data_type else {
+    let DataType::Map(entries, _) = unwrap_dictionary_and_ree(data_type) else {
         return plan_err!("{name} expected a map argument, got {data_type}");
     };
     let key = Arc::new(
