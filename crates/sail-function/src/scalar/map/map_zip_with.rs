@@ -11,16 +11,17 @@ use datafusion::arrow::array::{
     Array, ArrayRef, MapArray, StructArray, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{can_cast_types, cast, take};
+use datafusion::arrow::compute::{can_cast_types, cast_with_options, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion_common::cast::as_map_array;
+use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use datafusion_common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
 use sail_common::spec::{SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
-use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
+use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively_with_options;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{coerced_type_field, field_with_type_metadata};
 use sail_common_datafusion::time_truncate::{
@@ -341,7 +342,7 @@ fn unpack_map_array(array: ArrayRef) -> Result<ArrayRef> {
     if leaf == array.data_type() {
         Ok(array)
     } else {
-        Ok(cast(&array, leaf)?)
+        Ok(cast_with_options(&array, leaf, &DEFAULT_CAST_OPTIONS)?)
     }
 }
 
@@ -566,9 +567,9 @@ fn cast_array(array: ArrayRef, data_type: &DataType) -> Result<ArrayRef> {
     if array.data_type() == data_type {
         Ok(array)
     } else if can_cast_types(array.data_type(), data_type) {
-        Ok(cast(&array, data_type)?)
+        Ok(cast_with_options(&array, data_type, &DEFAULT_CAST_OPTIONS)?)
     } else {
-        cast_array_positionally_recursively(&array, data_type)
+        cast_array_positionally_recursively_with_options(&array, data_type, &DEFAULT_CAST_OPTIONS)
     }
 }
 
@@ -584,7 +585,7 @@ fn cast_and_truncate_to_field(
             target_type,
             DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
         ) {
-        cast(array, leaf)?
+        cast_with_options(array, leaf, &DEFAULT_CAST_OPTIONS)?
     } else {
         Arc::clone(array)
     };

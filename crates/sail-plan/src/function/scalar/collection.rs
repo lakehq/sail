@@ -5,6 +5,7 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
 use datafusion_functions::math::expr_fn::abs;
 use datafusion_functions_nested::expr_fn;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::{array_element, map_element};
@@ -14,6 +15,7 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::datetime_utils::coerce_time_map_element;
 
 fn size(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let value = input.arguments.one()?;
@@ -52,7 +54,8 @@ fn element_at(input: ScalarFunctionInput, is_try: bool) -> PlanResult<expr::Expr
         ScalarUDF::from(RaiseError::new()).call(vec![lit("element_at: the index is out of bounds")])
     };
 
-    Ok(match collection.get_type(input.function_context.schema)? {
+    let collection_type = collection.get_type(input.function_context.schema)?;
+    Ok(match unwrap_dictionary_and_ree(&collection_type) {
         DataType::List(_)
         | DataType::ListView(_)
         | DataType::FixedSizeList(..)
@@ -65,7 +68,16 @@ fn element_at(input: ScalarFunctionInput, is_try: bool) -> PlanResult<expr::Expr
                 )
                 .when(lit(true), array_element(collection, element)).end()?
         }
-        DataType::Map(..) => map_element(collection, element),
+        DataType::Map(..) => {
+            let tz_label = input.function_context.plan_config.session_timezone_label();
+            let (collection, element) = coerce_time_map_element(
+                collection,
+                element,
+                input.function_context.schema,
+                Some(tz_label.as_ref()),
+            )?;
+            map_element(collection, element)
+        }
         wrong_type => ScalarUDF::from(RaiseError::new()).call(vec![lit(format!(
             "{name} expects List or Map type as first argument, got {wrong_type:?}",
         ))]),

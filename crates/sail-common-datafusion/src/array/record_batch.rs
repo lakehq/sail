@@ -10,7 +10,7 @@ use datafusion::arrow::array::{
     new_null_array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
 use datafusion::arrow::datatypes::{
     ArrowTimestampType, DataType, Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type,
     RunEndIndexType, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
@@ -340,6 +340,14 @@ pub fn cast_array_positionally_recursively(
     src: &ArrayRef,
     target_type: &DataType,
 ) -> Result<ArrayRef> {
+    cast_array_positionally_recursively_with_options(src, target_type, &CastOptions::default())
+}
+
+pub fn cast_array_positionally_recursively_with_options(
+    src: &ArrayRef,
+    target_type: &DataType,
+    options: &CastOptions,
+) -> Result<ArrayRef> {
     let src_type = src.data_type();
     if src_type == target_type {
         return Ok(src.clone());
@@ -347,39 +355,39 @@ pub fn cast_array_positionally_recursively(
 
     match (src_type, target_type) {
         (DataType::Struct(_), DataType::Struct(target_fields)) => {
-            cast_struct_array_positionally(src, target_fields)
+            cast_struct_array_positionally(src, target_fields, options)
         }
         (DataType::List(_), DataType::List(target_field)) => {
-            cast_generic_list_array_positionally::<i32>(src, target_field)
+            cast_generic_list_array_positionally::<i32>(src, target_field, options)
         }
         (DataType::LargeList(_), DataType::LargeList(target_field)) => {
-            cast_generic_list_array_positionally::<i64>(src, target_field)
+            cast_generic_list_array_positionally::<i64>(src, target_field, options)
         }
         (DataType::ListView(_), DataType::ListView(target_field)) => {
-            cast_generic_list_view_array_positionally::<i32>(src, target_field)
+            cast_generic_list_view_array_positionally::<i32>(src, target_field, options)
         }
         (DataType::LargeListView(_), DataType::LargeListView(target_field)) => {
-            cast_generic_list_view_array_positionally::<i64>(src, target_field)
+            cast_generic_list_view_array_positionally::<i64>(src, target_field, options)
         }
         (
             DataType::FixedSizeList(_, src_size),
             DataType::FixedSizeList(target_field, target_size),
         ) if src_size == target_size => {
-            cast_fixed_size_list_array_positionally(src, target_field, *target_size)
+            cast_fixed_size_list_array_positionally(src, target_field, *target_size, options)
         }
         (DataType::Map(_, _), DataType::Map(target_field, sorted)) => {
-            cast_map_array_positionally(src, target_field, *sorted)
+            cast_map_array_positionally(src, target_field, *sorted, options)
         }
         (DataType::Dictionary(src_key, _), DataType::Dictionary(target_key, target_value))
             if src_key == target_key =>
         {
-            cast_dictionary_array_positionally(src, target_value)
+            cast_dictionary_array_positionally(src, target_value, options)
         }
         (
             DataType::RunEndEncoded(src_run_ends, _),
             DataType::RunEndEncoded(target_run_ends, target_values),
         ) if src_run_ends.data_type() == target_run_ends.data_type() => {
-            cast_run_end_encoded_array_positionally(src, target_type, target_values)
+            cast_run_end_encoded_array_positionally(src, target_type, target_values, options)
         }
         (DataType::Union(src_fields, src_mode), DataType::Union(target_fields, target_mode))
             if src_mode == target_mode
@@ -389,10 +397,10 @@ pub fn cast_array_positionally_recursively(
                     .zip(target_fields.iter())
                     .all(|((left_id, _), (right_id, _))| left_id == right_id) =>
         {
-            cast_union_array_positionally(src, target_fields)
+            cast_union_array_positionally(src, target_fields, options)
         }
         _ => {
-            let casted = cast(src, target_type)?;
+            let casted = cast_with_options(src, target_type, options)?;
             Ok(casted)
         }
     }
@@ -439,7 +447,11 @@ fn cast_struct_array(src: &ArrayRef, target_fields: &Fields) -> Result<ArrayRef>
     Ok(Arc::new(new_struct))
 }
 
-fn cast_struct_array_positionally(src: &ArrayRef, target_fields: &Fields) -> Result<ArrayRef> {
+fn cast_struct_array_positionally(
+    src: &ArrayRef,
+    target_fields: &Fields,
+    options: &CastOptions,
+) -> Result<ArrayRef> {
     let struct_array = src.as_any().downcast_ref::<StructArray>().ok_or_else(|| {
         DataFusionError::Internal("Failed to downcast array to StructArray".to_string())
     })?;
@@ -455,7 +467,11 @@ fn cast_struct_array_positionally(src: &ArrayRef, target_fields: &Fields) -> Res
         .iter()
         .zip(struct_array.columns())
         .map(|(target_field, child)| {
-            cast_array_positionally_recursively(child, target_field.data_type())
+            cast_array_positionally_recursively_with_options(
+                child,
+                target_field.data_type(),
+                options,
+            )
         })
         .collect::<Result<Vec<_>>>()?;
     let new_struct = StructArray::try_new_with_length(
@@ -500,6 +516,7 @@ fn visible_offset_slice<O: OffsetSizeTrait>(
 fn cast_generic_list_array_positionally<O: OffsetSizeTrait>(
     src: &ArrayRef,
     target_field: &FieldRef,
+    options: &CastOptions,
 ) -> Result<ArrayRef> {
     let list_array = src
         .as_any()
@@ -512,7 +529,11 @@ fn cast_generic_list_array_positionally<O: OffsetSizeTrait>(
         })?;
 
     let (offsets, values) = visible_offset_slice(list_array.offsets(), list_array.values());
-    let values = cast_array_positionally_recursively(&values, target_field.data_type())?;
+    let values = cast_array_positionally_recursively_with_options(
+        &values,
+        target_field.data_type(),
+        options,
+    )?;
     let new_list = GenericListArray::<O>::try_new(
         target_field.clone(),
         offsets,
@@ -543,6 +564,7 @@ fn cast_large_list_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Arra
 fn cast_generic_list_view_array_positionally<O: OffsetSizeTrait>(
     src: &ArrayRef,
     target_field: &FieldRef,
+    options: &CastOptions,
 ) -> Result<ArrayRef> {
     let list_view = src
         .as_any()
@@ -587,7 +609,11 @@ fn cast_generic_list_view_array_positionally<O: OffsetSizeTrait>(
         (adjusted_offsets, values.slice(start, end - start))
     };
 
-    let values = cast_array_positionally_recursively(&values, target_field.data_type())?;
+    let values = cast_array_positionally_recursively_with_options(
+        &values,
+        target_field.data_type(),
+        options,
+    )?;
     let new_list_view = GenericListViewArray::<O>::try_new(
         target_field.clone(),
         offsets,
@@ -602,6 +628,7 @@ fn cast_fixed_size_list_array_positionally(
     src: &ArrayRef,
     target_field: &FieldRef,
     size: i32,
+    options: &CastOptions,
 ) -> Result<ArrayRef> {
     let list_array = src
         .as_any()
@@ -610,8 +637,11 @@ fn cast_fixed_size_list_array_positionally(
             DataFusionError::Internal("Failed to downcast array to FixedSizeListArray".to_string())
         })?;
 
-    let values =
-        cast_array_positionally_recursively(list_array.values(), target_field.data_type())?;
+    let values = cast_array_positionally_recursively_with_options(
+        list_array.values(),
+        target_field.data_type(),
+        options,
+    )?;
     let new_list = FixedSizeListArray::try_new_with_length(
         target_field.clone(),
         size,
@@ -649,13 +679,18 @@ fn cast_map_array_positionally(
     src: &ArrayRef,
     target_field: &FieldRef,
     sorted: bool,
+    options: &CastOptions,
 ) -> Result<ArrayRef> {
     let map_array = src.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
         DataFusionError::Internal("Failed to downcast array to MapArray".to_string())
     })?;
     let entries: ArrayRef = Arc::new(map_array.entries().clone());
     let (offsets, entries) = visible_offset_slice(map_array.offsets(), &entries);
-    let cast_entries = cast_array_positionally_recursively(&entries, target_field.data_type())?;
+    let cast_entries = cast_array_positionally_recursively_with_options(
+        &entries,
+        target_field.data_type(),
+        options,
+    )?;
     let struct_entries = cast_entries
         .as_any()
         .downcast_ref::<StructArray>()
@@ -673,10 +708,14 @@ fn cast_map_array_positionally(
     Ok(Arc::new(new_map))
 }
 
-fn cast_dictionary_array_positionally(src: &ArrayRef, target_value: &DataType) -> Result<ArrayRef> {
+fn cast_dictionary_array_positionally(
+    src: &ArrayRef,
+    target_value: &DataType,
+    options: &CastOptions,
+) -> Result<ArrayRef> {
     downcast_dictionary_array! {
         src => {
-            let values = cast_array_positionally_recursively(src.values(), target_value)?;
+            let values = cast_array_positionally_recursively_with_options(src.values(), target_value, options)?;
             Ok(Arc::new(DictionaryArray::try_new(src.keys().clone(), values)?))
         }
         other => Err(DataFusionError::Internal(format!(
@@ -689,17 +728,18 @@ fn cast_run_end_encoded_array_positionally(
     src: &ArrayRef,
     target_type: &DataType,
     target_values: &FieldRef,
+    options: &CastOptions,
 ) -> Result<ArrayRef> {
     match src.data_type() {
         DataType::RunEndEncoded(run_ends, _) => match run_ends.data_type() {
             DataType::Int16 => {
-                cast_run_array_positionally::<Int16Type>(src, target_type, target_values)
+                cast_run_array_positionally::<Int16Type>(src, target_type, target_values, options)
             }
             DataType::Int32 => {
-                cast_run_array_positionally::<Int32Type>(src, target_type, target_values)
+                cast_run_array_positionally::<Int32Type>(src, target_type, target_values, options)
             }
             DataType::Int64 => {
-                cast_run_array_positionally::<Int64Type>(src, target_type, target_values)
+                cast_run_array_positionally::<Int64Type>(src, target_type, target_values, options)
             }
             other => Err(DataFusionError::Plan(format!(
                 "Unsupported RunEndEncoded run_ends type: {other}"
@@ -715,12 +755,16 @@ fn cast_run_array_positionally<K: RunEndIndexType>(
     src: &ArrayRef,
     target_type: &DataType,
     target_values: &FieldRef,
+    options: &CastOptions,
 ) -> Result<ArrayRef> {
     let run_array = src.as_any().downcast_ref::<RunArray<K>>().ok_or_else(|| {
         DataFusionError::Internal("Failed to downcast array to RunArray".to_string())
     })?;
-    let values =
-        cast_array_positionally_recursively(&run_array.values_slice(), target_values.data_type())?;
+    let values = cast_array_positionally_recursively_with_options(
+        &run_array.values_slice(),
+        target_values.data_type(),
+        options,
+    )?;
     if !target_values.is_nullable() && values.logical_null_count() > 0 {
         return Err(ArrowError::InvalidArgumentError(format!(
             "Found nulls for non-nullable RunEndEncoded field {:?}",
@@ -742,16 +786,21 @@ fn cast_run_array_positionally<K: RunEndIndexType>(
     }
 }
 
-fn cast_union_array_positionally(src: &ArrayRef, target_fields: &UnionFields) -> Result<ArrayRef> {
+fn cast_union_array_positionally(
+    src: &ArrayRef,
+    target_fields: &UnionFields,
+    options: &CastOptions,
+) -> Result<ArrayRef> {
     let union_array = src.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
         DataFusionError::Internal("Failed to downcast array to UnionArray".to_string())
     })?;
     let children = target_fields
         .iter()
         .map(|(type_id, target_field)| {
-            cast_array_positionally_recursively(
+            cast_array_positionally_recursively_with_options(
                 union_array.child(type_id),
                 target_field.data_type(),
+                options,
             )
         })
         .collect::<Result<Vec<_>>>()?;

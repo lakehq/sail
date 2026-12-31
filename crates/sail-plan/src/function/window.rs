@@ -16,13 +16,16 @@ use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{NullTreatment, WindowFunctionParams};
 use datafusion_expr::{
-    AggregateUDF, ExprSchemable, ScalarUDF, WindowFrame, WindowFunctionDefinition, cast, expr, lit,
-    when,
+    AggregateUDF, ExprSchemable, ScalarUDF, WindowFrame, WindowFunctionDefinition, WindowUDF, cast,
+    expr, lit, when,
 };
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lazy_static::lazy_static;
 use sail_common::spec::SAIL_LIST_FIELD_NAME;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::{data_type_contains_time, field_with_type_metadata};
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
+use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
 use sail_function::aggregate::array_agg::ArrayAgg;
@@ -46,6 +49,7 @@ use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark_ntile_udwf};
+use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::coerce_string_sum_arguments;
@@ -88,6 +92,83 @@ fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     });
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::WindowUDF(nth_value_udwf()),
+        params: WindowFunctionParams {
+            args,
+            partition_by,
+            order_by,
+            window_frame,
+            filter: None,
+            null_treatment,
+            distinct,
+        },
+    })))
+}
+
+fn lead_or_lag(
+    input: WinFunctionInput,
+    udwf: Arc<WindowUDF>,
+    name: &'static str,
+) -> PlanResult<expr::Expr> {
+    let WinFunctionInput {
+        arguments,
+        partition_by,
+        order_by,
+        window_frame,
+        ignore_nulls,
+        distinct,
+        function_context,
+    } = input;
+    let mut args = arguments;
+    let null_treatment = get_null_treatment(if args.len() == 4 {
+        args.pop()
+            .map(|e| match e {
+                expr::Expr::Literal(ScalarValue::Boolean(value), _) => Ok(value),
+                _ => Err(PlanError::InvalidArgument(format!(
+                    "{name} fourth argument should be boolean scalar"
+                ))),
+            })
+            .transpose()?
+            .flatten()
+    } else {
+        ignore_nulls
+    });
+    if let [input_expr, _, default_expr] = args.as_mut_slice() {
+        let schema = function_context.schema.as_ref();
+        let (_, input_field) = input_expr.to_field(schema)?;
+        let (_, default_field) = default_expr.to_field(schema)?;
+        if !input_field.data_type().is_null()
+            && !default_field.data_type().is_null()
+            && (data_type_contains_time(input_field.data_type())
+                || data_type_contains_time(default_field.data_type()))
+        {
+            let target_field = field_with_type_metadata("default", input_field.as_ref(), true);
+            let coerced_default = if !function_context.plan_config.ansi_mode
+                && unwrap_dictionary_and_ree(default_field.data_type()).is_string()
+                && data_type_contains_time(target_field.data_type())
+            {
+                let field = Arc::new(target_field.clone());
+                let casted = expr::Expr::TryCast(expr::TryCast::new_from_field(
+                    Box::new(default_expr.clone()),
+                    field,
+                ));
+                truncate_time_expr_for_coercion_if_needed(
+                    casted,
+                    Some(default_field.as_ref()),
+                    &target_field,
+                )
+            } else {
+                coerce_expr_to_target_field(
+                    default_expr.clone(),
+                    default_field.as_ref(),
+                    &target_field,
+                    schema,
+                )?
+            };
+            *default_expr = coerced_default;
+        }
+    }
+    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(udwf),
         params: WindowFunctionParams {
             args,
             partition_by,
@@ -735,8 +816,14 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ("counter_diff", F::unknown("counter_diff")),
         ("cume_dist", F::window(cume_dist_udwf)),
         ("dense_rank", F::window(dense_rank_udwf)),
-        ("lag", F::window(lag_udwf)),
-        ("lead", F::window(lead_udwf)),
+        (
+            "lag",
+            F::custom(|input| lead_or_lag(input, lag_udwf(), "lag")),
+        ),
+        (
+            "lead",
+            F::custom(|input| lead_or_lag(input, lead_udwf(), "lead")),
+        ),
         ("nth_value", F::custom(nth_value)),
         ("ntile", F::window(spark_ntile_udwf)),
         ("rank", F::window(rank_udwf)),
