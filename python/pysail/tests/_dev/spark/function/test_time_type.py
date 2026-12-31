@@ -3379,11 +3379,14 @@ def test_zero_output_column_python_udtf_preserves_rows_and_time_passthrough(spar
             assert dyn_func().collect() == [Row()]
             assert dyn_func(F.lit(1)).collect() == [Row(col0=1)]
             assert spark.sql("SELECT * FROM dyn_zero_col_udtf()").collect() == [Row()]
+            assert spark.sql("SELECT * FROM empty_repeat_udtf(0)").collect() == []
 
             lateral_df = spark.sql(
                 """
                 SELECT t.id, typeof(t.p3) AS ty3, CAST(t.p3 AS STRING) AS s3
                 FROM (
+                    SELECT 0 AS id, CAST(TIME '00:00:01.100' AS TIME(3)) AS p3
+                    UNION ALL
                     SELECT 1 AS id, CAST(TIME '01:02:03.456' AS TIME(3)) AS p3
                     UNION ALL
                     SELECT 2 AS id, CAST(TIME '12:34:56.789' AS TIME(3)) AS p3
@@ -3397,5 +3400,52 @@ def test_zero_output_column_python_udtf_preserves_rows_and_time_passthrough(spar
                 (2, "time(3)", "12:34:56.789"),
                 (2, "time(3)", "12:34:56.789"),
             ]
+
+            left_lateral_df = spark.sql(
+                """
+                SELECT t.id, typeof(t.p3) AS ty3, CAST(t.p3 AS STRING) AS s3
+                FROM (
+                    SELECT 0 AS id, CAST(TIME '00:00:01.100' AS TIME(3)) AS p3
+                    UNION ALL
+                    SELECT 1 AS id, CAST(TIME '01:02:03.456' AS TIME(3)) AS p3
+                ) t
+                LEFT JOIN LATERAL empty_repeat_udtf(t.id) u
+                ORDER BY t.id
+                """
+            )
+            assert [tuple(r) for r in left_lateral_df.collect()] == [
+                (1, "time(3)", "01:02:03.456"),
+            ]
+
+        if hasattr(F, "arrow_udtf"):
+            from pysail.testing.spark.utils.common import is_jvm_spark
+
+            @F.arrow_udtf(returnType=T.StructType())
+            class ArrowZeroColUdtf:
+                def eval(self, arr: pa.Array):
+                    for val in (x.as_py() for x in arr if x.is_valid):
+                        if val > 0:
+                            yield pa.RecordBatch.from_struct_array(pa.array([{}] * val, type=pa.struct([])))
+
+            spark.udtf.register("arrow_empty_repeat_udtf", ArrowZeroColUdtf)
+            assert spark.sql("SELECT * FROM arrow_empty_repeat_udtf(0)").collect() == []
+            assert [tuple(r) for r in spark.sql("SELECT * FROM arrow_empty_repeat_udtf(2)").collect()] == [(), ()]
+            if not is_jvm_spark():
+                arrow_left_df = spark.sql(
+                    """
+                    SELECT t.id, typeof(t.p3) AS ty3, CAST(t.p3 AS STRING) AS s3
+                    FROM (
+                        SELECT 0 AS id, CAST(TIME '00:00:01.100' AS TIME(3)) AS p3
+                        UNION ALL
+                        SELECT 2 AS id, CAST(TIME '12:34:56.789' AS TIME(3)) AS p3
+                    ) t
+                    LEFT JOIN LATERAL arrow_empty_repeat_udtf(t.id) u
+                    ORDER BY t.id
+                    """
+                )
+                assert [tuple(r) for r in arrow_left_df.collect()] == [
+                    (2, "time(3)", "12:34:56.789"),
+                    (2, "time(3)", "12:34:56.789"),
+                ]
     finally:
         spark.conf.set("spark.sql.execution.pythonUDTF.arrow.enabled", prev_arrow)

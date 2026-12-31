@@ -8,7 +8,7 @@ use arrow::datatypes::Field;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::expr::{Cast, FieldMetadata};
 use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlan, Projection, ScalarUDF, UNNAMED_TABLE, col, lit,
+    Expr, ExprSchemable, LogicalPlan, Projection, ScalarUDF, UNNAMED_TABLE, col,
 };
 use indexmap::IndexMap;
 use sail_common::spec;
@@ -71,16 +71,11 @@ impl PlanResolver<'_> {
                         "[UNRESOLVED_COLUMN] A column, variable, or function parameter with name `{target_name}` cannot be resolved."
                     )));
                 }
-                let expr = lit(ScalarValue::try_from(target_field.data_type())?);
+                let scalar = ScalarValue::try_from(target_field.data_type())?;
                 let field_id = state.register_field_name(target_name);
-                let expr = if target_field.metadata().is_empty() {
-                    expr.alias(field_id)
-                } else {
-                    expr.alias_with_metadata(
-                        field_id,
-                        Some(FieldMetadata::from(target_field.metadata())),
-                    )
-                };
+                let metadata = (!target_field.metadata().is_empty())
+                    .then(|| FieldMetadata::from(target_field.metadata()));
+                let expr = Expr::Literal(scalar, metadata).alias(field_id);
                 projected_exprs.push(expr);
                 continue;
             };
@@ -96,19 +91,12 @@ impl PlanResolver<'_> {
             {
                 expr
             } else if input_field.data_type() == target_field.data_type() && !needs_truncation {
-                let cleared = if input_field.metadata().is_empty() {
-                    expr
-                } else {
-                    ScalarUDF::from(StructRename::new(target_field.data_type().clone()))
-                        .call(vec![expr])
-                };
-                let metadata = (!target_field.metadata().is_empty())
-                    .then(|| FieldMetadata::from(target_field.metadata()));
-                cleared.alias_qualified_with_metadata(
-                    input_qualifier.cloned(),
-                    input_field.name(),
-                    metadata,
+                ScalarUDF::from(
+                    StructRename::new(target_field.data_type().clone())
+                        .with_target_metadata(target_field.metadata()),
                 )
+                .call(vec![expr])
+                .alias_qualified(input_qualifier.cloned(), input_field.name())
             } else {
                 let out_nullable =
                     cast_output_nullable(input_field.as_ref(), target_field.data_type());
@@ -147,19 +135,12 @@ impl PlanResolver<'_> {
                     Expr::Cast(Cast::new_from_field(Box::new(truncated), sync_field))
                         .alias_qualified(input_qualifier.cloned(), input_field.name())
                 } else if out_field.metadata() != target_field.metadata() {
-                    let cleared = if out_field.metadata().is_empty() {
-                        truncated
-                    } else {
-                        ScalarUDF::from(StructRename::new(target_field.data_type().clone()))
-                            .call(vec![truncated])
-                    };
-                    let metadata = (!target_field.metadata().is_empty())
-                        .then(|| FieldMetadata::from(target_field.metadata()));
-                    cleared.alias_qualified_with_metadata(
-                        input_qualifier.cloned(),
-                        input_field.name(),
-                        metadata,
+                    ScalarUDF::from(
+                        StructRename::new(target_field.data_type().clone())
+                            .with_target_metadata(target_field.metadata()),
                     )
+                    .call(vec![truncated])
+                    .alias_qualified(input_qualifier.cloned(), input_field.name())
                 } else {
                     truncated.alias_qualified(input_qualifier.cloned(), input_field.name())
                 }

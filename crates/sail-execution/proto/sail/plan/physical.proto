@@ -634,6 +634,7 @@ message SparkStructRenameUdf {
   // The target data type (struct or container-of-struct), encoded as Arrow
   // ArrowType protobuf bytes.
   bytes target_type = 1;
+  map<string, string> target_metadata = 2;
 }
 
 message SparkToCsvUdf {

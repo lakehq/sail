@@ -628,7 +628,10 @@ def _wrap_struct(batch: pa.RecordBatch) -> pa.RecordBatch:
 
 
 def _flatten_struct(batch: pa.RecordBatch) -> pa.RecordBatch:
-    return pa.RecordBatch.from_struct_array(batch.column(0))
+    col = batch.column(0)
+    if pa.types.is_null(col.type):
+        return _record_batch([], num_rows=batch.num_rows)
+    return pa.RecordBatch.from_struct_array(col)
 
 
 def _arrow_columns_to_python(args: list[pa.Array], *, binary_as_bytes: bool = True) -> tuple:

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::nested_struct::{
     requires_nested_struct_cast, validate_data_type_compatibility,
 };
@@ -51,22 +50,16 @@ pub(crate) fn rewrite_plan_casts(plan: LogicalPlan) -> Result<Transformed<Logica
             };
 
             // The checked array constructors apply the target fields to the visible values.
-            let udf = ScalarUDF::from(StructRename::new(target.clone()));
+            let mut rename = StructRename::new(target.clone());
+            if !out_field.metadata().is_empty() {
+                rename = rename.with_target_metadata(out_field.metadata());
+            }
             let args = if source == *target {
                 vec![input.as_ref().clone()]
             } else {
                 vec![input.as_ref().clone(), lit(true)]
             };
-            let renamed = udf.call(args);
-            let out = if out_field.metadata().is_empty() {
-                renamed
-            } else {
-                renamed.alias_with_metadata(
-                    out_field.name(),
-                    Some(FieldMetadata::from(out_field.metadata())),
-                )
-            };
-            Ok(Transformed::yes(out))
+            Ok(Transformed::yes(ScalarUDF::from(rename).call(args)))
         })
         .map(|result| result.update_data(|expr| name.restore(expr)))
     })

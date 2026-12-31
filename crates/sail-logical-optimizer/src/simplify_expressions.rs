@@ -245,10 +245,10 @@ fn retype_literal_in_place(
             let retyped = retype_scalar_nested_fields(scalar, target_dt).ok()?;
             (&retyped.data_type() == target_dt).then(|| {
                 let meta = match target_field {
-                    Some(tf) if !tf.metadata().is_empty() => {
-                        Some(FieldMetadata::from(tf.metadata()))
+                    Some(tf) => {
+                        (!tf.metadata().is_empty()).then(|| FieldMetadata::from(tf.metadata()))
                     }
-                    _ => lit_meta.clone(),
+                    None => lit_meta.clone(),
                 };
                 Expr::Literal(retyped, meta)
             })
@@ -275,13 +275,13 @@ fn restore_nested_type(
     if let Some(retyped) = retype_literal_in_place(&expr, target_dt, target_field) {
         return retyped;
     }
-    let renamed = ScalarUDF::from(StructRename::new(target_dt.clone())).call(vec![expr]);
-    match target_field {
-        Some(tf) if !tf.metadata().is_empty() => {
-            renamed.alias_with_metadata(tf.name(), Some(FieldMetadata::from(tf.metadata())))
-        }
-        _ => renamed,
+    let mut rename = StructRename::new(target_dt.clone());
+    if let Some(tf) = target_field
+        && !tf.metadata().is_empty()
+    {
+        rename = rename.with_target_metadata(tf.metadata());
     }
+    ScalarUDF::from(rename).call(vec![expr])
 }
 
 fn plan_schema_for_simplify(plan: &LogicalPlan) -> Result<DFSchemaRef> {

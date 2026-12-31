@@ -62,6 +62,7 @@ pub fn is_compatible_string_or_binary_storage(a: &DataType, b: &DataType) -> boo
 pub struct StructRename {
     signature: Signature,
     target_type: DataType,
+    target_metadata: BTreeMap<String, String>,
 }
 
 impl StructRename {
@@ -72,11 +73,29 @@ impl StructRename {
                 Volatility::Immutable,
             ),
             target_type,
+            target_metadata: BTreeMap::new(),
         }
+    }
+
+    pub fn with_target_metadata<I, K, V>(mut self, metadata: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.target_metadata = metadata
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        self
     }
 
     pub fn target_type(&self) -> &DataType {
         &self.target_type
+    }
+
+    pub fn target_metadata(&self) -> &BTreeMap<String, String> {
+        &self.target_metadata
     }
 }
 
@@ -97,11 +116,13 @@ impl ScalarUDFImpl for StructRename {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = args.arg_fields.first().is_none_or(|f| f.is_nullable());
-        Ok(Arc::new(Field::new(
-            self.name(),
-            self.target_type.clone(),
-            nullable,
-        )))
+        let field = Field::new(self.name(), self.target_type.clone(), nullable);
+        let field = if self.target_metadata.is_empty() {
+            field
+        } else {
+            field.with_metadata(self.target_metadata.clone())
+        };
+        Ok(Arc::new(field))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

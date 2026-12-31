@@ -1466,6 +1466,9 @@ def test_empty_array_in_struct_session_timestamp_coercion(spark):
 
 
 def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coercion(spark):
+    from pyspark.sql import functions as F  # noqa: N812
+    from pyspark.sql import types as T  # noqa: N812
+
     prev_tz = spark.conf.get("spark.sql.session.timeZone")
     try:
         tz_specs = [
@@ -1507,25 +1510,108 @@ def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coe
             ),
         ]
         for tz, gap_lit, gap_sec, ovl_lit, ovl_sec, ref_lit, ref_sec in tz_specs:
+            if is_jvm_spark() and tz in ("+05:30:45", "SystemV/EST5EDT"):
+                continue
             spark.conf.set("spark.sql.session.timeZone", tz)
-            map_key_rows = spark.sql(
+            for key_expr in ("array()", "array(2)", "array(array())", "named_struct('k', array())"):
+                map_key_rows = spark.sql(
+                    f"""
+                    SELECT id, unix_seconds(s.ts) AS ts_sec, size(s.mk) AS sz_mk
+                    FROM (
+                        SELECT 0 AS id, named_struct('ts', TIMESTAMP '{ref_lit}', 'mk', map({key_expr}, named_struct('x', 1))) AS s
+                        UNION ALL
+                        SELECT 1 AS id, named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'mk', map({key_expr}, named_struct('x', 2))) AS s
+                        UNION ALL
+                        SELECT 2 AS id, named_struct('ts', TIMESTAMP_NTZ '{ovl_lit}', 'mk', map({key_expr}, named_struct('x', 3))) AS s
+                    )
+                    ORDER BY id
+                    """  # noqa: S608
+                ).collect()
+                assert [tuple(r) for r in map_key_rows] == [
+                    (0, ref_sec, 1),
+                    (1, gap_sec, 1),
+                    (2, ovl_sec, 1),
+                ]
+
+            cast_rows = spark.sql(
                 f"""
-                SELECT id, unix_seconds(s.ts) AS ts_sec, size(s.mk) AS sz_mk
+                SELECT
+                    unix_seconds(s1.ts), size(s1.mk),
+                    unix_seconds(s2.ts), size(s2.mk),
+                    unix_seconds(s3.ts), size(s3.mk)
                 FROM (
-                    SELECT 0 AS id, named_struct('ts', TIMESTAMP '{ref_lit}', 'mk', map(array(), named_struct('x', 1))) AS s
-                    UNION ALL
-                    SELECT 1 AS id, named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'mk', map(array(), named_struct('x', 2))) AS s
-                    UNION ALL
-                    SELECT 2 AS id, named_struct('ts', TIMESTAMP_NTZ '{ovl_lit}', 'mk', map(array(), named_struct('x', 3))) AS s
+                    SELECT
+                        CAST(
+                            named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'mk', map(array(2), named_struct('x', 2)))
+                            AS STRUCT<ts: TIMESTAMP, mk: MAP<ARRAY<INT>, STRUCT<x: INT>>>
+                        ) AS s1,
+                        CAST(
+                            named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'mk', map(array(array()), named_struct('x', 2)))
+                            AS STRUCT<ts: TIMESTAMP, mk: MAP<ARRAY<ARRAY<VOID>>, STRUCT<x: INT>>>
+                        ) AS s2,
+                        CAST(
+                            named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'mk', map(named_struct('k', array()), named_struct('x', 2)))
+                            AS STRUCT<ts: TIMESTAMP, mk: MAP<STRUCT<k: ARRAY<VOID>>, STRUCT<x: INT>>>
+                        ) AS s3
                 )
-                ORDER BY id
                 """  # noqa: S608
             ).collect()
-            assert [tuple(r) for r in map_key_rows] == [
-                (0, ref_sec, 1),
-                (1, gap_sec, 1),
-                (2, ovl_sec, 1),
-            ]
+            assert [tuple(r) for r in cast_rows] == [(gap_sec, 1, gap_sec, 1, gap_sec, 1)]
+
+            if not is_jvm_spark():
+                tight_map_key_schema = StructType(
+                    [
+                        StructField(
+                            "s",
+                            StructType(
+                                [
+                                    StructField("ts", TimestampType(), True),
+                                    StructField(
+                                        "mk",
+                                        MapType(
+                                            ArrayType(IntegerType(), containsNull=False),
+                                            StructType([StructField("x", IntegerType(), True)]),
+                                            valueContainsNull=True,
+                                        ),
+                                        True,
+                                    ),
+                                ]
+                            ),
+                            True,
+                            metadata={"comment": "tight_map_key"},
+                        )
+                    ]
+                )
+                tight_valid = spark.sql(
+                    f"""
+                    SELECT CAST(
+                        named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'mk', map(array(2, 3), named_struct('x', 7)))
+                        AS STRUCT<ts: TIMESTAMP_NTZ, mk: MAP<ARRAY<INT>, STRUCT<x: INT>>>
+                    ) AS s
+                    """
+                ).to(tight_map_key_schema)
+                assert tight_valid.schema["s"].metadata == {"comment": "tight_map_key"}
+                assert [tuple(r) for r in tight_valid.selectExpr("unix_seconds(s.ts)", "size(s.mk)").collect()] == [
+                    (gap_sec, 1)
+                ]
+                assert [
+                    tuple(r)
+                    for r in tight_valid.select(F.struct("s").alias("outer_s"))
+                    .sort("outer_s")
+                    .selectExpr("size(outer_s.s.mk)")
+                    .collect()
+                ] == [(1,)]
+
+                tight_invalid = spark.sql(
+                    f"""
+                    SELECT CAST(
+                        named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'mk', map(array(2, CAST(NULL AS INT)), named_struct('x', 7)))
+                        AS STRUCT<ts: TIMESTAMP_NTZ, mk: MAP<ARRAY<INT>, STRUCT<x: INT>>>
+                    ) AS s
+                    """
+                ).to(tight_map_key_schema)
+                with pytest.raises(Exception, match="cannot contain nulls"):
+                    tight_invalid.collect()
 
             target_df = spark.sql(
                 f"SELECT named_struct('ts', TIMESTAMP '{ref_lit}', 'a', array(), 'aa', array(array()), 'ma', map(1, array())) AS s"
@@ -1539,6 +1625,16 @@ def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coe
                 tuple(r)
                 for r in coerced.selectExpr("unix_seconds(s.ts)", "size(s.a)", "size(s.aa)", "size(s.ma)").collect()
             ] == [(gap_sec, 0, 1, 1)]
+            sortable_target = spark.sql(
+                f"SELECT named_struct('ts', TIMESTAMP '{ref_lit}', 'a', array()) AS s"
+            ).withMetadata("s", {"comment": "user_col_doc"})
+            sortable_coerced = spark.sql(f"SELECT named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'a', array()) AS s").to(
+                sortable_target.schema
+            )
+            wrapped_tz = sortable_coerced.select(F.struct("s").alias("outer_s"))
+            assert wrapped_tz.schema["outer_s"].dataType["s"].metadata == {"comment": "user_col_doc"}
+            assert len(wrapped_tz.sort("outer_s").collect()) == 1
+            assert len(wrapped_tz.groupBy("outer_s").count().collect()) == 1
 
         spark.conf.set("spark.sql.session.timeZone", "UTC")
         utc_meta_schema = StructType(
@@ -1559,5 +1655,74 @@ def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coe
         utc_coerced = spark.sql("SELECT named_struct('x', 1, 'a', array()) AS s").to(utc_meta_schema)
         assert utc_coerced.schema["s"].metadata == {"comment": "plain_meta"}
         assert [tuple(r) for r in utc_coerced.selectExpr("s.x", "size(s.a)").collect()] == [(1, 0)]
+
+        # Nested struct wrapping + sort / groupBy after metadata updates across column_op, nested_cast, and simplify_expressions.
+        df_c = spark.range(2).selectExpr("CAST(id AS INT) AS c").withMetadata("c", {"comment": "old_scalar"})
+        schema_c = StructType([StructField("c", IntegerType(), True, metadata={"comment": "new_scalar"})])
+        out_c = df_c.to(schema_c).select(F.struct("c").alias("outer_c"))
+        assert out_c.schema["outer_c"].dataType["c"].metadata == {"comment": "new_scalar"}
+        assert len(out_c.sort("outer_c").collect()) == 2
+        assert len(out_c.groupBy("outer_c").count().collect()) == 2
+
+        df_s = (
+            spark.range(2)
+            .selectExpr("named_struct('x', CAST(id AS INT)) AS s")
+            .withMetadata("s", {"comment": "old_doc"})
+        )
+        schema_s = StructType([StructField("s", df_s.schema["s"].dataType, True, metadata={"comment": "new_doc"})])
+        out_s = df_s.to(schema_s).select(F.struct("s").alias("outer_s"))
+        assert out_s.schema["outer_s"].dataType["s"].metadata == {"comment": "new_doc"}
+        assert len(out_s.sort("outer_s").collect()) == 2
+        assert len(out_s.groupBy("outer_s").count().collect()) == 2
+
+        df_iv = (
+            spark.range(2)
+            .selectExpr("make_ym_interval(CAST(id AS INT) + 1, 2) AS iv")
+            .withMetadata("iv", {"comment": "old"})
+        )
+        schema_iv = StructType([StructField("iv", T.YearMonthIntervalType(0, 1), True, metadata={"comment": "new"})])
+        coerced_iv = df_iv.to(schema_iv)
+        assert coerced_iv.schema["iv"].metadata == {"comment": "new"}
+        assert (
+            coerced_iv.selectExpr("concat('v=', iv) AS c").orderBy("c").collect()
+            == df_iv.selectExpr("concat('v=', iv) AS c").orderBy("c").collect()
+        )
+
+        if not is_jvm_spark():
+            df_tight = spark.range(2).selectExpr(
+                "named_struct('x', CASE WHEN id >= 0 THEN CAST(id AS INT) ELSE NULL END) AS s"
+            )
+            tight_schema = StructType(
+                [
+                    StructField(
+                        "s",
+                        StructType([StructField("x", IntegerType(), False)]),
+                        True,
+                        metadata={"comment": "tight_meta"},
+                    )
+                ]
+            )
+            out_tight = df_tight.to(tight_schema).select(F.struct("s").alias("outer_s"))
+            assert out_tight.schema["outer_s"].dataType["s"].metadata == {"comment": "tight_meta"}
+            assert len(out_tight.sort("outer_s").collect()) == 2
+            assert len(out_tight.groupBy("outer_s").count().collect()) == 2
+
+        df_agg = spark.sql(
+            "SELECT 1 AS grp, CASE WHEN true THEN named_struct('x', 1) ELSE named_struct('x', CAST(NULL AS INT)) END AS s"
+        ).withMetadata("s", {"comment": "agg_meta"})
+        agg = df_agg.groupBy("grp").agg(F.first("s").alias("fs")).withMetadata("fs", {"comment": "agg_meta"})
+        out_agg = agg.select(F.struct("fs").alias("outer_fs"))
+        assert out_agg.schema["outer_fs"].dataType["fs"].metadata == {"comment": "agg_meta"}
+        assert len(out_agg.sort("outer_fs").collect()) == 1
+
+        if hasattr(T, "VariantType"):
+            df_v = spark.range(2).selectExpr("""parse_json(concat('{"a": ', CAST(id AS STRING), '}')) AS v""")
+            schema_v = StructType([StructField("v", T.VariantType(), True, metadata={"comment": "vdoc"})])
+            coerced_v = df_v.to(schema_v)
+            assert coerced_v.schema["v"].metadata == {"comment": "vdoc"}
+            assert (
+                coerced_v.selectExpr("to_json(named_struct('v', v)) AS j").orderBy("j").collect()
+                == df_v.selectExpr("to_json(named_struct('v', v)) AS j").orderBy("j").collect()
+            )
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)

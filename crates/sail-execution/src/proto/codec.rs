@@ -5072,9 +5072,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     )?),
                 )));
             }
-            UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type }) => {
+            UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf {
+                target_type,
+                target_metadata,
+            }) => {
                 let target_type = self.try_decode_data_type(&target_type)?;
-                return Ok(Arc::new(ScalarUDF::from(StructRename::new(target_type))));
+                return Ok(Arc::new(ScalarUDF::from(
+                    StructRename::new(target_type).with_target_metadata(target_metadata),
+                )));
             }
         };
         match name {
@@ -5775,7 +5780,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
-            UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type })
+            let target_metadata = func
+                .target_metadata()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf {
+                target_type,
+                target_metadata,
+            })
         } else {
             return Ok(());
         };
