@@ -14,8 +14,8 @@
 //! This module eliminates duplication by providing:
 //!
 //! - [`assemble_commit_plan`]: builds the writer → (∪ remover) → coalesce → commit tail.
-//! - [`build_adds_from_touched_files`]: joins a touched-file plan with the log replay
-//!   pipeline to produce the Add-action stream consumed by row-level writers.
+//! - [`build_adds_from_touched_files`]: joins a touched-file plan with active files
+//!   at the target version to produce the Add-action stream consumed by row-level writers.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,7 +36,7 @@ use sail_common_datafusion::datasource::PhysicalSinkMode;
 use url::Url;
 
 use super::context::PlannerContext;
-use super::utils::{LogReplayOptions, build_log_replay_pipeline_with_options};
+use super::dml_metadata::build_dml_file_metadata;
 use crate::datasource::PATH_COLUMN;
 use crate::physical_plan::{
     DeltaCommitExec, DeltaDecodePath, DeltaDiscoveryExec, DeltaRemoveActionsExec,
@@ -120,7 +120,7 @@ pub fn assemble_commit_plan(
 /// Build an Add-action metadata source from a set of touched file paths.
 ///
 /// Joins the `touched_file_plan` (which yields `PATH_COLUMN` values for files that
-/// were modified) with a log replay pipeline to retrieve the full Add-action metadata.
+/// were modified) with the target snapshot to retrieve the full Add-action metadata.
 /// Touched paths must come from the target scan at the supplied snapshot.
 pub async fn build_adds_from_touched_files(
     ctx: &PlannerContext<'_>,
@@ -129,12 +129,12 @@ pub async fn build_adds_from_touched_files(
     table_url: &Url,
     version: i64,
     partition_columns: &[String],
-    log_replay_options: LogReplayOptions,
+    extended: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let touched_plan = reset_plan_states(touched_file_plan)?;
 
     let meta_scan: Arc<dyn ExecutionPlan> =
-        build_log_replay_pipeline_with_options(ctx, snapshot, log_replay_options).await?;
+        build_dml_file_metadata(ctx, snapshot, extended).await?;
     let touched_meta = join_touched_file_metadata(touched_plan, meta_scan)?;
 
     Ok(Arc::new(DeltaDiscoveryExec::new(
@@ -207,7 +207,7 @@ pub async fn build_remove_from_touched_files(
         table_url,
         version,
         partition_columns,
-        LogReplayOptions::default(),
+        false,
     )
     .await
 }

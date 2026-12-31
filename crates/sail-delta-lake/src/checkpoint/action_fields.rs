@@ -54,12 +54,15 @@ impl AddAugmentationConfig {
                 let clustering_columns = clustering_columns(protocol, domain_metadata)?;
                 let partition_cols = metadata.partition_columns();
 
+                // Parquet requires binary Variant statistics. Omit these optional bounds
+                // until the checkpoint writer can convert their JSON Z85 representation.
                 let stats_arrow = stats_arrow_schema(
                     &table_schema,
                     partition_cols,
                     &properties,
                     column_mapping_mode,
                     &clustering_columns,
+                    false,
                 )?;
                 let partition_schema = partition_struct_type(&table_schema, partition_cols)?;
 

@@ -8,8 +8,10 @@ import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
-from pyspark.sql.types import IntegerType, StructField, StructType
+from pyspark.sql.types import DoubleType, FloatType, IntegerType, StructField, StructType
 from pyspark.sql.window import Window
+
+from pysail.tests._dev.spark.delta.utils import _commits
 
 
 def _write_partition_first_delta_table(table_path):
@@ -231,3 +233,52 @@ def test_extrema_ignore_bounds_from_all_null_files(spark, tmp_path, tight_bounds
             ).collect()
             == expected
         )
+
+
+def test_nested_cast_does_not_evaluate_out_of_range_wide_bound(spark, tmp_path):
+    path = tmp_path / "wide_nested_stats"
+    schema = StructType([StructField("s", StructType([StructField("f", IntegerType())]))])
+    table = pa.table({"s": pa.array([{"f": 2}], type=pa.struct([("f", pa.int32())]))})
+    stats = {
+        "numRecords": 1,
+        "tightBounds": False,
+        "minValues": {"s": {"f": 1}},
+        "maxValues": {"s": {"f": 257}},
+        "nullCount": {"s": {"f": 0}},
+    }
+    _write_external_delta_table(path, schema, [(table, stats)])
+    frame = spark.read.format("delta").load(str(path))
+    assert frame.where("cast(s.f as tinyint) = 2").select("s.f").collect() == [(2,)]
+
+
+def test_widened_float_keeps_matching_rows_with_short_json_bounds(spark, tmp_path):
+    path = tmp_path / "widened_float"
+    table = pa.table(
+        {"a": pa.array([0.1], pa.float32()), "s": pa.array([{"a": 0.1}], pa.struct([("a", pa.float32())]))}
+    )
+    # Delta-Spark 4.5 writes 0.1 for the FLOAT. Its widened value is slightly larger.
+    bounds = {"a": 0.1, "s": {"a": 0.1}}
+    stats = {"numRecords": 1, "minValues": bounds, "maxValues": bounds, "nullCount": {"a": 0, "s": {"a": 0}}}
+    leaf = StructField("a", FloatType())
+    _write_external_delta_table(path, StructType([leaf, StructField("s", StructType([leaf]))]), [(table, stats)])
+
+    log = path / "_delta_log"
+    [metadata] = [action["metaData"] for action in _commits(path)[0] if "metaData" in action]
+    widened = StructField(
+        "a", DoubleType(), metadata={"delta.typeChanges": [{"fromType": "float", "toType": "double"}]}
+    )
+    metadata["schemaString"] = StructType([widened, StructField("s", StructType([widened]))]).json()
+    metadata["configuration"]["delta.enableTypeWidening"] = "true"
+    protocol = {
+        "minReaderVersion": 3,
+        "minWriterVersion": 7,
+        "readerFeatures": ["typeWidening"],
+        "writerFeatures": ["typeWidening", "appendOnly", "invariants"],
+    }
+    (log / f"{1:020}.json").write_text(
+        json.dumps({"protocol": protocol}) + "\n" + json.dumps({"metaData": metadata}) + "\n", encoding="utf-8"
+    )
+    for replay in ("false", "true"):
+        frame = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
+        for field in ("s.a", "a"):
+            assert frame.where(f"{field} > 0.1000000001D").select(field).collect() == [(0.10000000149011612,)]
