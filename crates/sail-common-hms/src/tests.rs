@@ -528,6 +528,7 @@ async fn application_exceptions_are_classified_by_kind() -> TestResult {
             db_name: "db".into(),
             tbl_name: "items".into(),
             capabilities: None,
+            cat_name: None,
         })
         .await
         .unwrap_err();
