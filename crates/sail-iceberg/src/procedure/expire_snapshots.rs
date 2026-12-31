@@ -53,7 +53,7 @@ pub(crate) struct Expiration {
 
 #[derive(Default)]
 struct Inventory {
-    workspace: Option<Path>,
+    onelake_item: Option<Path>,
     paths: HashMap<FileLocation, InventoryEntry>,
     // Specs referenced by unselected (retained) snapshots.
     specs: HashSet<i32>,
@@ -436,6 +436,9 @@ pub(crate) fn checked_path(store: &StoreContext, table: &Url, raw: &str) -> Resu
             "Iceberg garbage collection does not support an ambiguous non-URI path: {raw}; use a URI with the reader's physical object identity"
         );
     }
+    if is_onelake_location(table) {
+        check_onelake_item(&onelake_item_prefix(table)?, &path)?;
+    }
     Ok(path)
 }
 
@@ -492,6 +495,9 @@ pub(super) fn checked_metadata_pointer(
     raw: &str,
 ) -> Result<Path> {
     let path = checked_metadata_path(store, table, raw)?;
+    if is_onelake_location(table) {
+        check_onelake_item(&onelake_item_prefix(table)?, &path)?;
+    }
     // Registered metadata uses bucket-relative keys and URL-encoded paths. The
     // reachability inventory treats relative paths as table-relative and URIs as
     // literal keys. Both must identify the same object before cleanup can proceed.
@@ -522,14 +528,10 @@ impl Inventory {
         entry: InventoryEntry,
         max_paths: usize,
     ) -> Result<()> {
-        // A workspace name and GUID may address the same files. Check retained
-        // references too, before deduplicating or discarding unselected entries.
-        if let Some(workspace) = &self.workspace
-            && !path.path.prefix_matches(workspace)
-        {
-            return plan_err!(
-                "Cannot establish a common OneLake workspace for snapshot expiration"
-            );
+        // Validate retained references before deduplication, including on the
+        // post-publication scan, when new aliases may have appeared.
+        if let Some(item) = &self.onelake_item {
+            check_onelake_item(item, &path.path)?;
         }
         if self.paths.len() >= max_paths && !self.paths.contains_key(&path) {
             return plan_err!(
@@ -544,6 +546,27 @@ impl Inventory {
     }
 }
 
+/// Both the workspace and the item can be addressed by name or GUID. Without
+/// a verified mapping, require the same literal item in the listing namespace.
+fn onelake_item_prefix(table: &Url) -> Result<Path> {
+    let root = crate::utils::url_to_object_path(table)?;
+    let depth = if table.scheme() == "https" { 2 } else { 1 };
+    let prefix: Path = root.parts().take(depth).collect();
+    if prefix.parts().count() != depth {
+        return plan_err!("Missing OneLake workspace or item for Iceberg garbage collection");
+    }
+    Ok(prefix)
+}
+
+fn check_onelake_item(item: &Path, path: &Path) -> Result<()> {
+    if !path.prefix_matches(item) {
+        return plan_err!(
+            "Cannot establish a common OneLake workspace and item for Iceberg garbage collection"
+        );
+    }
+    Ok(())
+}
+
 /// Express OneLake references in the table listing's namespace. An HTTPS store
 /// includes the decoded workspace in its keys, while ABFS and WASB bind it in the client.
 pub(super) fn onelake_orphan_path(
@@ -552,20 +575,14 @@ pub(super) fn onelake_orphan_path(
     file: &Url,
     raw: &str,
 ) -> Result<Option<Path>> {
-    // HTTPS workspaces share an authority. A name and a GUID may identify the
-    // same workspace, so different decoded segments cannot be treated as disjoint.
-    if (table.scheme() != "https"
-        && table.scheme() == file.scheme()
-        && table.authority() == file.authority())
-        || !is_onelake_location(table)
-        || !is_onelake_location(file)
-    {
+    if !is_onelake_location(table) || !is_onelake_location(file) {
         return Ok(None);
     }
     let path = checked_path(store, file, raw)?;
     let Some(path) = crate::io::onelake_path_in_store(table, file, path)? else {
         return plan_err!("Cannot establish a common OneLake workspace for orphan cleanup");
     };
+    check_onelake_item(&onelake_item_prefix(table)?, &path)?;
     Ok(Some(path))
 }
 
@@ -726,11 +743,8 @@ async fn scan_inventory(
         return plan_err!("Iceberg garbage collection does not support encrypted tables");
     }
     let mut result = Inventory::default();
-    if matches!(scope, InventoryScope::Expiration(_))
-        && url.scheme() == "https"
-        && is_onelake_location(url)
-    {
-        result.workspace = Some(Path::parse(onelake_workspace(url)?)?);
+    if is_onelake_location(url) {
+        result.onelake_item = Some(onelake_item_prefix(url)?);
     }
     let mut manifests = HashSet::new();
     let mut lists: HashMap<Path, HashSet<i32>> = HashMap::new();

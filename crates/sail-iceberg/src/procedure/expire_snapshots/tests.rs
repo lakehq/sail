@@ -1053,10 +1053,19 @@ async fn windows_drive_aliases_are_rejected_before_publication_on_every_platform
 
 #[tokio::test]
 async fn expiration_rejects_ambiguous_onelake_workspaces_in_retained_snapshots() {
+    check_expiration_alias("11111111-2222-3333-4444-555555555555/lake").await;
+}
+
+#[tokio::test]
+async fn expiration_rejects_ambiguous_onelake_items_in_retained_snapshots() {
+    check_expiration_alias("My%20Workspace%2520/11111111-2222-3333-4444-555555555555").await;
+}
+
+async fn check_expiration_alias(alias_path: &str) {
     let (source, _, mut metadata) = fixture().await;
     let host = "https://onelake.blob.fabric.microsoft.com";
     let root = format!("{host}/My%20Workspace%2520/lake/table");
-    let alias = format!("{host}/11111111-2222-3333-4444-555555555555/lake/table");
+    let alias = format!("{host}/{alias_path}/table");
     let url = Url::parse(&root).expect("url");
     let store = StoreContext::new(source.base.clone(), &url).expect("store");
     metadata.location = root.clone();

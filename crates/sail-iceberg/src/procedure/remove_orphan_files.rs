@@ -1856,6 +1856,8 @@ mod tests {
     async fn remove_orphan_files_rejects_ambiguous_onelake_pointers() {
         let root = "abfss://ws@onelake.dfs.fabric.microsoft.com/lake/table";
         for pointer in [
+            "abfss://ws@onelake.dfs.fabric.microsoft.com/00000000-0000-0000-0000-000000000002/table",
+            "https://onelake.blob.fabric.microsoft.com/ws/00000000-0000-0000-0000-000000000002/table",
             "abfss://00000000-0000-0000-0000-000000000001@onelake.dfs.fabric.microsoft.com/lake/table",
             "https://onelake.blob.fabric.microsoft.com/other/lake/table",
             "https://onelake.blob.fabric.microsoft.com/ws/lake/new metadata",
@@ -1888,6 +1890,8 @@ mod tests {
     async fn remove_orphan_files_aborts_on_ambiguous_onelake_workspace() {
         let root = "abfss://ws@onelake.dfs.fabric.microsoft.com/lake/table";
         for references in [
+            "abfss://ws@onelake.dfs.fabric.microsoft.com/00000000-0000-0000-0000-000000000002/table",
+            "https://onelake.blob.fabric.microsoft.com/ws/00000000-0000-0000-0000-000000000002/table",
             "https://onelake.blob.fabric.microsoft.com/other/lake/table",
             "https://other.blob.fabric.microsoft.com/ws/lake/table",
         ] {
