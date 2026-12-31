@@ -118,6 +118,11 @@ pub enum CatalogCommand {
         table: Vec<String>,
         options: CreateTableOptions,
     },
+    /// Deferred CTAS creation. Only the creator may run the following write.
+    CreateTableForConditionalWrite {
+        table: Vec<String>,
+        options: CreateTableOptions,
+    },
     CloneTable {
         target: CloneTarget,
         source: Vec<String>,
@@ -287,6 +292,9 @@ impl CatalogCommand {
             CatalogCommand::DropDatabase { .. } => "DropDatabase",
             CatalogCommand::AlterDatabase { .. } => "AlterDatabase",
             CatalogCommand::CreateTable { .. } => "CreateTable",
+            CatalogCommand::CreateTableForConditionalWrite { .. } => {
+                "CreateTableForConditionalWrite"
+            }
             CatalogCommand::CloneTable { .. } => "CloneTable",
             CatalogCommand::ConvertToDelta { .. } => "ConvertToDelta",
             CatalogCommand::TableExists { .. } => "TableExists",
@@ -370,6 +378,7 @@ impl CatalogCommand {
             | CatalogCommand::FunctionExists { .. }
             | CatalogCommand::CreateDatabase { .. }
             | CatalogCommand::CreateTable { .. }
+            | CatalogCommand::CreateTableForConditionalWrite { .. }
             | CatalogCommand::CreateTemporaryView { .. }
             | CatalogCommand::CreateView { .. }
             | CatalogCommand::DropDatabase { .. }
@@ -394,6 +403,7 @@ impl CatalogCommand {
         // TODO: make sure we return the same schema as Spark for each command
         let service = ctx.extension::<PlanService>()?;
         let display = service.catalog_display();
+        let conditional_write = matches!(&self, Self::CreateTableForConditionalWrite { .. });
         let batch = match self {
             CatalogCommand::CurrentCatalog => {
                 let value = manager.default_catalog()?;
@@ -513,7 +523,8 @@ impl CatalogCommand {
                 manager.alter_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CreateTable { table, mut options } => {
+            CatalogCommand::CreateTable { table, mut options }
+            | CatalogCommand::CreateTableForConditionalWrite { table, mut options } => {
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
                     // A path has no catalog entry to replace. Create or verify the log only.
@@ -731,7 +742,7 @@ impl CatalogCommand {
                     false
                 };
                 let Some(PreparedTableCreate {
-                    options,
+                    mut options,
                     create_plan,
                     created_metadata,
                     iceberg_publication,
@@ -746,7 +757,7 @@ impl CatalogCommand {
                 )
                 .await?
                 else {
-                    return Ok(display.bools().to_record_batch(vec![true])?);
+                    return Ok(display.bools().to_record_batch(vec![!conditional_write])?);
                 };
                 if let Some((metadata_location, table_display)) = iceberg_publication
                     && manager.has_lakehouse_capability(
@@ -813,9 +824,26 @@ impl CatalogCommand {
                         .await;
                     (registered?, TableStorageCredentialsUpdate::NotLoaded)
                 } else {
-                    manager
-                        .create_table_with_credentials(&table, options)
-                        .await?
+                    if conditional_write {
+                        // A provider may return the winner's status for IF NOT EXISTS.
+                        // Require an actual create so success grants permission to write.
+                        options.mode = CreateTableMode::Create;
+                    }
+                    match manager.create_table_with_credentials(&table, options).await {
+                        Err(err @ CatalogError::AlreadyExists(CatalogObject::Table, _))
+                            if conditional_write =>
+                        {
+                            // As for staged CTAS, verify a concurrent winner before ignoring a conflict.
+                            match manager.get_table(&table).await {
+                                Ok(_) => {
+                                    return Ok(display.bools().to_record_batch(vec![false])?);
+                                }
+                                Err(CatalogError::NotFound(_, _)) => return Err(err),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        result => result?,
+                    }
                 };
                 if let Some(post_commit) = post_commit {
                     post_commit.await;

@@ -70,6 +70,8 @@ struct SnapshotCatalogProvider {
     /// Whether the catalog ratifies the commits of its managed Delta Lake tables, as Unity
     /// Catalog does.
     ratifies_delta_commits: AtomicBool,
+    /// The catalog accepts REST commits without supporting staged creation.
+    iceberg_rest_commits: bool,
     /// The latest version of each table that the catalog ratified, which is 0 by default.
     ratified_version: AtomicI64,
     /// The requests for the commits that the catalog ratified.
@@ -108,6 +110,7 @@ impl SnapshotCatalogProvider {
             session_local: false,
             on_request: Mutex::new(vec![]),
             ratifies_delta_commits: AtomicBool::new(false),
+            iceberg_rest_commits: false,
             ratified_version: AtomicI64::new(0),
             ratified_commit_requests: AtomicUsize::new(0),
             database_lookups: AtomicUsize::new(0),
@@ -139,6 +142,8 @@ impl CatalogProvider for SnapshotCatalogProvider {
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         if self.ratifies_delta_commits.load(Ordering::SeqCst) {
             vec![LakehouseCapability::DeltaRatifiedCommits]
+        } else if self.iceberg_rest_commits {
+            vec![LakehouseCapability::IcebergRestCommit]
         } else {
             vec![]
         }

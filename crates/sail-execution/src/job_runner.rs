@@ -18,6 +18,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{
     AccessCleanupStream, JobRunner, QueryCancellation, extract_access_cleanups,
 };
+use sail_physical_plan::barrier::ConditionalCreate;
 use sail_physical_plan::range_repartition::{RangeRepartitionExec, resolve_range_partitions};
 use sail_telemetry::telemetry::global_metrics;
 use sail_telemetry::{TracingExecOptions, trace_execution_plan};
@@ -93,11 +94,16 @@ impl JobRunner for LocalJobRunner {
             operator_id: None,
         };
         let context = ctx.task_ctx();
+        let (plan, create) = ConditionalCreate::extract(plan)?;
         let has_range_repartition = plan.exists(|node| Ok(node.is::<RangeRepartitionExec>()))?;
-        let input: SendableRecordBatchStream = if has_range_repartition {
+        let input: SendableRecordBatchStream = if has_range_repartition || create.is_some() {
             // Resolve partitions on first poll so dropping the stream also stops the sample.
             let schema = plan.schema();
             let stream = stream::once(async move {
+                let plan = match create {
+                    Some(create) => create.resolve(plan, context.clone()).await?,
+                    None => plan,
+                };
                 let plan = resolve_range_partitions(plan, Arc::clone(&context)).await?;
                 execute_stream(trace_execution_plan(plan, options)?, context)
             })
@@ -207,7 +213,13 @@ impl JobRunner for ClusterJobRunner {
     ) -> Result<SendableRecordBatchStream> {
         let (plan, cleanups) = extract_access_cleanups(plan)?;
         let mut cleanup_guard = TableAccessCleanupGuard::new(cleanups.clone());
-        let stream = execute_job(&self.driver, plan, ctx.task_ctx(), cleanups).await?;
+        let context = ctx.task_ctx();
+        let (plan, create) = ConditionalCreate::extract(plan)?;
+        let plan = match create {
+            Some(create) => create.resolve(plan, context.clone()).await?,
+            None => plan,
+        };
+        let stream = execute_job(&self.driver, plan, context, cleanups).await?;
         let stream = QueryCancellation::cancel_stream_on_shutdown(ctx, stream);
         Ok(AccessCleanupStream::wrap(stream, cleanup_guard.take()))
     }

@@ -163,10 +163,8 @@ class _TableVendPolicy:
     refresh_endpoint_override: str | None = None
     # Inject an error status on table commit (POST /tables/{table} or POST /transactions/commit).
     fail_commit_status: int | None = None
-    # Simulate a concurrent-create race: return 404 on GET /tables/{table} until the first
-    # `stage-create: true` POST /tables arrives, then clear the flag and forward to upstream
-    # so the real Iceberg REST catalog returns 409 AlreadyExistsException.
-    hide_table_until_stage_create: bool = False
+    # Simulate a concurrent creator by hiding the table until the next POST /tables.
+    hide_table_until_create: bool = False
     # Internal state protected by proxy lock.
     stamped_expiry_ms: int | None = None
     delegated_loads: int = 0
@@ -267,15 +265,13 @@ class _VendingProxy:
     def should_hide_table_for_race(self, table: str) -> bool:
         with self._lock:
             policy = self._policies.get(table)
-            return bool(policy is not None and policy.hide_table_until_stage_create)
+            return bool(policy is not None and policy.hide_table_until_create)
 
-    def consume_hide_table_for_race(self, table: str) -> bool:
+    def reveal_table_for_race(self, table: str) -> None:
         with self._lock:
             policy = self._policies.get(table)
-            if policy is not None and policy.hide_table_until_stage_create:
-                policy.hide_table_until_stage_create = False
-                return True
-            return False
+            if policy is not None:
+                policy.hide_table_until_create = False
 
     def stamped_expiry_ms(self, table: str) -> int | None:
         with self._lock:
@@ -800,6 +796,7 @@ def _vending_proxy(
                 and parsed_body.get("stage-create") is not True
                 and isinstance(parsed_body.get("name"), str)
             ):
+                proxy.reveal_table_for_race(parsed_body["name"])
                 policy = proxy.get_policy(parsed_body["name"])
                 if policy.fail_create_table_raw is not None:
                     return policy.fail_create_table_raw
@@ -815,8 +812,7 @@ def _vending_proxy(
                 and parsed_body.get("stage-create") is True
                 and isinstance(parsed_body.get("name"), str)
             ):
-                if proxy.consume_hide_table_for_race(parsed_body["name"]):
-                    return None
+                proxy.reveal_table_for_race(parsed_body["name"])
                 policy = proxy.get_policy(parsed_body["name"])
                 if policy.fail_stage_create_error is not None:
                     code, err_type, msg = policy.fail_stage_create_error
@@ -3345,6 +3341,74 @@ def test_clamping_remote_signing_eviction_and_raw_paths(
             spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
 
 
+def test_non_staged_ctas_skips_concurrent_table(
+    vending_catalog: _VendingProxy,
+    seaweedfs_host_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    name = _unique_name("ctas_race")
+    table = f"{NAMESPACE}.{name}"
+    prefix = f"ctas_race/{name}/"
+    location = f"s3://{_BUCKET}/{prefix}"
+    s3 = _s3_client(seaweedfs_host_endpoint)
+
+    def inventory() -> dict[str, str]:
+        return {
+            obj["Key"]: obj["ETag"]
+            for page in s3.get_paginator("list_objects_v2").paginate(Bucket=_BUCKET, Prefix=prefix)
+            for obj in page.get("Contents", [])
+        }
+
+    # The first unsupported stage request disables staging for this catalog.
+    with (
+        _vended_server(vending_catalog.url, mode=sail_mode) as server_remote,
+        spark_session_factory(server_remote) as sessions,
+    ):
+        session = sessions.create()
+        session.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
+        try:
+            session.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{location}'").collect()
+            session.sql(f"INSERT INTO {table} VALUES (7)").collect()
+            before = inventory()
+            assert any(key.endswith(".parquet") for key in before)
+            query = (
+                f"CREATE TABLE IF NOT EXISTS {table} USING iceberg LOCATION '{location}' "
+                "AS SELECT id FROM range(100, 110, 1, 3) ORDER BY id"
+            )
+            for staged, status in [(True, 501), (False, 409)]:
+                # Reveal the winner either before the deferred existence check (stage fallback)
+                # or only on the non-staged create itself (a real REST create conflict).
+                vending_catalog.set_policy(
+                    name,
+                    _TableVendPolicy(
+                        hide_table_until_create=True,
+                        fail_stage_create_error=(501, "NotImplementedException", "unsupported"),
+                    ),
+                )
+                start = vending_catalog.mark()
+                session.sql(query).collect()
+                assert _create_table_requests(vending_catalog, start) == [
+                    (f"{NAMESPACE}/tables", name, staged, status, DELEGATION_VALUE)
+                ]
+                assert any(
+                    path == f"{NAMESPACE}/tables/{name}" and code == 200
+                    for path, code, _ in _load_table_requests(vending_catalog, start)
+                )
+                assert inventory() == before
+                assert session.table(table).collect() == [(7,)]
+
+            # A conflict without a visible winner cannot be treated as a successful no-op.
+            session.sql(f"DROP TABLE {table}").collect()
+            error = {"code": 409, "type": "AlreadyExistsException", "message": "missing winner"}
+            payload = json.dumps({"error": error}).encode()
+            vending_catalog.set_policy(name, _TableVendPolicy(fail_create_table_raw=(409, "application/json", payload)))
+            with pytest.raises(Exception, match=r"(?i)already exists"):
+                session.sql(query).collect()
+        finally:
+            vending_catalog.clear_policy(name)
+            session.sql(f"DROP TABLE IF EXISTS {table}").collect()
+
+
 def test_stage_create_409_classification_and_ignore_if_exists_race(
     spark: SparkSession,
     vending_catalog: _VendingProxy,
@@ -3367,7 +3431,7 @@ def test_stage_create_409_classification_and_ignore_if_exists_race(
         spark.sql(f"INSERT INTO {race_tbl} VALUES (7)").collect()
         assert [r.id for r in spark.sql(f"SELECT id FROM {race_tbl}").collect()] == [7]
 
-        vending_catalog.set_policy(race_name, _TableVendPolicy(hide_table_until_stage_create=True))
+        vending_catalog.set_policy(race_name, _TableVendPolicy(hide_table_until_create=True))
         start = vending_catalog.mark()
         spark.sql(f"CREATE TABLE IF NOT EXISTS {race_tbl} USING iceberg AS SELECT CAST(99 AS BIGINT) AS id").collect()
         assert (f"{NAMESPACE}/tables", race_name, True, 409, DELEGATION_VALUE) in _create_table_requests(
@@ -3379,7 +3443,7 @@ def test_stage_create_409_classification_and_ignore_if_exists_race(
         )
         assert [r.id for r in spark.sql(f"SELECT id FROM {race_tbl}").collect()] == [7]
 
-        vending_catalog.set_policy(race_name, _TableVendPolicy(hide_table_until_stage_create=True))
+        vending_catalog.set_policy(race_name, _TableVendPolicy(hide_table_until_create=True))
         start = vending_catalog.mark()
         spark.sql("SELECT CAST(88 AS BIGINT) AS id").write.format("iceberg").mode("ignore").saveAsTable(race_tbl)
         assert (f"{NAMESPACE}/tables", race_name, True, 409, DELEGATION_VALUE) in _create_table_requests(
@@ -4078,6 +4142,8 @@ def test_default_disabled_iceberg_ctas_skips_stage_create(
             ).collect()
             assert plan_rows
             assert _create_table_requests(proxy, explain_start) == []
+            session.sql(f"CREATE TABLE IF NOT EXISTS {explain_tbl} USING iceberg AS SELECT id FROM {src}").collect()
+            assert sorted(row.id for row in session.table(explain_tbl).collect()) == [1, 2]
 
             # (b) Non-replace CTAS must succeed without stage-create: true even when the server
             # rejects any stage-create: true POST /tables with HTTP 400.

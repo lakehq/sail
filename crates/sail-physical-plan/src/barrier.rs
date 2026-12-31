@@ -2,13 +2,19 @@
 
 use std::sync::Arc;
 
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use datafusion_common::{Result, exec_err};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, collect,
+};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use futures::{StreamExt, TryStreamExt};
+use sail_catalog::command::CatalogCommand;
+
+use crate::catalog_command::CatalogCommandExec;
 
 /// A physical plan node that enforces a barrier between preconditions and the actual plan.
 ///
@@ -54,6 +60,71 @@ impl BarrierExec {
 
     pub fn plan(&self) -> &Arc<dyn ExecutionPlan> {
         &self.plan
+    }
+
+    fn conditional_create(&self) -> Result<Option<ConditionalCreate>> {
+        for precondition in &self.preconditions {
+            if precondition.exists(|node| {
+                Ok(matches!(
+                    node.downcast_ref::<CatalogCommandExec>()
+                        .map(|exec| exec.command()),
+                    Some(CatalogCommand::CreateTableForConditionalWrite { .. })
+                ))
+            })? {
+                if self.preconditions.len() != 1
+                    || self.properties.output_partitioning().partition_count() != 1
+                {
+                    return internal_err!("conditional CTAS requires a single create and commit");
+                }
+                return Ok(Some(ConditionalCreate(precondition.clone())));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Execute a conditional CTAS precondition once on the driver before workers can
+/// write files or local range sampling can drain and discard the create result.
+pub struct ConditionalCreate(Arc<dyn ExecutionPlan>);
+
+impl ConditionalCreate {
+    pub fn extract(plan: Arc<dyn ExecutionPlan>) -> Result<(Arc<dyn ExecutionPlan>, Option<Self>)> {
+        let mut create = None;
+        let plan = plan
+            .transform_up(|node| {
+                if let Some(barrier) = node.downcast_ref::<BarrierExec>()
+                    && let Some(condition) = barrier.conditional_create()?
+                {
+                    if create.replace(condition).is_some() {
+                        return internal_err!("multiple conditional CTAS operations in one plan");
+                    }
+                    return Ok(Transformed::yes(barrier.plan.clone()));
+                }
+                Ok(Transformed::no(node))
+            })
+            .data()?;
+        Ok((plan, create))
+    }
+
+    pub async fn resolve(
+        self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let batches = collect(self.0, context).await?;
+        if let [batch] = batches.as_slice()
+            && batch.num_rows() == 1
+            && let [column] = batch.columns()
+            && let ScalarValue::Boolean(Some(created)) =
+                ScalarValue::try_from_array(column.as_ref(), 0)?
+        {
+            return if created {
+                Ok(plan)
+            } else {
+                Ok(Arc::new(EmptyExec::new(plan.schema())))
+            };
+        }
+        internal_err!("conditional table creation must return one boolean")
     }
 }
 
@@ -128,10 +199,17 @@ impl ExecutionPlan for BarrierExec {
                 num_partitions
             );
         }
+        let conditional_create = self.conditional_create()?;
         let preconditions = self.preconditions.clone();
         let plan = self.plan.clone();
         let schema = self.schema();
         let outer = futures::stream::once(async move {
+            if let Some(create) = conditional_create {
+                return create
+                    .resolve(plan, context.clone())
+                    .await?
+                    .execute(partition, context);
+            }
             for precondition in preconditions {
                 let precondition_partitions = precondition
                     .properties()

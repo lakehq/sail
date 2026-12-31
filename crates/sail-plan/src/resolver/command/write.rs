@@ -1849,9 +1849,18 @@ impl PlanResolver<'_> {
                                     {
                                         execution.operation = LakehouseOperation::Create;
                                     }
-                                    let command = CatalogCommand::CreateTable {
-                                        table: catalog_table,
-                                        options: create_options,
+                                    let command = if is_iceberg_rest
+                                        && matches!(mode, WriteMode::IgnoreIfExists)
+                                    {
+                                        CatalogCommand::CreateTableForConditionalWrite {
+                                            table: catalog_table,
+                                            options: create_options,
+                                        }
+                                    } else {
+                                        CatalogCommand::CreateTable {
+                                            table: catalog_table,
+                                            options: create_options,
+                                        }
                                     };
                                     preconditions.push(Arc::new(
                                         self.resolve_catalog_command_with_reservation(

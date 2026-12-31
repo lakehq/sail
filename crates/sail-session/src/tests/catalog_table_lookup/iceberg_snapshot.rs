@@ -1207,6 +1207,44 @@ async fn test_iceberg_catalog_write_rechecks_legacy_path_pin() -> TestResult {
 }
 
 #[tokio::test]
+async fn test_iceberg_rest_ctas_skips_table_created_after_planning() -> TestResult {
+    use sail_common_datafusion::session::job::JobRunner;
+    use sail_execution::job_runner::LocalJobRunner;
+
+    let mut catalog = SnapshotCatalogProvider::new(create_memory_catalog()?, TableNames::Exact);
+    catalog.iceberg_rest_commits = true;
+    let fixture = Fixture::try_new_with_catalog(catalog, false)?;
+    let store = register_memory_store(&fixture, "memory:///")?;
+    fixture
+        .session
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(Arc::new(IcebergLakeSource))?;
+    let sql =
+        "CREATE TABLE IF NOT EXISTS i USING iceberg LOCATION 'memory:///i/' AS SELECT 99L AS k";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert!(has_iceberg_commit_exec(&physical)?);
+
+    fixture.create_table_at(&["i"], &["k"], LOCATION).await?;
+    let runner = LocalJobRunner::default();
+    runner
+        .execute(&fixture.session, physical.clone())
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    // Direct DataFusion execution must honor the same precondition.
+    collect(physical, fixture.session.task_ctx()).await?;
+    assert!(store.list(None).try_collect::<Vec<_>>().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_iceberg_rest_write_rejects_reused_metadata_location_with_new_uuid() -> TestResult {
     use datafusion::logical_expr::Extension;
     use sail_common_datafusion::catalog::MetadataPointerAuthority;
