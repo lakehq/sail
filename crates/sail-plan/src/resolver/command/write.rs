@@ -1849,9 +1849,13 @@ impl PlanResolver<'_> {
                                     {
                                         execution.operation = LakehouseOperation::Create;
                                     }
-                                    let command = if is_iceberg_rest
-                                        && matches!(mode, WriteMode::IgnoreIfExists)
-                                    {
+                                    let command = if matches!(mode, WriteMode::IgnoreIfExists)
+                                        && (is_iceberg_rest
+                                            || (write_format.eq_ignore_ascii_case("delta")
+                                                && manager.has_lakehouse_capability(
+                                                    &catalog_table,
+                                                    LakehouseCapability::DeltaLogDiscovery,
+                                                )?)) {
                                         CatalogCommand::CreateTableForConditionalWrite {
                                             table: catalog_table,
                                             options: create_options,

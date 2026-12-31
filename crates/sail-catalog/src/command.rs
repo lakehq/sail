@@ -741,6 +741,14 @@ impl CatalogCommand {
                 } else {
                     false
                 };
+                let prepared = prepare_create_table_storage_metadata(
+                    ctx,
+                    manager,
+                    &table,
+                    options,
+                    existed_before,
+                )
+                .await;
                 let Some(PreparedTableCreate {
                     mut options,
                     create_plan,
@@ -748,14 +756,7 @@ impl CatalogCommand {
                     iceberg_publication,
                     post_commit,
                     mut cleanup_guard,
-                }) = prepare_create_table_storage_metadata(
-                    ctx,
-                    manager,
-                    &table,
-                    options,
-                    existed_before,
-                )
-                .await?
+                }) = resolve_create_conflict(manager, &table, conditional_write, prepared).await?
                 else {
                     return Ok(display.bools().to_record_batch(vec![!conditional_write])?);
                 };
@@ -829,21 +830,18 @@ impl CatalogCommand {
                         // Require an actual create so success grants permission to write.
                         options.mode = CreateTableMode::Create;
                     }
-                    match manager.create_table_with_credentials(&table, options).await {
-                        Err(err @ CatalogError::AlreadyExists(CatalogObject::Table, _))
-                            if conditional_write =>
-                        {
-                            // As for staged CTAS, verify a concurrent winner before ignoring a conflict.
-                            match manager.get_table(&table).await {
-                                Ok(_) => {
-                                    return Ok(display.bools().to_record_batch(vec![false])?);
-                                }
-                                Err(CatalogError::NotFound(_, _)) => return Err(err),
-                                Err(error) => return Err(error),
-                            }
-                        }
-                        result => result?,
-                    }
+                    let created = manager.create_table_with_credentials(&table, options).await;
+                    let Some(result) = resolve_create_conflict(
+                        manager,
+                        &table,
+                        conditional_write,
+                        created.map(Some),
+                    )
+                    .await?
+                    else {
+                        return Ok(display.bools().to_record_batch(vec![false])?);
+                    };
+                    result
                 };
                 if let Some(post_commit) = post_commit {
                     post_commit.await;
@@ -2144,6 +2142,26 @@ async fn managed_location_is_occupied(ctx: &TaskContext, location: &str) -> Cata
         Ok(result) => Ok(!result.objects.is_empty() || !result.common_prefixes.is_empty()),
         Err(object_store::Error::NotFound { .. }) => Ok(false),
         Err(err) => Err(CatalogError::External(err.to_string())),
+    }
+}
+
+/// A competing create may become visible during either planning or registration.
+/// Only skip a conditional write after confirming the winner in the catalog.
+async fn resolve_create_conflict<T>(
+    manager: &CatalogManager,
+    table: &[String],
+    conditional_write: bool,
+    result: CatalogResult<Option<T>>,
+) -> CatalogResult<Option<T>> {
+    match result {
+        Err(err @ CatalogError::AlreadyExists(CatalogObject::Table, _)) if conditional_write => {
+            match manager.get_table(table).await {
+                Ok(_) => Ok(None),
+                Err(CatalogError::NotFound(_, _)) => Err(err),
+                Err(error) => Err(error),
+            }
+        }
+        result => result,
     }
 }
 
@@ -3801,6 +3819,36 @@ mod tests {
             .with_extension(registry)
             .with_extension(plan_service);
         SessionContext::new_with_config(config)
+    }
+
+    #[tokio::test]
+    async fn deferred_create_only_skips_a_confirmed_winner_for_conditional_writes()
+    -> CatalogResult<()> {
+        let table = vec![
+            "test".to_string(),
+            "default".to_string(),
+            "items".to_string(),
+        ];
+        let conflict = || {
+            Err::<Option<()>, _>(CatalogError::AlreadyExists(
+                CatalogObject::Table,
+                "items".into(),
+            ))
+        };
+        let winner = test_manager(None);
+        let missing = test_manager_with_catalog_behavior(None, false, false);
+        assert!(
+            resolve_create_conflict(&winner, &table, true, conflict())
+                .await?
+                .is_none()
+        );
+        for (manager, conditional) in [(&missing, true), (&winner, false)] {
+            assert!(matches!(
+                resolve_create_conflict(manager, &table, conditional, conflict()).await,
+                Err(CatalogError::AlreadyExists(CatalogObject::Table, _))
+            ));
+        }
+        Ok(())
     }
 
     fn test_manager(alter_error: Option<&str>) -> CatalogManager {
