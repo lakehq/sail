@@ -8,6 +8,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::nested_struct::{
     requires_nested_struct_cast, validate_data_type_compatibility,
 };
@@ -24,6 +25,7 @@ use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::{
     data_types_have_aligned_struct_names, has_unique_field_names, unwrap_dictionary_and_ree,
 };
+use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
 use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
@@ -344,6 +346,18 @@ impl Rewriter<'_> {
                 } else {
                     instant
                 };
+                let out_name = value.schema_name().to_string();
+                let is_type_only =
+                    field.name().is_empty() && field.is_nullable() && field.metadata().is_empty();
+                let target_meta = if is_type_only {
+                    let mut meta = source_field.metadata().clone();
+                    for key in TYPE_METADATA_KEYS {
+                        meta.remove(key);
+                    }
+                    meta
+                } else {
+                    field.metadata().clone()
+                };
                 let out = if has_duplicate_names {
                     let converted = if types.timestamp_is_target {
                         unmasked
@@ -352,19 +366,22 @@ impl Rewriter<'_> {
                     };
                     ScalarUDF::from(StructRename::new(field.data_type().clone()))
                         .call(vec![converted])
-                } else if types.timestamp_is_target && field.metadata().is_empty() {
+                } else if types.timestamp_is_target {
                     unmasked
-                } else if field.metadata().is_empty() {
+                } else {
                     let castable_to = with_nullable_null_list_elements(field.data_type());
                     if &castable_to == field.data_type() {
-                        Expr::Cast(Cast::new_from_field(Box::new(unmasked), field))
+                        cast(unmasked, castable_to)
                     } else {
                         let converted = cast(unmasked, castable_to);
                         ScalarUDF::from(StructRename::new(field.data_type().clone()))
                             .call(vec![converted])
                     }
+                };
+                let out = if target_meta.is_empty() {
+                    out
                 } else {
-                    Expr::Cast(Cast::new_from_field(Box::new(unmasked), field))
+                    out.alias_with_metadata(out_name, Some(FieldMetadata::from(target_meta)))
                 };
                 return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
             }
@@ -566,7 +583,7 @@ fn nested_session_cast_types(
     if !to.is_nested() {
         return None;
     }
-    nested_session_cast_types_inner(from, to, timezone)
+    nested_session_cast_types_inner(from, to, timezone, false)
 }
 
 fn with_field_data_type(field: &FieldRef, data_type: DataType) -> FieldRef {
@@ -654,13 +671,30 @@ fn with_nullable_null_list_elements(data_type: &DataType) -> DataType {
             with_field_data_type(field, with_nullable_null_list_elements(field.data_type())),
             *size,
         ),
-        DataType::Map(entries, sorted) => DataType::Map(
-            with_field_data_type(
-                entries,
-                with_nullable_null_list_elements(entries.data_type()),
-            ),
-            *sorted,
-        ),
+        DataType::Map(entries, sorted) => {
+            let DataType::Struct(kv) = entries.data_type() else {
+                return data_type.clone();
+            };
+            let [k, v] = kv.as_ref() else {
+                return data_type.clone();
+            };
+            DataType::Map(
+                with_field_data_type(
+                    entries,
+                    DataType::Struct(
+                        vec![
+                            Arc::clone(k),
+                            with_field_data_type(
+                                v,
+                                with_nullable_null_list_elements(v.data_type()),
+                            ),
+                        ]
+                        .into(),
+                    ),
+                ),
+                *sorted,
+            )
+        }
         DataType::Struct(fields) => DataType::Struct(
             fields
                 .iter()
@@ -675,9 +709,12 @@ fn nested_session_cast_types_inner(
     from: &DataType,
     to: &DataType,
     timezone: &str,
+    in_map_key: bool,
 ) -> Option<NestedSessionCastTypes> {
+    let from_leaf = unwrap_dictionary_and_ree(from);
     let nested = |from: &FieldRef,
                   is_variable_or_empty: bool,
+                  same_container: bool,
                   to: &FieldRef,
                   f: &dyn Fn(FieldRef) -> DataType| {
         if from.data_type().is_null() {
@@ -686,16 +723,26 @@ fn nested_session_cast_types_inner(
                 let mut null_list = null_target_session_cast_types(&target_list)?;
                 // Keep a 0-element `List(non-null Null)` (`array()`) as a nullable `Null` list
                 // across DataFusion's pre-conversion `Expr::Cast` (whose
-                // `validate_field_compatibility` rejects `Null -> non-null T`), then retype its
-                // 0-element child array via `StructRename`.
-                null_list.pre_cast = f(Arc::new(Field::new(to.name(), DataType::Null, true)));
+                // `validate_field_compatibility` rejects `Null -> non-null T`), except inside a
+                // `Map` key (where `validate_map_key_data_type` requires `key == key`), then
+                // retype its 0-element child array via `StructRename`.
+                null_list.pre_cast = if in_map_key && same_container {
+                    from_leaf.clone()
+                } else {
+                    f(Arc::new(Field::new(to.name(), DataType::Null, true)))
+                };
                 return Some(null_list);
             }
             if !to.is_nullable() {
                 return None;
             }
         }
-        let types = nested_session_cast_types_inner(from.data_type(), to.data_type(), timezone)?;
+        let types = nested_session_cast_types_inner(
+            from.data_type(),
+            to.data_type(),
+            timezone,
+            in_map_key,
+        )?;
         Some(NestedSessionCastTypes {
             pre_cast: f(with_field_data_type(to, types.pre_cast)),
             masked_ntz: f(with_field_data_type(to, types.masked_ntz)),
@@ -730,7 +777,6 @@ fn nested_session_cast_types_inner(
         has_int64_mask: fields.iter().any(|(_, types)| types.has_int64_mask),
         timestamp_is_target: fields.iter().all(|(_, types)| types.timestamp_is_target),
     };
-    let from_leaf = unwrap_dictionary_and_ree(from);
     match (from_leaf, to) {
         (
             DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64,
@@ -758,22 +804,26 @@ fn nested_session_cast_types_inner(
                 timestamp_is_target: true,
             })
         }
-        (DataType::List(from) | DataType::LargeList(from), DataType::List(to)) => {
-            nested(from, true, to, &DataType::List)
+        (DataType::List(from), DataType::List(to)) => nested(from, true, true, to, &DataType::List),
+        (DataType::LargeList(from), DataType::List(to)) => {
+            nested(from, true, false, to, &DataType::List)
         }
         (DataType::FixedSizeList(from, size), DataType::List(to)) => {
-            nested(from, *size == 0, to, &DataType::List)
+            nested(from, *size == 0, false, to, &DataType::List)
         }
-        (DataType::List(from) | DataType::LargeList(from), DataType::LargeList(to)) => {
-            nested(from, true, to, &DataType::LargeList)
+        (DataType::List(from), DataType::LargeList(to)) => {
+            nested(from, true, false, to, &DataType::LargeList)
+        }
+        (DataType::LargeList(from), DataType::LargeList(to)) => {
+            nested(from, true, true, to, &DataType::LargeList)
         }
         (DataType::FixedSizeList(from, size), DataType::LargeList(to)) => {
-            nested(from, *size == 0, to, &DataType::LargeList)
+            nested(from, *size == 0, false, to, &DataType::LargeList)
         }
         (DataType::FixedSizeList(from, size), DataType::FixedSizeList(to, to_size))
             if size == to_size =>
         {
-            nested(from, *size == 0, to, &|field| {
+            nested(from, *size == 0, true, to, &|field| {
                 DataType::FixedSizeList(field, *size)
             })
         }
@@ -796,10 +846,18 @@ fn nested_session_cast_types_inner(
                 null_map.pre_cast = from_map;
                 return Some(null_map);
             }
-            let k_types =
-                nested_session_cast_types_inner(from_k.data_type(), to_k.data_type(), timezone)?;
-            let v_types =
-                nested_session_cast_types_inner(from_v.data_type(), to_v.data_type(), timezone)?;
+            let k_types = nested_session_cast_types_inner(
+                from_k.data_type(),
+                to_k.data_type(),
+                timezone,
+                true,
+            )?;
+            let v_types = nested_session_cast_types_inner(
+                from_v.data_type(),
+                to_v.data_type(),
+                timezone,
+                false,
+            )?;
             let build_map = |kd: DataType, vd: DataType| {
                 DataType::Map(
                     with_field_data_type(
@@ -860,8 +918,13 @@ fn nested_session_cast_types_inner(
                     } else {
                         return None;
                     };
-                    nested_session_cast_types_inner(from_type, to_field.data_type(), timezone)
-                        .map(|types| (to_field, types))
+                    nested_session_cast_types_inner(
+                        from_type,
+                        to_field.data_type(),
+                        timezone,
+                        in_map_key,
+                    )
+                    .map(|types| (to_field, types))
                 })
                 .collect::<Option<Vec<_>>>()?;
             Some(struct_types(fields))

@@ -3336,3 +3336,66 @@ def test_nested_constant_unblocking_and_time_precision_udf_harmonization(spark):
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+def test_zero_output_column_python_udtf_preserves_rows_and_time_passthrough(spark):
+    from pyspark.sql.types import Row
+    from pyspark.sql.udtf import AnalyzeArgument, AnalyzeResult
+
+    prev_arrow = spark.conf.get("spark.sql.execution.pythonUDTF.arrow.enabled", "false")
+    try:
+        for arrow_enabled in ("false", "true"):
+            spark.conf.set("spark.sql.execution.pythonUDTF.arrow.enabled", arrow_enabled)
+
+            @F.udtf(returnType=T.StructType())
+            class EmptyReturnUdtf:
+                def eval(self):
+                    yield ()
+
+            class DynamicAnalyzeUdtf:
+                @staticmethod
+                def analyze(*args: AnalyzeArgument) -> AnalyzeResult:
+                    return AnalyzeResult(
+                        T.StructType([T.StructField(f"col{i}", a.dataType) for i, a in enumerate(args)])
+                    )
+
+                def eval(self, *args):
+                    yield args
+
+            @F.udtf(returnType=T.StructType())
+            class EmptyRepeatUdtf:
+                def eval(self, n: int):
+                    for _ in range(n):
+                        yield ()
+
+            dyn_func = F.udtf(DynamicAnalyzeUdtf)
+            spark.udtf.register("dyn_zero_col_udtf", dyn_func)
+            spark.udtf.register("empty_repeat_udtf", EmptyRepeatUdtf)
+
+            assert EmptyReturnUdtf().schema == T.StructType()
+            assert EmptyReturnUdtf().collect() == [Row()]
+
+            assert dyn_func().schema == T.StructType()
+            assert dyn_func().collect() == [Row()]
+            assert dyn_func(F.lit(1)).collect() == [Row(col0=1)]
+            assert spark.sql("SELECT * FROM dyn_zero_col_udtf()").collect() == [Row()]
+
+            lateral_df = spark.sql(
+                """
+                SELECT t.id, typeof(t.p3) AS ty3, CAST(t.p3 AS STRING) AS s3
+                FROM (
+                    SELECT 1 AS id, CAST(TIME '01:02:03.456' AS TIME(3)) AS p3
+                    UNION ALL
+                    SELECT 2 AS id, CAST(TIME '12:34:56.789' AS TIME(3)) AS p3
+                ) t,
+                LATERAL empty_repeat_udtf(t.id) u
+                ORDER BY t.id
+                """
+            )
+            assert [tuple(r) for r in lateral_df.collect()] == [
+                (1, "time(3)", "01:02:03.456"),
+                (2, "time(3)", "12:34:56.789"),
+                (2, "time(3)", "12:34:56.789"),
+            ]
+    finally:
+        spark.conf.set("spark.sql.execution.pythonUDTF.arrow.enabled", prev_arrow)

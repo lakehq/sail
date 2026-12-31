@@ -10,7 +10,7 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, ScalarValue};
-use datafusion_expr::expr::{Cast, ScalarFunction};
+use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::logical_plan::{Aggregate, Distinct, DistinctOn, Projection, Window};
 use datafusion_expr::type_coercion::functions::fields_with_udf;
@@ -278,7 +278,7 @@ fn restore_nested_type(
     let renamed = ScalarUDF::from(StructRename::new(target_dt.clone())).call(vec![expr]);
     match target_field {
         Some(tf) if !tf.metadata().is_empty() => {
-            Expr::Cast(Cast::new_from_field(Box::new(renamed), Arc::clone(tf)))
+            renamed.alias_with_metadata(tf.name(), Some(FieldMetadata::from(tf.metadata())))
         }
         _ => renamed,
     }

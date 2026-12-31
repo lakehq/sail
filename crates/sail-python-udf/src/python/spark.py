@@ -628,8 +628,7 @@ def _wrap_struct(batch: pa.RecordBatch) -> pa.RecordBatch:
 
 
 def _flatten_struct(batch: pa.RecordBatch) -> pa.RecordBatch:
-    struct = batch.column(0)
-    return pa.RecordBatch.from_arrays(struct.flatten(), schema=pa.schema(struct.type))
+    return pa.RecordBatch.from_struct_array(batch.column(0))
 
 
 def _arrow_columns_to_python(args: list[pa.Array], *, binary_as_bytes: bool = True) -> tuple:
@@ -1259,12 +1258,14 @@ class PySparkTableUdf:
                 pa.concat_arrays([pa.nulls(1, type=field.type) if p is None else p[i] for p in passthrough_rows])
                 for i, field in enumerate(self._passthrough_fields)
             ]
-            if len(self._return_fields) > 0:
-                return_batch = pa.RecordBatch.from_struct_array(self._return_converter.from_pyspark(return_rows))
-                return_arrays = list(return_batch.columns)
+            return_batch = pa.RecordBatch.from_struct_array(self._return_converter.from_pyspark(return_rows))
+            if not self._passthrough_fields and not self._return_fields:
+                yield return_batch
             else:
-                return_arrays = []
-            yield pa.RecordBatch.from_arrays(passthrough_arrays + return_arrays, schema=self._output_schema)
+                yield pa.RecordBatch.from_arrays(
+                    passthrough_arrays + list(return_batch.columns),
+                    schema=self._output_schema,
+                )
 
     def _iter_input_rows(self, args: Iterator[pa.RecordBatch]) -> Iterator[tuple[tuple[pa.Array, ...], tuple]]:
         for batch in args:
@@ -1393,6 +1394,9 @@ class PySparkArrowTableUdf:
             if out is None or out.num_rows == 0:
                 continue
             out_batch = out.combine_chunks().to_batches()[0] if isinstance(out, pa.Table) else out
+            if self._passthrough_columns == 0:
+                yield out_batch
+                continue
             num_rows = out_batch.num_rows
             passthrough_arrays = []
             passthrough_fields = []

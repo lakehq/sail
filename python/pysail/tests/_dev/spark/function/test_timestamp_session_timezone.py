@@ -7,8 +7,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pyspark.sql.types import (
+    ArrayType,
     IntegerType,
     MapType,
+    NullType,
     StringType,
     StructField,
     StructType,
@@ -1459,5 +1461,103 @@ def test_empty_array_in_struct_session_timestamp_coercion(spark):
                 .collect()
             )
             assert [tuple(r) for r in coalesce_rows] == expected_cond_pair
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coercion(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        tz_specs = [
+            (
+                "America/Los_Angeles",
+                "2024-03-10 02:30:00",
+                1710066600,
+                "2024-11-03 01:30:00",
+                1730622600,
+                "2024-07-15 12:00:00",
+                1721070000,
+            ),
+            (
+                "America/Havana",
+                "2024-03-10 00:30:00",
+                1710048600,
+                "2024-11-03 00:30:00",
+                1730608200,
+                "2024-07-15 12:00:00",
+                1721059200,
+            ),
+            (
+                "+05:30:45",
+                "2024-03-10 02:30:00",
+                1710017955,
+                "2024-11-03 01:30:00",
+                1730577555,
+                "2024-07-15 12:00:00",
+                1721024955,
+            ),
+            (
+                "SystemV/EST5EDT",
+                "2024-04-28 02:30:00",
+                1714289400,
+                "2024-10-27 01:30:00",
+                1730007000,
+                "2024-07-15 12:00:00",
+                1721059200,
+            ),
+        ]
+        for tz, gap_lit, gap_sec, ovl_lit, ovl_sec, ref_lit, ref_sec in tz_specs:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            map_key_rows = spark.sql(
+                f"""
+                SELECT id, unix_seconds(s.ts) AS ts_sec, size(s.mk) AS sz_mk
+                FROM (
+                    SELECT 0 AS id, named_struct('ts', TIMESTAMP '{ref_lit}', 'mk', map(array(), named_struct('x', 1))) AS s
+                    UNION ALL
+                    SELECT 1 AS id, named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'mk', map(array(), named_struct('x', 2))) AS s
+                    UNION ALL
+                    SELECT 2 AS id, named_struct('ts', TIMESTAMP_NTZ '{ovl_lit}', 'mk', map(array(), named_struct('x', 3))) AS s
+                )
+                ORDER BY id
+                """  # noqa: S608
+            ).collect()
+            assert [tuple(r) for r in map_key_rows] == [
+                (0, ref_sec, 1),
+                (1, gap_sec, 1),
+                (2, ovl_sec, 1),
+            ]
+
+            target_df = spark.sql(
+                f"SELECT named_struct('ts', TIMESTAMP '{ref_lit}', 'a', array(), 'aa', array(array()), 'ma', map(1, array())) AS s"
+            ).withMetadata("s", {"comment": "user_col_doc"})
+            src_df = spark.sql(
+                f"SELECT named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'a', array(), 'aa', array(array()), 'ma', map(2, array())) AS s"
+            )
+            coerced = src_df.to(target_df.schema)
+            assert coerced.schema["s"].metadata == {"comment": "user_col_doc"}
+            assert [
+                tuple(r)
+                for r in coerced.selectExpr("unix_seconds(s.ts)", "size(s.a)", "size(s.aa)", "size(s.ma)").collect()
+            ] == [(gap_sec, 0, 1, 1)]
+
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        utc_meta_schema = StructType(
+            [
+                StructField(
+                    "s",
+                    StructType(
+                        [
+                            StructField("x", IntegerType(), True),
+                            StructField("a", ArrayType(NullType(), containsNull=False), True),
+                        ]
+                    ),
+                    True,
+                    metadata={"comment": "plain_meta"},
+                )
+            ]
+        )
+        utc_coerced = spark.sql("SELECT named_struct('x', 1, 'a', array()) AS s").to(utc_meta_schema)
+        assert utc_coerced.schema["s"].metadata == {"comment": "plain_meta"}
+        assert [tuple(r) for r in utc_coerced.selectExpr("s.x", "size(s.a)").collect()] == [(1, 0)]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)

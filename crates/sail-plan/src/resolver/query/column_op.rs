@@ -7,7 +7,9 @@ use arrow::compute::can_cast_types;
 use arrow::datatypes::Field;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::expr::{Cast, FieldMetadata};
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Projection, UNNAMED_TABLE, col, lit};
+use datafusion_expr::{
+    Expr, ExprSchemable, LogicalPlan, Projection, ScalarUDF, UNNAMED_TABLE, col, lit,
+};
 use indexmap::IndexMap;
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
@@ -19,7 +21,9 @@ use sail_common_datafusion::time_truncate::{
     truncate_time_expr_if_needed,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_function::scalar::r#struct::struct_rename::unpack_nested_encoded_structs_for_target;
+use sail_function::scalar::r#struct::struct_rename::{
+    StructRename, unpack_nested_encoded_structs_for_target,
+};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -91,11 +95,25 @@ impl PlanResolver<'_> {
                 && !needs_truncation
             {
                 expr
+            } else if input_field.data_type() == target_field.data_type() && !needs_truncation {
+                let cleared = if input_field.metadata().is_empty() {
+                    expr
+                } else {
+                    ScalarUDF::from(StructRename::new(target_field.data_type().clone()))
+                        .call(vec![expr])
+                };
+                let metadata = (!target_field.metadata().is_empty())
+                    .then(|| FieldMetadata::from(target_field.metadata()));
+                cleared.alias_qualified_with_metadata(
+                    input_qualifier.cloned(),
+                    input_field.name(),
+                    metadata,
+                )
             } else {
                 let out_nullable =
                     cast_output_nullable(input_field.as_ref(), target_field.data_type());
                 let cast_field = Arc::new(
-                    Field::new("cast", target_field.data_type().clone(), out_nullable)
+                    Field::new("", target_field.data_type().clone(), out_nullable)
                         .with_metadata(target_field.metadata().clone()),
                 );
                 let (expr, unpacked_input_type) = unpack_nested_encoded_structs_for_target(
@@ -119,9 +137,7 @@ impl PlanResolver<'_> {
                     target_field.as_ref(),
                 );
                 let (_, out_field) = truncated.to_field(&input.schema())?;
-                let synced = if out_field.metadata() != target_field.metadata()
-                    || out_field.data_type() != target_field.data_type()
-                {
+                if out_field.data_type() != target_field.data_type() {
                     let sync_field = Arc::new(
                         cast_field
                             .as_ref()
@@ -129,10 +145,24 @@ impl PlanResolver<'_> {
                             .with_nullable(out_field.is_nullable()),
                     );
                     Expr::Cast(Cast::new_from_field(Box::new(truncated), sync_field))
+                        .alias_qualified(input_qualifier.cloned(), input_field.name())
+                } else if out_field.metadata() != target_field.metadata() {
+                    let cleared = if out_field.metadata().is_empty() {
+                        truncated
+                    } else {
+                        ScalarUDF::from(StructRename::new(target_field.data_type().clone()))
+                            .call(vec![truncated])
+                    };
+                    let metadata = (!target_field.metadata().is_empty())
+                        .then(|| FieldMetadata::from(target_field.metadata()));
+                    cleared.alias_qualified_with_metadata(
+                        input_qualifier.cloned(),
+                        input_field.name(),
+                        metadata,
+                    )
                 } else {
-                    truncated
-                };
-                synced.alias_qualified(input_qualifier.cloned(), input_field.name())
+                    truncated.alias_qualified(input_qualifier.cloned(), input_field.name())
+                }
             };
             projected_exprs.push(expr);
         }
