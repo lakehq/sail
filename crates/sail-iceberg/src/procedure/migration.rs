@@ -28,7 +28,7 @@ use super::descriptor::IcebergProcedureType;
 use super::snapshot::operation::PreparedSnapshotOperation;
 use super::snapshot::stage_manifests;
 use crate::datasource::type_converter::arrow_schema_to_iceberg;
-use crate::io::StoreContext;
+use crate::io::{StoreContext, is_onelake_location, onelake_path_in_store};
 use crate::lake_source::create_table_partition_spec;
 use crate::operations::bootstrap::empty_table_metadata;
 use crate::operations::metadata_commit::{
@@ -485,7 +485,8 @@ pub(super) fn check_metadata_location(
 ) -> Result<()> {
     // Source partitions can name the same physical store through scheme
     // aliases even when writes require an exact scheme match.
-    if canonical_storage_key(source_url) != canonical_storage_key(directory) {
+    let onelake = is_onelake_location(source_url) && is_onelake_location(directory);
+    if !onelake && canonical_storage_key(source_url) != canonical_storage_key(directory) {
         return Ok(());
     }
     let (source, target) = if source_url.scheme() == "file" {
@@ -496,7 +497,13 @@ pub(super) fn check_metadata_location(
     } else {
         // Match the decoded listing prefix and the literal remote manifest key.
         let prefix = object_store::path::Path::from_url_path(source_url.path())?;
-        let target = crate::utils::url_to_object_path(directory)?;
+        let mut target = crate::utils::url_to_object_path(directory)?;
+        if onelake {
+            let Some(key) = onelake_path_in_store(source_url, directory, target)? else {
+                return Ok(());
+            };
+            target = key;
+        }
         (
             std::path::PathBuf::from(prefix.as_ref()),
             std::path::PathBuf::from(target.as_ref()),
@@ -526,7 +533,7 @@ fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Resul
         return Ok(());
     }
     // HTTPS workspace aliases may resolve to the same physical directory.
-    if crate::io::is_onelake_location(source_url) && crate::io::is_onelake_location(url) {
+    if is_onelake_location(source_url) && is_onelake_location(url) {
         check_metadata_location(SourceScan::Snapshot, source_url, url)?;
     }
     let overlaps = if source_url.as_str().starts_with(url.as_str())
@@ -578,6 +585,30 @@ mod tests {
         }
         assert!(check_location(false, &source, &alias.join("../sibling/")?).is_ok());
         assert!(check_location(true, &source, &alias).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn registered_partition_overlap_checks_onelake_endpoint_aliases()
+    -> std::result::Result<(), url::ParseError> {
+        let aliases = [
+            "https://onelake.blob.fabric.microsoft.com/A%2520B/lake/part/",
+            "https://onelake.dfs.fabric.microsoft.com/A%2520B/lake/part/",
+            "abfss://A%2520B@onelake.dfs.fabric.microsoft.com/lake/part/",
+            "wasbs://A%2520B@onelake.blob.fabric.microsoft.com/lake/part/",
+        ];
+        for source in aliases {
+            let source = url::Url::parse(source)?;
+            for target in aliases {
+                let target = url::Url::parse(target)?;
+                assert!(check_metadata_location(SourceScan::Direct, &source, &target).is_err());
+                let nested = target.join("metadata/")?;
+                assert!(check_metadata_location(SourceScan::Direct, &source, &nested).is_ok());
+                assert!(check_location(false, &source, &nested).is_err());
+                let sibling = target.join("../other/")?;
+                assert!(check_location(false, &source, &sibling).is_ok());
+            }
+        }
         Ok(())
     }
 

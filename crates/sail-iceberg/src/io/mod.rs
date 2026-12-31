@@ -10,8 +10,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use sail_common::runtime::RuntimeHandle;
-use sail_common_datafusion::catalog::canonical_storage_scheme;
+use sail_common_datafusion::catalog::{canonical_storage_scheme, onelake_paired_host};
 use sail_object_store::azure::is_onelake_url;
+use sail_object_store::onelake_workspace;
 use tokio::runtime::TryCurrentError;
 use url::Url;
 
@@ -212,6 +213,39 @@ pub(crate) fn is_onelake_location(url: &Url) -> bool {
     matches!(url.scheme(), "abfs" | "abfss" | "wasb" | "wasbs" | "https") && is_onelake_url(url)
 }
 
+/// Translate a OneLake key into the other client's namespace only when
+/// both URLs identify the same workspace on matching DFS or Blob hosts.
+pub(crate) fn onelake_path_in_store(
+    table: &Url,
+    file: &Url,
+    path: ObjectPath,
+) -> Result<Option<ObjectPath>, DataFusionError> {
+    let table_host = table.host_str().unwrap_or_default();
+    let file_host = file.host_str().unwrap_or_default();
+    let workspace = onelake_workspace(table)?;
+    if table.port().is_some()
+        || file.port().is_some()
+        || !(table_host.eq_ignore_ascii_case(file_host)
+            || onelake_paired_host(table_host)
+                .is_some_and(|host| host.eq_ignore_ascii_case(file_host)))
+        || workspace != onelake_workspace(file)?
+    {
+        return Ok(None);
+    }
+    let path = match (table.scheme() == "https", file.scheme() == "https") {
+        (true, false) => ObjectPath::parse(format!("{workspace}/{path}"))?,
+        (false, true) => {
+            let prefix = ObjectPath::parse(workspace)?;
+            let Some(parts) = path.prefix_match(&prefix) else {
+                return datafusion::common::plan_err!("Ambiguous OneLake workspace in object path");
+            };
+            parts.collect()
+        }
+        _ => path,
+    };
+    Ok(Some(path))
+}
+
 /// Cross-authority files need their own store. OneLake also mixes workspace-bound
 /// Azure URIs and host-bound HTTPS URIs. Keep unrelated scheme mismatches on the
 /// table store for proxies and `equal_schemes` aliases.
@@ -251,7 +285,7 @@ pub(crate) fn literal_file_url(raw_path: &str) -> Result<Url, DataFusionError> {
 pub(crate) fn listed_file_uri(url: &Url, path: &ObjectPath) -> Result<String, DataFusionError> {
     let authority = &url[..url::Position::BeforePath];
     if url.scheme() == "https" && is_onelake_location(url) {
-        let workspace = sail_object_store::onelake_workspace(url)?;
+        let workspace = onelake_workspace(url)?;
         let Some(suffix) = path
             .as_ref()
             .strip_prefix(&workspace)

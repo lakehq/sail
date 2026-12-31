@@ -14,7 +14,6 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 pub(super) use sail_common_datafusion::catalog::iceberg::strip_trailing_slashes;
-use sail_common_datafusion::catalog::onelake_paired_host;
 use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 use sail_object_store::onelake_workspace;
 use url::Url;
@@ -563,29 +562,9 @@ pub(super) fn onelake_orphan_path(
     {
         return Ok(None);
     }
-    let table_host = table.host_str().unwrap_or_default();
-    let file_host = file.host_str().unwrap_or_default();
-    let workspace = onelake_workspace(table)?;
-    if table.port().is_some()
-        || file.port().is_some()
-        || !(table_host.eq_ignore_ascii_case(file_host)
-            || onelake_paired_host(table_host)
-                .is_some_and(|host| host.eq_ignore_ascii_case(file_host)))
-        || workspace != onelake_workspace(file)?
-    {
-        return plan_err!("Cannot establish a common OneLake workspace for orphan cleanup");
-    }
     let path = checked_path(store, file, raw)?;
-    let path = match (table.scheme() == "https", file.scheme() == "https") {
-        (true, false) => Path::parse(format!("{workspace}/{path}"))?,
-        (false, true) => {
-            let prefix = Path::parse(workspace)?;
-            let Some(parts) = path.prefix_match(&prefix) else {
-                return plan_err!("Ambiguous OneLake workspace for orphan cleanup");
-            };
-            parts.collect()
-        }
-        _ => path,
+    let Some(path) = crate::io::onelake_path_in_store(table, file, path)? else {
+        return plan_err!("Cannot establish a common OneLake workspace for orphan cleanup");
     };
     Ok(Some(path))
 }
