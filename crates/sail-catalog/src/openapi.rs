@@ -118,16 +118,21 @@ pub struct ErrorResponse<T> {
     /// Sanitized, credential-scrubbed, length-bounded error message for display.
     /// Always `None` for signed requests and unstructured non-JSON error responses.
     pub message: Option<String>,
+    /// Omit server details from Display and Debug while keeping them for classification.
+    pub suppress_details: bool,
 }
 
 impl<T> std::fmt::Debug for ErrorResponse<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ErrorResponse")
-            .field("status", &self.status)
-            .field("error_type", &self.error_type)
-            .field("message", &self.message)
-            .field("body_len", &self.body.len())
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("ErrorResponse");
+        debug.field("status", &self.status);
+        if !self.suppress_details {
+            debug
+                .field("error_type", &self.error_type)
+                .field("message", &self.message)
+                .field("body_len", &self.body.len());
+        }
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -135,7 +140,7 @@ impl<T> ErrorResponse<T> {
     /// Returns the sanitized error message suffix to show in `Display`.
     fn body_suffix(&self) -> String {
         match self.message.as_deref().map(str::trim) {
-            Some(text) if !text.is_empty() => format!(": {text}"),
+            Some(text) if !self.suppress_details && !text.is_empty() => format!(": {text}"),
             _ => String::new(),
         }
     }
@@ -199,7 +204,8 @@ impl<E> ApiError<E> {
         }
     }
 
-    /// Returns the sanitized error message of an error response, if available.
+    /// Returns the structured message for classification, even if its display is suppressed.
+    /// Use Display when reporting errors to the caller.
     pub fn message(&self) -> Option<&str> {
         match self {
             Self::Response(response) => response.message.as_deref(),
@@ -1369,6 +1375,28 @@ mod tests {
     use url::form_urlencoded;
 
     use super::*;
+
+    #[test]
+    fn suppressed_response_details_remain_available_for_classification_only() {
+        for wrap in [ApiError::<()>::Response, ApiError::<()>::Unknown] {
+            let error = wrap(Box::new(ErrorResponse {
+                inner: (),
+                status: reqwest::StatusCode::NOT_FOUND,
+                headers: HeaderMap::new(),
+                body: String::new(),
+                error_type: Some("EntityNotFoundException".into()),
+                message: Some("Table missing not found.".into()),
+                suppress_details: true,
+            }));
+            assert_eq!(error.error_type(), Some("EntityNotFoundException"));
+            assert_eq!(error.message(), Some("Table missing not found."));
+            for rendered in [error.to_string(), format!("{error:?}")] {
+                assert!(rendered.contains("404"));
+                assert!(!rendered.contains("EntityNotFoundException"));
+                assert!(!rendered.contains("Table missing"));
+            }
+        }
+    }
 
     #[test]
     fn sensitive_query_regex_compiles() {

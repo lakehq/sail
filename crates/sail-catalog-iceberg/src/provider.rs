@@ -690,14 +690,14 @@ impl IcebergRestCatalogProvider {
             )
             .await?;
             let mut result = call(client).await;
-            // ApiError displays the response message even during bootstrap.
-            // Keep the type for internal classification (e.g. NoSuchTableException).
+            // Glue needs both type and message to distinguish missing tables from
+            // missing namespaces. Suppress only rendering, including during bootstrap.
             if let Err(error) = &mut result
                 && config.suppress_error_details()
             {
                 match error {
-                    ApiError::Response(response) => response.message = None,
-                    ApiError::Unknown(response) => response.message = None,
+                    ApiError::Response(response) => response.suppress_details = true,
+                    ApiError::Unknown(response) => response.suppress_details = true,
                     ApiError::Sign(_) | ApiError::Request(_) => {}
                 }
             }
@@ -1288,23 +1288,18 @@ impl IcebergRestCatalogProvider {
     /// Uses the scrubbed structured `error_type` and `message` extracted by `sail_catalog::openapi`
     /// across all Iceberg operations while keeping SigV4 responses strictly redacted to status code.
     fn sanitized_api_error<E>(&self, error: &ApiError<E>) -> String {
-        let suppress_details = self.options.sigv4.is_some()
-            || self
-                .resolved_catalog_config
-                .get()
-                .is_some_and(CatalogConfig::suppress_error_details);
         match error {
             ApiError::Sign(error) => format!("request signing error: {error}"),
             ApiError::Request(error) => format!("request error: {error}"),
             ApiError::Response(response) => Self::format_http_error(
                 response.status,
-                suppress_details,
+                self.options.sigv4.is_some() || response.suppress_details,
                 response.error_type.as_deref(),
                 response.message.as_deref(),
             ),
             ApiError::Unknown(response) => Self::format_http_error(
                 response.status,
-                suppress_details,
+                self.options.sigv4.is_some() || response.suppress_details,
                 response.error_type.as_deref(),
                 response.message.as_deref(),
             ),
@@ -6177,8 +6172,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_table_glue_rest_error_mapping() {
-        let ctx = TestContext::new(None).await;
+        check_glue_rest_error_mapping(TestContext::new(None).await).await;
+        let ctx = TestContext::new_with_properties(
+            None,
+            HashMap::from([("header.X-Api-Key".into(), "Q9x".into())]),
+        )
+        .await;
+        check_glue_rest_error_mapping(ctx).await;
+    }
 
+    async fn check_glue_rest_error_mapping(ctx: TestContext) {
         Mock::given(method("GET"))
             .and(path(ctx.path("/namespaces/db1/tables/missing")))
             .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
@@ -9335,6 +9338,7 @@ mod tests {
             body: String::new(),
             error_type: None,
             message: None,
+            suppress_details: false,
         }))
     }
 
