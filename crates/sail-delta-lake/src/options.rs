@@ -82,6 +82,33 @@ impl AllFilesInCrc {
     }
 }
 
+pub(crate) fn session_backfill_max_files(
+    config: &SessionConfig,
+) -> datafusion_common::Result<usize> {
+    // DeltaSQLConf.DELTA_BACKFILL_MAX_NUM_FILES_PER_COMMIT falls back to the
+    // older row-tracking-specific setting.
+    if let Some(service) = config.get_extension::<SessionConfigService>() {
+        for key in [
+            "spark.databricks.delta.backfill.maxNumFiles",
+            "spark.databricks.delta.rowTracking.backfill.maxNumFiles",
+        ] {
+            if let Some(value) = service.get_option(key)? {
+                return value
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .map(|v| v as usize)
+                    .ok_or_else(|| {
+                        datafusion_common::DataFusionError::Plan(format!(
+                            "{key} must be a positive integer, got: {value}"
+                        ))
+                    });
+            }
+        }
+    }
+    Ok(22_000)
+}
+
 pub(crate) fn session_replace_where_constraint_check(
     config: &SessionConfig,
 ) -> datafusion_common::Result<bool> {

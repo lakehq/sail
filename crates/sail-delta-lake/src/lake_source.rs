@@ -2698,9 +2698,16 @@ impl DeltaLakeSource {
             );
         }
 
-        // Parse the location into a URL. Handles both absolute filesystem paths
-        // (e.g. `/tmp/table`) and fully-qualified URLs (`file://`, `s3://`, ...).
-        let table = crate::ddl::open_table(ctx, path, lakehouse_table).await?;
+        // Enabling row tracking needs the active files for backfill. Other property
+        // changes, including a protocol-only upgrade, can use the table header.
+        let require_files = changes.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case(crate::spec::ENABLE_ROW_TRACKING_KEY)
+                && value
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        });
+        let table =
+            crate::ddl::open_table_with_files(ctx, path, lakehouse_table, require_files).await?;
 
         let snapshot = table
             .snapshot()
@@ -2851,23 +2858,67 @@ impl DeltaLakeSource {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         new_metadata = strip_protocol_properties(new_metadata);
 
-        let mut actions: Vec<CommitAction> = Vec::new();
-        if protocol_upgraded {
+        // A table may already support row tracking without having enabled it.
+        // Never regenerate missing column identities on an already enabled table.
+        if merged_protocol.supports_writer_feature(&TableFeature::RowTracking)
+            && !crate::spec::row_tracking_enabled(&existing_config)
+            && (!existing_protocol.supports_writer_feature(&TableFeature::RowTracking)
+                || crate::spec::row_tracking_enabled(&validated_sets))
+        {
+            let mut configuration = new_metadata.configuration().clone();
+            crate::spec::update_materialized_row_tracking_column_names(
+                &merged_protocol,
+                Some(&existing_config),
+                &mut configuration,
+            );
+            new_metadata = new_metadata.with_configuration(configuration);
+        }
+
+        let (snapshot, operation) =
+            if crate::spec::row_tracking_enabled(new_metadata.configuration())
+                && !crate::spec::row_tracking_enabled(&existing_config)
+            {
+                let max_files = crate::options::session_backfill_max_files(ctx.session_config())?;
+                let operation = DeltaOperation::EnableRowTracking {
+                    properties: validated_sets,
+                    max_files,
+                };
+                crate::transaction::row_tracking::validate_row_tracking(
+                    Some(&snapshot),
+                    &merged_protocol,
+                    &new_metadata,
+                    &new_metadata.parse_schema()?,
+                    &operation,
+                )?;
+                let snapshot = crate::ddl::backfill_row_tracking(
+                    ctx,
+                    lakehouse_table,
+                    snapshot,
+                    table.log_store(),
+                    max_files,
+                )
+                .await?;
+                (snapshot, operation)
+            } else if validated_sets.is_empty() && !canonical_unsets.is_empty() {
+                (
+                    snapshot,
+                    DeltaOperation::UnsetTableProperties {
+                        properties: canonical_unsets,
+                    },
+                )
+            } else {
+                (
+                    snapshot,
+                    DeltaOperation::SetTableProperties {
+                        properties: validated_sets,
+                    },
+                )
+            };
+        let mut actions = Vec::new();
+        if protocol_upgraded && snapshot.protocol() != &merged_protocol {
             actions.push(CommitAction::Protocol(merged_protocol));
         }
         actions.push(CommitAction::Metadata(new_metadata));
-
-        let operation = match (validated_sets.is_empty(), canonical_unsets.is_empty()) {
-            (false, true) => DeltaOperation::SetTableProperties {
-                properties: validated_sets,
-            },
-            (true, false) => DeltaOperation::UnsetTableProperties {
-                properties: canonical_unsets,
-            },
-            _ => DeltaOperation::SetTableProperties {
-                properties: validated_sets,
-            },
-        };
 
         crate::ddl::commit(
             ctx,

@@ -7,7 +7,7 @@
 
 //! Optimistic concurrency conflict detection for Delta Lake transactions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use datafusion::common::ScalarValue;
@@ -63,6 +63,8 @@ impl CommitReadScope {
                 ..
             } => Self::WholeTable,
             DeltaOperation::Create { .. }
+            | DeltaOperation::EnableRowTracking { .. }
+            | DeltaOperation::RowTrackingBackfill { .. }
             | DeltaOperation::SetTableProperties { .. }
             | DeltaOperation::UnsetTableProperties { .. }
             | DeltaOperation::AddColumns { .. }
@@ -259,7 +261,7 @@ pub(crate) struct PreparedConflictChecker<'a> {
     has_protocol_action: bool,
     read_app_ids: HashSet<&'a str>,
     txn_domains: HashSet<&'a str>,
-    txn_deleted_files: HashSet<LogicalFileKey>,
+    txn_deleted_files: HashMap<LogicalFileKey, &'a Remove>,
     resolved_scope: ResolvedReadScope<'a>,
 }
 
@@ -285,7 +287,7 @@ impl<'a> PreparedConflictChecker<'a> {
         let mut has_protocol_action = false;
         let mut read_app_ids = HashSet::new();
         let mut txn_domains = HashSet::new();
-        let mut txn_deleted_files = HashSet::new();
+        let mut txn_deleted_files = HashMap::new();
 
         for action in actions {
             match action {
@@ -298,10 +300,10 @@ impl<'a> PreparedConflictChecker<'a> {
                     txn_domains.insert(dm.domain.as_str());
                 }
                 CommitAction::Remove(remove) => {
-                    txn_deleted_files.insert(logical_file_key(
-                        &remove.path,
-                        remove.deletion_vector.as_ref(),
-                    ));
+                    txn_deleted_files.insert(
+                        logical_file_key(&remove.path, remove.deletion_vector.as_ref()),
+                        remove,
+                    );
                 }
                 CommitAction::CommitInfo(_) | CommitAction::Add(_) | CommitAction::Cdc(_) => {}
             }
@@ -338,16 +340,28 @@ impl<'a> PreparedConflictChecker<'a> {
         Ok(())
     }
 
+    // Blind appends acquire fresh IDs from the rebased snapshot in
+    // finalize_attempt. A writer that read old rows cannot do the same.
+    fn can_rebase_append(&self) -> bool {
+        matches!(self.resolved_scope, ResolvedReadScope::None)
+            && self.actions.iter().any(|action| {
+                matches!(action, CommitAction::CommitInfo(info) if info.is_blind_append == Some(true))
+            })
+    }
+
     fn check_protocol_compatibility(
         &self,
         winning: &WinningCommitSummary,
     ) -> Result<(), CommitConflictError> {
-        let mut saw_protocol = false;
         let read_protocol = self.read_snapshot.protocol();
         for p in winning.protocols() {
-            saw_protocol = true;
             if let Err(err) = PROTOCOL.can_write_to_protocol(p) {
                 return Err(CommitConflictError::ProtocolChanged(err.to_string()));
+            }
+            if self.can_rebase_append()
+                && super::row_tracking::is_backfill_upgrade(read_protocol, p)
+            {
+                continue;
             }
             let (win_read, curr_read) =
                 (p.min_reader_version(), read_protocol.min_reader_version());
@@ -364,7 +378,6 @@ impl<'a> PreparedConflictChecker<'a> {
                 ));
             }
         }
-        let _ = saw_protocol;
         Ok(())
     }
 
@@ -378,7 +391,15 @@ impl<'a> PreparedConflictChecker<'a> {
             // transaction that performs no metadata update.
             let tolerate_identity_only =
                 winning.is_identity_only_metadata_update() && !self.metadata_changed;
-            if !tolerate_identity_only {
+            let tolerate_enablement = self.can_rebase_append()
+                && winning.actions.iter().all(|action| match action {
+                    Action::Metadata(metadata) => super::row_tracking::is_enablement_only(
+                        self.read_snapshot.metadata(),
+                        metadata,
+                    ),
+                    _ => true,
+                });
+            if !tolerate_identity_only && !tolerate_enablement {
                 return Err(CommitConflictError::MetadataChanged);
             }
         }
@@ -543,6 +564,29 @@ impl<'a> PreparedConflictChecker<'a> {
             return Err(CommitConflictError::ConcurrentAppend);
         }
 
+        // A backfill can replace the Add without changing the data. Even under
+        // snapshot isolation a Remove must carry the latest row tracking fields.
+        if !self.txn_deleted_files.is_empty()
+            && winning.actions.iter().any(|action| {
+                let Action::Add(add) = action else {
+                    return false;
+                };
+                !add.data_change
+                    && add.base_row_id.is_some()
+                    && add.default_row_commit_version.is_some()
+                    && self
+                        .txn_deleted_files
+                        .get(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
+                        .is_some_and(|remove| {
+                            remove.base_row_id != add.base_row_id
+                                || remove.default_row_commit_version
+                                    != add.default_row_commit_version
+                        })
+            })
+        {
+            return Err(CommitConflictError::ConcurrentAppend);
+        }
+
         if matches!(self.isolation_level, IsolationLevel::SnapshotIsolation)
             || matches!(self.resolved_scope, ResolvedReadScope::None)
         {
@@ -638,7 +682,7 @@ impl<'a> PreparedConflictChecker<'a> {
         }
         if winning.removed_files().any(|r| {
             self.txn_deleted_files
-                .contains(&logical_file_key(&r.path, r.deletion_vector.as_ref()))
+                .contains_key(&logical_file_key(&r.path, r.deletion_vector.as_ref()))
         }) {
             Err(CommitConflictError::ConcurrentDeleteDelete)
         } else {

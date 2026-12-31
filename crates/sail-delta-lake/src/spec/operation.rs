@@ -104,6 +104,10 @@ pub enum DeltaOperation {
     },
     EmptyCommit {},
     DeletionVectorTombstones {},
+    RowTrackingBackfill {
+        batch_id: usize,
+        max_files: usize,
+    },
     RowTrackingUnbackfill {},
     DomainMetadataCleanup {
         count: usize,
@@ -178,6 +182,11 @@ pub enum DeltaOperation {
         row_id_high_water_mark: Option<i64>,
     },
     #[serde(rename_all = "camelCase")]
+    /// SET TBLPROPERTIES enabling row tracking. Limit applies on each attempt.
+    EnableRowTracking {
+        properties: HashMap<String, String>,
+        max_files: usize,
+    },
     SetTableProperties {
         properties: HashMap<String, String>,
     },
@@ -216,6 +225,7 @@ impl DeltaOperation {
             Self::DropFeature { .. } => "DROP FEATURE",
             Self::EmptyCommit {} => "Empty Commit",
             Self::DeletionVectorTombstones {} => "Deletion Vector Tombstones",
+            Self::RowTrackingBackfill { .. } => "ROW TRACKING BACKFILL",
             Self::RowTrackingUnbackfill {} => "ROW TRACKING UNBACKFILL",
             Self::DomainMetadataCleanup { .. } => "DOMAIN METADATA CLEANUP",
             Self::Reorg { .. } => "REORG",
@@ -237,7 +247,7 @@ impl DeltaOperation {
             Self::Merge { .. } => "MERGE",
             Self::FileSystemCheck { .. } => "FSCK",
             Self::Restore { .. } => "RESTORE",
-            Self::SetTableProperties { .. } => "SET TBLPROPERTIES",
+            Self::SetTableProperties { .. } | Self::EnableRowTracking { .. } => "SET TBLPROPERTIES",
             Self::AddConstraint { .. } => "ADD CONSTRAINT",
             Self::DropConstraint { .. } => "DROP CONSTRAINT",
             Self::UnsetTableProperties { .. } | Self::UnsetFeatureProperties { .. } => {
@@ -307,6 +317,9 @@ impl DeltaOperation {
             } => {
                 insert_opt(&mut parameters, "featureName", Some(feature.as_str()));
                 insert_opt(&mut parameters, "truncateHistory", Some(truncate_history));
+            }
+            Self::RowTrackingBackfill { batch_id, .. } => {
+                insert_opt(&mut parameters, "batchId", Some(batch_id))
             }
             Self::RowTrackingUnbackfill {} => insert_opt(&mut parameters, "batchId", Some(0)),
             Self::DomainMetadataCleanup { count } => {
@@ -427,7 +440,8 @@ impl DeltaOperation {
                 insert_opt(&mut parameters, "version", *version);
                 insert_opt(&mut parameters, "timestamp", timestamp.as_deref());
             }
-            Self::SetTableProperties { properties } => {
+            Self::SetTableProperties { properties }
+            | Self::EnableRowTracking { properties, .. } => {
                 insert_json(&mut parameters, "properties", properties)?;
             }
             Self::DropConstraint { name, expr } => {
@@ -522,6 +536,7 @@ impl DeltaOperation {
                 | Self::UnsetFeatureProperties { .. }
                 | Self::EmptyCommit {}
                 | Self::DeletionVectorTombstones {}
+                | Self::RowTrackingBackfill { .. }
                 | Self::RowTrackingUnbackfill {}
                 | Self::DomainMetadataCleanup { .. }
                 | Self::Reorg { .. }
@@ -540,6 +555,7 @@ impl DeltaOperation {
                     | Self::EmptyCommit {}
                     | Self::DropFeature { .. }
                     | Self::DeletionVectorTombstones {}
+                    | Self::RowTrackingBackfill { .. }
                     | Self::RowTrackingUnbackfill {}
                     | Self::DomainMetadataCleanup { .. }
                     | Self::UnsetFeatureProperties { .. }

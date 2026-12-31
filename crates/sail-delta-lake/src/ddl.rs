@@ -1320,7 +1320,7 @@ where
     open_table_with_files(ctx, path, lakehouse, false).await
 }
 
-async fn open_table_with_files<C>(
+pub(crate) async fn open_table_with_files<C>(
     ctx: &C,
     path: &str,
     lakehouse: Option<&LakehouseExecutionContext>,
@@ -1347,6 +1347,85 @@ where
     open_catalog_table(ctx, lakehouse, log_store, config, None)
         .await
         .map_err(open_table_error)
+}
+
+/// Keep a small backfill atomic with ALTER. For larger tables, make each
+/// completed batch durable while leaving row tracking disabled until ALTER.
+/// The first batch also enables assignment for subsequent concurrent writes.
+pub(crate) async fn backfill_row_tracking(
+    ctx: &TaskContext,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    mut snapshot: Arc<DeltaSnapshot>,
+    log_store: LogStoreRef,
+    max_files: usize,
+) -> Result<Arc<DeltaSnapshot>> {
+    use crate::spec::{ROW_TRACKING_SUSPENDED_KEY, TableFeature, row_tracking_suspended};
+    use crate::transaction::row_tracking::untracked_files;
+
+    if untracked_files(&snapshot).nth(max_files).is_none() {
+        return Ok(snapshot);
+    }
+
+    // Do not publish unrelated properties from the final ALTER in a partial batch.
+    let mut metadata = snapshot.metadata().clone();
+    let mut protocol = snapshot.protocol().clone();
+    let mut actions = vec![];
+    if !protocol.supports_writer_feature(&TableFeature::RowTracking) {
+        let upgrade = metadata
+            .clone()
+            .add_config_key("delta.feature.rowtracking".into(), "supported".into());
+        protocol = crate::schema::manager::protocol_for_existing_table(&protocol, &upgrade)?.0;
+        actions.push(CommitAction::Protocol(protocol.clone()));
+    }
+    if row_tracking_suspended(metadata.configuration()) {
+        metadata = metadata.add_config_key(ROW_TRACKING_SUSPENDED_KEY.into(), "false".into());
+        actions.push(CommitAction::Metadata(metadata.clone()));
+    }
+
+    let mut batch_id = 0;
+    while untracked_files(&snapshot).next().is_some() {
+        let previous_version = snapshot.version();
+        commit(
+            ctx,
+            lakehouse,
+            snapshot,
+            log_store.clone(),
+            std::mem::take(&mut actions),
+            DeltaOperation::RowTrackingBackfill {
+                batch_id,
+                max_files,
+            },
+        )
+        .await?;
+
+        // A catalog can still have unpublished ratified commits. Never rely on
+        // the statement's initial list of commits after a successful batch.
+        let refreshed = match lakehouse {
+            Some(context) => {
+                Some(crate::table::refresh_catalog_managed_commits(ctx, context.clone()).await?)
+            }
+            None => None,
+        };
+        let table = crate::table::open_catalog_table_authoritative(
+            ctx,
+            refreshed.as_ref(),
+            log_store.clone(),
+            DeltaSnapshotConfig::default(),
+            None,
+        )
+        .await?;
+        snapshot = table.snapshot()?.clone();
+        if snapshot.version() <= previous_version
+            || snapshot.protocol() != &protocol
+            || snapshot.metadata() != &metadata
+        {
+            return plan_err!(
+                "Delta table changed during row tracking backfill, retry ALTER TABLE"
+            );
+        }
+        batch_id += 1;
+    }
+    Ok(snapshot)
 }
 
 /// Commits the actions to the table, and returns whether the commit went to the catalog.

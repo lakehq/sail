@@ -20,7 +20,7 @@ from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _commits, _effective, _settings, _table_name
+from pysail.tests._dev.spark.delta.utils import _active_files, _commits, _effective, _settings, _table_name, _tree
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -508,23 +508,199 @@ def test_row_tracking_with_checkpoints(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-def test_row_tracking_cannot_be_enabled_on_existing_table(spark, tmp_path):
-    name = _table_name("row_tracking_existing")
-    path = tmp_path / "row_tracking"
+@pytest.mark.parametrize(
+    "row_tracking_table",
+    ["'delta.checkpointInterval' = '3'", _DELETION_VECTORS],
+    ids=["checkpoint", "deletion-vector"],
+    indirect=True,
+)
+def test_row_tracking_backfill(spark, row_tracking_table):
+    name, path = row_tracking_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b'), (3, 'c')").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (4, 'd')").collect()
+    dv = "delta.enableDeletionVectors" in _effective(path, "metaData")["configuration"]
+    if dv:
+        spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()
+    active = {add.path: add.asDict() for add in _active_files(path)}
+    assert len(active) == 2
+    assert any(add["deletionVector"] for add in active.values()) == dv
+    before = _tree(path)
+    version = max(_commits(path)) + 1
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('DELTA.ENABLEROWTRACKING' = 'true')").collect()
+    after = _tree(path)
+    assert {key: data for key, data in after.items() if not key.startswith("_delta_log")} == {
+        key: data for key, data in before.items() if not key.startswith("_delta_log")
+    }
+    actions = _commits(path)[version]
+    info = next(a["commitInfo"] for a in actions if "commitInfo" in a)
+    assert info["tags"]["rowTrackingEnablementOnly"] == "true"
+    assert not any("remove" in action for action in actions)
+    adds = [a["add"] for a in actions if "add" in a]
+    assert len(adds) == len(active)
+    assert {add["path"] for add in adds} == set(active)
+    for add in adds:
+        assert {"deletionVector": None, **add} == {
+            **active[add["path"]],
+            "baseRowId": add["baseRowId"],
+            "defaultRowCommitVersion": version,
+            "dataChange": False,
+        }
+    assert sorted(
+        add["baseRowId"] + offset for add in adds for offset in range(json.loads(add["stats"])["numRecords"])
+    ) == [0, 1, 2, 3]
+    domain = _effective(path, "domainMetadata")
+    assert domain["domain"] == "delta.rowTracking"
+    assert json.loads(domain["configuration"])["rowIdHighWaterMark"] == 3
+    crc = json.loads((path / "_delta_log" / f"{version:020d}.crc").read_bytes())
+    assert crc["numFiles"] == 2
+    assert crc["tableSizeBytes"] == sum(add["size"] for add in adds)
+    if not dv:
+        checkpoint = pq.read_table(path / "_delta_log" / f"{version:020d}.checkpoint.parquet").to_pylist()
+        assert sorted(row["add"]["baseRowId"] for row in checkpoint if row["add"]) == sorted(
+            add["baseRowId"] for add in adds
+        )
+
+    rows = _read_row_tracking(spark, path)
+    assert [row.id for row in rows] == ([1, 3, 4] if dv else [1, 2, 3, 4])
+    assert {row.row_commit_version for row in rows} == {version}
+    configuration = _effective(path, "metaData")["configuration"]
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    assert _effective(path, "metaData")["configuration"] == configuration
+    assert not any("add" in a or "domainMetadata" in a for a in _commits(path)[version + 1])
+    spark.sql(f"INSERT INTO {name} VALUES (5, 'e')").collect()
+    assert _read_row_tracking(spark, path) == [*rows, Row(id=5, value="e", row_id=4, row_commit_version=version + 2)]
+
+
+@pytest.mark.parametrize("row_tracking_table", ["'delta.enableRowTracking' = 'false'"], indirect=True)
+def test_row_tracking_backfill_after_protocol_upgrade(spark, row_tracking_table):
+    name, path = row_tracking_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b')").collect()
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.feature.rowTracking' = 'supported')").collect()
+    assert not any("add" in a or "domainMetadata" in a for a in _commits(path)[2])
+    configuration = _effective(path, "metaData")["configuration"]
+    spark.sql(f"INSERT INTO {name} VALUES (3, 'c')").collect()
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    assert _effective(path, "metaData")["configuration"] == {**configuration, "delta.enableRowTracking": "true"}
+    (backfill,) = [a["add"] for a in _commits(path)[4] if "add" in a]
+    assert backfill["path"] == next(a["add"]["path"] for a in _commits(path)[1] if "add" in a)
+    assert _read_row_tracking(spark, path) == [(1, "a", 1, 4), (2, "b", 2, 4), (3, "c", 0, 3)]
+
+
+@pytest.mark.parametrize("row_tracking_table", ["'delta.enableRowTracking' = 'false'"], indirect=True)
+def test_row_tracking_backfill_after_suspension(spark, row_tracking_table):
+    name, path = row_tracking_table
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    assert not any("add" in a or "domainMetadata" in a for a in _commits(path)[1])
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()
     spark.sql(
-        f"CREATE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+        f"ALTER TABLE {name} SET TBLPROPERTIES "
+        "('delta.enableRowTracking' = 'false', 'delta.rowTrackingSuspended' = 'true')"
     ).collect()
-    try:
-        spark.sql(f"INSERT INTO {name} VALUES (1)").collect()
-        with pytest.raises(Exception, match=r"(?i)(unsupported|not supported|unknown configuration)"):
-            spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ({_ROW_TRACKING})").collect()
-        with pytest.raises(Exception, match=r"(?i)(unsupported|not supported)"):
-            spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.feature.rowTracking' = 'supported')").collect()
-        assert "writerFeatures" not in _effective(path, "protocol")
-        spark.sql(f"INSERT INTO {name} VALUES (2)").collect()
-        assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
-    finally:
-        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (2, 'b')").collect()
+    before = _tree(path)
+    with pytest.raises(Exception, match="DELTA_ROW_TRACKING_ILLEGAL_PROPERTY_COMBINATION"):
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    assert _tree(path) == before
+    spark.sql(
+        f"ALTER TABLE {name} SET TBLPROPERTIES ({_ROW_TRACKING}, 'delta.rowTrackingSuspended' = 'false')"
+    ).collect()
+    assert _read_row_tracking(spark, path) == [(1, "a", 0, 2), (2, "b", 1, 5)]
+
+
+def test_row_tracking_backfill_batches_and_recovery(spark, tmp_path):
+    path = tmp_path / "partial"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT, value STRING) USING delta PARTITIONED BY (value)").collect()
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')").collect()
+
+    # A legacy file without statistics prevents the second batch from committing.
+    log = path / "_delta_log"
+    bad = next(a["add"] for a in _commits(path)[1] if a.get("add", {}).get("partitionValues") == {"value": "c"})
+    del bad["stats"]
+    (log / "00000000000000000002.json").write_text(json.dumps({"add": bad}) + "\n", encoding="utf-8")
+    enable = f"ALTER TABLE {table} SET TBLPROPERTIES ({_ROW_TRACKING}, 'delta.enableChangeDataFeed' = 'true')"
+    with (
+        _settings(spark, **{"spark.databricks.delta.backfill.maxNumFiles": "2"}),
+        pytest.raises(Exception, match=r"stats\.numRecords"),
+    ):
+        spark.sql(enable).collect()
+    assert max(_commits(path)) == 3
+    assert "rowTracking" in _effective(path, "protocol")["writerFeatures"]
+    config = _effective(path, "metaData")["configuration"]
+    assert "delta.enableRowTracking" not in config
+    assert "delta.enableChangeDataFeed" not in config
+    assert json.loads(_effective(path, "domainMetadata")["configuration"])["rowIdHighWaterMark"] == 1
+
+    # Writes while disabled get fresh IDs. Remove the bad file, then retry ALTER.
+    spark.sql(f"INSERT INTO {table} VALUES (5, 'e')").collect()
+    spark.sql(f"DELETE FROM {table} WHERE value = 'c'").collect()
+    spark.sql(enable).collect()
+    assert _effective(path, "metaData")["configuration"]["delta.enableChangeDataFeed"] == "true"
+    assert "rowTrackingEnablementOnly" not in _effective(path, "commitInfo")["tags"]
+    assert _read_row_tracking(spark, path) == [(1, "a", 0, 3), (2, "b", 1, 3), (4, "d", 3, 6), (5, "e", 2, 4)]
+    assert json.loads(_effective(path, "domainMetadata")["configuration"])["rowIdHighWaterMark"] == 3
+    for version in (1, 3):
+        assert spark.sql(f"SELECT id FROM {table} VERSION AS OF {version} ORDER BY id").collect() == [
+            (1,),
+            (2,),
+            (3,),
+            (4,),
+        ]
+
+
+@pytest.mark.parametrize("row_tracking_table", ["'delta.enableRowTracking' = 'false'"], indirect=True)
+def test_row_tracking_backfill_file_limit(spark, row_tracking_table):
+    name, path = row_tracking_table
+    for i in range(3):
+        spark.sql(f"INSERT INTO {name} VALUES ({i}, 'a')").collect()
+    with _settings(spark, **{"spark.databricks.delta.rowTracking.backfill.maxNumFiles": "1"}):
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    commits = _commits(path)
+    for i, version in enumerate((4, 5, 6)):
+        actions = commits[version]
+        info = next(a["commitInfo"] for a in actions if "commitInfo" in a)
+        assert info["operation"] == "ROW TRACKING BACKFILL"
+        assert info["operationParameters"] == {"batchId": str(i)}
+        assert not any("metaData" in a or "remove" in a for a in actions)
+        (add,) = [a["add"] for a in actions if "add" in a]
+        assert (add["baseRowId"], add["defaultRowCommitVersion"], add["dataChange"]) == (i, version, False)
+        crc = json.loads((path / "_delta_log" / f"{version:020d}.crc").read_bytes())
+        assert crc["numFiles"] == 3
+    assert not any("add" in a for a in commits[7])
+    rows = _read_row_tracking(spark, path)
+    assert sorted((r.row_id, r.row_commit_version) for r in rows) == [(0, 4), (1, 5), (2, 6)]
+
+
+@pytest.mark.parametrize("row_tracking_table", ["'delta.enableRowTracking' = 'false'"], indirect=True)
+def test_row_tracking_backfill_requires_record_count(spark, row_tracking_table):
+    name, path = row_tracking_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()
+    add = _effective(path, "add")
+    del add["stats"]
+    (path / "_delta_log" / "00000000000000000002.json").write_text(json.dumps({"add": add}) + "\n", encoding="utf-8")
+    before = _tree(path)
+    with pytest.raises(Exception, match=r"stats\.numRecords"):
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    assert _tree(path) == before
+    assert spark.table(name).collect() == [(1, "a")]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sail_backfill", [True, False], ids=["sail", "delta-spark"])
+def test_row_tracking_backfill_interop(spark, delta_jvm_spark, tmp_path, sail_backfill):
+    path = tmp_path / "backfill"
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    creator, enabler = (delta_jvm_spark, spark) if sail_backfill else (spark, delta_jvm_spark)
+    creator.sql(f"CREATE TABLE {table} (id BIGINT, value STRING) USING DELTA").collect()
+    creator.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')").collect()
+    enabler.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    version = max(v for v, actions in _commits(path).items() if any("add" in a for a in actions))
+    rows = _read_row_tracking(creator, path)
+    assert [(row.id, row.value) for row in rows] == [(1, "a"), (2, "b")]
+    assert sorted(row.row_id for row in rows) == [0, 1]
+    assert {row.row_commit_version for row in rows} == {version}
+    creator.sql(f"INSERT INTO {table} VALUES (3, 'c')").collect()
+    assert _read_row_tracking(enabler, path) == [*rows, (3, "c", 2, max(_commits(path)))]
 
 
 def test_table_with_row_tracking_property_without_the_feature_is_refused(spark, tmp_path):
