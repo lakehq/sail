@@ -89,7 +89,7 @@ impl PlanResolver<'_> {
                         return Err(PlanError::internal("expected column in wildcard expansion"));
                     };
                     let info = state.get_field_info(column.name())?;
-                    if info.is_metadata() {
+                    if !info.visible_in_wildcard(true) {
                         continue;
                     }
                     let expr = if outer {
@@ -179,7 +179,7 @@ impl PlanResolver<'_> {
                             qualifier,
                             self.config.case_sensitive,
                             state,
-                        ) && !info.is_metadata()
+                        ) && info.visible_in_wildcard(true)
                             && struct_field_names_equal(
                                 info.name(),
                                 column.as_ref(),

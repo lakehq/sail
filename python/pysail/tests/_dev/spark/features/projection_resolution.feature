@@ -476,3 +476,44 @@ Feature: Projection and alias resolution
       | n      | z          | UNRESOLVED_COLUMN          |
       | n      | id, id     | EXCEPT_OVERLAPPING_COLUMNS |
       | id     | id         | AMBIGUOUS_REFERENCE        |
+
+  Scenario: Qualified EXCEPT excludes temporary bindings for earlier USING keys
+    When query
+      """
+      SELECT l.id, l.* EXCEPT (id), struct(l.* EXCEPT (a)) AS s
+      FROM VALUES (1, 2) l(id, a) JOIN VALUES (1, 3) r(id, b) USING (id)
+      """
+    Then query result collected
+      | id | a | s         |
+      | 1  | 2 | Row(id=1) |
+
+  Scenario: Qualified EXCEPT expands function arguments in place
+    When query
+      """
+      SELECT array(t.* EXCEPT (id)) AS xs, abs(t.* EXCEPT (id, b)) AS v,
+             array(5, t.* EXCEPT (id, a, b)) AS ys
+      FROM VALUES (1, 2, 3) AS t(id, a, b)
+      """
+    Then query result collected
+      | xs     | v | ys  |
+      | [2, 3] | 2 | [5] |
+
+  Scenario: Qualified EXCEPT supplies multiple columns to aggregate functions
+    When query
+      """
+      SELECT count(t.* EXCEPT (id)) AS n, count(DISTINCT t.* EXCEPT (id)) AS d
+      FROM VALUES (1, 2, 3), (2, 2, 3), (3, NULL, 4) AS t(id, a, b)
+      """
+    Then query result collected
+      | n | d |
+      | 2 | 1 |
+
+  Scenario: Qualified EXCEPT expands inputs before binding lambda parameters
+    When query
+      """
+      SELECT zip_with(t.* EXCEPT (id), (x, y) -> x + y) AS v
+      FROM (SELECT 1 AS id, array(1) AS a, array(3) AS b) AS t
+      """
+    Then query result collected
+      | v   |
+      | [4] |
