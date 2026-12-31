@@ -52,7 +52,7 @@ pub(super) async fn execute(
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::sync::Arc;
 

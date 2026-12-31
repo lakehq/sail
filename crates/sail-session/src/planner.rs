@@ -44,7 +44,7 @@ use sail_common_datafusion::logical_rewriter::LogicalRewriter;
 use sail_common_datafusion::rename::physical_plan::rename_projected_physical_plan;
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::session::job::{AccessCleanupExec, AccessCleanupNode};
-use sail_common_datafusion::session::shared_cte::SharedCteConfig;
+use sail_common_datafusion::session::shared_cte::{SharedCteConfig, SharedCteExecution};
 use sail_common_datafusion::streaming::event::schema::{
     to_flow_event_field_names, to_flow_event_projection,
 };
@@ -165,17 +165,17 @@ fn decline_shared_ctes(
     bodies: &[(Arc<SharedCteBody>, Arc<dyn ExecutionPlan>)],
 ) -> bool {
     let runtime = session.runtime_env();
-    let limited = matches!(runtime.memory_pool.memory_limit(), MemoryLimit::Finite(_));
-    let spills = runtime.disk_manager.tmp_files_enabled();
-    // Without temporary files, a shared CTE keeps its rows in memory outside the memory
-    // pool, so with a memory limit only the CTEs that must be evaluated once are shared.
-    // This is also the case in cluster mode, where the task streams keep the rows.
-    let spills_kept_rows = spills
-        && session
-            .extension::<SharedCteConfig>()
-            .map(|x| x.spills_kept_rows())
-            .unwrap_or(true);
-    let retains_within_limit = !limited || spills_kept_rows;
+    let execution = session
+        .extension::<SharedCteConfig>()
+        .map(|config| config.execution())
+        .unwrap_or_default();
+    // Workers retain the rows independently of the driver's memory and spill limits.
+    // When collecting metrics on a bounded driver, avoid buffering optional CTEs there.
+    let limited = !matches!(execution, SharedCteExecution::Workers)
+        && matches!(runtime.memory_pool.memory_limit(), MemoryLimit::Finite(_));
+    let spills =
+        matches!(execution, SharedCteExecution::Local) && runtime.disk_manager.tmp_files_enabled();
+    let retains_within_limit = !limited || spills;
     // With a memory limit and temporary files, a nested loop join executes its build
     // side again to spill it, and a shared CTE that it reads keeps all its rows and
     // its evaluation for that.
@@ -309,7 +309,7 @@ impl ExtensionQueryPlanner {
             Arc::new(DeltaPhysicalPlanner),
             Arc::new(IcebergPhysicalPlanner),
             Arc::new(SystemTablePhysicalPlanner),
-            Arc::new(ListingPhysicalPlanner),
+            Arc::new(ListingPhysicalPlanner::default()),
             Arc::new(ConsolePhysicalPlanner),
             Arc::new(NoopPhysicalPlanner),
             Arc::new(PythonPhysicalPlanner),
@@ -1889,10 +1889,14 @@ mod tests {
                 options: vec![],
             },
         )));
-        let (physical, _) =
-            sail_plan::resolve_and_execute_plan(&context, Arc::new(PlanConfig::default()), command)
-                .await
-                .map_err(|error| internal_datafusion_err!("{error}"))?;
+        let physical = sail_plan::resolve_and_execute_plan(
+            &context,
+            Arc::new(PlanConfig::default()),
+            command,
+            None,
+        )
+        .await
+        .map_err(|error| internal_datafusion_err!("{error}"))?;
         let display = displayable(physical.as_ref()).indent(true).to_string();
         collect(physical, context.task_ctx()).await?;
         Ok((display, context))
@@ -2100,10 +2104,14 @@ mod tests {
             },
         ));
 
-        let (physical, _) =
-            sail_plan::resolve_and_execute_plan(&context, Arc::new(PlanConfig::default()), command)
-                .await
-                .map_err(|error| internal_datafusion_err!("{error}"))?;
+        let physical = sail_plan::resolve_and_execute_plan(
+            &context,
+            Arc::new(PlanConfig::default()),
+            command,
+            None,
+        )
+        .await
+        .map_err(|error| internal_datafusion_err!("{error}"))?;
 
         let commit = physical
             .downcast_ref::<RemoteCheckpointCommitExec>()

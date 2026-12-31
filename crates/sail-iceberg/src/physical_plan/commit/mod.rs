@@ -35,4 +35,8 @@ pub struct IcebergCommitInfo {
     pub schema: Option<Schema>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partition_spec: Option<PartitionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_statistics_min_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub write_table_sketches: BTreeMap<i32, Vec<u8>>,
 }

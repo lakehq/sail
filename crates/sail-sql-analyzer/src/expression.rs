@@ -7,8 +7,8 @@ use sail_sql_parser::ast::expression::{
     AtomExpr, BinaryOperator, CaseElse, CaseWhen, DuplicateTreatment, Expr, FilterClause,
     FunctionArgument, FunctionArgumentList, FunctionExpr, GroupingExpr, GroupingSet,
     LambdaFunctionParameters, NullTreatment, OrderByExpr, OrderDirection, OrderNulls, OverClause,
-    PatternEscape, PatternQuantifier, TableExpr, TrimExpr, UnaryOperator, WindowFrame,
-    WindowFrameBound, WindowModifier, WindowSpec, WithinGroupClause,
+    PatternEscape, PatternQuantifier, TableExpr, TrimExpr, UnaryOperator, WildcardExcept,
+    WindowFrame, WindowFrameBound, WindowModifier, WindowSpec, WithinGroupClause,
 };
 use sail_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
 use sail_sql_parser::ast::query::{
@@ -24,6 +24,14 @@ use crate::query::{from_ast_named_expression, from_ast_query};
 use crate::value::{
     from_ast_boolean_literal, from_ast_number_literal, from_ast_string, from_ast_string_literal,
 };
+
+fn wildcard_options(except: Option<WildcardExcept>) -> spec::WildcardOptions {
+    spec::WildcardOptions {
+        except_columns: except
+            .map(|(_, _, names, _)| names.into_items().map(|name| name.value.into()).collect()),
+        ..Default::default()
+    }
+}
 
 #[derive(Default)]
 struct WindowModifiers {
@@ -284,7 +292,7 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
                 order_by: None,
             }))
         }
-        Expr::Wildcard(expr, _, _) => {
+        Expr::Wildcard(expr, _, _, except) => {
             let expr = from_ast_expression(*expr)?;
             match expr {
                 spec::Expr::UnresolvedAttribute {
@@ -294,7 +302,7 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
                 } => Ok(spec::Expr::UnresolvedStar {
                     target: Some(name),
                     plan_id: None,
-                    wildcard_options: Default::default(),
+                    wildcard_options: wildcard_options(except),
                 }),
                 _ => Err(SqlError::invalid("wildcard qualifier")),
             }
@@ -551,7 +559,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
                 .collect();
             function.filter = function
                 .filter
-                .map(|expr| Box::new(expr_with_default_column_values(*expr)));
+                .map(|expr| Box::map(expr, expr_with_default_column_values));
             function.order_by = function.order_by.map(|order_by| {
                 order_by
                     .into_iter()
@@ -565,7 +573,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             name,
             metadata,
         } => spec::Expr::Alias {
-            expr: Box::new(expr_with_default_column_values(*expr)),
+            expr: Box::map(expr, expr_with_default_column_values),
             name,
             metadata,
         },
@@ -575,7 +583,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             naming,
             is_try,
         } => spec::Expr::Cast {
-            expr: Box::new(expr_with_default_column_values(*expr)),
+            expr: Box::map(expr, expr_with_default_column_values),
             cast_to_type,
             naming,
             is_try,
@@ -587,20 +595,20 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             function,
             arguments,
         } => spec::Expr::LambdaFunction {
-            function: Box::new(expr_with_default_column_values(*function)),
+            function: Box::map(function, expr_with_default_column_values),
             arguments,
         },
         spec::Expr::Window {
             window_function,
             window,
         } => spec::Expr::Window {
-            window_function: Box::new(expr_with_default_column_values(*window_function)),
+            window_function: Box::map(window_function, expr_with_default_column_values),
             window,
         },
         spec::Expr::UnresolvedExtractValue { child, extraction } => {
             spec::Expr::UnresolvedExtractValue {
-                child: Box::new(expr_with_default_column_values(*child)),
-                extraction: Box::new(expr_with_default_column_values(*extraction)),
+                child: Box::map(child, expr_with_default_column_values),
+                extraction: Box::map(extraction, expr_with_default_column_values),
             }
         }
         spec::Expr::UpdateFields {
@@ -608,10 +616,10 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             field_name,
             value_expression,
         } => spec::Expr::UpdateFields {
-            struct_expression: Box::new(expr_with_default_column_values(*struct_expression)),
+            struct_expression: Box::map(struct_expression, expr_with_default_column_values),
             field_name,
             value_expression: value_expression
-                .map(|expr| Box::new(expr_with_default_column_values(*expr))),
+                .map(|expr| Box::map(expr, expr_with_default_column_values)),
         },
         spec::Expr::CallFunction {
             function_name,
@@ -625,7 +633,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
         },
         spec::Expr::NamedArgument { key, value } => spec::Expr::NamedArgument {
             key,
-            value: Box::new(expr_with_default_column_values(*value)),
+            value: Box::map(value, expr_with_default_column_values),
         },
         spec::Expr::Rollup(exprs) => spec::Expr::Rollup(
             exprs
@@ -653,7 +661,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             subquery,
             negated,
         } => spec::Expr::InSubquery {
-            expr: Box::new(expr_with_default_column_values(*expr)),
+            expr: Box::map(expr, expr_with_default_column_values),
             subquery,
             negated,
         },
@@ -668,7 +676,7 @@ fn sort_order_with_default_column_values(sort: spec::SortOrder) -> spec::SortOrd
         null_ordering,
     } = sort;
     spec::SortOrder {
-        child: Box::new(expr_with_default_column_values(*child)),
+        child: Box::map(child, expr_with_default_column_values),
         direction,
         null_ordering,
     }
@@ -1079,12 +1087,7 @@ fn from_ast_atom_expression(atom: AtomExpr) -> SqlResult<spec::Expr> {
         AtomExpr::Wildcard(_, except) => Ok(spec::Expr::UnresolvedStar {
             target: None,
             plan_id: None,
-            wildcard_options: spec::WildcardOptions {
-                except_columns: except.map(|(_, _, names, _)| {
-                    names.into_items().map(|name| name.value.into()).collect()
-                }),
-                ..Default::default()
-            },
+            wildcard_options: wildcard_options(except),
         }),
         AtomExpr::StringLiteral(head, tail) => from_ast_string_literal(head, tail),
         AtomExpr::NumberLiteral(value) => from_ast_number_literal(value),

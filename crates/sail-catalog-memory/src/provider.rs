@@ -467,13 +467,14 @@ impl MemoryCatalogProvider {
                         name,
                         data_type,
                         metadata,
-                        ..
-                    } => alter_column_type(columns, &name, data_type, metadata).map_err(|e| {
-                        CatalogError::InvalidArgument(format!(
-                            "failed to alter column type for '{}': {e}",
-                            name.join(".")
-                        ))
-                    }),
+                        case_sensitive,
+                    } => alter_column_type(columns, &name, data_type, metadata, case_sensitive)
+                        .map_err(|e| {
+                            CatalogError::InvalidArgument(format!(
+                                "failed to alter column type for '{}': {e}",
+                                name.join(".")
+                            ))
+                        }),
                     AlterTableOptions::AlterColumnDefault { name, default } => {
                         alter_column_default(columns, &name, default).map_err(|e| {
                             CatalogError::InvalidArgument(format!(
@@ -1754,7 +1755,9 @@ mod tests {
         );
         tokio::select! {
             biased;
-            result = &mut alter => panic!("location changed during purge: {result:?}"),
+            result = &mut alter => {
+                return Err(format!("location changed during purge: {result:?}").into());
+            }
             () = std::future::ready(()) => {}
         }
         drop(purge);

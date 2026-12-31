@@ -280,7 +280,7 @@ impl PartitionStatsSummary {
         (self.has_deletes
             && self.total_data_records > 0
             && self.estimated_live_records < self.total_data_records)
-            .then(|| (self.estimated_live_records as f64) / (self.total_data_records as f64))
+            .then_some((self.estimated_live_records as f64) / (self.total_data_records as f64))
     }
 }
 
@@ -438,6 +438,11 @@ struct SnapshotRowCounts {
     total_records: u64,
     position_deletes: u64,
     equality_deletes: u64,
+}
+
+pub(crate) fn snapshot_has_live_rows(snapshot: &Snapshot, format_version: FormatVersion) -> bool {
+    SnapshotRowCounts::extract(snapshot, format_version)
+        .is_some_and(|counts| counts.live_row_bounds().0 > 0)
 }
 
 impl SnapshotRowCounts {

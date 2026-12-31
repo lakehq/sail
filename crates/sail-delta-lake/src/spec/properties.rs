@@ -40,10 +40,10 @@ impl DataSkippingNumIndexedCols {
     }
 }
 
-impl TryFrom<&str> for DataSkippingNumIndexedCols {
-    type Error = DeltaTableError;
+impl FromStr for DataSkippingNumIndexedCols {
+    type Err = DeltaTableError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let num: i64 = value.parse().map_err(|_| {
             DeltaTableError::generic("couldn't parse DataSkippingNumIndexedCols to an integer")
         })?;
@@ -541,14 +541,17 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
                 "invalid boolean value for {key}: {value}"
             ))),
         },
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: Apache-2.0
+        // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L859-L870
         // Java's String.split drops trailing empty fields. Preserve the original property value.
-        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L859-L870
         "delta.universalFormat.enabledFormats" => match value.trim_end_matches(',') {
             "" | "hudi" | "iceberg" | "hudi,iceberg" | "iceberg,hudi" => Ok(()),
             _ => Err(DeltaTableError::generic(format!(
                 "{key} Must be a comma-separated list of formats from the list: {{hudi,iceberg}}."
             ))),
         },
+        // SPDX-SnippetEnd
         // Delta Spark parses these settings as signed 32-bit integers, including
         // during post-commit checkpointing. Keep snapshot parsing permissive for
         // existing tables, but do not publish values that Spark cannot consume.
@@ -690,7 +693,7 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
                 Some(usize::try_from(value.parse::<i32>().ok()?).ok()?)
         }
         "delta.dataSkippingNumIndexedCols" => {
-            props.data_skipping_num_indexed_cols = DataSkippingNumIndexedCols::try_from(value).ok()
+            props.data_skipping_num_indexed_cols = DataSkippingNumIndexedCols::from_str(value).ok()
         }
         "delta.dataSkippingStatsColumns" => {
             props.data_skipping_stats_columns = ColumnName::parse_column_name_list(value).ok()
@@ -984,7 +987,9 @@ mod tests {
         Ok(())
     }
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/UniversalFormatSuiteBase.scala#L545-L560
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/UniversalFormatSuiteBase.scala#L545-L560
     #[test]
     fn uniform_formats_are_distinct_case_sensitive_names() -> DeltaResult<()> {
         let key = "delta.universalFormat.enabledFormats";
@@ -1026,6 +1031,7 @@ mod tests {
         }
         Ok(())
     }
+    // SPDX-SnippetEnd
 
     #[test]
     fn delta_integer_bounds_apply_to_new_properties_only() -> DeltaResult<()> {

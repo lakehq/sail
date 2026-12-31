@@ -29,7 +29,7 @@ use super::commit::{
     assemble_commit_plan, build_adds_from_touched_files, build_remove_from_touched_files,
 };
 use super::context::PlannerContext;
-use super::utils::{LogReplayOptions, prepare_delta_writer_input};
+use super::utils::prepare_delta_writer_input;
 use crate::datasource::PATH_COLUMN;
 use crate::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeltaCommitExec,
@@ -378,10 +378,7 @@ pub(crate) async fn assemble_row_level_mor_plan(
             ctx.table_url(),
             version,
             &partition_columns,
-            LogReplayOptions {
-                include_extended_add_metadata: true,
-                ..Default::default()
-            },
+            true,
         )
         .await?;
         let target_partitions = ctx.session().config().target_partitions().max(1);

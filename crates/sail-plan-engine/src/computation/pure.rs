@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::computation::{Computation, Never, Progress, Runtime};
+use crate::computation::{Computation, Progress, Runtime};
 
 /// First-order synchronous transformation lifted into `Pure<T>`.
 pub trait PureStep<I, R, Err> {
@@ -18,7 +18,7 @@ where
     T: PureStep<I, R, Err>,
 {
     type Output = T::Output;
-    type Suspension = Never;
+    type Suspension = !;
 
     fn start(
         &self,

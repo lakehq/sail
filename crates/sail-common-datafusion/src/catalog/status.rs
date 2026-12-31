@@ -6,6 +6,7 @@ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_K
 use datafusion::arrow::datatypes::{DataType, Field, Fields};
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::LogicalPlan;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::display::PropertyRedactor;
@@ -403,16 +404,53 @@ impl TableColumnStatus {
     }
 }
 
+/// Spark resolves a field only if the session resolver finds a unique match.
+pub fn resolve_column_index<'a>(
+    names: impl Iterator<Item = &'a str>,
+    target: &str,
+    case_sensitive: bool,
+) -> Result<Option<usize>> {
+    let mut matches = names.enumerate().filter(|(_, name)| {
+        *name == target || (!case_sensitive && spark_case_insensitive_name_eq(name, target))
+    });
+    let index = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        return plan_err!("[AMBIGUOUS_COLUMN_OR_FIELD] Column or field '{target}' is ambiguous");
+    }
+    Ok(index)
+}
+
+/// Hive may normalize names even for case-sensitive tables. After checking the
+/// authoritative schema, prefer the exact stored spelling for catalog sync.
+pub fn resolve_storage_column_index<'a>(
+    names: impl Iterator<Item = &'a str> + Clone,
+    target: &str,
+    case_sensitive: bool,
+) -> Option<usize> {
+    let exact = names.clone().position(|name| name == target);
+    if case_sensitive || exact.is_some() {
+        return exact;
+    }
+    // An ambiguous fallback in a stale descriptor is unsafe to update.
+    resolve_column_index(names, target, false).ok().flatten()
+}
+
 pub fn alter_column_type(
     columns: &mut [TableColumnStatus],
     path: &[String],
     data_type: DataType,
     metadata: Vec<(String, String)>,
+    case_sensitive: bool,
 ) -> Result<()> {
     let Some((name, nested_path)) = path.split_first() else {
         return plan_err!("ALTER COLUMN TYPE requires a column name");
     };
-    let Some(column) = columns.iter_mut().find(|column| column.name == *name) else {
+    let column_index = resolve_column_index(
+        columns.iter().map(|column| column.name.as_str()),
+        name,
+        case_sensitive,
+    )?;
+    let Some(column) = column_index.map(|i| &mut columns[i]) else {
         return plan_err!("column '{}' does not exist", path.join("."));
     };
     if nested_path.is_empty() {
@@ -431,8 +469,13 @@ pub fn alter_column_type(
         }
         column.metadata.extend(metadata);
     } else {
-        column.data_type =
-            alter_nested_data_type(&column.data_type, nested_path, data_type, &metadata)?;
+        column.data_type = alter_nested_data_type(
+            &column.data_type,
+            nested_path,
+            data_type,
+            &metadata,
+            case_sensitive,
+        )?;
     }
     Ok(())
 }
@@ -457,8 +500,10 @@ fn alter_type_field(
     path: &[String],
     data_type: DataType,
     metadata: &[(String, String)],
+    case_sensitive: bool,
 ) -> Result<Field> {
-    let data_type = alter_nested_data_type(field.data_type(), path, data_type, metadata)?;
+    let data_type =
+        alter_nested_data_type(field.data_type(), path, data_type, metadata, case_sensitive)?;
     let mut field = field.clone().with_data_type(data_type);
     if path.is_empty() {
         // Type markers come from the target, not the old storage-compatible type.
@@ -480,71 +525,80 @@ fn alter_nested_data_type(
     path: &[String],
     data_type: DataType,
     metadata: &[(String, String)],
+    case_sensitive: bool,
 ) -> Result<DataType> {
     let Some((name, nested_path)) = path.split_first() else {
         return Ok(data_type);
     };
     match current {
         DataType::Struct(fields) => {
-            let mut found = false;
+            let target_index = resolve_column_index(
+                fields.iter().map(|field| field.name().as_str()),
+                name,
+                case_sensitive,
+            )?
+            .ok_or_else(|| {
+                datafusion_common::plan_datafusion_err!(
+                    "column path segment '{}' does not exist",
+                    name
+                )
+            })?;
             let fields = fields
                 .iter()
-                .map(|field| {
-                    if field.name() == name {
-                        found = true;
+                .enumerate()
+                .map(|(index, field)| {
+                    if index == target_index {
                         Ok(Arc::new(alter_type_field(
                             field,
                             nested_path,
                             data_type.clone(),
                             metadata,
+                            case_sensitive,
                         )?))
                     } else {
                         Ok(Arc::clone(field))
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if !found {
-                return plan_err!("column path segment '{}' does not exist", name);
-            }
             Ok(DataType::Struct(Fields::from(fields)))
         }
         DataType::List(field) if name == "element" => Ok(DataType::List(Arc::new(
-            alter_type_field(field, nested_path, data_type, metadata)?,
+            alter_type_field(field, nested_path, data_type, metadata, case_sensitive)?,
         ))),
         DataType::LargeList(field) if name == "element" => Ok(DataType::LargeList(Arc::new(
-            alter_type_field(field, nested_path, data_type, metadata)?,
+            alter_type_field(field, nested_path, data_type, metadata, case_sensitive)?,
         ))),
         DataType::Map(field, sorted) => {
             let DataType::Struct(entries) = field.data_type() else {
                 return plan_err!("map field must contain key/value entries");
             };
-            let mut fields = Vec::with_capacity(entries.len());
-            let mut found = false;
-            for entry in entries {
-                if entry.name() == name {
-                    found = true;
-                    fields.push(Arc::new(alter_type_field(
-                        entry,
-                        nested_path,
-                        data_type.clone(),
-                        metadata,
-                    )?));
-                } else {
-                    fields.push(Arc::clone(entry));
-                }
+            if entries.len() != 2 {
+                return plan_err!("map field must contain key/value entries");
             }
-            if !found {
+            let target_index = if name == "key" {
+                0
+            } else if name == "value" {
+                1
+            } else {
                 return plan_err!(
                     "expected 'key' or 'value' for map column path, found '{}'",
                     name
                 );
-            }
+            };
+            let mut fields = entries.to_vec();
+            fields[target_index] = Arc::new(alter_type_field(
+                &entries[target_index],
+                nested_path,
+                data_type,
+                metadata,
+                case_sensitive,
+            )?);
             Ok(DataType::Map(
                 Arc::new(
                     Field::new(
                         field.name().clone(),
                         DataType::Struct(Fields::from(fields)),
-                        false,
+                        field.is_nullable(),
                     )
                     .with_metadata(field.metadata().clone()),
                 ),
@@ -649,6 +703,7 @@ mod tests {
             &["u".into()],
             DataType::FixedSizeBinary(16),
             vec![],
+            true,
         )?;
         let mut fixed = field.clone();
         fixed.metadata_mut().remove(crate::uuid::UUID_METADATA_KEY);
@@ -662,6 +717,7 @@ mod tests {
             &["u".into()],
             DataType::FixedSizeBinary(16),
             marker.clone(),
+            true,
         )?;
         assert_eq!(columns[0].field(), field);
         let cases = [
@@ -696,15 +752,25 @@ mod tests {
             ),
         ];
         for (data_type, path) in cases {
-            let fixed =
-                alter_nested_data_type(&data_type, &path, DataType::FixedSizeBinary(16), &[])?;
+            let fixed = alter_nested_data_type(
+                &data_type,
+                &path,
+                DataType::FixedSizeBinary(16),
+                &[],
+                true,
+            )?;
             assert!(!crate::uuid::contains_uuid(&Field::new(
                 "c",
                 fixed.clone(),
                 true
             )));
-            let restored =
-                alter_nested_data_type(&fixed, &path, DataType::FixedSizeBinary(16), &marker)?;
+            let restored = alter_nested_data_type(
+                &fixed,
+                &path,
+                DataType::FixedSizeBinary(16),
+                &marker,
+                true,
+            )?;
             assert_eq!(restored, data_type);
         }
         Ok(())
@@ -731,10 +797,11 @@ mod tests {
                 &["u".into()],
                 DataType::FixedSizeBinary(16),
                 vec![],
+                true,
             )?;
             assert_eq!(columns[0].field(), expected);
             assert_eq!(
-                alter_type_field(&field, &[], DataType::FixedSizeBinary(16), &[])?,
+                alter_type_field(&field, &[], DataType::FixedSizeBinary(16), &[], true)?,
                 expected
             );
         }
@@ -765,6 +832,7 @@ mod tests {
             &["u".into()],
             DataType::FixedSizeBinary(16),
             marker.clone(),
+            true,
         )?;
         assert_eq!(columns[0].field(), expected);
         let nested = DataType::Struct(vec![Arc::new(source)].into());
@@ -773,8 +841,68 @@ mod tests {
             &["u".into()],
             DataType::FixedSizeBinary(16),
             &marker,
+            true,
         )?;
         assert_eq!(result, DataType::Struct(vec![Arc::new(expected)].into()));
+        Ok(())
+    }
+
+    #[test]
+    fn alter_nested_map_handles_hive_entry_names_and_case_sensitivity() -> Result<()> {
+        let hive_map = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Arc::new(Field::new("keys", DataType::Int32, false)),
+                        Arc::new(Field::new(
+                            "values",
+                            DataType::Struct(
+                                vec![Arc::new(Field::new("Val", DataType::Int32, true))].into(),
+                            ),
+                            true,
+                        )),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        );
+        let widened_key =
+            alter_nested_data_type(&hive_map, &["key".into()], DataType::Int64, &[], false)?;
+        let widened = alter_nested_data_type(
+            &widened_key,
+            &["value".into(), "val".into()],
+            DataType::Int64,
+            &[],
+            false,
+        )?;
+        let DataType::Map(entries, _) = &widened else {
+            return plan_err!("expected map");
+        };
+        let DataType::Struct(kv) = entries.data_type() else {
+            return plan_err!("expected entries struct");
+        };
+        assert_eq!(kv[0].name(), "keys");
+        assert_eq!(kv[0].data_type(), &DataType::Int64);
+        assert_eq!(kv[1].name(), "values");
+        let DataType::Struct(inner) = kv[1].data_type() else {
+            return plan_err!("expected inner struct");
+        };
+        assert_eq!(inner[0].name(), "Val");
+        assert_eq!(inner[0].data_type(), &DataType::Int64);
+
+        assert!(
+            alter_nested_data_type(
+                &hive_map,
+                &["value".into(), "val".into()],
+                DataType::Int64,
+                &[],
+                true,
+            )
+            .is_err()
+        );
         Ok(())
     }
 

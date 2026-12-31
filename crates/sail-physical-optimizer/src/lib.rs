@@ -8,7 +8,6 @@ use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFin
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::hash_join_buffering::HashJoinBuffering;
-use datafusion::physical_optimizer::join_selection::JoinSelection;
 use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
 use datafusion::physical_optimizer::limit_pushdown_past_window::LimitPushPastWindows;
 use datafusion::physical_optimizer::limited_distinct_aggregation::LimitedDistinctAggregation;
@@ -29,6 +28,7 @@ use crate::input_file_name::{
 };
 use crate::join_reorder::JoinReorder;
 pub use crate::join_reorder::{JoinReorderOptions, SharedCteRestrictions};
+use crate::join_selection::JoinSelection;
 use crate::key_distribution::RemoveSatisfiedKeyDistribution;
 use crate::offset::OffsetSafeRequirements;
 use crate::partition_sensitive::KeepPartitionSensitiveInputs;
@@ -47,9 +47,11 @@ mod filter_pushdown;
 mod input_file_name;
 mod join_hint;
 mod join_reorder;
+mod join_selection;
 mod key_distribution;
 mod mixed_numeric;
 mod offset;
+mod parquet_page_index;
 mod partition_sensitive;
 mod projection_pushdown;
 mod scan_partitions;

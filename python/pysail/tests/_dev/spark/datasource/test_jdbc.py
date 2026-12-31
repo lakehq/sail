@@ -561,24 +561,65 @@ def test_custom_schema_case_insensitive(spark, jdbc_opts):
         ({"dbtable": "events"}, "SELECT TOP 0 * FROM events"),
     ],
 )
-def test_mssql_schema_query_uses_top(monkeypatch, source, expected_query):
+@pytest.mark.parametrize("access_token", [None, "test-token"])
+def test_mssql_schema_query_uses_top(monkeypatch, source, expected_query, access_token):
     import pyarrow as pa
 
     from pysail.spark.datasource import jdbc
 
     queries = []
+    token_options = object()
 
-    def read_sql(_conn_str, query, *, return_type):
+    def mssql_options(*, access_token):
+        assert access_token == "test-token"  # noqa: S105 - dummy token for mocked ConnectorX calls
+        return token_options
+
+    def read_sql(_conn_str, query, *, return_type, **kwargs):
         assert return_type == "arrow"
+        assert kwargs == ({"source_options": token_options} if access_token is not None else {})
         queries.append(query)
-        return pa.table({})
+        return pa.table({"id": [1]})
 
+    monkeypatch.setattr(jdbc.cx, "MsSqlOptions", mssql_options, raising=False)
     monkeypatch.setattr(jdbc.cx, "read_sql", read_sql)
 
-    datasource = jdbc.JdbcDataSource(options={"url": "jdbc:mssql://localhost:1433/test", **source})
-    datasource.schema()
+    options = {"url": "jdbc:mssql://localhost:1433/test?encrypt=true", **source}
+    if access_token is not None:
+        options["accessToken"] = access_token
+    datasource = jdbc.JdbcDataSource(options=options)
+    schema = datasource.schema()
 
     assert queries == [expected_query]
+
+    reader = datasource.reader(schema)
+    for partition in reader.partitions():
+        list(reader.read(partition))
+
+
+@pytest.mark.parametrize("access_token", [None, "test-token"])
+def test_input_partition_repr_redacts_access_token_unit(access_token):
+    from pysail.spark.datasource.jdbc import JdbcInputPartition
+
+    partition = JdbcInputPartition(0, "SELECT * FROM events", "mssql://localhost:1433/test", access_token)
+
+    assert "test-token" not in repr(partition)
+    assert "query='SELECT * FROM events'" in repr(partition)
+    expected = "access_token='<redacted>'" if access_token is not None else "access_token=None"
+    assert expected in repr(partition)
+
+
+def test_access_token_requires_mssql_options_unit(monkeypatch):
+    from pysail.spark.datasource import jdbc
+
+    monkeypatch.delattr(jdbc.cx, "MsSqlOptions", raising=False)
+
+    options = {
+        "url": "jdbc:mssql://localhost:1433/test?encrypt=true",
+        "dbtable": "events",
+        "accessToken": "test-token",
+    }
+    with pytest.raises(ValueError, match=r"connectorx>=0\.4\.7"):
+        jdbc.JdbcDataSource(options=options)._resolve_options()  # noqa: SLF001
 
 
 def test_filter_to_sql_unit():

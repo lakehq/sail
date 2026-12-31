@@ -23,6 +23,10 @@ aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
 aws-sdk-glue = { workspace = true }
 aws-sdk-lakeformation = { workspace = true }
+datafusion-common = { workspace = true }
 regex = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

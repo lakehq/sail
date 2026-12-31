@@ -13,6 +13,8 @@ pub struct LogSegmentFiles {
     pub checkpoint_files: Vec<String>,
     /// Commit JSON files sorted by version, strictly newer than the latest checkpoint.
     pub commit_files: Vec<String>,
+    /// Combined size of the listed JSON commits newer than the selected checkpoint.
+    pub tail_commit_bytes: u64,
     /// V2 checkpoint sidecar files referenced by the latest checkpoint.
     /// Paths are relative to `_delta_log/` (e.g. `_sidecars/uuid.parquet`).
     pub sidecar_files: Vec<String>,
@@ -60,6 +62,7 @@ pub async fn list_log_segment_files(
     let mut checkpoint_files: Vec<String> = Vec::new();
     let mut sidecar_files: Vec<String> = Vec::new();
 
+    let checkpoint_version = checkpoint_meta.as_ref().map(|cp| cp.version());
     if let Some(checkpoint) = checkpoint_meta {
         let checkpoint_metas = checkpoint.into_files();
         for meta in &checkpoint_metas {
@@ -81,6 +84,10 @@ pub async fn list_log_segment_files(
     checkpoint_files.sort();
     sidecar_files.sort();
 
+    let tail_commit_bytes = commit_metas
+        .iter()
+        .filter(|(v, _)| checkpoint_version.is_none_or(|cp| *v > cp))
+        .fold(0u64, |bytes, (_, meta)| bytes.saturating_add(meta.size));
     let mut commit_files: Vec<String> = commit_metas
         .into_iter()
         .filter_map(|(_, meta)| meta.location.filename().map(str::to_string))
@@ -96,6 +103,7 @@ pub async fn list_log_segment_files(
     Ok(LogSegmentFiles {
         checkpoint_files,
         commit_files,
+        tail_commit_bytes,
         sidecar_files,
         compaction_files,
     })

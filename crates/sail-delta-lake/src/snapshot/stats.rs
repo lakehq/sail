@@ -533,17 +533,30 @@ impl<'a> SnapshotPruningStats<'a> {
         }
 
         // Only planning needs distinct counts. Exact metadata aggregates skip the hash set.
-        let distinct_count = if is_partition && for_planning {
-            self.file_row_counts()
-                .and_then(|rows| {
-                    let partitions =
-                        batch_column::<StructArray>(self.data, FIELD_NAME_PARTITION_VALUES_PARSED)
-                            .ok()?;
-                    let values = partitions.column_by_name(physical_path.first()?)?;
-                    partition_ndv(values.as_ref(), rows)
-                })
-                .map(Precision::Inexact)
-                .unwrap_or(Precision::Absent)
+        let distinct_count = if for_planning {
+            if is_partition {
+                self.file_row_counts()
+                    .and_then(|rows| {
+                        let partitions = batch_column::<StructArray>(
+                            self.data,
+                            FIELD_NAME_PARTITION_VALUES_PARSED,
+                        )
+                        .ok()?;
+                        let values = partitions.column_by_name(physical_path.first()?)?;
+                        partition_ndv(values.as_ref(), rows)
+                    })
+                    .map(Precision::Inexact)
+                    .unwrap_or(Precision::Absent)
+            } else {
+                self.non_partition_ndv(
+                    &physical_path,
+                    &data_type,
+                    &min_value,
+                    &max_value,
+                    &null_count,
+                    has_wide_bounds,
+                )
+            }
         } else {
             Precision::Absent
         };
@@ -555,6 +568,191 @@ impl<'a> SnapshotPruningStats<'a> {
             distinct_count,
             byte_size: Precision::Absent,
         })
+    }
+
+    fn non_partition_ndv(
+        &self,
+        physical_path: &[String],
+        data_type: &ArrowDataType,
+        min_value: &Precision<ScalarValue>,
+        max_value: &Precision<ScalarValue>,
+        null_count: &Precision<usize>,
+        has_wide_bounds: bool,
+    ) -> Precision<usize> {
+        let total_rows = self.exact_num_records();
+        if total_rows == Some(0) {
+            return Precision::Inexact(0);
+        }
+        let non_null_rows = match (total_rows, null_count) {
+            (Some(rows), Precision::Exact(nulls)) => rows.checked_sub(*nulls),
+            _ => None,
+        };
+        if non_null_rows == Some(0) {
+            return Precision::Inexact(0);
+        }
+        let row_cap = non_null_rows.or(total_rows);
+
+        // 1. Boolean columns: exact NDV (0 / 1 / 2) from min/max and null counts.
+        if matches!(data_type, ArrowDataType::Boolean) {
+            if let (
+                Some(ScalarValue::Boolean(Some(min_b))),
+                Some(ScalarValue::Boolean(Some(max_b))),
+            ) = (min_value.get_value(), max_value.get_value())
+            {
+                let ndv = if min_b == max_b {
+                    1
+                } else {
+                    row_cap.map_or(2, |cap| 2.min(cap))
+                };
+                return Precision::Inexact(ndv);
+            }
+            if let Some(non_null) = non_null_rows {
+                return Precision::Inexact(non_null.min(2));
+            }
+            return Precision::Absent;
+        }
+
+        // 2. Single-value / constant files (min == max and non-truncated strings).
+        let (constant_exact, constant_lower_bound) =
+            self.constant_file_ndv(physical_path, data_type, has_wide_bounds);
+        if let Some(exact_ndv) = constant_exact {
+            let clamped = row_cap.map_or(exact_ndv, |cap| exact_ndv.min(cap));
+            return Precision::Inexact(clamped);
+        }
+
+        // 3. Integer / Date columns: conservative domain width upper bound (max - min + 1),
+        // clamped to non-null row count and floored by any constant-file lower bound.
+        if let (Some(lo), Some(hi), Some(cap)) = (
+            min_value.get_value().and_then(discrete_scalar_i128),
+            max_value.get_value().and_then(discrete_scalar_i128),
+            row_cap,
+        ) && lo <= hi
+        {
+            let domain_width = hi
+                .checked_sub(lo)
+                .and_then(|diff| diff.checked_add(1))
+                .and_then(|width| usize::try_from(width).ok())
+                .map_or(cap, |width| width.min(cap));
+            let ndv = match constant_lower_bound {
+                Some(lb) => domain_width.max(lb).min(cap),
+                None => domain_width,
+            };
+            return Precision::Inexact(ndv);
+        }
+
+        Precision::Absent
+    }
+
+    /// Inspects per-file `minValues` / `maxValues` for constant (single-value) files.
+    /// Returns `(exact_ndv_if_all_constant, lower_bound_from_constant_files)`.
+    fn constant_file_ndv(
+        &self,
+        physical_path: &[String],
+        data_type: &ArrowDataType,
+        has_wide_bounds: bool,
+    ) -> (Option<usize>, Option<usize>) {
+        // Timestamps are millisecond-truncated in JSON stats, and binary/nested types do not
+        // support safe single-value equality checks.
+        if arrow_type_contains_timestamp(data_type)
+            || matches!(
+                data_type,
+                ArrowDataType::Binary
+                    | ArrowDataType::LargeBinary
+                    | ArrowDataType::BinaryView
+                    | ArrowDataType::FixedSizeBinary(_)
+            )
+            || data_type.is_nested()
+        {
+            return (None, None);
+        }
+        let Some(file_rows) = self.file_row_counts() else {
+            return (None, None);
+        };
+        let (Some(min_arr), Some(max_arr)) = (
+            nested_stats_column(self.stats, STATS_FIELD_MIN_VALUES, physical_path),
+            nested_stats_column(self.stats, STATS_FIELD_MAX_VALUES, physical_path),
+        ) else {
+            return (None, None);
+        };
+        if min_arr.len() != file_rows.len() || max_arr.len() != file_rows.len() {
+            return (None, None);
+        }
+        let null_counts = nested_stats_column(self.stats, STATS_FIELD_NULL_COUNT, physical_path)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+        let prefix_len = self
+            .snapshot
+            .table_properties()
+            .data_skipping_string_prefix_length
+            .unwrap_or(crate::writer::stats::DEFAULT_STRING_PREFIX_LENGTH);
+
+        const MAX_DISTINCT_SINGLETONS: usize = 65_536;
+        let mut distinct: HashSet<ScalarValue> = HashSet::new();
+        let mut all_constant = true;
+        let mut overflowed = false;
+        let mut live_non_null_files = 0usize;
+
+        for (row, counts) in file_rows.iter().enumerate() {
+            if counts.logical == 0 {
+                continue;
+            }
+            if let Some(nc) = null_counts.filter(|arr| row < arr.len() && !arr.is_null(row)) {
+                let Ok(nulls) = usize::try_from(nc.value(row)) else {
+                    all_constant = false;
+                    continue;
+                };
+                let max_nulls = if counts.wide_bounds {
+                    counts.physical
+                } else {
+                    counts.logical
+                };
+                if nulls == max_nulls {
+                    continue;
+                }
+            }
+            live_non_null_files += 1;
+            if min_arr.is_null(row) || max_arr.is_null(row) {
+                all_constant = false;
+                continue;
+            }
+            let (Ok(min_sv), Ok(max_sv)) = (
+                ScalarValue::try_from_array(min_arr.as_ref(), row),
+                ScalarValue::try_from_array(max_arr.as_ref(), row),
+            ) else {
+                all_constant = false;
+                continue;
+            };
+            let min_sv = canonicalize_float_scalar(min_sv);
+            let max_sv = canonicalize_float_scalar(max_sv);
+            if min_sv.is_null() || max_sv.is_null() || min_sv != max_sv {
+                all_constant = false;
+                continue;
+            }
+            if let Some(s) = scalar_as_str(&min_sv)
+                && s.len() >= prefix_len
+            {
+                // String stat may have been truncated at `prefix_len`.
+                all_constant = false;
+                continue;
+            }
+            distinct.insert(min_sv);
+            if distinct.len() > MAX_DISTINCT_SINGLETONS {
+                overflowed = true;
+                break;
+            }
+        }
+
+        if overflowed {
+            return (None, None);
+        }
+        if live_non_null_files == 0 {
+            return (Some(0), Some(0));
+        }
+        let lb = (!distinct.is_empty()).then_some(distinct.len());
+        if all_constant && !has_wide_bounds {
+            (Some(distinct.len()), lb)
+        } else {
+            (None, lb)
+        }
     }
 
     pub(crate) fn statistics(&self) -> Option<Statistics> {
@@ -612,10 +810,179 @@ impl<'a> SnapshotPruningStats<'a> {
         let col =
             nested_stats_column(self.stats, stats_field, &[physical_name.to_string()]).cloned()?;
         if stats_field == STATS_FIELD_MIN_VALUES || stats_field == STATS_FIELD_MAX_VALUES {
+            // Delta stores independent leaf bounds and may omit unindexed fields.
+            // They cannot be cast to a bound for a whole struct comparison.
+            if matches!(field.data_type(), ArrowDataType::Struct(_)) {
+                return None;
+            }
             Some(canonicalize_float_stat_array(col))
         } else {
             Some(col)
         }
+    }
+
+    pub(crate) fn pick_nested_stats(
+        &self,
+        logical_path: &[String],
+        stats_field: &'static str,
+    ) -> Option<ArrayRef> {
+        let (physical_path, leaf_type, is_partition) = self.resolve_logical_path(logical_path)?;
+        if is_partition {
+            return self.pick_stats(&Column::from_name(logical_path[0].clone()), stats_field);
+        }
+        if matches!(
+            leaf_type,
+            ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView
+        ) {
+            return None;
+        }
+        let col = nested_stats_column(self.stats, stats_field, &physical_path).cloned()?;
+        if stats_field == STATS_FIELD_MIN_VALUES || stats_field == STATS_FIELD_MAX_VALUES {
+            let col = canonicalize_float_stat_array(col);
+            if stats_field == STATS_FIELD_MAX_VALUES {
+                Some(widen_timestamp_max_stat(col))
+            } else {
+                Some(col)
+            }
+        } else {
+            Some(col)
+        }
+    }
+
+    pub(crate) fn nested_null_counts(&self, logical_path: &[String]) -> Option<ArrayRef> {
+        let (physical_path, _, is_partition) = self.resolve_logical_path(logical_path)?;
+        if is_partition {
+            return self.null_counts(&Column::from_name(logical_path[0].clone()));
+        }
+        let counts = nested_stats_column(self.stats, STATS_FIELD_NULL_COUNT, &physical_path)?;
+        let counts = counts.as_any().downcast_ref::<Int64Array>()?;
+        let tight_bounds = self
+            .stats
+            .column_by_name(STATS_FIELD_TIGHT_BOUNDS)
+            .and_then(|c| c.as_any().downcast_ref::<BooleanArray>());
+        let num_records = self
+            .stats
+            .column_by_name(STATS_FIELD_NUM_RECORDS)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+        let values: Vec<Option<u64>> = (0..counts.len())
+            .map(|row| {
+                if counts.is_null(row) {
+                    return None;
+                }
+                let count = counts.value(row);
+                if count < 0 {
+                    return None;
+                }
+                let is_tight = tight_bounds
+                    .filter(|tb| row < tb.len() && !tb.is_null(row))
+                    .is_none_or(|tb| tb.value(row));
+                if is_tight || count == 0 {
+                    return Some(count as u64);
+                }
+                let records = num_records
+                    .filter(|nr| row < nr.len() && !nr.is_null(row))
+                    .map(|nr| nr.value(row));
+                if records == Some(count) {
+                    Some(count as u64)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Some(Arc::new(UInt64Array::from(values)))
+    }
+
+    pub(crate) fn variant_stat_bounds(
+        &self,
+        logical_path: &[String],
+        normalized_path: &str,
+        target_type: &ArrowDataType,
+        stats_field: &'static str,
+    ) -> Option<ArrayRef> {
+        let (physical_path, _, is_partition) = self.resolve_logical_path(logical_path)?;
+        if is_partition {
+            return None;
+        }
+        let col = nested_stats_column(self.stats, stats_field, &physical_path)?;
+        let encoded = col.as_any().downcast_ref::<StringArray>()?;
+        let null_scalar = ScalarValue::try_from(target_type).ok()?;
+        let mut has_value = false;
+        let scalars: Vec<ScalarValue> = (0..encoded.len())
+            .map(|row| {
+                if encoded.is_null(row) {
+                    null_scalar.clone()
+                } else if let Some(val) = crate::writer::stats::decode_variant_stats_bound(
+                    encoded.value(row),
+                    normalized_path,
+                    target_type,
+                ) {
+                    has_value = true;
+                    val
+                } else {
+                    null_scalar.clone()
+                }
+            })
+            .collect();
+        if !has_value {
+            return None;
+        }
+        ScalarValue::iter_to_array(scalars).ok()
+    }
+
+    pub(crate) fn variant_all_null_counts(&self, logical_path: &[String]) -> Option<ArrayRef> {
+        let (physical_path, _, is_partition) = self.resolve_logical_path(logical_path)?;
+        if is_partition {
+            return None;
+        }
+        let counts = nested_stats_column(self.stats, STATS_FIELD_NULL_COUNT, &physical_path)?
+            .as_any()
+            .downcast_ref::<Int64Array>()?;
+        let num_records = self
+            .stats
+            .column_by_name(STATS_FIELD_NUM_RECORDS)?
+            .as_any()
+            .downcast_ref::<Int64Array>()?;
+        let mut has_all_null = false;
+        let values: Vec<Option<u64>> = (0..counts.len())
+            .map(|row| {
+                if counts.is_null(row) || num_records.is_null(row) {
+                    return None;
+                }
+                let c = counts.value(row);
+                let n = num_records.value(row);
+                if c >= 0 && c == n {
+                    has_all_null = true;
+                    Some(c as u64)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        has_all_null.then(|| Arc::new(UInt64Array::from(values)) as ArrayRef)
+    }
+}
+
+fn discrete_scalar_i128(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::Int8(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::Int16(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::Int32(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::Int64(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::UInt8(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::UInt16(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::UInt32(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::UInt64(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::Date32(Some(v)) => Some(i128::from(*v)),
+        _ => None,
+    }
+}
+
+fn scalar_as_str(value: &ScalarValue) -> Option<&str> {
+    match value {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s.as_str()),
+        _ => None,
     }
 }
 
@@ -724,8 +1091,41 @@ impl PruningStatistics for SnapshotPruningStats<'_> {
             .contains(&column.name)
         {
             let counts = self.pick_stats(column, STATS_FIELD_NULL_COUNT)?;
-            return ::datafusion::arrow::compute::cast(counts.as_ref(), &ArrowDataType::UInt64)
-                .ok();
+            let counts = counts.as_any().downcast_ref::<Int64Array>()?;
+            let tight_bounds = self
+                .stats
+                .column_by_name(STATS_FIELD_TIGHT_BOUNDS)
+                .and_then(|c| c.as_any().downcast_ref::<BooleanArray>());
+            let num_records = self
+                .stats
+                .column_by_name(STATS_FIELD_NUM_RECORDS)
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+            let values: Vec<Option<u64>> = (0..counts.len())
+                .map(|row| {
+                    if counts.is_null(row) {
+                        return None;
+                    }
+                    let count = counts.value(row);
+                    if count < 0 {
+                        return None;
+                    }
+                    let is_tight = tight_bounds
+                        .filter(|tb| row < tb.len() && !tb.is_null(row))
+                        .is_none_or(|tb| tb.value(row));
+                    if is_tight || count == 0 {
+                        return Some(count as u64);
+                    }
+                    let records = num_records
+                        .filter(|nr| row < nr.len() && !nr.is_null(row))
+                        .map(|nr| nr.value(row));
+                    if records == Some(count) {
+                        Some(count as u64)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            return Some(Arc::new(UInt64Array::from(values)));
         }
         let partition_values = self.pick_stats(column, "__dummy__")?;
         let row_counts = self.row_counts()?;
@@ -733,9 +1133,13 @@ impl PruningStatistics for SnapshotPruningStats<'_> {
         let mut null_counts = Vec::with_capacity(partition_values.len());
         for i in 0..partition_values.len() {
             let null_count = if partition_values.is_null(i) {
-                row_counts.value(i)
+                if row_counts.is_null(i) {
+                    None
+                } else {
+                    Some(row_counts.value(i))
+                }
             } else {
-                0
+                Some(0)
             };
             null_counts.push(null_count);
         }
@@ -747,8 +1151,21 @@ impl PruningStatistics for SnapshotPruningStats<'_> {
     ///
     /// Note: the returned array must contain `num_containers()` rows
     fn row_counts(&self) -> Option<ArrayRef> {
-        let row_counts = self.stats.column_by_name(STATS_FIELD_NUM_RECORDS)?.clone();
-        ::datafusion::arrow::compute::cast(row_counts.as_ref(), &ArrowDataType::UInt64).ok()
+        let row_counts = self
+            .stats
+            .column_by_name(STATS_FIELD_NUM_RECORDS)?
+            .as_any()
+            .downcast_ref::<Int64Array>()?;
+        let values: Vec<Option<u64>> = (0..row_counts.len())
+            .map(|row| {
+                if row_counts.is_null(row) {
+                    None
+                } else {
+                    u64::try_from(row_counts.value(row)).ok()
+                }
+            })
+            .collect();
+        Some(Arc::new(UInt64Array::from(values)))
     }
 
     // This function is optional but will optimize partition column pruning
@@ -844,5 +1261,77 @@ mod tests {
             partition_ndv(&StringArray::from(vec![None::<&str>; 6]), &rows),
             Some(0)
         );
+    }
+
+    #[test]
+    fn non_partition_ndv_derives_boolean_constant_and_integer_domain_bounds() -> DeltaResult<()> {
+        use std::collections::HashMap;
+
+        use crate::spec::{Add, Metadata, Protocol, StructField, StructType};
+
+        let schema = StructType::try_new(vec![
+            StructField::nullable("flag", crate::spec::DataType::BOOLEAN),
+            StructField::nullable("code", crate::spec::DataType::INTEGER),
+            StructField::nullable("status", crate::spec::DataType::STRING),
+            StructField::nullable("long_str", crate::spec::DataType::STRING),
+        ])?;
+        let metadata = Metadata::try_new(None, None, schema, vec![], 0, HashMap::new())?;
+        let protocol = Protocol::new(1, 2, None, None);
+
+        let long_a = "a".repeat(32);
+        let long_b = "a".repeat(32);
+        let make_add = |path: &str, stats: &str| Add {
+            path: path.to_string(),
+            size: 100,
+            partition_values: HashMap::new(),
+            modification_time: 0,
+            data_change: true,
+            stats: Some(stats.to_string()),
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+            commit_version: None,
+            commit_timestamp: None,
+        };
+        let adds = vec![
+            make_add(
+                "f0.parquet",
+                &format!(
+                    r#"{{"numRecords":10,"minValues":{{"code":1,"status":"open","long_str":"{long_a}"}},"maxValues":{{"code":5,"status":"open","long_str":"{long_b}"}},"nullCount":{{"flag":0,"code":0,"status":0,"long_str":0}}}}"#
+                ),
+            ),
+            make_add(
+                "f1.parquet",
+                &format!(
+                    r#"{{"numRecords":10,"minValues":{{"code":3,"status":"closed","long_str":"{long_a}"}},"maxValues":{{"code":8,"status":"closed","long_str":"{long_b}"}},"nullCount":{{"flag":0,"code":0,"status":0,"long_str":0}}}}"#
+                ),
+            ),
+        ];
+        let snap =
+            crate::snapshot::tests::test_snapshot_with_adds(protocol, metadata, Vec::new(), adds);
+        let stats = snap
+            .pruning_stats()?
+            .statistics()
+            .ok_or_else(|| DeltaTableError::generic("expected snapshot statistics".to_string()))?;
+        // flag (Boolean, non-null rows > 1, no min/max) -> Inexact(2)
+        assert_eq!(
+            stats.column_statistics[0].distinct_count,
+            Precision::Inexact(2)
+        );
+        // code (Int32, min=1, max=8 -> domain width 8, <= 20 non-null rows) -> Inexact(8)
+        assert_eq!(
+            stats.column_statistics[1].distinct_count,
+            Precision::Inexact(8)
+        );
+        // status (short constant strings "open" & "closed", tight bounds) -> Inexact(2)
+        assert_eq!(
+            stats.column_statistics[2].distinct_count,
+            Precision::Inexact(2)
+        );
+        // long_str (32 chars == default prefix length -> possibly truncated) -> Absent
+        assert_eq!(stats.column_statistics[3].distinct_count, Precision::Absent);
+        Ok(())
     }
 }

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
     DataType, Field, Fields, IntervalUnit, Schema, SchemaRef, TimeUnit,
 };
 use datafusion::catalog::Session;
+use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::physical_plan::parquet::metadata::{
     DFParquetMetadata, ordering_from_parquet_metadata,
@@ -16,7 +18,7 @@ use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::basic::{
     ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
 };
-use datafusion::parquet::file::metadata::FileMetaData;
+use datafusion::parquet::file::metadata::{FileMetaData, PageIndexPolicy, ParquetMetaData};
 use datafusion::parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::metadata::FieldMetadata;
@@ -62,6 +64,107 @@ pub struct ParquetReadFormat {
     pub(super) options: ParquetReadOptions,
     pub(super) matching: StructFieldMatching,
     pub(super) duration_hints: DurationHints,
+}
+
+/// Planning-only bounds for the decoded payloads of projected, top-level
+/// string and binary columns, in footer row-group order for each logical field.
+#[derive(Debug)]
+pub struct ParquetPayloadSizes {
+    pub rows: usize,
+    pub bytes: HashMap<String, Box<[usize]>>,
+}
+
+impl ParquetPayloadSizes {
+    /// Reuse the footer already loaded for row-group planning. Table scans
+    /// must use the same column mapping as their schema evolution adapter.
+    pub fn collector(
+        schema: &Schema,
+        projection: Option<&[usize]>,
+        matching: StructFieldMatching,
+    ) -> impl Fn(&mut PartitionedFile, &ParquetMetaData) -> Result<()> + use<> {
+        let fields = projected_file_fields(schema, projection);
+        let fields = fields
+            .iter()
+            .filter(|field| field.data_type().is_string() || field.data_type().is_binary())
+            .cloned()
+            .collect::<Vec<_>>();
+        move |file, footer| {
+            if fields.is_empty() {
+                return Ok(());
+            }
+            let metadata = footer.file_metadata();
+            // Optional planning statistics must not turn schema adaptation
+            // of an unrelated column into a new read requirement.
+            let Ok(physical) =
+                parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata())
+            else {
+                return Ok(());
+            };
+            let matched = fields.iter().filter_map(|field| {
+                let (root, actual) =
+                    find_matching_struct_field(physical.fields(), field, matching).ok()??;
+                Some((field.as_ref(), root, actual.as_ref()))
+            });
+            Self::attach(file, footer, matched);
+            Ok(())
+        }
+    }
+
+    fn attach<'a>(
+        file: &mut PartitionedFile,
+        footer: &ParquetMetaData,
+        fields: impl IntoIterator<Item = (&'a Field, usize, &'a Field)>,
+    ) {
+        let mut bytes = HashMap::new();
+        for (field, root, actual) in fields {
+            if (actual.data_type().is_string() || actual.data_type().is_binary())
+                && let Some(size) = payload_bytes(footer, root)
+            {
+                bytes.insert(field.name().clone(), size);
+            }
+        }
+        if !bytes.is_empty()
+            && let Ok(rows) = usize::try_from(footer.file_metadata().num_rows())
+        {
+            file.extensions.insert(Self { rows, bytes });
+        }
+    }
+}
+
+fn projected_file_fields(schema: &Schema, projection: Option<&[usize]>) -> Fields {
+    match projection {
+        Some(indices) => indices
+            .iter()
+            .filter_map(|&i| schema.fields().get(i).cloned())
+            .collect(),
+        None => schema.fields().clone(),
+    }
+}
+
+fn payload_bytes(footer: &ParquetMetaData, root: usize) -> Option<Box<[usize]>> {
+    let schema = footer.file_metadata().schema_descr();
+    let index = (0..schema.num_columns()).find(|&i| schema.get_column_root_idx(i) == root)?;
+    let column = schema.column(index);
+    if column.physical_type() != PhysicalType::BYTE_ARRAY || column.path().parts().len() != 1 {
+        return None;
+    }
+    footer
+        .row_groups()
+        .iter()
+        .map(|group| {
+            let chunk = group.columns().get(index)?;
+            let bytes = match chunk.unencoded_byte_array_data_bytes() {
+                Some(bytes) => usize::try_from(bytes).ok()?,
+                // Old writers may omit the decoded size. A dictionary entry can
+                // occur in every row, so a chunk's uncompressed size alone is
+                // only a bound on one value, not on the decoded column.
+                None => usize::try_from(chunk.uncompressed_size())
+                    .ok()?
+                    .checked_mul(usize::try_from(group.num_rows()).ok()?)?,
+            };
+            Some(bytes)
+        })
+        .collect()
 }
 
 fn fail_for_encryption_factory(options: &TableParquetOptions) -> Result<()> {
@@ -498,7 +601,12 @@ impl ReadFormat for ParquetReadFormat {
         let mut schemas: Vec<_> = futures::stream::iter(objects)
             .map(|(url, store, metadata_fetcher, object)| async move {
                 let metadata = metadata_fetcher
-                    .fetch_metadata(store, object, metadata_size_hint, None)
+                    .fetch_metadata(
+                        store,
+                        object,
+                        metadata_size_hint,
+                        Some(PageIndexPolicy::Skip),
+                    )
                     .await?;
                 let schema = parquet_file_schema(
                     metadata.file_metadata(),
@@ -604,7 +712,7 @@ impl ReadFormat for ParquetReadFormat {
             metadata_cache.as_ref(),
             object,
             options.global.metadata_size_hint,
-            None,
+            Some(PageIndexPolicy::Skip),
             None,
         )
         .await?;
@@ -739,13 +847,7 @@ impl ReadFormat for ParquetReadFormat {
 
         // Partition columns have no physical field. Validate only projected file columns.
         let file_schema = input.schema.file_schema();
-        let projected: Fields = match &input.projection {
-            Some(indices) => indices
-                .iter()
-                .filter_map(|&i| file_schema.fields().get(i).cloned())
-                .collect(),
-            None => file_schema.fields().clone(),
-        };
+        let projected = projected_file_fields(file_schema, input.projection.as_deref());
         let metadata_size_hint = options.global.metadata_size_hint;
         let mut source = with_parquet_options(ParquetSource::new(input.schema), options);
 
@@ -763,7 +865,8 @@ impl ReadFormat for ParquetReadFormat {
             &metadata_fetcher,
             metadata_size_hint,
             ctx.config_options().execution.meta_fetch_concurrency.into(),
-            |file, metadata| {
+            |file, footer| {
+                let metadata = footer.file_metadata();
                 // Physical projection pushdown selects nested leaves after this pass.
                 // The expression adapter validates them once it has the final projection.
                 if projected.is_empty() {
@@ -784,16 +887,21 @@ impl ReadFormat for ParquetReadFormat {
                     physical = schema;
                     file.arrow_schema = Some(Arc::new(physical.clone()));
                 }
+                let mut matched = Vec::new();
                 for field in projected
                     .iter()
                     .filter(|field| !field.data_type().is_nested())
                 {
-                    if let Some((_, actual)) =
+                    if let Some((root, actual)) =
                         find_matching_struct_field(physical.fields(), field, self.matching)?
                     {
                         validate_parquet_field(field.name(), field, actual, self.matching)?;
+                        if field.data_type().is_string() || field.data_type().is_binary() {
+                            matched.push((field.as_ref(), root, actual.as_ref()));
+                        }
                     }
                 }
+                ParquetPayloadSizes::attach(file, footer, matched);
                 Ok(())
             },
         )

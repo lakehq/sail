@@ -250,8 +250,10 @@ struct SharedCatalogTableKey {
 #[derive(Debug, Clone, Copy)]
 enum FieldVisibility {
     Visible,
-    /// An internal binding or a USING join key, available to qualified references.
+    /// A hidden input such as a USING join key, available to qualified references.
     Hidden,
+    /// A temporary binding for a previous expression in the same SELECT list.
+    Lateral,
     /// Scan metadata can be referenced by name, but never expanded by a star.
     Metadata {
         through_projection: bool,
@@ -286,6 +288,14 @@ impl FieldInfo {
 
     pub fn is_hidden(&self) -> bool {
         !matches!(self.visibility, FieldVisibility::Visible)
+    }
+
+    pub fn visible_in_wildcard(&self, qualified: bool) -> bool {
+        match self.visibility {
+            FieldVisibility::Visible => true,
+            FieldVisibility::Hidden => qualified,
+            FieldVisibility::Lateral | FieldVisibility::Metadata { .. } => false,
+        }
     }
 
     pub fn is_metadata(&self) -> bool {
@@ -602,8 +612,7 @@ impl PlanResolverState {
                 plan_ids,
                 origin,
                 name: String::new(),
-                // Temporary bindings must not participate in wildcard expansion.
-                visibility: FieldVisibility::Hidden,
+                visibility: FieldVisibility::Lateral,
             },
         );
         Ok(field_id)

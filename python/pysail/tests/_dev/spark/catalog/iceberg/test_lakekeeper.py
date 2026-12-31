@@ -324,3 +324,87 @@ def test_lakekeeper_rest_catalog_ddl_and_unsupported_unregister(
         assert _s3_objects(table_resp.json()["metadata"]["location"]) == objects_before
     finally:
         spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ddl_ns} CASCADE")
+
+
+@pytest.mark.parametrize("ctas", [False, True])
+def test_same_table_name_in_nested_namespaces(spark: SparkSession, lakekeeper_endpoint: str, *, ctas: bool) -> None:
+    from pyiceberg.catalog.rest import RestCatalog
+
+    left_ns = f"{NAMESPACE}.left_{int(ctas)}"
+    right_ns = f"{NAMESPACE}.right_{int(ctas)}"
+    left, right = (f"sail.{ns}.t" for ns in (left_ns, right_ns))
+    try:
+        for ns in (left_ns, right_ns):
+            spark.sql(f"CREATE NAMESPACE sail.{ns}")
+        if ctas:
+            spark.sql(f"CREATE TABLE {left} USING iceberg AS SELECT 1 AS a, 0 AS omit")
+            spark.sql(f"CREATE TABLE {right} USING iceberg AS SELECT 2 AS b")
+        else:
+            spark.sql(f"CREATE TABLE {left} (a INT, omit INT) USING iceberg")
+            spark.sql(f"CREATE TABLE {right} (b INT) USING iceberg")
+            spark.sql(f"INSERT INTO {left} VALUES (1, 0)")  # noqa: S608
+            spark.sql(f"INSERT INTO {right} VALUES (2)")  # noqa: S608
+
+        catalog = RestCatalog("reference", uri=f"{lakekeeper_endpoint}/catalog", warehouse="demo")
+        locations = [catalog.load_table(f"{ns}.t").location() for ns in (left_ns, right_ns)]
+        assert locations[0] != locations[1]
+        joined = spark.sql(f"SELECT t.* EXCEPT (omit) FROM {left} CROSS JOIN {right}")  # noqa: S608
+        assert joined.columns == ["a", "b"]
+        assert joined.collect() == [(1, 2)]
+        using = spark.sql(
+            f"SELECT {left}.* EXCEPT (a) FROM (SELECT 1 AS a) AS lhs JOIN {left} USING (a)"  # noqa: S608
+        )
+        assert using.columns == ["omit"]
+        assert using.collect() == [(0,)]
+        local = spark.sql(f"SELECT (SELECT t.* FROM (SELECT 9 AS local_value) AS t) FROM {left}")  # noqa: S608
+        assert local.collect() == [(9,)]
+    finally:
+        for ns in (left_ns, right_ns):
+            spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE")
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_nullable_null_default(
+    spark: SparkSession, lakekeeper_endpoint: str, lakekeeper_warehouse_id: str, *, mixed: bool
+) -> None:
+    table = f"sail.{NAMESPACE}.null_default_{int(mixed)}"
+    extra = ", n INT DEFAULT 7" if mixed else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT DEFAULT NULL{extra}) USING iceberg")
+        metadata = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, table)["metadata"]
+        fields = metadata["schemas"][0]["fields"]
+        assert fields[0].get("initial-default") is None
+        assert fields[0].get("write-default") is None
+        if mixed:
+            assert metadata["format-version"] == 3
+            assert fields[1]["initial-default"] == fields[1]["write-default"] == 7
+        values = "DEFAULT, DEFAULT" if mixed else "DEFAULT"
+        spark.sql(f"INSERT INTO {table} VALUES ({values})")  # noqa: S608
+        assert spark.table(table).collect() == ([(None, 7)] if mixed else [(None,)])
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("mode", ["ddl", "ctas", "staged", "replace"])
+def test_canonical_format_version(
+    spark: SparkSession, lakekeeper_endpoint: str, lakekeeper_warehouse_id: str, mode: str
+) -> None:
+    table = f"sail.{NAMESPACE}.format_version_{mode}"
+    create = "CREATE OR REPLACE" if mode in {"staged", "replace"} else "CREATE"
+    columns = "(id INT)" if mode == "ddl" else ""
+    query = "" if mode == "ddl" else "AS SELECT 1 AS id"
+    try:
+        if mode == "replace":
+            spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg TBLPROPERTIES ('format-version'='2')")
+        spark.sql(
+            f"{create} TABLE {table} {columns} USING iceberg "
+            f"TBLPROPERTIES ('format_version'='v3', 'custom'='kept') {query}"
+        )
+        metadata = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, table)["metadata"]
+        assert metadata["format-version"] == 3
+        assert metadata["properties"]["custom"] == "kept"
+        assert "format_version" not in metadata["properties"]
+        if query:
+            assert spark.table(table).collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -57,6 +57,10 @@ pub struct PlanConfig {
     pub legacy_type_coercion_datetime_to_string: bool,
     /// Whether size/cardinality return -1 for null input when ANSI mode is disabled.
     pub legacy_size_of_null: bool,
+    /// Keep partition specs as strings, including CHAR and VARCHAR keys.
+    pub legacy_char_varchar_as_string: bool,
+    /// Skip casts for partition specs other than CHAR and VARCHAR keys.
+    pub legacy_skip_type_validation_on_alter_partition: bool,
     /// Type coercion policy for values written into table columns.
     pub store_assignment_policy: StoreAssignmentPolicy,
     /// Whether MERGE assignments can omit nullable target fields inside nested values.
@@ -144,6 +148,8 @@ impl Default for PlanConfig {
             ansi_mode: true,
             legacy_type_coercion_datetime_to_string: false,
             legacy_size_of_null: true,
+            legacy_char_varchar_as_string: false,
+            legacy_skip_type_validation_on_alter_partition: false,
             store_assignment_policy: StoreAssignmentPolicy::Ansi,
             merge_nested_type_coercion: false,
             map_key_dedup_policy: MapKeyDedupPolicy::Exception,

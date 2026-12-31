@@ -6,6 +6,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::LogicalPlan;
 use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
 use sail_catalog::error::{CatalogError, CatalogObject};
+use sail_catalog::lakehouse::LakehouseCapability;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
@@ -276,11 +277,9 @@ impl PlanResolver<'_> {
                 .await;
         }
         let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
-        let (location, location_reservation) = if let Some(location) = location {
-            (location, None)
-        } else {
-            self.resolve_default_table_location(&table).await?
-        };
+        let (location, location_reservation) = self
+            .resolve_create_table_location(&table, location, &format)
+            .await?;
         let properties = inherited_properties
             .into_iter()
             .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
@@ -298,7 +297,7 @@ impl PlanResolver<'_> {
                 columns: target_columns,
                 comment,
                 constraints: source_constraints,
-                location: Some(location),
+                location,
                 format,
                 partition_by: source_partition_by,
                 sort_by: target_sort_by,
@@ -655,18 +654,13 @@ impl PlanResolver<'_> {
             }
         }
         let (location, location_reservation, format) = if let Some(path) = delta_path {
-            (path.to_string(), None, "delta".to_string())
+            (Some(path.to_string()), None, "delta".to_string())
         } else {
-            let (location, reservation) = if let Some(location) = location {
-                (location, None)
-            } else {
-                self.resolve_default_table_location(&table).await?
-            };
-            (
-                location,
-                reservation,
-                self.resolve_catalog_data_source_format(file_format)?,
-            )
+            let format = self.resolve_catalog_data_source_format(file_format)?;
+            let (location, reservation) = self
+                .resolve_create_table_location(&table, location, &format)
+                .await?;
+            (location, reservation, format)
         };
         let is_external = is_external || delta_path.is_some();
         let sort_by = self.resolve_catalog_table_sort(sort_by)?;
@@ -711,7 +705,7 @@ impl PlanResolver<'_> {
                 columns,
                 comment,
                 constraints,
-                location: Some(location),
+                location,
                 format,
                 partition_by,
                 sort_by,
@@ -869,6 +863,33 @@ impl PlanResolver<'_> {
         self.resolve_write_with_builder(input, builder, state).await
     }
 
+    async fn resolve_create_table_location(
+        &self,
+        table: &spec::ObjectName,
+        location: Option<String>,
+        format: &str,
+    ) -> PlanResult<(
+        Option<String>,
+        Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
+    )> {
+        // REST namespaces may share one warehouse root. Let the service allocate
+        // the table directory when the user has not supplied a location.
+        if location.is_some()
+            || (format.eq_ignore_ascii_case("iceberg")
+                && self
+                    .ctx
+                    .extension::<CatalogManager>()?
+                    .has_lakehouse_capability(
+                        table.parts(),
+                        LakehouseCapability::IcebergRestCommit,
+                    )?)
+        {
+            return Ok((location, None));
+        }
+        let (location, reservation) = self.resolve_default_table_location(table).await?;
+        Ok((Some(location), reservation))
+    }
+
     pub(in super::super) async fn resolve_default_table_location(
         &self,
         table: &spec::ObjectName,
@@ -911,24 +932,35 @@ impl PlanResolver<'_> {
         let delimiter = object_store::path::DELIMITER;
         let location = format!("{}{delimiter}{name}", base.trim_end_matches(delimiter));
         let unique_location = || format!("{location}-{}", uuid::Uuid::new_v4());
-        if database.location.is_none() {
+        // A non-staged REST write needs a concrete path before CREATE runs.
+        // Multiple namespaces can advertise the same root.
+        if database.location.is_none()
+            || catalog_manager
+                .catalog_capabilities(&database.catalog)?
+                .contains(&LakehouseCapability::IcebergRestCommit)
+        {
             return Ok((unique_location(), None));
         }
-        let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)?
-        else {
+        let provider = catalog_manager.session_local_catalog_provider(&database.catalog)?;
+        if provider.is_none()
+            && !catalog_manager
+                .catalog_capabilities(&database.catalog)?
+                .contains(&LakehouseCapability::RequireEmptyManagedLocation)
+        {
             return Ok((location, None));
-        };
-        // Uncertain commits must block access to their own table only.
-        let namespace = database.database.try_into()?;
-        match provider.get_table(&namespace, last.as_ref()).await {
+        }
+        // Existing catalog entries own their storage already. In particular,
+        // IF NOT EXISTS must not reject the table's own non-empty directory.
+        match catalog_manager.get_table(table.parts()).await {
             Ok(existing) => {
                 return Ok((
                     match existing.kind {
                         TableKind::Table {
                             location: Some(current),
-                            is_external: false,
+                            is_external,
                             ..
-                        } => current,
+                        } if !is_external || provider.is_none() => current,
+                        _ if provider.is_none() => location,
                         // A refresh keeps the external table's own location.
                         // Its unused default must not block IF NOT EXISTS.
                         _ => unique_location(),
@@ -945,8 +977,24 @@ impl PlanResolver<'_> {
             Some(dir) => occupied_table_directory(dir)
                 .await
                 .map_err(datafusion_common::DataFusionError::IoError)?,
+            None if provider.is_none() => {
+                sail_data_source::table_location_has_objects(&self.ctx.state(), &location).await?
+            }
             None => false,
         };
+        let occupied_error = || {
+            PlanError::analysis(format!(
+                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
+            ))
+        };
+        let Some(provider) = provider else {
+            return if occupied {
+                Err(occupied_error())
+            } else {
+                Ok((location, None))
+            };
+        };
+        let namespace = database.database.try_into()?;
         // Session-local renames retain their original location. A new table
         // with the old name must not share that directory, and concurrent
         // creates in databases sharing a location must reserve atomically.
@@ -965,9 +1013,7 @@ impl PlanResolver<'_> {
         };
         // An implicit managed location can later be truncated or purged.
         if occupied {
-            return Err(PlanError::analysis(format!(
-                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
-            )));
+            return Err(occupied_error());
         }
         Ok((location, Some(reservation)))
     }

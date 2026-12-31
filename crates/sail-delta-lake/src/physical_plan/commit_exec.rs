@@ -1231,9 +1231,12 @@ impl ExecutionPlan for DeltaCommitExec {
                             )
                             .await?;
                     FinalizedCommit {
+                        version: staged.version,
+                        commit_timestamp: Some(staged.in_commit_timestamp),
                         snapshot: None,
                         metrics: staged.metrics,
                         created_commit: None,
+                        commit_actions: None,
                         committed_metadata: staged.metadata,
                     }
                 }

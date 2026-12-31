@@ -437,7 +437,7 @@ impl TypeMerger for XmlInferenceOptions {
 fn infer_decimal(value: &str) -> Option<InferredType> {
     let value = value.replace(',', "");
     let value = value.as_str();
-    let value = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let value = value.trim_prefix(['+', '-']);
     let (mantissa, exponent) = match value.split_once(['e', 'E']) {
         Some((m, e)) => (m, e.parse::<i32>().ok()?),
         None => (value, 0),

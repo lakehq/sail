@@ -240,7 +240,9 @@ pub(crate) fn stats_schema(partition: StructType, v3: bool) -> StructType {
     )
 }
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/PartitionStatsHandler.java
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/PartitionStatsHandler.java
 pub(super) async fn compute(
     store: &StoreContext,
     metadata: &TableMetadata,
@@ -403,6 +405,7 @@ pub(super) async fn compute(
     let bytes = encode(&batch, &fields, &part, format, MAX_OUTPUT_BYTES)?;
     Ok(Some((bytes, format)))
 }
+// SPDX-SnippetEnd
 
 fn encode(
     batch: &RecordBatch,

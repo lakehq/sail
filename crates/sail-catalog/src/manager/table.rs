@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use datafusion::arrow::datatypes::{Field, SchemaRef};
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -322,15 +322,28 @@ impl CatalogManager {
             .await
     }
 
+    pub async fn list_file_partition_values<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        partition_columns: &[Field],
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .list_file_partition_values(&database, &table, partition_columns, partition_values)
+            .await
+    }
+
     pub async fn create_file_partitions<T: AsRef<str>>(
         &self,
         table: &[T],
         partitions: Vec<crate::provider::CreateFilePartitionOptions>,
         if_not_exists: bool,
+        expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .create_file_partitions(&database, &table, partitions, if_not_exists)
+            .create_file_partitions(&database, &table, partitions, if_not_exists, expected_table)
             .await
     }
 
@@ -515,10 +528,11 @@ impl CatalogManager {
     pub fn validate_alter_table<T: AsRef<str>>(
         &self,
         table: &[T],
+        format: Option<&str>,
         options: &AlterTableOptions,
     ) -> CatalogResult<()> {
         let (provider, _, _) = self.resolve_object(table)?;
-        provider.validate_alter_table(options)
+        provider.validate_alter_table(format, options)
     }
 
     pub async fn alter_table<T: AsRef<str>>(
@@ -581,6 +595,17 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .get_delta_ratified_commits(&database, &table, request)
+            .await
+    }
+
+    pub async fn sync_delta_table_metadata<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .sync_delta_table_metadata(&database, &table, sync)
             .await
     }
 

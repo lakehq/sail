@@ -37,16 +37,90 @@ pub fn canonical_storage_scheme(scheme: &str) -> Cow<'_, str> {
     }
 }
 
-/// Returns the canonical `(scheme, authority)` key for `url`, normalizing scheme aliases
-/// via [`canonical_storage_scheme`] while preserving the exact authority.
-///
-/// Authority case is preserved verbatim so cache keys always match the bucket, container,
-/// or account name passed to the underlying object-store builders (for example S3, GCS,
-/// and Azure).
+/// Preserve the exact authority except for OneLake host case and workspace escaping.
+/// Its Azure client decodes the workspace once, so e.g. R&D and R%26D refer to
+/// the same store, while R%2526D and a differently cased name remain distinct.
+pub fn canonical_storage_authority(url: &Url) -> Cow<'_, str> {
+    route_authority(
+        url.scheme(),
+        url.authority(),
+        url.username(),
+        url.host_str(),
+    )
+}
+
+fn route_authority<'a>(
+    scheme: &str,
+    authority: &'a str,
+    username: &str,
+    host: Option<&str>,
+) -> Cow<'a, str> {
+    if matches!(scheme, "abfs" | "abfss" | "wasb" | "wasbs")
+        && !username.is_empty()
+        && let Some(host) = host
+        // Preserve authorities with a password or port verbatim.
+        && authority.split_once('@') == Some((username, host))
+        && is_onelake_storage_host(host)
+        && let Ok(workspace) = percent_decode_str(username).decode_utf8()
+        && !workspace.contains(['/', '\\'])
+    {
+        let encoded = utf8_percent_encode(&workspace, PATH_SEGMENT_ENCODE_SET);
+        return Cow::Owned(format!("{encoded}@{}", host.to_ascii_lowercase()));
+    }
+    Cow::Borrowed(authority)
+}
+
+/// Returns the canonical scheme and authority used by object store and route lookups.
 pub fn canonical_storage_key(url: &Url) -> (String, String) {
     let scheme = canonical_storage_scheme(url.scheme()).into_owned();
-    let authority = url.authority().to_string();
-    (scheme, authority)
+    (scheme, canonical_storage_authority(url).into_owned())
+}
+
+/// Returns whether `host` is a Microsoft Fabric OneLake storage host:
+/// - `<account>.dfs.fabric.microsoft.com` (default & regional DFS)
+/// - `<account>.blob.fabric.microsoft.com` (default & regional Blob)
+/// - `{workspace}.z??.(onelake|dfs|blob).fabric.microsoft.com` (Workspace-level Private Link)
+///
+/// Non-storage Fabric hosts such as `fabric.microsoft.com`, `api.fabric.microsoft.com`,
+/// and `onelake.table.fabric.microsoft.com` return `false`.
+pub fn is_onelake_storage_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    match labels.as_slice() {
+        [account, "dfs" | "blob", "fabric", "microsoft", "com"] => !account.is_empty(),
+        [
+            ws,
+            zone,
+            "onelake" | "dfs" | "blob",
+            "fabric",
+            "microsoft",
+            "com",
+        ] => {
+            !ws.is_empty()
+                && zone.len() >= 2
+                && zone.starts_with('z')
+                && zone[1..].bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
+}
+
+/// Returns the other DFS or Blob hostname for the same OneLake account and zone.
+/// Private Link hosts using the dedicated `.onelake.` service have no pair.
+pub fn onelake_paired_host(host: &str) -> Option<String> {
+    if !is_onelake_storage_host(host) {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    let (account, service) = host
+        .strip_suffix(".fabric.microsoft.com")?
+        .rsplit_once('.')?;
+    let paired = match service {
+        "dfs" => "blob",
+        "blob" => "dfs",
+        _ => return None,
+    };
+    Some(format!("{account}.{paired}.fabric.microsoft.com"))
 }
 
 /// Returns whether `scheme` is a syntactically valid RFC 3986 URI scheme.
@@ -73,7 +147,7 @@ fn validate_and_split_raw_url_path(raw_path: &str) -> Result<(Vec<String>, Vec<S
     }
     // Strip at most one trailing `/`; repeated slashes (`//`) leave an empty segment
     // and are rejected.
-    let stripped = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    let stripped = raw_path.trim_suffix('/');
     let mut raw_segments = Vec::new();
     let mut decoded_segments = Vec::new();
     for segment in stripped.split('/') {
@@ -261,7 +335,7 @@ impl StorageLocationPrefix {
             return Err("storage location authority must not be empty".to_string());
         }
 
-        let url_raw_path = url.path().strip_prefix('/').unwrap_or(url.path());
+        let url_raw_path = url.path().trim_prefix('/');
         let (_, url_decoded_segments) = validate_and_split_raw_url_path(url_raw_path)?;
         if url_decoded_segments != decoded_segments {
             return Err(
@@ -305,7 +379,7 @@ impl StorageLocationPrefix {
         if after_root.is_empty() {
             return Err("local storage path must not be root '/'".to_string());
         }
-        let stripped = after_root.strip_suffix('/').unwrap_or(after_root);
+        let stripped = after_root.trim_suffix('/');
         let mut decoded_segments = Vec::new();
         for segment in stripped.split('/') {
             if segment.is_empty() {
@@ -321,8 +395,7 @@ impl StorageLocationPrefix {
 
         let url = Url::from_file_path(trimmed)
             .map_err(|()| "local storage path must be a valid absolute file path".to_string())?;
-        let url_raw_path = url.path().strip_prefix('/').unwrap_or(url.path());
-        let url_stripped = url_raw_path.strip_suffix('/').unwrap_or(url_raw_path);
+        let url_stripped = url.path().trim_prefix('/').trim_suffix('/');
         let raw_segments = if url_stripped.is_empty() {
             Vec::new()
         } else {
@@ -369,6 +442,16 @@ impl StorageLocationPrefix {
 
     pub fn authority(&self) -> &str {
         &self.authority
+    }
+
+    /// The authority used by object-store routes, without changing prefix equality.
+    pub fn route_authority(&self) -> Cow<'_, str> {
+        route_authority(
+            self.scheme(),
+            self.authority(),
+            self.username(),
+            self.host(),
+        )
     }
 
     pub fn host(&self) -> Option<&str> {
@@ -713,8 +796,48 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     use super::{
-        StorageLocationPrefix, TableAccessCleanup, TableAccessCleanupGuard, same_storage_location,
+        StorageLocationPrefix, TableAccessCleanup, TableAccessCleanupGuard, onelake_paired_host,
+        same_storage_location,
     };
+
+    #[test]
+    fn onelake_workspace_keys_decode_once_and_preserve_case() {
+        let key = |workspace: &str, domain: &str| {
+            let url =
+                url::Url::parse(&format!("abfss://{workspace}@onelake.dfs.{domain}/lh")).unwrap();
+            super::canonical_storage_key(&url)
+        };
+        let fabric = "fabric.microsoft.com";
+        let azure = "core.windows.net";
+        let plain = key("R&D+test", fabric);
+        assert_eq!(plain, key("R%26D%2btest", fabric));
+        assert_eq!(plain, key("R%26D%2Btest", "Fabric.Microsoft.com"));
+        for other in ["R%2526D+test", "R&D%20test", "r&D+test"] {
+            assert_ne!(plain, key(other, fabric));
+        }
+        assert_ne!(key("R&D", azure), key("R%26D", azure));
+    }
+
+    #[test]
+    fn onelake_host_pairs_preserve_the_account_and_private_link_zone() {
+        for account in ["onelake", "westus-onelake", "workspace.z28"] {
+            let dfs = format!("{account}.dfs.fabric.microsoft.com");
+            let blob = format!("{account}.blob.fabric.microsoft.com");
+            assert_eq!(
+                onelake_paired_host(&dfs.to_ascii_uppercase()),
+                Some(blob.clone())
+            );
+            assert_eq!(onelake_paired_host(&blob), Some(dfs));
+        }
+        for host in [
+            "workspace.z28.onelake.fabric.microsoft.com",
+            "workspace.invalid.dfs.fabric.microsoft.com",
+            "onelake.dfs.fabric.microsoft.com.example.org",
+            "account.blob.core.windows.net",
+        ] {
+            assert_eq!(onelake_paired_host(host), None);
+        }
+    }
 
     fn normalize_storage_location(raw: &str) -> Result<String, String> {
         StorageLocationPrefix::parse_location(raw).map(|prefix| prefix.to_canonical_string())

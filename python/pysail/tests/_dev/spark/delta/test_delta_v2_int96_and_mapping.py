@@ -546,7 +546,9 @@ def test_metadata_as_data_skips_stats_parsed_projection_when_stats_json_complete
     assert "stats" in add_field_names
     assert "stats_parsed" in add_field_names
 
-    # 1. All `add` rows have non-null `add.stats` -> omit `__sail_delta_stats_parsed` in both modes.
+    # 1. All `add` rows have non-null `add.stats` and `add.stats_parsed`: filtered replay passes
+    #    sub-column-pruned `stats_parsed` directly without the legacy `__sail_delta_stats_parsed`
+    #    JSON re-serialization fallback.
     for strategy in ("hash", "sort"):
         view = f"v_mad_complete_{strategy}_{uuid.uuid4().hex[:6]}"
         (
@@ -558,10 +560,12 @@ def test_metadata_as_data_skips_stats_parsed_projection_when_stats_json_complete
         )
         plan = "\n".join(r[0] for r in spark.sql(f"EXPLAIN SELECT id FROM {view} WHERE id = 2").collect())
         assert "DeltaLogReplayExec" in plan
-        assert "__sail_delta_stats_parsed" not in plan, f"unexpected stats_parsed projection ({strategy}):\n{plan}"
+        assert "__sail_delta_stats_parsed" not in plan, f"unexpected stats_parsed fallback ({strategy}):\n{plan}"
+        assert "as stats_parsed" in plan, f"expected direct stats_parsed passthrough ({strategy}):\n{plan}"
         assert spark.sql(f"SELECT id FROM {view} WHERE id = 2").collect() == [Row(id=2)]
 
-    # 2. Null out `add.stats` on one `add` row in a copy while keeping `add.stats_parsed` -> must fall back.
+    # 2. Null out `add.stats` on one `add` row in a copy while keeping `add.stats_parsed` -> direct
+    #    `stats_parsed` passthrough handles both rows without falling back to JSON re-serialization.
     mixed_dir = tmp_path / "mad_stats_parsed_mixed"
     shutil.copytree(table_dir, mixed_dir)
     mixed_ckpt = mixed_dir / "_delta_log" / "00000000000000000002.checkpoint.parquet"
@@ -586,7 +590,8 @@ def test_metadata_as_data_skips_stats_parsed_projection_when_stats_json_complete
         )
         plan = "\n".join(r[0] for r in spark.sql(f"EXPLAIN SELECT id FROM {view} WHERE id = 2").collect())
         assert "DeltaLogReplayExec" in plan
-        assert "__sail_delta_stats_parsed" in plan, f"expected stats_parsed fallback ({strategy}):\n{plan}"
+        assert "__sail_delta_stats_parsed" not in plan, f"unexpected JSON fallback ({strategy}):\n{plan}"
+        assert "as stats_parsed" in plan, f"expected direct stats_parsed passthrough ({strategy}):\n{plan}"
         assert spark.sql(f"SELECT id FROM {view} WHERE id = 1").collect() == [Row(id=1)]
         assert spark.sql(f"SELECT id FROM {view} WHERE id = 2").collect() == [Row(id=2)]
 

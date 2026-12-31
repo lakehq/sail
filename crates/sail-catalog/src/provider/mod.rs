@@ -6,11 +6,11 @@ mod options;
 mod runtime;
 
 pub use cache::*;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Field, SchemaRef};
 pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogResult};
@@ -415,6 +415,21 @@ pub trait CatalogProvider: Send + Sync {
         ))
     }
 
+    /// Synchronizes post-commit Delta metadata for a non-catalog-managed (for example, external)
+    /// Delta table after the Delta transaction log has been committed on storage.
+    ///
+    /// Returns `Ok(true)` when the provider handled synchronization (including when the catalog
+    /// intentionally leaves the Delta transaction log as the sole metadata authority), or
+    /// `Ok(false)` when callers should fall back to `alter_table` / `alter_table_with_schema`.
+    async fn sync_delta_table_metadata(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        Ok(false)
+    }
+
     /// Gets the status of a table in the catalog.
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus>;
 
@@ -435,7 +450,24 @@ pub trait CatalogProvider: Send + Sync {
         Ok(None)
     }
 
+    /// Lists registered partition values in source column order without requiring storage
+    /// descriptors. Providers with a cheaper name listing can override this projection.
+    async fn list_file_partition_values(
+        &self,
+        database: &Namespace,
+        table: &str,
+        _partition_columns: &[Field],
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        Ok(self
+            .list_file_partitions(database, table, partition_values)
+            .await?
+            .map(|partitions| partitions.into_iter().map(|p| p.values).collect()))
+    }
+
     /// Registers file partitions in the catalog, inheriting table storage metadata.
+    /// When a write also creates the table, `expected_table` carries its planned
+    /// definition so the provider can check the registration target under its lock.
     /// Existing partitions are ignored when `if_not_exists` is true.
     async fn create_file_partitions(
         &self,
@@ -443,6 +475,7 @@ pub trait CatalogProvider: Send + Sync {
         _table: &str,
         _partitions: Vec<CreateFilePartitionOptions>,
         _if_not_exists: bool,
+        _expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         Ok(())
     }
@@ -484,7 +517,11 @@ pub trait CatalogProvider: Send + Sync {
     }
 
     /// Validates catalog restrictions before lakehouse storage metadata is changed.
-    fn validate_alter_table(&self, _options: &AlterTableOptions) -> CatalogResult<()> {
+    fn validate_alter_table(
+        &self,
+        _format: Option<&str>,
+        _options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
         Ok(())
     }
 

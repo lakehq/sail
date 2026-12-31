@@ -13,7 +13,7 @@ jobs:
     outputs:
       version: ${{ steps.info.outputs.version }}
     steps:
-      - name: Collect Release Information
+      - name: Collect release information
         id: info
         env:
           GIT_TAG_REF: ${{ github.ref }}
@@ -59,10 +59,10 @@ jobs:
           cache-key: rust-build
           install-testing-tools: false
 
-      - name: Build Python Package
+      - name: Build Python package
         uses: PyO3/maturin-action@v1
 
-      - name: Upload Python Package
+      - name: Upload Python package
         uses: actions/upload-artifact@v7
         with:
           name: python-package

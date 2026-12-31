@@ -45,6 +45,8 @@ pub struct DeltaTableSource {
     config: DeltaScanConfig,
     schema: SchemaRef,
     file_selection: DeltaFileSelection,
+    /// Only live reads reload and validate their snapshot across statements.
+    pub(crate) reuse_replay_batches: bool,
     /// Necessary conditions for candidate files, never pushed into Parquet.
     pub(crate) file_predicates: Vec<Expr>,
 }
@@ -112,6 +114,7 @@ impl DeltaTableSource {
             config,
             schema,
             file_selection: DeltaFileSelection::Snapshot,
+            reuse_replay_batches: false,
             file_predicates: vec![],
         })
     }

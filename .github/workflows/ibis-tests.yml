@@ -34,21 +34,24 @@ jobs:
           } &
 
       - name: Install grcov
-        uses: taiki-e/install-action@grcov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: |
+            grcov
 
-      - name: Checkout ibis testing data
+      - name: Checkout Ibis testing data
         uses: actions/checkout@v7
         with:
           repository: ibis-project/testing-data
           path: opt/ibis-testing-data
 
-      - name: Download Python Package
+      - name: Download Python package
         uses: actions/download-artifact@v7
         with:
           name: python-package
           path: target/wheels
 
-      - name: Set Up Hatch Environment
+      - name: Set up Hatch environment
         run: |
           hatch run install-pysail
 
@@ -63,15 +66,15 @@ jobs:
           chmod +x /usr/local/bin/grpc_health_probe
           grpc_health_probe -version
 
-      - name: Run Spark Connect Server
+      - name: Run Spark Connect server
         run: |
           nohup hatch run scripts/spark-tests/run-server.sh > /dev/null 2>&1 < /dev/null &
 
-      - name: Wait for Spark Connect Server to Start
+      - name: Wait for Spark Connect server to start
         run: |
           scripts/spark-tests/wait-for-server.sh
 
-      - name: Run Ibis Tests
+      - name: Run Ibis tests
         # We set a timeout to prevent the tests from hanging indefinitely,
         # which can happen occasionally for unknown reasons.
         # The timeout value should be adjusted as we add more tests.
@@ -82,7 +85,7 @@ jobs:
         run: |
           hatch run test-ibis:env scripts/spark-tests/run-tests.sh || true
 
-      - name: Shutdown Spark Connect Server
+      - name: Shut down Spark Connect server
         if: ${{ !cancelled() }}
         # TODO: investigate if the sleep is still needed for grcov
         run: |
@@ -108,12 +111,13 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage-ibis.info
+          disable_search: true
           flags: ibis-tests
           name: ibis-tests
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
           env_vars: OS
 
-      - name: Upload Test Logs
+      - name: Upload test logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
@@ -142,13 +146,13 @@ jobs:
           workflow_name: Build
           artifact_name: ibis-test-logs
 
-      - name: Download Test Logs
+      - name: Download test logs
         uses: actions/download-artifact@v7
         with:
           name: ibis-test-logs
           path: /tmp/test-after
 
-      - name: Download Test Logs (Baseline)
+      - name: Download test logs (baseline)
         if: ${{ steps.baseline-workflow.outputs.workflow_run_id != '' }}
         uses: actions/download-artifact@v7
         with:
@@ -157,12 +161,12 @@ jobs:
           run-id: ${{ steps.baseline-workflow.outputs.workflow_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download Test Logs (No Baseline)
+      - name: Download test logs (no baseline)
         if: ${{ steps.baseline-workflow.outputs.workflow_run_id == '' }}
         run: |
           cp -r /tmp/test-after /tmp/test-before
 
-      - name: Generate Test Report
+      - name: Generate test report
         env:
           TEST_REPORT_NAME: "Ibis Test Report"
           BASELINE_WORKFLOW_RUN_ID: ${{ steps.baseline-workflow.outputs.workflow_run_id }}

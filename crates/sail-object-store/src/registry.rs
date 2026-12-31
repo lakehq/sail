@@ -9,7 +9,6 @@ use datafusion_common::{Result, plan_datafusion_err};
 #[cfg(feature = "hdfs")]
 use hdfs_native_object_store::HdfsObjectStoreBuilder;
 use log::debug;
-use object_store::azure::{MicrosoftAzure, MicrosoftAzureBuilder};
 use object_store::gcp::{GoogleCloudStorage, GoogleCloudStorageBuilder};
 use object_store::http::{HttpBuilder, HttpStore};
 use object_store::local::LocalFileSystem;
@@ -18,16 +17,20 @@ use object_store::multipart::MultipartStore;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreScheme};
 use sail_common::runtime::RuntimeHandle;
-use sail_common_datafusion::catalog::{canonical_storage_key, canonical_storage_scheme};
+use sail_common_datafusion::catalog::{
+    canonical_storage_key, canonical_storage_scheme, is_onelake_storage_host,
+};
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use tokio::runtime::Handle;
 use url::Url;
 
+use crate::azure::get_azure_object_store;
 use crate::hugging_face::HuggingFaceObjectStore;
 use crate::layers::lazy::LazyObjectStore;
 use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
+use crate::onelake_https::OneLakeHttpsStore;
 use crate::s3::get_s3_object_store;
 use crate::vended::{PrefixRoutingObjectStore, VendedObjectStores};
 
@@ -43,9 +46,8 @@ struct ObjectStoreKey {
 impl ObjectStoreKey {
     fn new(url: &Url) -> Self {
         let (scheme, authority) = canonical_storage_key(url);
-        let key = Self { scheme, authority };
-        debug!("ObjectStoreKey::new({url}) = {key:?}");
-        key
+        debug!("ObjectStoreKey::new for scheme {scheme}");
+        Self { scheme, authority }
     }
 
     fn is_local_file(&self) -> bool {
@@ -475,7 +477,7 @@ fn lazy_s3_store(url: Url) -> StoreWithMultipart {
 fn lazy_azure_store(url: Url) -> StoreWithMultipart {
     let store = LazyObjectStore::new(move || {
         let url = url.clone();
-        async move { get_azure_object_store(&url).await }
+        async move { get_azure_object_store(&url) }
     });
     with_multipart(store)
 }
@@ -489,10 +491,10 @@ fn lazy_gcs_store(url: Url) -> StoreWithMultipart {
 }
 
 pub(crate) fn is_path_style_https_cloud_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
     host.ends_with("dfs.core.windows.net")
         || host.ends_with("blob.core.windows.net")
-        || host.ends_with("dfs.fabric.microsoft.com")
-        || host.ends_with("blob.fabric.microsoft.com")
+        || is_onelake_storage_host(&host)
         || host.ends_with("r2.cloudflarestorage.com")
         || (host.ends_with("amazonaws.com")
             && matches!(
@@ -555,6 +557,9 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
         }
         "oss" => lazy_s3_store(url.clone()),
         _ if is_aliyun_oss_url(url) => lazy_s3_store(url.clone()),
+        _ if url.scheme() == "https" && crate::azure::is_onelake_url(url) => {
+            with_multipart(OneLakeHttpsStore::new(url, get_azure_object_store))
+        }
         _ => {
             let normalized = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
             let base_url = store_base_url(&normalized);
@@ -602,13 +607,6 @@ fn is_aliyun_oss_url(url: &Url) -> bool {
     )
 }
 
-// The following implementations are basic for now just to get preliminary functionality.
-pub async fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
-    MicrosoftAzureBuilder::from_env()
-        .with_url(url.to_string())
-        .build()
-}
-
 pub async fn get_gcs_object_store(url: &Url) -> object_store::Result<GoogleCloudStorage> {
     GoogleCloudStorageBuilder::from_env()
         .with_url(url.to_string())
@@ -645,6 +643,7 @@ mod tests {
 
     use super::{
         AmbientObjectStoreFallback, DynamicObjectStoreRegistry, ObjectStoreKey, is_aliyun_oss_url,
+        store_base_url,
     };
     use crate::vended::{
         ScopedRouteInstall, StorageCredentialFetch, StorageRouteTarget, TableOwnerKey,
@@ -769,6 +768,75 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn onelake_keys_match_route_targets_and_distinguish_abfss_workspaces() {
+        let ws1 =
+            Url::parse("abfss://ws-1@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t")
+                .unwrap();
+        let ws2 =
+            Url::parse("abfss://ws-2@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t")
+                .unwrap();
+        assert_ne!(ObjectStoreKey::new(&ws1), ObjectStoreKey::new(&ws2));
+
+        // Path-style HTTPS URLs must share the host-scoped ObjectStoreKey with
+        // StorageRouteTarget::store_root_url so VendedObjectStores and DataFusion
+        // ObjectStoreUrl lookups hit the same registry entry.
+        for full in [
+            "https://s3.us-east-1.amazonaws.com/my-bucket/table",
+            "https://account.blob.core.windows.net/my-container/table",
+            "https://onelake.dfs.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t",
+            "https://ws1.z28.onelake.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t",
+        ] {
+            let full_url = Url::parse(full).unwrap();
+            let root_url = StorageRouteTarget::store_root_url(&full_url).unwrap();
+            assert_eq!(
+                ObjectStoreKey::new(&full_url),
+                ObjectStoreKey::new(&root_url)
+            );
+        }
+
+        let wspl = Url::parse(
+            "https://ws1.z28.onelake.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t",
+        )
+        .unwrap();
+        assert_eq!(
+            store_base_url(&wspl).as_str(),
+            "https://ws1.z28.onelake.fabric.microsoft.com/ws-1"
+        );
+
+        // Non-storage Fabric URLs must not be treated as path-style OneLake storage endpoints.
+        for non_storage in [
+            "https://fabric.microsoft.com/docs/page",
+            "https://api.fabric.microsoft.com/v1/workspaces",
+            "https://onelake.table.fabric.microsoft.com/iceberg/v1/config",
+        ] {
+            let url = Url::parse(non_storage).unwrap();
+            assert_eq!(store_base_url(&url).path(), "/");
+            assert!(!crate::azure::is_onelake_url(&url));
+        }
+    }
+
+    #[tokio::test]
+    async fn vended_path_style_https_full_url_hits_routing_store() {
+        let registry = Arc::new(test_registry());
+        let vended_store = Arc::new(InMemory::new());
+        let vended_obj: Arc<dyn ObjectStore> = Arc::clone(&vended_store) as Arc<dyn ObjectStore>;
+        let vended = VendedObjectStores::with_factory(
+            VendedRegistryTarget::Dynamic(Arc::clone(&registry)),
+            Arc::new(move |_| Ok(Arc::clone(&vended_obj))),
+        );
+
+        let full_url = Url::parse("https://s3.us-east-1.amazonaws.com/my-bucket/table").unwrap();
+        let target = StorageRouteTarget::from_url(&full_url).unwrap();
+        let install = test_s3_install(full_url.as_str());
+        let owner = TableOwnerKey::new("cat", vec!["db".to_string()], "tbl", false);
+        vended.install_all(&owner, vec![install]).unwrap();
+
+        let by_root = registry.get_store(&target.store_url).unwrap();
+        let by_full = registry.get_store(&full_url).unwrap();
+        assert!(Arc::ptr_eq(&by_root, &by_full));
     }
 
     #[test]

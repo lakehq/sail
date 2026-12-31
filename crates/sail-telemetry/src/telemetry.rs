@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datafusion::common::runtime::set_join_set_tracer;
-use fastrace::collector::{Config, Reporter, SpanRecord};
+use fastrace::collector::Config;
 use fastrace_opentelemetry::OpenTelemetryReporter;
 use log::{Log, debug};
 use opentelemetry::InstrumentationScope;
@@ -182,11 +182,6 @@ fn init_traces(
             config.traces_export_interval_secs.get(),
         ));
         fastrace::set_reporter(reporter, reporter_config)
-    } else {
-        let reporter_config = Config::default().report_interval(Duration::MAX);
-        // We use `NoOpReporter` instead of `ConsoleReporter` to avoid duplicated span output
-        // to the console.
-        fastrace::set_reporter(NoOpReporter, reporter_config)
     }
     Ok(())
 }
@@ -386,13 +381,6 @@ pub fn global_system_metric_reporter() -> Option<SystemMetricReporter> {
             }
             _ => None,
         })
-}
-
-/// A fastrace reporter that does nothing.
-pub struct NoOpReporter;
-
-impl Reporter for NoOpReporter {
-    fn report(&mut self, _spans: Vec<SpanRecord>) {}
 }
 
 fn build_otlp_span_exporter(

@@ -44,6 +44,12 @@ impl DriverResource {
         false
     }
 
+    pub fn remove_job_tasks(&mut self, job_id: JobId) {
+        for slot in &mut self.task_slots {
+            slot.remove_job(job_id);
+        }
+    }
+
     pub fn track_local_streams(&mut self, set: &TaskSet) {
         self.local_streams.extend(set.local_streams().cloned());
     }
@@ -147,6 +153,19 @@ impl WorkerResource {
         }
     }
 
+    pub fn remove_job_tasks(&mut self, job_id: JobId) -> bool {
+        match self {
+            WorkerResource::Active { task_slots, .. } => {
+                let mut removed = false;
+                for slot in task_slots {
+                    removed |= slot.remove_job(job_id);
+                }
+                removed
+            }
+            WorkerResource::Inactive => false,
+        }
+    }
+
     pub fn track_local_streams(&mut self, set: &TaskSet) {
         match self {
             WorkerResource::Active { local_streams, .. } => {
@@ -214,6 +233,12 @@ impl TaskSlot {
 
     pub fn remove_task(&mut self, task: &TaskKey) -> bool {
         self.tasks.swap_remove(task)
+    }
+
+    pub fn remove_job(&mut self, job_id: JobId) -> bool {
+        let count = self.tasks.len();
+        self.tasks.retain(|task| task.job_id != job_id);
+        count != self.tasks.len()
     }
 
     pub fn list_tasks(&self) -> impl Iterator<Item = &TaskKey> {

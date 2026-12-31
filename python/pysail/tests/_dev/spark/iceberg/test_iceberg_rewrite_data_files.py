@@ -1063,7 +1063,9 @@ def test_rewrite_equality_deletes_with_nonfinite_nonkey_bounds(spark, sql_catalo
         sql_catalog.drop_table(identifier)
 
 
-# [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/test/java/org/apache/iceberg/actions/TestBinPackRewriteFilePlanner.java#L475-L496
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/test/java/org/apache/iceberg/actions/TestBinPackRewriteFilePlanner.java#L475-L496
 @pytest.mark.parametrize("deleted", [2, 3])
 def test_rewrite_default_delete_ratio(spark, tmp_path, deleted):
     table = "rewrite_delete_ratio"
@@ -1082,6 +1084,9 @@ def test_rewrite_default_delete_ratio(spark, tmp_path, deleted):
         assert spark.sql(f"CALL system.rewrite_data_files('{table}')").collect() == [(0, 0, 0, 0, 0)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetEnd
 
 
 # Apache Iceberg 1.12.0 TestRewriteDataFilesProcedure branch isolation and

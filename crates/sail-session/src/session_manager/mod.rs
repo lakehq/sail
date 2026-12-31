@@ -63,10 +63,30 @@ impl SessionManager {
         client_session_id: String,
         user_id: String,
     ) -> SessionResult<SessionContext> {
+        self.resolve_session_context(client_session_id, user_id, true)
+            .await
+    }
+
+    pub async fn get_existing_session_context(
+        &self,
+        client_session_id: String,
+        user_id: String,
+    ) -> SessionResult<SessionContext> {
+        self.resolve_session_context(client_session_id, user_id, false)
+            .await
+    }
+
+    async fn resolve_session_context(
+        &self,
+        client_session_id: String,
+        user_id: String,
+        create_if_missing: bool,
+    ) -> SessionResult<SessionContext> {
         let (tx, rx) = oneshot::channel();
-        let message = SessionManagerMessage::GetOrCreateSession {
+        let message = SessionManagerMessage::GetSession {
             client_session_id,
             user_id,
+            create_if_missing,
             result: tx,
         };
         self.handle.send(message).await?;
