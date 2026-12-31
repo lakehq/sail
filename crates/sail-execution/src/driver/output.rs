@@ -9,7 +9,7 @@ use std::{fmt, mem};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream::SelectAll;
 use futures::{Stream, StreamExt};
@@ -18,8 +18,8 @@ use sail_common::actor::ActorContext;
 use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::session::job::QueryCancellation;
-use tokio::sync::mpsc;
-use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
+use sail_physical_plan::barrier::ConditionalCreate;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{DriverActor, DriverMessage};
 use crate::id::{JobId, TaskStreamKey, TaskStreamKeyDisplay};
@@ -119,12 +119,27 @@ pub fn build_job_output(
     schema: SchemaRef,
     shutdown: Arc<QueryCancellation>,
     access_cleanups: Vec<TableAccessCleanup>,
+    create: Option<(ConditionalCreate, Arc<TaskContext>)>,
 ) -> (JobOutputManager, SendableRecordBatchStream) {
     let (sender, receiver) = mpsc::channel(JobOutputItem::CHANNEL_SIZE);
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, mut rx) = mpsc::channel(1);
     let handle = ctx.handle().clone();
+    // Only the first poll of an admitted job may start the catalog mutation.
+    let (mut start, prepare) = match create {
+        Some((create, context)) => {
+            let (start, ready) = oneshot::channel();
+            (Some(start), Some((ready, create, context)))
+        }
+        None => (None, None),
+    };
+    let result = futures::stream::poll_fn(move |cx| {
+        if let Some(start) = start.take() {
+            let _ = start.send(());
+        }
+        rx.poll_recv(cx)
+    });
     // A paused consumer must see the driver cancellation when it resumes.
-    let result = shutdown.clone().cancel_stream(ReceiverStream::new(rx), || {
+    let result = shutdown.clone().cancel_stream(result, || {
         datafusion::common::exec_err!("query cancelled because the driver is shutting down")
     });
     ctx.spawn(async move {
@@ -134,11 +149,17 @@ pub fn build_job_output(
                 run_access_cleanups(&access_cleanups);
                 return;
             }
-            outcome = forward_job_output(
-                JobOutputStream::new(receiver),
-                &tx,
-                &access_cleanups,
-            ) => outcome,
+            outcome = async {
+                if let Some((ready, create, context)) = prepare {
+                    if let Some(outcome) = run_conditional_create(
+                        ready, create, context, &tx, &access_cleanups,
+                    ).await {
+                        return outcome;
+                    }
+                    let _ = handle.send(DriverMessage::ConditionalTableCreated { job_id }).await;
+                }
+                forward_job_output(JobOutputStream::new(receiver), &tx, &access_cleanups).await
+            } => outcome,
         };
         // Output errors and consumer cancellation can precede terminal task updates.
         // Tell the scheduler why output ended so cleanup records the correct job status.
@@ -151,6 +172,40 @@ pub fn build_job_output(
         JobOutputManager { sender },
         Box::pin(RecordBatchStreamAdapter::new(schema, result)),
     )
+}
+
+/// A terminal outcome skips every stage of the admitted job.
+async fn run_conditional_create(
+    ready: oneshot::Receiver<()>,
+    create: ConditionalCreate,
+    context: Arc<TaskContext>,
+    sender: &mpsc::Sender<Result<RecordBatch>>,
+    access_cleanups: &[TableAccessCleanup],
+) -> Option<JobOutputOutcome> {
+    if ready.await.is_err() {
+        run_access_cleanups(access_cleanups);
+        return Some(JobOutputOutcome::Canceled);
+    }
+    let created = tokio::select! {
+        biased;
+        _ = sender.closed() => {
+            run_access_cleanups(access_cleanups);
+            return Some(JobOutputOutcome::Canceled);
+        }
+        created = create.execute(context) => created,
+    };
+    match created {
+        Ok(true) => None,
+        Ok(false) => {
+            run_access_cleanups(access_cleanups);
+            Some(JobOutputOutcome::Completed)
+        }
+        Err(error) => {
+            run_access_cleanups(access_cleanups);
+            let _ = sender.send(Err(error)).await;
+            Some(JobOutputOutcome::Failed)
+        }
+    }
 }
 
 async fn forward_job_output(

@@ -19,6 +19,7 @@ use sail_common_datafusion::session::job::extract_access_cleanups;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::listing::commit::{AbortedWriteCleanup, FileWriteCommitExec};
 use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
+use sail_physical_plan::barrier::ConditionalCreate;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -69,6 +70,7 @@ impl JobScheduler {
             cleanup_guard.extend(extracted_cleanups.clone());
             access_cleanups.extend(extracted_cleanups);
         }
+        let (plan, create) = ConditionalCreate::extract(plan)?;
         let job_id = self.next_job_id()?;
 
         debug!(
@@ -84,14 +86,17 @@ impl JobScheduler {
         debug!("job {job_id} job graph \n{graph}");
         let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
 
+        let waiting_for_create = create.is_some();
         let (output, stream) = build_job_output(
             ctx,
             job_id,
             graph.schema().clone(),
             self.shutdown.clone(),
             access_cleanups.clone(),
+            create.map(|create| (create, context.clone())),
         );
         let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
+        descriptor.waiting_for_create = waiting_for_create;
         descriptor.abort_cleanups = abort_cleanups;
         descriptor.access_cleanups = access_cleanups;
         cleanup_guard.defuse();
@@ -265,6 +270,12 @@ impl JobScheduler {
         attempt.map(|x| x.state)
     }
 
+    pub fn conditional_table_created(&mut self, job_id: JobId) {
+        if let Some(job) = self.jobs.get_mut(&job_id) {
+            job.waiting_for_create = false;
+        }
+    }
+
     /// Determine the actions needed in the driver for the job whose
     /// task states may have changed.
     ///
@@ -288,7 +299,7 @@ impl JobScheduler {
             warn!("job {job_id} not found");
             return vec![];
         };
-        if !matches!(job.state, JobState::Running { .. }) {
+        if job.waiting_for_create || !matches!(job.state, JobState::Running { .. }) {
             return vec![];
         }
 

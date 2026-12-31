@@ -260,6 +260,18 @@ impl DriverActor {
         ActorAction::Continue
     }
 
+    pub(super) fn handle_conditional_table_created(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        job_id: JobId,
+    ) -> ActorAction {
+        self.job_scheduler.conditional_table_created(job_id);
+        self.refresh_job(ctx, job_id);
+        self.run_tasks(ctx);
+        self.reconcile_worker_demands(ctx);
+        ActorAction::Continue
+    }
+
     pub(super) fn handle_clean_up_job(
         &mut self,
         ctx: &mut ActorContext<Self>,

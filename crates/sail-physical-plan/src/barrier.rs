@@ -111,6 +111,15 @@ impl ConditionalCreate {
         plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if self.execute(context).await? {
+            Ok(plan)
+        } else {
+            Ok(Arc::new(EmptyExec::new(plan.schema())))
+        }
+    }
+
+    /// Returns whether this job created the table and should proceed with its write.
+    pub async fn execute(self, context: Arc<TaskContext>) -> Result<bool> {
         let batches = collect(self.0, context).await?;
         if let [batch] = batches.as_slice()
             && batch.num_rows() == 1
@@ -118,11 +127,7 @@ impl ConditionalCreate {
             && let ScalarValue::Boolean(Some(created)) =
                 ScalarValue::try_from_array(column.as_ref(), 0)?
         {
-            return if created {
-                Ok(plan)
-            } else {
-                Ok(Arc::new(EmptyExec::new(plan.schema())))
-            };
+            return Ok(created);
         }
         internal_err!("conditional table creation must return one boolean")
     }
