@@ -530,7 +530,9 @@ impl Inventory {
     ) -> Result<()> {
         // Validate retained references before deduplication, including on the
         // post-publication scan, when new aliases may have appeared.
-        if let Some(item) = &self.onelake_item {
+        if path.external_store.is_none()
+            && let Some(item) = &self.onelake_item
+        {
             check_onelake_item(item, &path.path)?;
         }
         if self.paths.len() >= max_paths && !self.paths.contains_key(&path) {

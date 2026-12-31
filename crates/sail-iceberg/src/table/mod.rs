@@ -14,7 +14,7 @@ pub use metadata_loader::find_latest_metadata_file;
 use url::Url;
 
 use crate::datasource::scan::IcebergScan;
-use crate::io::StoreContext;
+use crate::io::{StoreContext, is_onelake_location};
 use crate::operations::Transaction;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::spec::snapshots::MAIN_BRANCH;
@@ -534,24 +534,17 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Result<&Snapshot> {
         })
 }
 
-/// Return the metadata's own table location when it names the same scheme as `table_url` but a
-/// different authority (bucket, container, or account).
-///
-/// Every path in Iceberg metadata is an absolute URI under the table's metadata `location`.
-/// `StoreContext` reads those paths through the store of `table_url`, keeping only their path
-/// component, so a catalog that reports the table under another authority than the one the files
-/// were written under would make Sail read paths of one authority from another. Microsoft
-/// OneLake does this: a table written through the GUID address
-/// (`abfss://<workspace-id>@onelake.../<item-id>/Tables/...`) is reported by the catalog under
-/// its friendly name (`abfss://<workspace>@onelake.../<item>.Lakehouse/Tables/...`).
+/// Resolve relative files against the metadata root when it names a different authority.
+/// OneLake may report a friendly HTTPS or ABFSS location for a table written under
+/// a GUID-based ABFSS root. Other stores retain the catalog root across schemes.
 pub(crate) fn metadata_root_on_other_authority(
     table_url: &Url,
     metadata_location: &str,
 ) -> Option<Url> {
     let metadata_url = sail_data_source::parse_absolute_directory_url(metadata_location)?;
-    (metadata_url.scheme() == table_url.scheme()
-        && metadata_url.authority() != table_url.authority())
-    .then_some(metadata_url)
+    let compatible_scheme = metadata_url.scheme() == table_url.scheme()
+        || (is_onelake_location(table_url) && is_onelake_location(&metadata_url));
+    (compatible_scheme && metadata_url.authority() != table_url.authority()).then_some(metadata_url)
 }
 
 #[cfg(test)]
@@ -567,18 +560,36 @@ mod tests {
 
     #[test]
     fn metadata_location_on_another_authority_becomes_the_table_root() -> Result<()> {
-        let table_url =
-            url("abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/raw/t/")?;
-        let root = metadata_root_on_other_authority(
-            &table_url,
-            "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t",
-        );
-        assert_eq!(
-            root,
-            Some(url(
-                "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t/"
-            )?)
-        );
+        let location = "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t";
+        for catalog in [
+            "abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/raw/t/",
+            "https://onelake.dfs.fabric.microsoft.com/workspace/item.Lakehouse/Tables/raw/t/",
+        ] {
+            assert_eq!(
+                metadata_root_on_other_authority(&url(catalog)?, location),
+                Some(url(
+                    "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t/"
+                )?)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cross_scheme_metadata_root_requires_two_onelake_locations() -> Result<()> {
+        let https =
+            "https://onelake.dfs.fabric.microsoft.com/workspace/item.Lakehouse/Tables/raw/t/";
+        let abfss = "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t";
+        for (catalog, location) in [
+            (https, "abfss://container@account.dfs.core.windows.net/t"),
+            ("https://example.com/t/", abfss),
+            (https, "s3://onelake.blob.fabric.microsoft.com/t"),
+        ] {
+            assert_eq!(
+                metadata_root_on_other_authority(&url(catalog)?, location),
+                None
+            );
+        }
         Ok(())
     }
 

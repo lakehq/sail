@@ -19,6 +19,7 @@ use sail_common_datafusion::catalog::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
+use sail_object_store::onelake_workspace;
 
 use super::add_files::{AddFiles, ImportOutput, catalog_directory_url, supports_import_format};
 use super::arguments::{
@@ -28,7 +29,7 @@ use super::descriptor::IcebergProcedureType;
 use super::snapshot::operation::PreparedSnapshotOperation;
 use super::snapshot::stage_manifests;
 use crate::datasource::type_converter::arrow_schema_to_iceberg;
-use crate::io::{StoreContext, is_onelake_location, onelake_path_in_store};
+use crate::io::{StoreContext, is_onelake_location};
 use crate::lake_source::create_table_partition_spec;
 use crate::operations::bootstrap::empty_table_metadata;
 use crate::operations::metadata_commit::{
@@ -475,6 +476,29 @@ pub(super) enum SourceScan {
     HivePartitions,
 }
 
+// A workspace or item name and a GUID can refer to the same directory.
+// Without a catalog mapping, check for overlap as if they do.
+fn onelake_may_alias(left: &str, right: &str) -> bool {
+    match (uuid::Uuid::try_parse(left), uuid::Uuid::try_parse(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        (Err(_), Err(_)) => left.eq_ignore_ascii_case(right),
+        _ => true,
+    }
+}
+
+fn onelake_item_path<'a>(url: &url::Url, key: &'a str) -> Result<(&'a str, &'a str)> {
+    // HTTPS keys include the workspace. ABFS and WASB bind it in the authority.
+    let key = if url.scheme() == "https" {
+        key.split_once('/').map_or("", |(_, rest)| rest)
+    } else {
+        key
+    };
+    if key.is_empty() {
+        return plan_err!("Missing OneLake item for Iceberg metadata overlap check");
+    }
+    Ok(key.split_once('/').unwrap_or((key, "")))
+}
+
 // TODO: Protect retained backups on later changes to write.metadata.path and
 // subsequent writes. The migrated table does not record the backup location
 // or its external partitions, so this check currently only runs during import.
@@ -497,16 +521,24 @@ pub(super) fn check_metadata_location(
     } else {
         // Match the decoded listing prefix and the literal remote manifest key.
         let prefix = object_store::path::Path::from_url_path(source_url.path())?;
-        let mut target = crate::utils::url_to_object_path(directory)?;
-        if onelake {
-            let Some(key) = onelake_path_in_store(source_url, directory, target)? else {
+        let target = crate::utils::url_to_object_path(directory)?;
+        let (source, target) = if onelake {
+            let (source_item, source) = onelake_item_path(source_url, prefix.as_ref())?;
+            let (target_item, target) = onelake_item_path(directory, target.as_ref())?;
+            if !onelake_may_alias(
+                &onelake_workspace(source_url)?,
+                &onelake_workspace(directory)?,
+            ) || !onelake_may_alias(source_item, target_item)
+            {
                 return Ok(());
-            };
-            target = key;
-        }
+            }
+            (source, target)
+        } else {
+            (prefix.as_ref(), target.as_ref())
+        };
         (
-            std::path::PathBuf::from(prefix.as_ref()),
-            std::path::PathBuf::from(target.as_ref()),
+            std::path::PathBuf::from(source),
+            std::path::PathBuf::from(target),
         )
     };
     let overlaps = match scan {
@@ -532,7 +564,7 @@ fn check_location(migrate: bool, source_url: &url::Url, url: &url::Url) -> Resul
     if migrate {
         return Ok(());
     }
-    // HTTPS workspace aliases may resolve to the same physical directory.
+    // OneLake endpoint, workspace and item aliases can address the same directory.
     if is_onelake_location(source_url) && is_onelake_location(url) {
         check_metadata_location(SourceScan::Snapshot, source_url, url)?;
     }
@@ -585,6 +617,30 @@ mod tests {
         }
         assert!(check_location(false, &source, &alias.join("../sibling/")?).is_ok());
         assert!(check_location(true, &source, &alias).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_checks_onelake_workspace_and_item_guids() -> std::result::Result<(), url::ParseError>
+    {
+        let source = url::Url::parse(
+            "abfss://ws@onelake.dfs.fabric.microsoft.com/lake.Lakehouse/Files/src/",
+        )?;
+        let workspace = "00000000-0000-0000-0000-000000000001";
+        let item = "00000000-0000-0000-0000-000000000002";
+        for alias in [
+            format!("{workspace}/lake.Lakehouse"),
+            format!("ws/{item}"),
+            format!("{workspace}/{item}"),
+        ] {
+            let target = url::Url::parse(&format!(
+                "https://onelake.blob.fabric.microsoft.com/{alias}/Files/src/"
+            ))?;
+            assert!(check_metadata_location(SourceScan::Direct, &source, &target).is_err());
+            assert!(check_location(false, &source, &target.join("metadata/")?).is_err());
+            assert!(check_location(false, &target, &source.join("../")?).is_err());
+            assert!(check_location(false, &source, &target.join("../sibling/")?).is_ok());
+        }
         Ok(())
     }
 

@@ -41,6 +41,7 @@ use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseFormat, LakehouseOperation, PartitionTransform, ReplacementAuthority,
     StorageCredential, StorageLocationPrefix, TableColumnStatus, TableKind, TableReplacement,
     TableStatus, TableStorageCredentials, canonical_storage_scheme, is_onelake_storage_host,
+    onelake_paired_host,
 };
 use tokio::sync::OnceCell;
 use url::Url;
@@ -778,9 +779,14 @@ fn onelake_locations_match(lhs: &str, rhs: &str) -> bool {
         while segments.last().is_some_and(String::is_empty) {
             segments.pop();
         }
-        Some((scheme, user, host, port, segments))
+        Some((host, (scheme, user, port, segments)))
     };
-    matches!((normalize(lhs), normalize(rhs)), (Some(a), Some(b)) if a == b)
+    let (Some((lhs_host, lhs)), Some((rhs_host, rhs))) = (normalize(lhs), normalize(rhs)) else {
+        return false;
+    };
+    lhs == rhs
+        && (lhs_host == rhs_host
+            || onelake_paired_host(&lhs_host).is_some_and(|paired| paired == rhs_host))
 }
 
 fn external_delta_location_error() -> CatalogError {
@@ -3027,40 +3033,43 @@ mod tests {
             .as_deref(),
             Some("abfss://ws-1@ws1.z28.onelake.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t")
         );
-        let plan = provider
-            .plan_lakehouse_create(
-                &dbo,
-                "orders",
-                LakehouseCreateRequest {
-                    catalog_table: vec!["onelake".into(), "dbo".into(), "orders".into()],
-                    options: CreateTableOptions {
-                        columns: vec![],
-                        comment: None,
-                        constraints: vec![],
-                        location: Some(
-                            "https://onelake.dfs.fabric.microsoft.com/My%20Workspace/lh.Lakehouse/Tables/dbo/orders/"
-                                .into(),
-                        ),
-                        format: "delta".into(),
-                        partition_by: vec![],
-                        sort_by: vec![],
-                        bucket_by: None,
-                        cluster_by: None,
-                        mode: sail_catalog::provider::CreateTableMode::Create,
-                        properties: vec![],
-                        is_external: true,
-                        is_write_precondition: false,
+        for service in ["dfs", "blob"] {
+            let host = format!("onelake.{service}.fabric.microsoft.com");
+            let mut options = delta_options(CreateTableMode::Create, false);
+            options.is_external = true;
+            options.location = Some(format!(
+                "https://{host}/My%20Workspace/lh.Lakehouse/Tables/dbo/orders/"
+            ));
+            let plan = provider
+                .plan_lakehouse_create(
+                    &dbo,
+                    "orders",
+                    LakehouseCreateRequest {
+                        catalog_table: vec!["onelake".into(), "dbo".into(), "orders".into()],
+                        options,
                     },
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            plan.table.status.location.as_deref(),
-            Some(
-                "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/orders/"
-            )
-        );
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                plan.table.status.location,
+                Some(format!(
+                    "abfss://My%20Workspace@{host}/lh.Lakehouse/Tables/dbo/orders/"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn delta_location_aliases_require_matching_onelake_account_workspace_and_path() {
+        let dfs = "abfss://ws@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/orders";
+        for other in [
+            "https://westus-onelake.blob.fabric.microsoft.com/ws/lh.Lakehouse/Tables/dbo/orders",
+            "https://onelake.blob.fabric.microsoft.com/other/lh.Lakehouse/Tables/dbo/orders",
+            "https://onelake.blob.fabric.microsoft.com/ws/lh.Lakehouse/Tables/dbo/other",
+        ] {
+            assert!(!onelake_locations_match(dfs, other), "{other}");
+        }
     }
 
     #[tokio::test]

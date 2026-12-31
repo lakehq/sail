@@ -1649,3 +1649,30 @@ fn same_table_location_ignores_trailing_slashes() {
         "s3://bucket/warehouse/table2"
     ));
 }
+
+#[test]
+fn onelake_inventory_checks_only_table_store_keys()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let table = Url::parse("abfss://ws@onelake.dfs.fabric.microsoft.com/lake/table/")?;
+    let store = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &table)?;
+    let mut inventory = Inventory {
+        onelake_item: Some(onelake_item_prefix(&table)?),
+        ..Default::default()
+    };
+    let scope = InventoryScope::Expiration(None);
+    let mut record = |raw| {
+        let file = scope.location(&store, &table, raw, true)?;
+        inventory.record(
+            file,
+            InventoryEntry {
+                kind: 5,
+                selected: true,
+            },
+            MAX_PATHS,
+        )
+    };
+    record("abfss://stats@account.dfs.core.windows.net/other/file.puffin")?;
+    assert!(record("abfss://ws@onelake.dfs.fabric.microsoft.com/other/file.puffin").is_err());
+    assert_eq!(inventory.paths.len(), 1);
+    Ok(())
+}
