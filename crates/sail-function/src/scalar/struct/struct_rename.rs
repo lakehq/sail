@@ -182,41 +182,11 @@ fn rename_positionally(
             )?;
             Ok(Arc::new(renamed))
         }
-        (DataType::List(_), DataType::List(tgt_field)) => {
-            let src = arr.as_list::<i32>();
-            let new_values =
-                rename_positionally(src.values(), tgt_field.data_type(), prepare_for_cast)?;
-            let new_field = Arc::new(
-                tgt_field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(new_values.data_type().clone()),
-            );
-            let renamed = datafusion::arrow::array::GenericListArray::<i32>::try_new(
-                new_field,
-                src.offsets().clone(),
-                new_values,
-                src.nulls().cloned(),
-            )?;
-            Ok(Arc::new(renamed))
+        (DataType::List(src_field), DataType::List(tgt_field)) => {
+            rename_list::<i32>(arr, src_field, tgt_field, prepare_for_cast)
         }
-        (DataType::LargeList(_), DataType::LargeList(tgt_field)) => {
-            let src = arr.as_list::<i64>();
-            let new_values =
-                rename_positionally(src.values(), tgt_field.data_type(), prepare_for_cast)?;
-            let new_field = Arc::new(
-                tgt_field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(new_values.data_type().clone()),
-            );
-            let renamed = datafusion::arrow::array::GenericListArray::<i64>::try_new(
-                new_field,
-                src.offsets().clone(),
-                new_values,
-                src.nulls().cloned(),
-            )?;
-            Ok(Arc::new(renamed))
+        (DataType::LargeList(src_field), DataType::LargeList(tgt_field)) => {
+            rename_list::<i64>(arr, src_field, tgt_field, prepare_for_cast)
         }
         (DataType::FixedSizeList(_, src_size), DataType::FixedSizeList(tgt_field, tgt_size)) => {
             if src_size != tgt_size {
@@ -435,6 +405,40 @@ fn rename_run_array<K: RunEndIndexType>(
             .build()?;
         Ok(make_array(data))
     }
+}
+
+fn rename_list<O: OffsetSizeTrait>(
+    arr: &ArrayRef,
+    src_field: &FieldRef,
+    tgt_field: &FieldRef,
+    prepare_for_cast: bool,
+) -> Result<ArrayRef> {
+    let compacted;
+    let src = if src_field.data_type().is_null()
+        && !tgt_field.is_nullable()
+        && !arr.as_list::<O>().values().is_empty()
+    {
+        let indices =
+            UInt64Array::from_iter((0..arr.len()).map(|i| arr.is_valid(i).then_some(i as u64)));
+        compacted = datafusion::arrow::compute::take(arr.as_ref(), &indices, None)?;
+        compacted.as_list::<O>()
+    } else {
+        arr.as_list::<O>()
+    };
+    let new_values = rename_positionally(src.values(), tgt_field.data_type(), prepare_for_cast)?;
+    let new_field = Arc::new(
+        tgt_field
+            .as_ref()
+            .clone()
+            .with_data_type(new_values.data_type().clone()),
+    );
+    let renamed = datafusion::arrow::array::GenericListArray::<O>::try_new(
+        new_field,
+        src.offsets().clone(),
+        new_values,
+        src.nulls().cloned(),
+    )?;
+    Ok(Arc::new(renamed))
 }
 
 fn rename_list_view<O: OffsetSizeTrait>(

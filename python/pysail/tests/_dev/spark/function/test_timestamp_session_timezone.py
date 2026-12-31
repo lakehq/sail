@@ -1291,3 +1291,173 @@ def test_struct_cast_with_non_microsecond_zoned_map_keys_and_struct_values(spark
     finally:
         spark.sql("DROP TABLE IF EXISTS t_non_us_zoned_map_target")
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_empty_array_in_struct_session_timestamp_coercion(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    target_ddl = (
+        "STRUCT<"
+        "ts: TIMESTAMP, "
+        "d: TIMESTAMP, "
+        "a_int: ARRAY<INT>, "
+        "a_ts: ARRAY<TIMESTAMP>, "
+        "a_ntz: ARRAY<TIMESTAMP_NTZ>, "
+        "a_st: ARRAY<STRUCT<x: INT>>, "
+        "a_nested: ARRAY<ARRAY<INT>>"
+        ">"
+    )
+    zone_cases = [
+        (
+            "America/Los_Angeles",
+            "2024-03-10 02:30:00",
+            "2024-03-10",
+            1710066600,
+            1710057600,
+            1721070000,
+        ),
+        (
+            "America/Havana",
+            "2024-03-10 00:30:00",
+            "2024-03-10",
+            1710048600,
+            1710046800,
+            1721059200,
+        ),
+        (
+            "+05:30:45",
+            "2024-03-10 02:30:00",
+            "2024-03-10",
+            1710017955,
+            1710008955,
+            1721024955,
+        ),
+    ]
+    try:
+        for tz, ntz_lit, dt_lit, exp_ntz_sec, exp_dt_sec, exp_ref_sec in zone_cases:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+
+            # 1. UNION against empty array() with both TIMESTAMP_NTZ -> TIMESTAMP and DATE -> TIMESTAMP.
+            union_empty = (
+                spark.sql(
+                    f"""
+                    SELECT named_struct(
+                        'ts', TIMESTAMP '2024-07-15 12:00:00',
+                        'd', TIMESTAMP '2024-07-15 12:00:00',
+                        'c', array()
+                    ) AS s
+                    UNION
+                    SELECT named_struct(
+                        'ts', TIMESTAMP_NTZ '{ntz_lit}',
+                        'd', DATE '{dt_lit}',
+                        'c', array()
+                    ) AS s
+                    """
+                )
+                .selectExpr("unix_seconds(s.ts) AS ts_sec", "unix_seconds(s.d) AS d_sec", "size(s.c) AS sz")
+                .orderBy("ts_sec")
+                .collect()
+            )
+            assert [tuple(r) for r in union_empty] == [
+                (exp_ntz_sec, exp_dt_sec, 0),
+                (exp_ref_sec, exp_ref_sec, 0),
+            ]
+
+            typed_branch = f"""CAST(named_struct(
+                'ts', TIMESTAMP '2024-07-15 12:00:00',
+                'd', TIMESTAMP '2024-07-15 12:00:00',
+                'a_int', array(1),
+                'a_ts', array(TIMESTAMP '2024-07-15 12:00:00'),
+                'a_ntz', array(TIMESTAMP_NTZ '2024-02-02 00:00:00'),
+                'a_st', array(named_struct('x', 1)),
+                'a_nested', array(array(1))
+            ) AS {target_ddl})"""
+            empty_branch = f"""named_struct(
+                'ts', TIMESTAMP_NTZ '{ntz_lit}',
+                'd', DATE '{dt_lit}',
+                'a_int', array(),
+                'a_ts', array(),
+                'a_ntz', array(),
+                'a_st', array(),
+                'a_nested', array(array())
+            )"""
+            empty_branch_ts_only = f"""named_struct(
+                'ts', TIMESTAMP_NTZ '{ntz_lit}',
+                'd', TIMESTAMP '2024-07-15 12:00:00',
+                'a_int', array(),
+                'a_ts', array(),
+                'a_ntz', array(),
+                'a_st', array(),
+                'a_nested', array(array())
+            )"""
+            proj_exprs = [
+                "id",
+                "unix_seconds(s.ts) AS ts_sec",
+                "unix_seconds(s.d) AS d_sec",
+                "size(s.a_int) AS n_int",
+                "size(s.a_ts) AS n_ts",
+                "CAST(s.a_ntz AS STRING) AS s_ntz",
+                "size(s.a_st) AS n_st",
+                "size(s.a_nested) AS n_nested",
+            ]
+            expected_pair = [
+                (0, exp_ref_sec, exp_ref_sec, 1, 1, "[2024-02-02 00:00:00]", 1, 1),
+                (1, exp_ntz_sec, exp_dt_sec, 0, 0, "[]", 0, 1),
+            ]
+            expected_cond_pair = [
+                (0, exp_ref_sec, exp_ref_sec, 1, 1, "[2024-02-02 00:00:00]", 1, 1),
+                (1, exp_ntz_sec, exp_ref_sec, 0, 0, "[]", 0, 1),
+            ]
+
+            # 2. UNION & UNION ALL against array(1), array(TIMESTAMP), array(TIMESTAMP_NTZ),
+            # array(named_struct('x', 1)), and array(array(1)).
+            for set_kw in ("UNION", "UNION ALL"):
+                set_rows = (
+                    spark.sql(f"SELECT 0 AS id, {typed_branch} AS s {set_kw} SELECT 1 AS id, {empty_branch} AS s")
+                    .selectExpr(*proj_exprs)
+                    .orderBy("id")
+                    .collect()
+                )
+                assert [tuple(r) for r in set_rows] == expected_pair
+
+            # 3. UNION BY NAME (allowMissingColumns=True).
+            ubn_rows = (
+                spark.sql(f"SELECT 0 AS id, {typed_branch} AS s, 42 AS extra")
+                .unionByName(
+                    spark.sql(f"SELECT 1 AS id, {empty_branch} AS s"),
+                    allowMissingColumns=True,
+                )
+                .selectExpr(*proj_exprs, "extra")
+                .orderBy("id")
+                .collect()
+            )
+            assert [tuple(r) for r in ubn_rows] == [
+                (*expected_pair[0], 42),
+                (*expected_pair[1], None),
+            ]
+
+            # 4. CASE WHEN and COALESCE.
+            case_rows = (
+                spark.range(2)
+                .selectExpr(
+                    "CAST(id AS INT) AS id",
+                    f"CASE WHEN id = 0 THEN {typed_branch} ELSE {empty_branch_ts_only} END AS s",
+                )
+                .selectExpr(*proj_exprs)
+                .orderBy("id")
+                .collect()
+            )
+            assert [tuple(r) for r in case_rows] == expected_cond_pair
+
+            coalesce_rows = (
+                spark.range(2)
+                .selectExpr(
+                    "CAST(id AS INT) AS id",
+                    f"COALESCE(CASE WHEN id = 0 THEN {typed_branch} END, {empty_branch_ts_only}) AS s",
+                )
+                .selectExpr(*proj_exprs)
+                .orderBy("id")
+                .collect()
+            )
+            assert [tuple(r) for r in coalesce_rows] == expected_cond_pair
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

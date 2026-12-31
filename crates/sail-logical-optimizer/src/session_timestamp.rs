@@ -5,7 +5,7 @@
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, FieldRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion_common::nested_struct::{
@@ -348,12 +348,21 @@ impl Rewriter<'_> {
                     let converted = if types.timestamp_is_target {
                         unmasked
                     } else {
-                        cast(unmasked, unique_to)
+                        cast(unmasked, with_nullable_null_list_elements(&unique_to))
                     };
                     ScalarUDF::from(StructRename::new(field.data_type().clone()))
                         .call(vec![converted])
                 } else if types.timestamp_is_target && field.metadata().is_empty() {
                     unmasked
+                } else if field.metadata().is_empty() {
+                    let castable_to = with_nullable_null_list_elements(field.data_type());
+                    if &castable_to == field.data_type() {
+                        Expr::Cast(Cast::new_from_field(Box::new(unmasked), field))
+                    } else {
+                        let converted = cast(unmasked, castable_to);
+                        ScalarUDF::from(StructRename::new(field.data_type().clone()))
+                            .call(vec![converted])
+                    }
                 } else {
                     Expr::Cast(Cast::new_from_field(Box::new(unmasked), field))
                 };
@@ -625,16 +634,68 @@ fn null_target_session_cast_types(to: &DataType) -> Option<NestedSessionCastType
     })
 }
 
+fn with_nullable_null_list_elements(data_type: &DataType) -> DataType {
+    let map_list_elem = |field: &FieldRef| {
+        let inner = with_nullable_null_list_elements(field.data_type());
+        let nullable = field.is_nullable() || inner.is_null();
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(inner)
+                .with_nullable(nullable),
+        )
+    };
+    match data_type {
+        DataType::List(field) => DataType::List(map_list_elem(field)),
+        DataType::LargeList(field) => DataType::LargeList(map_list_elem(field)),
+        DataType::FixedSizeList(field, 0) => DataType::FixedSizeList(map_list_elem(field), 0),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(
+            with_field_data_type(field, with_nullable_null_list_elements(field.data_type())),
+            *size,
+        ),
+        DataType::Map(entries, sorted) => DataType::Map(
+            with_field_data_type(
+                entries,
+                with_nullable_null_list_elements(entries.data_type()),
+            ),
+            *sorted,
+        ),
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| with_field_data_type(f, with_nullable_null_list_elements(f.data_type())))
+                .collect(),
+        ),
+        _ => data_type.clone(),
+    }
+}
+
 fn nested_session_cast_types_inner(
     from: &DataType,
     to: &DataType,
     timezone: &str,
 ) -> Option<NestedSessionCastTypes> {
-    let nested = |from: &DataType, to: &FieldRef, f: &dyn Fn(FieldRef) -> DataType| {
-        if from.is_null() && !to.is_nullable() {
-            return None;
+    let nested = |from: &FieldRef,
+                  is_variable_or_empty: bool,
+                  to: &FieldRef,
+                  f: &dyn Fn(FieldRef) -> DataType| {
+        if from.data_type().is_null() {
+            if !from.is_nullable() && is_variable_or_empty {
+                let target_list = f(Arc::clone(to));
+                let mut null_list = null_target_session_cast_types(&target_list)?;
+                // Keep a 0-element `List(non-null Null)` (`array()`) as a nullable `Null` list
+                // across DataFusion's pre-conversion `Expr::Cast` (whose
+                // `validate_field_compatibility` rejects `Null -> non-null T`), then retype its
+                // 0-element child array via `StructRename`.
+                null_list.pre_cast = f(Arc::new(Field::new(to.name(), DataType::Null, true)));
+                return Some(null_list);
+            }
+            if !to.is_nullable() {
+                return None;
+            }
         }
-        let types = nested_session_cast_types_inner(from, to.data_type(), timezone)?;
+        let types = nested_session_cast_types_inner(from.data_type(), to.data_type(), timezone)?;
         Some(NestedSessionCastTypes {
             pre_cast: f(with_field_data_type(to, types.pre_cast)),
             masked_ntz: f(with_field_data_type(to, types.masked_ntz)),
@@ -697,18 +758,22 @@ fn nested_session_cast_types_inner(
                 timestamp_is_target: true,
             })
         }
-        (
-            DataType::List(from) | DataType::LargeList(from) | DataType::FixedSizeList(from, _),
-            DataType::List(to),
-        ) => nested(from.data_type(), to, &DataType::List),
-        (
-            DataType::List(from) | DataType::LargeList(from) | DataType::FixedSizeList(from, _),
-            DataType::LargeList(to),
-        ) => nested(from.data_type(), to, &DataType::LargeList),
+        (DataType::List(from) | DataType::LargeList(from), DataType::List(to)) => {
+            nested(from, true, to, &DataType::List)
+        }
+        (DataType::FixedSizeList(from, size), DataType::List(to)) => {
+            nested(from, *size == 0, to, &DataType::List)
+        }
+        (DataType::List(from) | DataType::LargeList(from), DataType::LargeList(to)) => {
+            nested(from, true, to, &DataType::LargeList)
+        }
+        (DataType::FixedSizeList(from, size), DataType::LargeList(to)) => {
+            nested(from, *size == 0, to, &DataType::LargeList)
+        }
         (DataType::FixedSizeList(from, size), DataType::FixedSizeList(to, to_size))
             if size == to_size =>
         {
-            nested(from.data_type(), to, &|field| {
+            nested(from, *size == 0, to, &|field| {
                 DataType::FixedSizeList(field, *size)
             })
         }
