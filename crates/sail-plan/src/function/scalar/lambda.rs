@@ -703,7 +703,11 @@ fn rewrite_map_zip_with_temporal_key(
         )?)
         .call(vec![key]),
         (
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _),
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
         ) => ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(session_timezone))))
             .call(vec![key]),

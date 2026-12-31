@@ -677,6 +677,71 @@ Feature: TIME data type support
         | time(2) | 12:34:56.98 | time(2) | 12:34:56.98 | time(2) | 12:34:56.98 |
 
     @spark-4.1
+    Scenario: Non-ANSI string promotion from TIME(p) to STRING across UNION ALL, UNION, INTERSECT, and map_zip_with
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT typeof(c) AS ty, c FROM (
+          SELECT CAST('09:15:30.123' AS TIME(3)) AS c
+          UNION ALL
+          SELECT 'bad' AS c
+        )
+        ORDER BY c
+        """
+      Then query result ordered
+        | ty     | c            |
+        | string | 09:15:30.123 |
+        | string | bad          |
+      When query
+        """
+        SELECT typeof(c) AS ty, c FROM (
+          SELECT CAST('09:15:30.100' AS TIME(3)) AS c
+          UNION
+          SELECT '09:15:30.1' AS c
+        )
+        """
+      Then query result
+        | ty     | c          |
+        | string | 09:15:30.1 |
+      When query
+        """
+        SELECT typeof(s) AS ty, s.t AS val FROM (
+          SELECT named_struct('t', CAST('12:34:56.9800' AS TIME(4))) AS s
+          INTERSECT
+          SELECT named_struct('t', '12:34:56.98') AS s
+        )
+        """
+      Then query result
+        | ty               | val         |
+        | struct<t:string> | 12:34:56.98 |
+      When query
+        """
+        SELECT
+          typeof(m) AS ty,
+          m['09:15:30.123'] AS v1,
+          m['bad'] AS v2
+        FROM (
+          SELECT map_zip_with(
+            map(CAST('09:15:30.123' AS TIME(3)), 10),
+            map('bad', 20),
+            (k, l, r) -> coalesce(l, 0) + coalesce(r, 0)
+          ) AS m
+        )
+        """
+      Then query result
+        | ty              | v1 | v2 |
+        | map<string,int> | 10 | 20 |
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT CAST('09:15:30.123' AS TIME(3)) AS c
+        UNION ALL
+        SELECT 'bad' AS c
+        """
+      Then query error (?i)(cannot_parse_timestamp|cannot cast string|invalid input|invalid time|error parsing)
+
+    @spark-4.1
     Scenario: ARRAY, MAP, NULLIF, GREATEST, and LEAST preserve TIME(p) precision with NULL and cross-unit operands
       Given config spark.sql.timeType.enabled = true
       When query

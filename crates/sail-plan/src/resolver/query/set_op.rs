@@ -25,7 +25,7 @@ use sail_common_datafusion::metadata::{
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
-use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_local_to_ltz_bijective;
 use sail_function::scalar::map::transform_keys::TransformKeys;
@@ -691,12 +691,25 @@ impl PlanResolver<'_> {
             )?)
             .call(vec![unpacked()]),
             (
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _),
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _),
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            ) => ScalarUDF::from(
-                ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
-            )
-            .call(vec![unpacked()]),
+            ) => {
+                let timezone = Some(Arc::clone(&self.config.session_timezone));
+                let udf = match target_type {
+                    DataType::LargeUtf8 => {
+                        ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone))
+                    }
+                    DataType::Utf8View => {
+                        ScalarUDF::from(ToUtf8View::new().with_timezone(timezone))
+                    }
+                    _ => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
+                };
+                udf.call(vec![unpacked()])
+            }
             _ => return Ok(None),
         };
         Ok(Some(rewritten))

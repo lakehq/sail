@@ -22,7 +22,9 @@ use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterva
 use sail_function::scalar::datetime::timestamp_cast::{
     cast_local_to_ltz_bijective, cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
-use sail_function::scalar::r#struct::struct_rename::can_cast_struct_for_coercion;
+use sail_function::scalar::r#struct::struct_rename::{
+    can_cast_struct_for_coercion, cast_struct_for_coercion,
+};
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
 use crate::config::PlanConfig;
@@ -203,12 +205,17 @@ pub(crate) fn coerce_timestamp_ntz_values(
 
 /// Whether the types mix TIMESTAMP_NTZ with TIMESTAMP.
 pub(crate) fn is_timestamp_ntz_mix(types: &[DataType]) -> bool {
-    types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
-        && types
-            .iter()
-            .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
+    types.iter().any(|data_type| {
+        matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Timestamp(_, None)
+        )
+    }) && types.iter().any(|data_type| {
+        matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Timestamp(_, Some(_))
+        )
+    })
 }
 
 /// Casts DATE values to TIMESTAMP or TIMESTAMP_NTZ when combined with timestamp values and no
@@ -346,8 +353,13 @@ fn common_timestamp_type(
             },
         )
     };
-    match (left, right) {
-        _ if left == right => Some((left.clone(), false)),
+    if left == right {
+        return Some((left.clone(), false));
+    }
+    match (
+        unwrap_dictionary_and_ree(left),
+        unwrap_dictionary_and_ree(right),
+    ) {
         (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_)))
         | (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
             Some((session_timestamp_type(session_timezone), true))
@@ -360,6 +372,11 @@ fn common_timestamp_type(
         }
         (DataType::LargeList(left), DataType::LargeList(right)) => {
             field(left, right).map(|(field, mixed)| (DataType::LargeList(field), mixed))
+        }
+        (DataType::FixedSizeList(left, size), DataType::FixedSizeList(right, right_size))
+            if size == right_size =>
+        {
+            field(left, right).map(|(field, mixed)| (DataType::FixedSizeList(field, *size), mixed))
         }
         (DataType::Map(left, sorted), DataType::Map(right, _)) => {
             field(left, right).map(|(field, mixed)| (DataType::Map(field, *sorted), mixed))
@@ -374,9 +391,7 @@ fn common_timestamp_type(
             } else {
                 left.iter()
                     .zip(right.iter())
-                    .map(|(left, right)| {
-                        (left.name() == right.name()).then(|| field(left, right))?
-                    })
+                    .map(|(left, right)| field(left, right))
                     .collect::<Option<Vec<_>>>()?
             };
             let mixed = fields.iter().any(|(_, mixed)| *mixed);
@@ -442,7 +457,7 @@ fn cast_session_timestamps(
             if &target == data_type {
                 value
             } else {
-                cast(value, target)
+                cast_struct_for_coercion(value, data_type, &target, false)
             }
         })
         .collect()
@@ -451,12 +466,15 @@ fn cast_session_timestamps(
 /// Whether two types mix TIMESTAMP_NTZ and TIMESTAMP values in the same position, whatever their
 /// other positions are.
 fn mixes_timestamp_ntz(left: &DataType, right: &DataType) -> bool {
-    match (left, right) {
+    match (
+        unwrap_dictionary_and_ree(left),
+        unwrap_dictionary_and_ree(right),
+    ) {
         (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_)))
         | (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => true,
         (
-            DataType::List(left) | DataType::LargeList(left),
-            DataType::List(right) | DataType::LargeList(right),
+            DataType::List(left) | DataType::LargeList(left) | DataType::FixedSizeList(left, _),
+            DataType::List(right) | DataType::LargeList(right) | DataType::FixedSizeList(right, _),
         )
         | (DataType::Map(left, _), DataType::Map(right, _)) => {
             mixes_timestamp_ntz(left.data_type(), right.data_type())
@@ -473,10 +491,9 @@ fn mixes_timestamp_ntz(left: &DataType, right: &DataType) -> bool {
                         })
                 })
             } else {
-                left.iter().zip(right.iter()).any(|(left, right)| {
-                    left.name() == right.name()
-                        && mixes_timestamp_ntz(left.data_type(), right.data_type())
-                })
+                left.iter()
+                    .zip(right.iter())
+                    .any(|(left, right)| mixes_timestamp_ntz(left.data_type(), right.data_type()))
             }
         }
         _ => false,
@@ -505,25 +522,32 @@ fn with_session_timestamps(
     fn elements<'a>(others: &[&'a DataType]) -> Vec<&'a DataType> {
         others
             .iter()
-            .filter_map(|other| match other {
-                DataType::List(inner) | DataType::LargeList(inner) | DataType::Map(inner, _) => {
-                    Some(inner.data_type())
-                }
+            .filter_map(|other| match unwrap_dictionary_and_ree(other) {
+                DataType::List(inner)
+                | DataType::LargeList(inner)
+                | DataType::FixedSizeList(inner, _)
+                | DataType::Map(inner, _) => Some(inner.data_type()),
                 _ => None,
             })
             .collect()
     }
-    match data_type {
+    match unwrap_dictionary_and_ree(data_type) {
         DataType::Timestamp(_, Some(_)) => session_timestamp_type(session_timezone),
         DataType::Timestamp(_, None)
-            if others
-                .iter()
-                .any(|other| matches!(other, DataType::Timestamp(_, Some(_)))) =>
+            if others.iter().any(|other| {
+                matches!(
+                    unwrap_dictionary_and_ree(other),
+                    DataType::Timestamp(_, Some(_))
+                )
+            }) =>
         {
             session_timestamp_type(session_timezone)
         }
         DataType::List(inner) => DataType::List(field(inner, &elements(others))),
         DataType::LargeList(inner) => DataType::LargeList(field(inner, &elements(others))),
+        DataType::FixedSizeList(inner, size) => {
+            DataType::FixedSizeList(field(inner, &elements(others)), *size)
+        }
         DataType::Map(inner, sorted) => DataType::Map(field(inner, &elements(others)), *sorted),
         DataType::Struct(fields) => DataType::Struct(
             fields
@@ -532,19 +556,17 @@ fn with_session_timestamps(
                 .map(|(i, inner)| {
                     let others = others
                         .iter()
-                        .filter_map(|other| match other {
-                            DataType::Struct(other) => {
-                                if struct_names_same_unique_set(fields, other) {
-                                    other
-                                        .iter()
-                                        .find(|other| other.name() == inner.name())
-                                        .map(|other| other.data_type())
-                                } else {
-                                    other
-                                        .get(i)
-                                        .filter(|other| other.name() == inner.name())
-                                        .map(|other| other.data_type())
-                                }
+                        .filter_map(|other| match unwrap_dictionary_and_ree(other) {
+                            DataType::Struct(other)
+                                if struct_names_same_unique_set(fields, other) =>
+                            {
+                                other
+                                    .iter()
+                                    .find(|other| other.name() == inner.name())
+                                    .map(|other| other.data_type())
+                            }
+                            DataType::Struct(other) if other.len() == fields.len() => {
+                                other.get(i).map(|other| other.data_type())
                             }
                             _ => None,
                         })
@@ -553,7 +575,7 @@ fn with_session_timestamps(
                 })
                 .collect(),
         ),
-        other => other.clone(),
+        _ => data_type.clone(),
     }
 }
 
@@ -572,7 +594,7 @@ pub(crate) fn cast_to_common_timestamp_type(
             cast_to_session_timestamp(value, data_type, session_timezone)
         }
         _ if data_type == target => value,
-        _ => cast(value, target.clone()),
+        _ => cast_struct_for_coercion(value, data_type, target, false),
     }
 }
 
@@ -603,7 +625,9 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
     session_timezone: &Arc<str>,
 ) -> PlanResult<(expr::Expr, expr::Expr)> {
     let array_type = array.get_type(schema)?;
-    let (DataType::List(field) | DataType::LargeList(field)) = &array_type else {
+    let (DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _)) =
+        unwrap_dictionary_and_ree(&array_type)
+    else {
         return Ok((array, element));
     };
     let element_type = element.get_type(schema)?;
@@ -613,12 +637,13 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
         return Ok((array, element));
     };
     let field = Arc::new(field.as_ref().clone().with_data_type(target));
-    let array_target = match array_type {
+    let array_target = match unwrap_dictionary_and_ree(&array_type) {
         DataType::LargeList(_) => DataType::LargeList(field),
+        DataType::FixedSizeList(_, size) => DataType::FixedSizeList(field, *size),
         _ => DataType::List(field),
     };
     Ok((
-        cast(array, array_target),
+        cast_struct_for_coercion(array, &array_type, &array_target, false),
         cast_to_common_timestamp_type(element, &element_type, &element_target, session_timezone),
     ))
 }

@@ -963,7 +963,9 @@ pub fn set_operation_coercion(
             _ if ansi_mode && other.is_integer() => return Some(Int64),
             _ if ansi_mode && other.is_numeric() => return Some(Float64),
             Boolean if ansi_mode => return Some(Boolean),
-            Date32 | Date64 | Timestamp(_, _) if !ansi_mode => return Some(string.clone()),
+            Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(_, _) if !ansi_mode => {
+                return Some(string.clone());
+            }
             Date32 | Date64 => return Some(Date32),
             Timestamp(_, timezone) => {
                 return Some(Timestamp(
