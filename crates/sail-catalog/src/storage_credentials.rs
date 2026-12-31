@@ -6,7 +6,7 @@ use std::time::Duration;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ReplacementAuthority,
     ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, StorageLocationPrefix,
-    TableAccessCleanup, TableKind, TableStatus, TableStorageCredentials,
+    TableAccessCleanup, TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_object_store::{
@@ -193,35 +193,6 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
         .is_some()
         .then(|| installed.map(InstalledTableRoutes::into_cleanup))
         .flatten())
-}
-
-/// Installs credentials returned by a successful catalog create before the writer runs.
-pub(crate) async fn install_created_table_storage_credentials<
-    C: SessionExtensionAccessor + ?Sized,
->(
-    ctx: &C,
-    manager: &CatalogManager,
-    table: &[String],
-    plan: &LakehouseCreatePlan,
-    status: &TableStatus,
-    update: TableStorageCredentialsUpdate,
-) -> CatalogResult<()> {
-    // A table dropped by another session can leave a grant or a refusal cached
-    // under the same name and location as the newly created Iceberg table.
-    if plan.staged.is_none()
-        && plan.table.execution.format == LakehouseFormat::Iceberg
-        && matches!(update, TableStorageCredentialsUpdate::FetchOnDemand)
-        && let Some(eviction) = prepare_table_storage_credentials_eviction(ctx, manager, table)
-    {
-        eviction.evict();
-    }
-    let location = match &status.kind {
-        TableKind::Table { location, .. } => location.as_deref(),
-        _ => None,
-    }
-    .or(plan.table.status.location.as_deref());
-    install_execution_storage_credentials(ctx, table, location, &plan.table.execution, None, update)
-        .await
 }
 
 enum CredentialSource {
@@ -798,7 +769,8 @@ mod tests {
     use sail_common_datafusion::catalog::{
         CatalogProviderId, CatalogTableIdentity, CommitAuthority, DatabaseStatus,
         LakehouseAuthority, LakehouseExecutionContext, LakehouseOperation, LakehouseStatusHints,
-        MetadataPointerAuthority, ScanAuthority, StorageCredential, TableLifecycle,
+        MetadataPointerAuthority, ScanAuthority, StorageCredential, TableKind, TableLifecycle,
+        TableStatus,
     };
     use sail_object_store::{StorageCredentialsRequest, VendedRegistryTarget, VendedStoreFactory};
 
@@ -1208,7 +1180,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iceberg_create_fetches_fresh_credentials_over_cached_grants_and_refusals() {
+    async fn iceberg_create_replaces_cached_grants_and_refusals_with_provided_routes() {
         fn grant(token: &str) -> TableStorageCredentials {
             TableStorageCredentials {
                 credential: StorageCredential::GcsOauth {
@@ -1228,7 +1200,7 @@ mod tests {
         plan.table.execution.operation = LakehouseOperation::Create;
         for previously_granted in [true, false] {
             let provider = Arc::new(TtlCatalog {
-                response: || Ok(Some(grant("new"))),
+                response: || Ok(None),
                 requests: Mutex::new(Vec::new()),
                 vended_credentials: true,
             });
@@ -1260,18 +1232,15 @@ mod tests {
                 assert!(stores.is_not_issued(&owner, &target, access));
             }
 
-            let status = manager.get_table(&reference).await.unwrap();
-            install_created_table_storage_credentials(
+            let entry = ScopedTableStorageCredentials::vended(LOCATION, grant("new"));
+            install_table_storage_credentials(
                 &ctx,
-                &manager,
                 &reference,
-                &plan,
-                &status,
-                TableStorageCredentialsUpdate::FetchOnDemand,
+                &plan.table,
+                TableStorageCredentialsUpdate::Provided(vec![entry]),
             )
             .await
             .unwrap();
-            assert_eq!(*provider.requests.lock().unwrap(), [access]);
             let request = StorageCredentialsRequest {
                 token: Arc::from(stores.routes().unwrap().token.as_slice()),
                 owner,
@@ -1288,7 +1257,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(*provider.requests.lock().unwrap(), [access]);
+            assert!(provider.requests.lock().unwrap().is_empty());
         }
     }
 
