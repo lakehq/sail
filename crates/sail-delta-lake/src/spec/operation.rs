@@ -84,6 +84,8 @@ pub enum DeltaOperation {
     },
     #[serde(rename_all = "camelCase")]
     Convert {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_format: Option<String>,
         num_files: i64,
         partition_by: Vec<String>,
         collect_stats: bool,
@@ -279,10 +281,12 @@ impl DeltaOperation {
                 insert_opt(&mut parameters, "isShallow", Some(is_shallow));
             }
             Self::Convert {
+                source_format,
                 num_files,
                 partition_by,
                 collect_stats,
             } => {
+                insert_opt(&mut parameters, "sourceFormat", source_format.as_ref());
                 insert_opt(&mut parameters, "numFiles", Some(num_files));
                 insert_json(&mut parameters, "partitionedBy", partition_by)?;
                 insert_opt(&mut parameters, "collectStats", Some(collect_stats));

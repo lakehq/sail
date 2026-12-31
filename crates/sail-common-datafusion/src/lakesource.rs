@@ -90,10 +90,34 @@ pub struct LakeSourceClone {
     pub post_commit: LakeSourcePostCommit,
 }
 
-/// Information needed by a lake source to convert an existing Parquet table
-/// directory in-place into a lakehouse table (e.g. `CONVERT TO DELTA`).
+#[derive(
+    Debug, Clone, Copy, Eq, PartialEq, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum ConvertSource {
+    Parquet,
+    Iceberg,
+}
+
+/// A snapshot of immutable Parquet files with field IDs and typed partition values.
+pub struct ConversionSnapshot {
+    pub schema: SchemaRef,
+    pub last_column_id: i32,
+    pub partition_columns: Vec<String>,
+    pub properties: HashMap<String, String>,
+    pub files: Vec<ConversionFile>,
+    /// Check the source version again under the catalog publication lock.
+    pub verify: futures::future::BoxFuture<'static, Result<()>>,
+}
+
+pub struct ConversionFile {
+    pub meta: object_store::ObjectMeta,
+    pub partition_values: Vec<datafusion::common::ScalarValue>,
+}
+
+/// Information needed for in-place conversion into Delta.
 #[derive(Debug, Clone)]
 pub struct LakeSourceConvertToDeltaInfo {
+    pub source: ConvertSource,
     pub path: String,
     pub collect_stats: bool,
     /// Declared partition columns (for path-based conversion with `PARTITIONED BY`,
@@ -105,7 +129,7 @@ pub struct LakeSourceConvertToDeltaInfo {
     pub properties: Vec<(String, String)>,
 }
 
-/// Prepared in-place Parquet-to-Delta conversion and its deferred storage publication.
+/// Prepared in-place Delta conversion and its deferred storage publication.
 pub struct LakeSourceConvertToDelta {
     /// True if the target directory was already a valid Delta table (no-op).
     pub already_delta: bool,
@@ -575,6 +599,18 @@ pub trait LakeSource: DataSource {
     ) -> Result<LakeSourceClone> {
         let _ = (ctx, source, destination, mode, options);
         not_impl_err!("SHALLOW CLONE is not supported for '{}'", self.name())
+    }
+
+    async fn conversion_snapshot(
+        &self,
+        ctx: &TaskContext,
+        url: url::Url,
+    ) -> Result<ConversionSnapshot> {
+        let _ = (ctx, url);
+        not_impl_err!(
+            "Conversion snapshots are not supported for '{}'",
+            self.name()
+        )
     }
 
     /// Prepares an in-place conversion of Parquet files into a lakehouse table.

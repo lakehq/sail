@@ -107,7 +107,10 @@ fn strip_column_mapping_field(field: &Field) -> Field {
     stripped_field
 }
 
-fn transform_nested_fields(data_type: &DataType, transform: fn(&Field) -> Field) -> DataType {
+pub(crate) fn transform_nested_fields(
+    data_type: &DataType,
+    transform: fn(&Field) -> Field,
+) -> DataType {
     match data_type {
         DataType::Struct(fields) => {
             let transformed_fields = fields
