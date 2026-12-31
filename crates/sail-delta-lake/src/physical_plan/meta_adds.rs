@@ -372,6 +372,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn add_payload_budget_includes_tags_across_files() {
+        let add = Add {
+            tags: Some([("tag".to_string(), Some("x".repeat(1024)))].into()),
+            ..Default::default()
+        };
+        assert!(add_payload_fits(std::slice::from_ref(&add), 2048));
+        assert!(!add_payload_fits(std::slice::from_ref(&add), 1024));
+        assert!(!add_payload_fits(&[add.clone(), add], 2048));
+    }
+
+    #[test]
     fn decode_adds_maps_partition_keys_and_extracts_commit_metadata() -> Result<()> {
         let tags = Arc::new(
             MapArray::new_from_strings(

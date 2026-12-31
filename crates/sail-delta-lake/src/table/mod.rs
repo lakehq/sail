@@ -336,10 +336,6 @@ pub async fn create_delta_source(
     lakehouse_table: Option<LakehouseExecutionContext>,
     pins: Option<&LakeSnapshotPins>,
 ) -> Result<Arc<dyn datafusion::logical_expr::TableSource>> {
-    let catalog_table = lakehouse_table
-        .as_ref()
-        .map(snapshot_catalog_table)
-        .map(|(provider, parts)| (provider.to_owned(), parts.to_vec()));
     let read_options = options.clone();
     let (snapshot, log_store, scan_config) = load_delta_read_state(
         ctx,
@@ -379,7 +375,6 @@ pub async fn create_delta_source(
         snapshot
     };
     let mut source = DeltaTableSource::try_new(snapshot, log_store, scan_config)?;
-    source.catalog_table = catalog_table;
     // Time-travel views keep their original source even when the underlying table
     // is replaced at the same path and version. Always replay their current log.
     source.reuse_replay_batches =

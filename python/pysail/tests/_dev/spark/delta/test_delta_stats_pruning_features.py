@@ -3,6 +3,7 @@
 
 import json
 import re
+import shutil
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -170,19 +171,34 @@ def test_replay_read_option(spark, tmp_path):
             spark.catalog.dropTempView("replay_read_option")
 
 
-def test_crc_all_files_replay_short_circuit(spark, tmp_path):
-    af_path = tmp_path / "all_files_short_circuit"
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+def test_crc_all_files_keeps_distributed_replay(spark, tmp_path, mode):
+    source = tmp_path / "source"
     with _settings(spark, **{_ALL_FILES: "true"}):
-        spark.range(0, 5, numPartitions=1).write.format("delta").save(str(af_path))
-        spark.range(5, 10, numPartitions=1).write.format("delta").mode("append").save(str(af_path))
-    spark.read.format("delta").option("metadataAsDataRead", "true").load(str(af_path)).createOrReplaceTempView(
-        "af_replay"
-    )
+        for start in (0, 5, 10):
+            (
+                spark.range(start, start + 5, numPartitions=1)
+                .write.format("delta")
+                .mode(mode)
+                .option("delta.checkpointInterval", "2")
+                .save(str(source))
+            )
+
+    # Plan a cold read. The checksum lists active files but omits checkpoint tombstones.
+    path = shutil.copytree(source, tmp_path / "cold")
+    log = path / "_delta_log"
+    crc = json.loads((log / f"{2:020}.crc").read_text(encoding="utf-8"))
+    assert len(crc["allFiles"]) == (1 if mode == "overwrite" else 3)
+    checkpoint = pq.read_table(log / f"{2:020}.checkpoint.parquet", columns=["remove"])
+    assert len(checkpoint) - checkpoint["remove"].null_count == (2 if mode == "overwrite" else 0)
+
+    spark.read.format("delta").option("metadataAsDataRead", "true").load(str(path)).createOrReplaceTempView("af_replay")
     try:
         plan = _physical_plan(spark, "SELECT id FROM af_replay")
         assert "DeltaScanByAddsExec" in plan, plan
-        assert "DeltaLogReplayExec" not in plan, plan
-        assert sorted(spark.sql("SELECT id FROM af_replay").collect()) == [(i,) for i in range(10)]
+        assert "DeltaLogReplayExec" in plan, plan
+        expected = range(10, 15) if mode == "overwrite" else range(15)
+        assert sorted(spark.sql("SELECT id FROM af_replay").collect()) == [(i,) for i in expected]
     finally:
         spark.catalog.dropTempView("af_replay")
 

@@ -45,8 +45,6 @@ pub struct DeltaTableSource {
     config: DeltaScanConfig,
     schema: SchemaRef,
     file_selection: DeltaFileSelection,
-    /// Index snapshots materialized during scan planning for catalog DDL invalidation.
-    pub(crate) catalog_table: Option<(String, Vec<String>)>,
     /// Only live reads reload and validate their snapshot across statements.
     pub(crate) reuse_replay_batches: bool,
     /// Necessary conditions for candidate files, never pushed into Parquet.
@@ -116,7 +114,6 @@ impl DeltaTableSource {
             config,
             schema,
             file_selection: DeltaFileSelection::Snapshot,
-            catalog_table: None,
             reuse_replay_batches: false,
             file_predicates: vec![],
         })
@@ -243,7 +240,6 @@ impl MergeCapableSource for DeltaTableSource {
             new_config,
         )
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
-        new_source.catalog_table = self.catalog_table.clone();
         new_source.file_selection = self.file_selection.clone();
         new_source.file_predicates = self.file_predicates.clone();
         Ok(Arc::new(new_source))
@@ -262,7 +258,6 @@ impl MergeCapableSource for DeltaTableSource {
             new_config,
         )
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
-        new_source.catalog_table = self.catalog_table.clone();
         new_source.file_selection = self.file_selection.clone();
         new_source.file_predicates = self.file_predicates.clone();
         Ok(Arc::new(new_source))

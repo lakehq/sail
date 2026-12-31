@@ -40,8 +40,7 @@ use crate::physical_plan::planner::metadata_predicate::{
 use crate::physical_plan::planner::utils::LogReplayOptions;
 use crate::physical_plan::planner::{DeltaPlannerConfig, PlannerContext};
 use crate::physical_plan::{
-    DeltaDiscoveryExec, DeltaScanByAddsExec, INLINE_ADD_BUDGET, add_payload_fits,
-    delta_action_schema, encode_actions,
+    DeltaDiscoveryExec, DeltaScanByAddsExec, delta_action_schema, encode_actions,
 };
 use crate::schema::get_physical_schema;
 use crate::snapshot::cache::{CheckpointPartitionSummary, load_checkpoint_partition_summary};
@@ -53,12 +52,6 @@ pub(crate) enum DeltaFileSource {
     Eager(Arc<Vec<Add>>),
     /// Active files were intentionally omitted and must be reconstructed from the log at runtime.
     Replay,
-}
-
-fn can_inline_replay_adds(adds: &[Add]) -> bool {
-    INLINE_ADD_BUDGET
-        .checked_sub(size_of_val(adds))
-        .is_some_and(|remaining| add_payload_fits(adds, remaining))
 }
 
 pub(crate) async fn plan_delta_scan(
@@ -75,49 +68,6 @@ pub(crate) async fn plan_delta_scan(
     snapshot
         .ensure_data_read_supported()
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
-
-    // A checksum with allFiles suggests a small table, but a matching header alone cannot
-    // establish membership or deletion vectors. Materialize the pinned version through the
-    // snapshot cache before bypassing distributed log replay.
-    let requested_replay = matches!(file_source, DeltaFileSource::Replay);
-    let materialized = if requested_replay
-        && config.commit_version_column_name.is_none()
-        && config.commit_timestamp_column_name.is_none()
-        && snapshot.load_config().catalog_managed_commits.is_none()
-        && snapshot
-            .load_validated_checksum(log_store.as_ref())
-            .await
-            .is_some_and(|crc| crc.all_files.as_deref().is_some_and(can_inline_replay_adds))
-    {
-        let mut full_config = snapshot.load_config().clone();
-        full_config.require_files = true;
-        crate::snapshot::cache::load_cached_delta_snapshot(
-            &session,
-            log_store,
-            &full_config,
-            Some(snapshot.version()),
-            true,
-            None,
-            source
-                .catalog_table
-                .as_ref()
-                .map(|(provider, parts)| (provider.as_str(), parts.as_slice())),
-        )
-        .await
-        .ok()
-        .filter(|full| {
-            full.metadata() == snapshot.metadata()
-                && full.protocol() == snapshot.protocol()
-                && can_inline_replay_adds(full.adds())
-        })
-    } else {
-        None
-    };
-    let (snapshot, file_source) = if let Some(full) = materialized.as_ref() {
-        (full, DeltaFileSource::Eager(full.shared_adds()))
-    } else {
-        (snapshot, file_source)
-    };
 
     let kmode = snapshot.effective_column_mapping_mode();
     let full_logical_schema = source.schema();
@@ -227,7 +177,7 @@ pub(crate) async fn plan_delta_scan(
             datafusion::logical_expr::TableProviderFilterPushDown::Unsupported => {}
         }
     }
-    // Keep unsafe casts in the residual filter only, including when replay uses pinned files.
+    // Keep unsafe casts in the residual filter only.
     parquet_pushdown_filters
         .retain(|filter| !predicate_has_unsafe_bound_cast(filter, &full_logical_schema));
     if kmode != ColumnMappingMode::None {
@@ -406,7 +356,6 @@ pub(crate) async fn plan_delta_scan(
         .is_some_and(|name| logical_schema.field_with_name(name).is_ok());
     let has_row_filter = pushdown_filter.is_some();
     if let DeltaFileSource::Eager(files) = &file_source
-        && !requested_replay
         && !row_index_projected
         && config.row_tracking_columns.is_none()
         // The adds reader materializes block descriptors after file splitting.
@@ -475,6 +424,8 @@ pub(crate) async fn plan_delta_scan(
                 .as_ref()
                 .is_some_and(|expr| predicate_requires_stats(expr, &table_partition_cols));
             let has_pruning_expr = pruning_expr.is_some();
+            // Use the checksum for estimates only. Its active file list does not bound
+            // the checkpoint and tombstones a full driver replay would materialize.
             let crc = snapshot.load_validated_checksum(log_store.as_ref()).await;
             if let Some(crc) = crc.as_deref() {
                 log::debug!(
@@ -813,17 +764,6 @@ mod tests {
     use datafusion::physical_plan::empty::EmptyExec;
 
     use super::*;
-
-    #[test]
-    fn wide_adds_stay_on_the_replay_path() {
-        let add = Add {
-            tags: Some([("tag".to_string(), Some("x".repeat(1024)))].into()),
-            ..Default::default()
-        };
-        assert!(can_inline_replay_adds(std::slice::from_ref(&add)));
-        assert!(!add_payload_fits(std::slice::from_ref(&add), 1024));
-        assert!(!add_payload_fits(&[add.clone(), add], 2048));
-    }
 
     #[test]
     fn align_delta_scan_output_reuses_exact_input() -> Result<()> {
