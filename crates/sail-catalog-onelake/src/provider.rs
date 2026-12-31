@@ -899,11 +899,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
             }
             self.create_dfs_schema_directory(&schema, options.if_not_exists)
                 .await?;
-            return match self.get_catalog_database(&schema_ns).await {
-                Ok(status) => Ok(status),
-                Err(CatalogError::NotFound(_, _)) => Ok(self.dfs_database_status(schema)),
-                Err(e) => Err(e),
-            };
+            return Ok(self.dfs_database_status(schema));
         }
         let status = self.inner.create_database(database, options).await?;
         Ok(self.normalize_database_status(status))
@@ -1536,6 +1532,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::Router;
     use axum::extract::Query;
@@ -1553,6 +1550,7 @@ mod tests {
     struct RecordingCatalog {
         calls: Mutex<Vec<RenameCall>>,
         result: Mutex<Option<CatalogResult<()>>>,
+        database_lookups: AtomicUsize,
         databases: Mutex<Vec<DatabaseStatus>>,
         tables: Mutex<Vec<TableStatus>>,
     }
@@ -1562,6 +1560,7 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 result: Mutex::new(result),
+                database_lookups: AtomicUsize::new(0),
                 databases: Mutex::new(Vec::new()),
                 tables: Mutex::new(Vec::new()),
             }
@@ -1599,6 +1598,7 @@ mod tests {
         }
 
         async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            self.database_lookups.fetch_add(1, Ordering::Relaxed);
             let db: Vec<String> = database.clone().into();
             self.databases
                 .lock()
@@ -1958,7 +1958,7 @@ mod tests {
 
         let ns = OneLakeCatalogProvider::single_level_namespace("dbo");
         let location =
-            "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t";
+            "abfss://My%20R&D@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t";
         let request = |location: String, access| TableStorageCredentialsRequest {
             location,
             access,
@@ -1969,7 +1969,7 @@ mod tests {
         let provider = |token, enabled| {
             OneLakeCatalogProvider::new(
                 "catalog".into(),
-                "My Workspace".into(),
+                "My R&D".into(),
                 "lh".into(),
                 Some("Lakehouse".into()),
                 OneLakeApiKind::Delta,
@@ -2023,7 +2023,9 @@ mod tests {
 
         let configured = provider(Some("test-token".into()), false);
         for other in [
-            location.replace("My%20Workspace", "other"),
+            location.replace("My%20R&D", "other"),
+            location.replace("R&D", "R%2526D"),
+            location.replace("R&D", "r&d"),
             location.replace("lh.Lakehouse", "other.Lakehouse"),
             location.replace("dbo", "other"),
             location.replace(
@@ -2185,6 +2187,8 @@ mod tests {
             )
             .await
             .unwrap();
+        // Only the preflight lookup should depend on Unity discovery.
+        assert_eq!(inner.database_lookups.load(Ordering::Relaxed), 1);
         assert_eq!(status.database, vec!["analytics".to_string()]);
         assert_eq!(
             status.location.as_deref(),
@@ -3389,8 +3393,6 @@ mod tests {
 
     #[tokio::test]
     async fn delta_cascade_deletes_only_after_nonempty_and_successful_table_drops() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         use axum::routing::{delete, get};
 
         let nonempty = r#"{"error_code":"SCHEMA_NOT_EMPTY"}"#;
@@ -3535,8 +3537,6 @@ mod tests {
 
     #[tokio::test]
     async fn delta_restrict_drop_database_uses_dfs_and_never_calls_unity_delete() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         use axum::extract::Path;
         use axum::routing::{delete, head};
 

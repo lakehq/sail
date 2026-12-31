@@ -41,13 +41,25 @@ pub fn canonical_storage_scheme(scheme: &str) -> Cow<'_, str> {
 /// Its Azure client decodes the workspace once, so e.g. R&D and R%26D refer to
 /// the same store, while R%2526D and a differently cased name remain distinct.
 pub fn canonical_storage_authority(url: &Url) -> Cow<'_, str> {
-    let authority = url.authority();
-    let username = url.username();
-    if matches!(url.scheme(), "abfs" | "abfss" | "wasb" | "wasbs")
+    route_authority(
+        url.scheme(),
+        url.authority(),
+        url.username(),
+        url.host_str(),
+    )
+}
+
+fn route_authority<'a>(
+    scheme: &str,
+    authority: &'a str,
+    username: &str,
+    host: Option<&str>,
+) -> Cow<'a, str> {
+    if matches!(scheme, "abfs" | "abfss" | "wasb" | "wasbs")
         && !username.is_empty()
-        && url.password().is_none()
-        && url.port().is_none()
-        && let Some(host) = url.host_str()
+        && let Some(host) = host
+        // Preserve authorities with a password or port verbatim.
+        && authority.split_once('@') == Some((username, host))
         && is_onelake_storage_host(host)
         && let Ok(workspace) = percent_decode_str(username).decode_utf8()
         && !workspace.contains(['/', '\\'])
@@ -430,6 +442,16 @@ impl StorageLocationPrefix {
 
     pub fn authority(&self) -> &str {
         &self.authority
+    }
+
+    /// The authority used by object-store routes, without changing prefix equality.
+    pub fn route_authority(&self) -> Cow<'_, str> {
+        route_authority(
+            self.scheme(),
+            self.authority(),
+            self.username(),
+            self.host(),
+        )
     }
 
     pub fn host(&self) -> Option<&str> {

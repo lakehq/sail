@@ -57,7 +57,7 @@ pub fn storage_route_matches_prefix(
     storage_route_target(location, format).is_some_and(|target| {
         let place = target.canonical_place();
         place.scheme == prefix.scheme()
-            && place.authority == prefix.authority()
+            && place.authority == prefix.route_authority()
             && place.prefix.as_ref() == prefix.decoded_segments().join("/")
     })
 }
@@ -792,6 +792,26 @@ mod tests {
             "https://onelake.dfs.fabric.microsoft.com/"
         );
         assert_eq!(target.prefix.as_ref(), "My Workspace/lake/t%20name");
+    }
+
+    #[test]
+    fn delta_route_matches_equivalent_onelake_authorities_only() {
+        let location = "abfss://R%26D@onelake.dfs.fabric.microsoft.com/lh/Tables/dbo/t";
+        let matches = |raw: &str| {
+            let prefix = StorageLocationPrefix::parse_credential_prefix(raw).unwrap();
+            storage_route_matches_prefix(location, &LakehouseFormat::Delta, &prefix)
+        };
+        let alias = "abfs://R&D@ONELAKE.dfs.fabric.microsoft.com/lh/Tables/dbo/t";
+        assert!(matches(alias));
+        for other in [
+            alias.replace("R&D", "r&D"),
+            alias.replace("R&D", "R%2526D"),
+            alias.replace("ONELAKE", "westus-onelake"),
+            alias.replace(".com/", ".com:8443/"),
+            format!("{alias}/child"),
+        ] {
+            assert!(!matches(&other), "{other}");
+        }
     }
 
     fn unsupported<T>() -> CatalogResult<T> {
