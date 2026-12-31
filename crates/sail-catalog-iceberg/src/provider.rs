@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -2571,18 +2572,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             return drop_single_namespace(database, if_exists).await;
         }
 
-        // Collect all descendant namespaces in post-order (deepest children first) so catalogs
-        // that enforce hierarchical emptiness (such as Apache Polaris) can drop nested trees.
-        let mut post_order = Vec::new();
-        let mut visited = HashSet::new();
-        let mut stack = vec![(database.clone(), false)];
-        visited.insert(Vec::<String>::from(database.clone()));
-
-        while let Some((current, expanded)) = stack.pop() {
-            if expanded {
-                post_order.push(current);
-                continue;
-            }
+        let mut namespaces = Vec::new();
+        let mut visited = HashSet::from([Vec::<String>::from(database.clone())]);
+        let mut stack = vec![database.clone()];
+        while let Some(current) = stack.pop() {
             let current_parts = Vec::<String>::from(current.clone());
             let current_ns_string = catalog_config.namespace_string(&current)?;
             let children = match self
@@ -2612,7 +2605,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     ));
                 }
             };
-            stack.push((current, true));
+            namespaces.push(current);
             for child in children {
                 let child_parts: Vec<String> = child.into();
                 // Guard against servers that ignore the `parent` query parameter.
@@ -2624,7 +2617,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 if visited.insert(child_parts.clone())
                     && let Ok(child_ns) = Namespace::try_from(child_parts)
                 {
-                    stack.push((child_ns, false));
+                    stack.push(child_ns);
                 }
             }
         }
@@ -2637,9 +2630,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .map(|v| !v.trim().eq_ignore_ascii_case("false"))
             .unwrap_or(true);
 
-        let total = post_order.len();
-        for (index, target) in post_order.into_iter().enumerate() {
-            let is_root = index + 1 == total;
+        // A flattened listing can discover a grandchild before its parent.
+        // Only depth guarantees that each namespace is empty when we drop it.
+        namespaces.sort_by_key(|ns| Reverse(ns.tail.len()));
+        for target in namespaces {
+            let is_root = &target == database;
             let ns_string = catalog_config.namespace_string(&target)?;
             let mut namespace_missing = false;
 
@@ -6626,12 +6621,31 @@ mod tests {
             .and(path(ctx.path("/namespaces").as_str()))
             .and(query_param("parent", "parentns"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "namespaces": [["parentns", "childns"]]
+                "namespaces": [
+                    ["parentns", "childns", "leaf"],
+                    ["parentns", "childns"],
+                    ["unrelated"]
+                ]
             })))
             .expect(1)
             .mount(&ctx.server)
             .await;
 
+        // Some catalogs return a flattened list, with the leaf also listed under its parent.
+        let leaf_path = "/namespaces/parentns%1Fchildns%1Fleaf";
+        for kind in ["tables", "views"] {
+            ctx.mock_get_json(
+                &ctx.path(&format!("{leaf_path}/{kind}")),
+                serde_json::json!({ "identifiers": [] }),
+            )
+            .await;
+        }
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path(leaf_path).as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
         let child_path = "/namespaces/parentns%1Fchildns";
         ctx.mock_get_json(
             &ctx.path(&format!("{child_path}/tables")),
@@ -6655,7 +6669,7 @@ mod tests {
             .and(path(ctx.path("/namespaces").as_str()))
             .and(query_param("parent", "parentns\x1fchildns"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "namespaces": []
+                "namespaces": [["parentns", "childns", "leaf"]]
             })))
             .expect(1)
             .mount(&ctx.server)
@@ -6684,6 +6698,24 @@ mod tests {
             )
             .await;
         assert!(result.is_ok(), "{result:?}");
+        let deletes = ctx
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method == "DELETE")
+            .map(|request| request.url.path().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            deletes,
+            [
+                ctx.path(leaf_path),
+                ctx.path(&format!("{child_path}/tables/t1")),
+                ctx.path(child_path),
+                ctx.path("/namespaces/parentns"),
+            ]
+        );
     }
 
     async fn test_drop_database_cascade_propagates_list_tables_failure_impl(name: Option<&str>) {
