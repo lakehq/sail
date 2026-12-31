@@ -2573,10 +2573,11 @@ mod tests {
         use datafusion::common::DataFusionError;
         use datafusion::physical_plan::collect;
         use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-        use object_store::ObjectStoreExt;
         use object_store::memory::InMemory;
         use object_store::path::Path;
+        use object_store::{ObjectStore, ObjectStoreExt};
         use sail_common::spec;
+        use sail_common_datafusion::error::NonRetryableError;
         use sail_delta_lake::physical::DeltaPhysicalPlanner;
         use sail_delta_lake::spec::CommitAction;
         use sail_plan::config::PlanConfig;
@@ -2650,11 +2651,22 @@ mod tests {
         let ignored = plan(CreateTableMode::CreateIfNotExists).await?;
         collect(winner, session.task_ctx()).await?;
         let original = store.get(&first).await?.bytes().await?;
+        let root = Path::from_url_path(url.path())?;
+        let files = store.list_with_delimiter(Some(&root)).await?.objects;
+        assert_eq!(files.len(), 1);
+        let error = collect(loser, session.task_ctx()).await.unwrap_err();
+        let DataFusionError::External(source) = error else {
+            return Err(
+                format!("expected a non-retryable Delta create conflict, got {error}").into(),
+            );
+        };
+        let conflict = source.downcast_ref::<NonRetryableError>().unwrap();
         assert!(matches!(
-            collect(loser, session.task_ctx()).await,
-            Err(DataFusionError::Plan(_))
+            conflict.0.downcast_ref::<DataFusionError>(),
+            Some(DataFusionError::Plan(message)) if message.starts_with("Delta table already exists at path:")
         ));
         collect(ignored, session.task_ctx()).await?;
+        assert_eq!(store.list_with_delimiter(Some(&root)).await?.objects, files);
         assert_eq!(store.get(&first).await?.bytes().await?, original);
         let second = log.join("00000000000000000001.json");
         assert!(matches!(
