@@ -13,6 +13,7 @@ pub enum OneLakeCredentials {
         bearer_token: String,
     },
     Dynamic {
+        workspace: String,
         provider: OnceCell<Arc<OneLakeCredentialProvider>>,
     },
 }
@@ -39,14 +40,18 @@ impl CatalogCredentials for OneLakeCredentials {
     async fn retrieve(&self) -> CatalogResult<Option<String>> {
         match self {
             Self::Static { bearer_token } => Ok(Some(bearer_token.clone())),
-            Self::Dynamic { provider } => {
+            Self::Dynamic {
+                workspace,
+                provider,
+            } => {
                 let provider = provider
                     .get_or_try_init(|| async {
-                        let inner = OneLakeCredentialProvider::from_env().map_err(|e| {
-                            CatalogError::External(format!(
-                                "Failed to build OneLake Azure credential provider: {e}"
-                            ))
-                        })?;
+                        let inner =
+                            OneLakeCredentialProvider::from_env(workspace).map_err(|e| {
+                                CatalogError::External(format!(
+                                    "Failed to build OneLake Azure credential provider: {e}"
+                                ))
+                            })?;
                         Ok::<Arc<OneLakeCredentialProvider>, CatalogError>(Arc::new(inner))
                     })
                     .await?;
@@ -61,15 +66,14 @@ impl CatalogCredentials for OneLakeCredentials {
     }
 
     async fn invalidate(&self, rejected: &str) {
-        if let Self::Dynamic { provider } = self
+        if let Self::Dynamic { provider, .. } = self
             && let Some(provider) = provider.get()
         {
-            provider.invalidate_if_matching(rejected);
+            provider.invalidate_if_matching(rejected).await;
         }
     }
 }
 
-#[expect(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,15 +92,13 @@ mod tests {
 
     #[test]
     fn debug_output_hides_the_dynamic_provider() {
-        let provider = Arc::new(
-            OneLakeCredentialProvider::from_static_token("s3cr3t-token".to_string()).unwrap(),
-        );
         let credentials = OneLakeCredentials::Dynamic {
-            provider: OnceCell::new_with(Some(provider)),
+            workspace: "private-workspace".to_string(),
+            provider: OnceCell::new(),
         };
         let output = format!("{credentials:?}");
         assert!(
-            output.contains("Dynamic") && !output.contains("s3cr3t-token"),
+            output.contains("Dynamic") && !output.contains("private-workspace"),
             "unexpected debug output: {output}"
         );
     }

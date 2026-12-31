@@ -42,7 +42,9 @@ The following environment variables are supported:
 
 - `AZURE_STORAGE_TOKEN`, `AZURE_ACCESS_TOKEN`
 
-  The bearer token for authorizing requests.
+  `AZURE_STORAGE_TOKEN` applies to both Azure Storage and OneLake.
+  If Azure Storage uses an account key, set `AZURE_ACCESS_TOKEN` for OneLake and leave `AZURE_STORAGE_TOKEN` unset.
+  You must replace static tokens when they expire.
 
 - `AZURE_STORAGE_CLIENT_ID`, `AZURE_CLIENT_ID`
 
@@ -60,7 +62,7 @@ The following environment variables are supported:
 
   The authority host used in OAuth flows.
 
-- `AZURE_MSI_ENDPOINT`, `AZURE_IDENTITY_ENDPOINT`
+- `IDENTITY_ENDPOINT`, `AZURE_MSI_ENDPOINT`, `AZURE_IDENTITY_ENDPOINT`
 
   The endpoint for acquiring a managed identity token.
 
@@ -78,13 +80,16 @@ The following environment variables are supported:
 
 - `AZURE_USE_AZURE_CLI`
 
-  Whether to use the Azure CLI to acquire an access token.
+  Set this to `true` to use the Azure CLI for local development.
+  Sail does not fall back to the CLI when managed identity fails.
 
-Sail refreshes dynamically acquired tokens before expiry. During a temporary refresh failure, Sail can reuse a valid cached token until it expires or the service rejects it.
-For externally rotated tokens, set `AZURE_STORAGE_TOKEN_FILE` or `AZURE_ACCESS_TOKEN_FILE` to the token file path. A token supplied directly as a string must be replaced by the caller.
+The Azure provider in `object_store` acquires, caches, and refreshes dynamic tokens.
+Azure Storage and OneLake can share the same Microsoft Entra identity.
+OneLake takes its storage endpoint from the URL and ignores Azure emulator settings.
 
 ::: warning
-Azure account keys and SAS tokens are not supported for OneLake catalog authentication. OneLake requires Microsoft Entra bearer tokens.
+The OneLake catalog requires Microsoft Entra bearer tokens.
+Sail ignores account keys and SAS tokens from the environment for OneLake, but can use scoped SAS credentials returned by the Iceberg catalog to access storage.
 :::
 
 ## Examples

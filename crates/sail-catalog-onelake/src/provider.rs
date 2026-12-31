@@ -106,6 +106,7 @@ impl OneLakeCatalogProvider {
         let credentials = match bearer_token {
             Some(bearer_token) => OneLakeCredentials::Static { bearer_token },
             None => OneLakeCredentials::Dynamic {
+                workspace: workspace.clone(),
                 provider: OnceCell::new(),
             },
         };
