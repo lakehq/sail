@@ -2863,6 +2863,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 .storage_credentials
                 .as_ref()
                 .is_none_or(Vec::is_empty)
+            && !Self::remote_signing_enabled(result.config.as_ref(), catalog_config)
         {
             // Some catalogs serve credentials only via GET /tables/{table}/credentials.
             // Fetch on demand before the CTAS writer runs.
@@ -7010,6 +7011,45 @@ mod tests {
                 .await
                 .unwrap();
             if write {
+                assert!(matches!(
+                    update,
+                    TableStorageCredentialsUpdate::FetchOnDemand
+                ));
+            } else {
+                assert!(matches!(update, TableStorageCredentialsUpdate::NoneIssued));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_table_skips_credential_fetch_when_remote_signing_is_enabled() {
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        for (catalog_signing, table_signing, expect_fetch) in [
+            ("false", Some("true"), false),
+            ("true", None, false),
+            ("true", Some("false"), true),
+        ] {
+            let key = crate::credentials::S3_REMOTE_SIGNING_ENABLED_KEY;
+            let properties = HashMap::from([(key.to_string(), catalog_signing.to_string())]);
+            let ctx =
+                TestContext::new_with_vended_credentials(Some("rest"), properties, true).await;
+            let mut response = create_table_response_with_access_session_hints();
+            response["config"] = serde_json::json!({});
+            if let Some(value) = table_signing {
+                response["config"][key] = serde_json::json!(value);
+            }
+            response
+                .as_object_mut()
+                .unwrap()
+                .remove("storage-credentials");
+            ctx.mock_post_json(&ctx.path("/namespaces/db1/tables"), response)
+                .await;
+            let (_, update) = ctx
+                .catalog
+                .create_table_with_credentials(&namespace, "table1", simple_create_table_options())
+                .await
+                .unwrap();
+            if expect_fetch {
                 assert!(matches!(
                     update,
                     TableStorageCredentialsUpdate::FetchOnDemand
