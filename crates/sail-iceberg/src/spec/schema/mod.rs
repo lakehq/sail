@@ -96,14 +96,7 @@ impl<'de> Deserialize<'de> for Schema {
         let mut id_to_field = HashMap::new();
         SchemaBuilder::index_fields_recursive(struct_type.fields(), &mut id_to_field);
 
-        let mut name_to_id = HashMap::new();
-        let mut id_to_name = HashMap::new();
-        SchemaBuilder::index_names_recursive(
-            struct_type.fields(),
-            "",
-            &mut name_to_id,
-            &mut id_to_name,
-        );
+        let (name_to_id, id_to_name) = SchemaBuilder::build_name_indexes(&struct_type);
 
         let highest_field_id = id_to_field.keys().max().cloned().unwrap_or(0);
 
@@ -216,70 +209,64 @@ impl SchemaBuilder {
     ) -> (HashMap<String, i32>, HashMap<i32, String>) {
         let mut name_to_id = HashMap::new();
         let mut id_to_name = HashMap::new();
-        Self::index_names_recursive(struct_type.fields(), "", &mut name_to_id, &mut id_to_name);
+        for field in struct_type.fields() {
+            Self::index_name(
+                field,
+                &field.name,
+                "",
+                "",
+                false,
+                &mut name_to_id,
+                &mut id_to_name,
+            );
+        }
         (name_to_id, id_to_name)
     }
 
-    fn index_names_recursive(
-        fields: &[NestedFieldRef],
+    fn index_name(
+        field: &NestedFieldRef,
+        name: &str,
         prefix: &str,
+        short_prefix: &str,
+        omit_struct_wrapper: bool,
         name_to_id: &mut HashMap<String, i32>,
         id_to_name: &mut HashMap<i32, String>,
     ) {
-        for field in fields {
-            let full_name = if prefix.is_empty() {
-                field.name.clone()
-            } else {
-                format!("{}.{}", prefix, field.name)
-            };
+        let full = format!("{prefix}{name}");
+        // Properties and reverse lookups use canonical paths. Short names are
+        // lookup aliases only and must never shadow a canonical field.
+        if short_prefix != prefix {
+            name_to_id
+                .entry(format!("{short_prefix}{name}"))
+                .or_insert(field.id);
+        }
+        name_to_id.insert(full.clone(), field.id);
+        id_to_name.insert(field.id, full.clone());
 
-            name_to_id.insert(full_name.clone(), field.id);
-            id_to_name.insert(field.id, full_name.clone());
-
-            match field.field_type.as_ref() {
-                Type::Struct(struct_type) => {
-                    Self::index_names_recursive(
-                        struct_type.fields(),
-                        &full_name,
-                        name_to_id,
-                        id_to_name,
-                    );
+        if matches!(field.field_type.as_ref(), Type::Primitive(_)) {
+            return;
+        }
+        let prefix = format!("{full}.");
+        let short = if omit_struct_wrapper && matches!(field.field_type.as_ref(), Type::Struct(_)) {
+            short_prefix.to_string()
+        } else {
+            format!("{short_prefix}{name}.")
+        };
+        let mut visit = |child: &NestedFieldRef, name: &str, omit| {
+            Self::index_name(child, name, &prefix, &short, omit, name_to_id, id_to_name);
+        };
+        match field.field_type.as_ref() {
+            Type::Struct(s) => {
+                for child in s.fields() {
+                    visit(child, &child.name, false);
                 }
-                Type::List(list_type) => {
-                    let element_name = format!("{}.element", full_name);
-                    name_to_id.insert(element_name.clone(), list_type.element_field.id);
-                    id_to_name.insert(list_type.element_field.id, element_name);
-
-                    if let Type::Struct(struct_type) = list_type.element_field.field_type.as_ref() {
-                        Self::index_names_recursive(
-                            struct_type.fields(),
-                            &full_name,
-                            name_to_id,
-                            id_to_name,
-                        );
-                    }
-                }
-                Type::Map(map_type) => {
-                    let key_name = format!("{}.key", full_name);
-                    let value_name = format!("{}.value", full_name);
-
-                    name_to_id.insert(key_name.clone(), map_type.key_field.id);
-                    id_to_name.insert(map_type.key_field.id, key_name);
-
-                    name_to_id.insert(value_name.clone(), map_type.value_field.id);
-                    id_to_name.insert(map_type.value_field.id, value_name.clone());
-
-                    if let Type::Struct(struct_type) = map_type.value_field.field_type.as_ref() {
-                        Self::index_names_recursive(
-                            struct_type.fields(),
-                            &value_name,
-                            name_to_id,
-                            id_to_name,
-                        );
-                    }
-                }
-                _ => {}
             }
+            Type::List(list) => visit(&list.element_field, "element", true),
+            Type::Map(map) => {
+                visit(&map.key_field, "key", false);
+                visit(&map.value_field, "value", true);
+            }
+            Type::Primitive(_) => {}
         }
     }
 

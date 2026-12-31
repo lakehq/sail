@@ -11,6 +11,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use url::Url;
 
 use super::IcebergMetadataRelationType;
+use crate::datasource::splits::SplitOptions;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::physical_plan::metadata_relation_exec::{
     IcebergMetadataRelationExec, MetadataRelationScan, MetadataScanSource,
@@ -82,7 +83,9 @@ pub(crate) async fn metadata_relation_provider_for_table(
         None
     };
     let schema = relation_type.schema(table.metadata())?;
+    let splits = SplitOptions::new(options, &table.metadata().properties)?;
     Ok(Arc::new(IcebergMetadataRelationProvider {
+        splits,
         table,
         relation_type,
         snapshot_id,
@@ -91,6 +94,7 @@ pub(crate) async fn metadata_relation_provider_for_table(
 }
 
 struct IcebergMetadataRelationProvider {
+    splits: SplitOptions,
     table: Arc<Table>,
     relation_type: IcebergMetadataRelationType,
     snapshot_id: Option<i64>,
@@ -128,19 +132,21 @@ impl TableProvider for IcebergMetadataRelationProvider {
         let source = if self.relation_type.uses_manifest_entry_scan() {
             let (manifest_scope, selection) =
                 self.relation_type.manifest_scan_config(self.snapshot_id)?;
-            MetadataScanSource::ManifestEntries {
-                groups: balance_by_size(
-                    scan_manifests(
-                        self.table.store_context(),
-                        self.table.metadata(),
-                        &manifest_scope,
-                    )
-                    .await?,
+            let manifests = scan_manifests(
+                self.table.store_context(),
+                self.table.metadata(),
+                &manifest_scope,
+            )
+            .await?;
+            let groups = match self.splits.plan(session, true)? {
+                Some(plan) => plan.manifests(manifests),
+                None => balance_by_size(
+                    manifests,
                     session.config().target_partitions(),
                     |manifest| manifest.manifest_length.max(0) as u64,
                 ),
-                selection,
-            }
+            };
+            MetadataScanSource::ManifestEntries { groups, selection }
         } else {
             MetadataScanSource::TableMetadata
         };

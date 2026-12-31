@@ -306,17 +306,23 @@
 
 - key: split_size
   description: Override the read split target size.
-  supported: false
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_u64
+  supported: true
   rust_type: "Option<u64>"
   scopes: [read]
   origins:
     - type: option
-      keys: [split-size]
+      keys: [split-size, splitSize]
       parser: crate::options::parsers::parse_optional_u64
 
 - key: lookback
   description: Override split planning lookback.
-  supported: false
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_usize
+  supported: true
   rust_type: "Option<usize>"
   scopes: [read]
   origins:
@@ -326,12 +332,15 @@
 
 - key: file_open_cost
   description: Override split open file cost.
-  supported: false
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_u64
+  supported: true
   rust_type: "Option<u64>"
   scopes: [read]
   origins:
     - type: option
-      keys: [file-open-cost]
+      keys: [file-open-cost, fileOpenCost]
       parser: crate::options::parsers::parse_optional_u64
 
 - key: vectorization_enabled
@@ -980,6 +989,44 @@
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 
+- key: bloom_filter_max_bytes
+  description: Maximum Parquet Bloom filter bitset size per column and row group (default 1 MiB).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_usize
+  supported: true
+  rust_type: "Option<usize>"
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.parquet.bloom-filter-max-bytes]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_usize
+
+- key: parquet_column_properties
+  description: |
+    Per-column Parquet settings. Append the Iceberg column path to each prefix.
+    Bloom filters require explicit enablement on the column. Float and double
+    columns omit Bloom filters and dictionary encoding to preserve signed-zero equality.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.parquet.bloom-filter-fpp.column.
+        - write.parquet.bloom-filter-ndv.column.
+        - write.parquet.bloom-filter-enabled.column.
+        - write.parquet.stats-enabled.column.
+        - write.parquet.compression-codec.column.
+        - write.parquet.compression-level.column.
+        - write.parquet.dict-encoding-enabled.column.
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_string
+
 - key: write_parquet_properties
   description: Iceberg table properties controlling Parquet data and delete file writes.
   supported: false
@@ -1002,11 +1049,6 @@
         - write.delete.parquet.row-group-check-min-record-count
         - write.parquet.row-group-check-max-record-count
         - write.delete.parquet.row-group-check-max-record-count
-        - write.parquet.bloom-filter-max-bytes
-        - write.parquet.bloom-filter-fpp.column.
-        - write.parquet.bloom-filter-ndv.column.
-        - write.parquet.bloom-filter-enabled.column.
-        - write.parquet.stats-enabled.column.
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 
@@ -1062,21 +1104,75 @@
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 
-- key: read_split_properties
-  description: Iceberg table properties controlling scan split planning.
-  supported: false
-  rust_type: String
+- key: split_target_size
+  description: Target data scan task size in bytes (default 128 MiB).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_u64
+  supported: true
+  rust_type: "Option<u64>"
   scopes: [read]
   origins:
     - type: table_property
-      keys:
-        - read.split.target-size
-        - read.split.metadata-target-size
-        - read.split.planning-lookback
-        - read.split.open-file-cost
-        - read.split.adaptive-size.enabled
+      keys: [read.split.target-size]
       case_sensitive: true
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_u64
+
+- key: metadata_split_target_size
+  description: Target manifest scan task size in bytes (default 32 MiB).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_u64
+  supported: true
+  rust_type: "Option<u64>"
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [read.split.metadata-target-size]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_u64
+
+- key: split_lookback
+  description: Number of open groups considered during split planning (default 10).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_usize
+  supported: true
+  rust_type: "Option<usize>"
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [read.split.planning-lookback]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_usize
+
+- key: split_open_file_cost
+  description: Minimum weight in bytes per scan split (default 4 MiB).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_u64
+  supported: true
+  rust_type: "Option<u64>"
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [read.split.open-file-cost]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_u64
+
+- key: adaptive_split_size
+  description: Reduce the split target to use available parallelism (default true).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_bool
+  supported: true
+  rust_type: "Option<bool>"
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [read.split.adaptive-size.enabled]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_bool
 
 - key: read_vectorization_properties
   description: Iceberg table properties controlling vectorized reads.
@@ -1106,19 +1202,47 @@
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 
-- key: write_object_storage_properties
-  description: Iceberg table properties controlling object-storage write layout.
-  supported: false
-  rust_type: String
+- key: object_storage_enabled
+  description: Distribute data and delete files across hashed prefixes.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_bool
+  supported: true
+  rust_type: "Option<bool>"
   scopes: [write]
   origins:
     - type: table_property
-      keys:
-        - write.object-storage.enabled
-        - write.object-storage.partitioned-paths
-        - write.object-storage.path
+      keys: [write.object-storage.enabled]
       case_sensitive: true
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_bool
+
+- key: object_storage_partitioned_paths
+  description: Include partition directories under the hash prefix (default true).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_bool
+  supported: true
+  rust_type: "Option<bool>"
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.object-storage.partitioned-paths]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_bool
+
+- key: object_storage_path
+  description: Legacy storage root for hashed files when write.data.path is unset.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.object-storage.path]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_string
 
 - key: write_location_provider_impl
   description: Iceberg table property selecting a write location provider implementation.

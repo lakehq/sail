@@ -18,7 +18,9 @@ use url::Url;
 use crate::operations::write::arrow_parquet::{ArrowParquetWriter, ParquetObjectSink};
 use crate::operations::write::base_writer::DataFileWriter;
 use crate::operations::write::config::WriterConfig;
-use crate::operations::write::file_writer::location_generator::DefaultLocationGenerator;
+use crate::operations::write::file_writer::location_generator::{
+    DataLayout, DefaultLocationGenerator,
+};
 use crate::operations::write::partition::split_record_batch_by_partition;
 use crate::operations::write::variant_shredding::{
     VariantShreddingPlan, apply_variant_shredding_plan, build_variant_shredding_plan,
@@ -76,6 +78,11 @@ impl IcebergTableWriter {
             partition_spec_id,
             stats_accumulator: None,
         }
+    }
+
+    pub(crate) fn with_data_layout(mut self, layout: DataLayout) -> Self {
+        self.generator.layout = layout;
+        self
     }
 
     pub(crate) fn with_stats_accumulator(

@@ -946,7 +946,12 @@ fn commit_schema(
     let column_property_prefixes = [
         "write.metadata.metrics.column.",
         "write.parquet.bloom-filter-enabled.column.",
+        "write.parquet.bloom-filter-fpp.column.",
+        "write.parquet.bloom-filter-ndv.column.",
         "write.parquet.stats-enabled.column.",
+        "write.parquet.compression-codec.column.",
+        "write.parquet.compression-level.column.",
+        "write.parquet.dict-encoding-enabled.column.",
     ];
     metadata.properties = metadata
         .properties

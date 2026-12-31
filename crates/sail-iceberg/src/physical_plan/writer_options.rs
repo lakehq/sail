@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use datafusion_common::{DataFusionError, Result};
 use parquet::basic::{Compression, GzipLevel, ZstdLevel};
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::OptionLayer;
@@ -224,39 +224,7 @@ impl IcebergWriterExecOptions {
                 .get("write.parquet.compression-level")
                 .map(String::as_str)
         });
-        let invalid = |error: String| {
-            DataFusionError::Plan(format!(
-                "Invalid Iceberg Parquet compression {codec}: {error}"
-            ))
-        };
-        let compression = match codec.to_ascii_lowercase().as_str() {
-            "uncompressed" | "none" => Compression::UNCOMPRESSED,
-            "snappy" => Compression::SNAPPY,
-            "lz4" | "lz4_raw" => Compression::LZ4_RAW,
-            "zstd" => Compression::ZSTD(match level {
-                Some(level) => ZstdLevel::try_new(
-                    level
-                        .parse()
-                        .map_err(|error: std::num::ParseIntError| invalid(error.to_string()))?,
-                )
-                .map_err(|error| invalid(error.to_string()))?,
-                None => ZstdLevel::default(),
-            }),
-            "gzip" => Compression::GZIP(match level {
-                Some(level) => GzipLevel::try_new(
-                    level
-                        .parse()
-                        .map_err(|error: std::num::ParseIntError| invalid(error.to_string()))?,
-                )
-                .map_err(|error| invalid(error.to_string()))?,
-                None => GzipLevel::default(),
-            }),
-            _ => {
-                return datafusion_common::plan_err!(
-                    "Unsupported Iceberg Parquet compression codec: {codec}"
-                );
-            }
-        };
+        let compression = parquet_compression(codec, level)?;
         let positive = |key: &str, default: usize| -> Result<usize> {
             let value = properties
                 .get(key)
@@ -379,6 +347,184 @@ fn parse_bool_property(key: &str, value: &str) -> Result<bool> {
     }
 }
 
+fn parquet_compression(codec: &str, level: Option<&str>) -> Result<Compression> {
+    let invalid = |error: String| {
+        DataFusionError::Plan(format!(
+            "Invalid Iceberg Parquet compression {codec}: {error}"
+        ))
+    };
+    let compression = match codec.to_ascii_lowercase().as_str() {
+        "uncompressed" | "none" => Compression::UNCOMPRESSED,
+        "snappy" => Compression::SNAPPY,
+        "lz4" | "lz4_raw" => Compression::LZ4_RAW,
+        "zstd" => Compression::ZSTD(match level {
+            Some(level) => ZstdLevel::try_new(
+                level
+                    .parse()
+                    .map_err(|error: std::num::ParseIntError| invalid(error.to_string()))?,
+            )
+            .map_err(|error| invalid(error.to_string()))?,
+            None => ZstdLevel::default(),
+        }),
+        "gzip" => Compression::GZIP(match level {
+            Some(level) => GzipLevel::try_new(
+                level
+                    .parse()
+                    .map_err(|error: std::num::ParseIntError| invalid(error.to_string()))?,
+            )
+            .map_err(|error| invalid(error.to_string()))?,
+            None => GzipLevel::default(),
+        }),
+        _ => {
+            return datafusion_common::plan_err!(
+                "Unsupported Iceberg Parquet compression codec: {codec}"
+            );
+        }
+    };
+    Ok(compression)
+}
+
+pub(super) fn apply_column_properties(
+    props: WriterProperties,
+    properties: &HashMap<String, String>,
+    schema: &crate::spec::Schema,
+) -> Result<WriterProperties> {
+    const MAX_BYTES: &str = "write.parquet.bloom-filter-max-bytes";
+    const ENABLED: &str = "write.parquet.bloom-filter-enabled.column.";
+    const STATS: &str = "write.parquet.stats-enabled.column.";
+    let max_bytes = properties
+        .get(MAX_BYTES)
+        .map(|v| parse_usize_property(MAX_BYTES, v))
+        .transpose()?
+        .unwrap_or(1024 * 1024);
+    if !(32..=i32::MAX as usize).contains(&max_bytes) {
+        return datafusion_common::plan_err!(
+            "Iceberg {MAX_BYTES} must be between 32 and {}",
+            i32::MAX
+        );
+    }
+    let arrow = crate::datasource::type_converter::iceberg_schema_to_arrow(schema)?;
+    if !properties
+        .keys()
+        .any(|k| k.starts_with("write.parquet.") && k.contains(".column."))
+        && !arrow
+            .flattened_fields()
+            .iter()
+            .any(|f| f.data_type().is_floating())
+    {
+        return Ok(props);
+    }
+    let parquet = parquet::arrow::ArrowSchemaConverter::new()
+        .with_coerce_types(props.coerce_types())
+        .convert(&arrow)?;
+    let mut builder = props.clone().into_builder();
+    for column in parquet.columns() {
+        // Field IDs connect Iceberg paths to Parquet list and map wrappers.
+        let info = column.self_type().get_basic_info();
+        if !info.has_id() {
+            continue;
+        }
+        let Some(name) = schema.name_by_field_id(info.id()) else {
+            continue;
+        };
+        let path = column.path();
+        // Spark's dictionary and Bloom filters distinguish signed zeros, so
+        // either can discard rows matching SQL equality even when explicitly enabled.
+        let floating = matches!(
+            column.physical_type(),
+            parquet::basic::Type::FLOAT | parquet::basic::Type::DOUBLE
+        );
+        if floating {
+            builder = builder.set_column_dictionary_enabled(path.clone(), false);
+        } else if let Some(value) = properties.get(&format!(
+            "write.parquet.dict-encoding-enabled.column.{name}"
+        )) {
+            builder = builder
+                .set_column_dictionary_enabled(path.clone(), value.eq_ignore_ascii_case("true"));
+        }
+        let codec = properties.get(&format!("write.parquet.compression-codec.column.{name}"));
+        let level = properties.get(&format!("write.parquet.compression-level.column.{name}"));
+        if let Some(level) = level
+            && level.parse::<i32>().is_err()
+        {
+            return datafusion_common::plan_err!(
+                "Invalid Iceberg compression level for column {name}: {level}"
+            );
+        }
+        if codec.is_some() || level.is_some() {
+            let compression = match codec {
+                Some(codec) => parquet_compression(codec, level.map(String::as_str))?,
+                None => match props.compression(path) {
+                    Compression::GZIP(_) => parquet_compression("gzip", level.map(String::as_str))?,
+                    Compression::ZSTD(_) => parquet_compression("zstd", level.map(String::as_str))?,
+                    other => other,
+                },
+            };
+            builder = builder.set_column_compression(path.clone(), compression);
+        }
+        if let Some(value) = properties.get(&format!("{STATS}{name}")) {
+            let stats = if value.eq_ignore_ascii_case("true") {
+                EnabledStatistics::Page
+            } else {
+                EnabledStatistics::None
+            };
+            builder = builder.set_column_statistics_enabled(path.clone(), stats);
+        }
+        if floating
+            || !properties
+                .get(&format!("{ENABLED}{name}"))
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        {
+            continue;
+        }
+        let (fpp, ndv) = bloom_filter_size(properties, name, max_bytes)?;
+        builder = builder
+            .set_column_bloom_filter_fpp(path.clone(), fpp)
+            .set_column_bloom_filter_max_ndv(path.clone(), ndv);
+    }
+    Ok(builder.build())
+}
+
+fn bloom_filter_size(
+    properties: &HashMap<String, String>,
+    name: &str,
+    max_bytes: usize,
+) -> Result<(f64, u64)> {
+    let fpp_key = format!("write.parquet.bloom-filter-fpp.column.{name}");
+    let ndv_key = format!("write.parquet.bloom-filter-ndv.column.{name}");
+    let fpp = match properties.get(&fpp_key) {
+        None => 0.01,
+        Some(v) => v
+            .parse::<f64>()
+            .ok()
+            .filter(|p| *p > 0.0 && *p < 1.0)
+            .ok_or_else(|| {
+                datafusion_common::plan_datafusion_err!("Invalid Iceberg {fpp_key}: {v}")
+            })?,
+    };
+    let ndv = match properties.get(&ndv_key) {
+        None => u64::MAX,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+            .ok_or_else(|| {
+                datafusion_common::plan_datafusion_err!("Invalid Iceberg {ndv_key}: {v}")
+            })?,
+    };
+    // Arrow sizes an eight-hash split-block filter from NDV and FPP, then rounds
+    // up to a power of two. Invert that sizing rule at the largest allowed block.
+    let capacity = 1usize << max_bytes.ilog2();
+    let per_byte = -(1.0 - fpp.powf(0.125)).ln();
+    let limit = (capacity as f64 * per_byte) as u64;
+    if limit == 0 {
+        return datafusion_common::plan_err!(
+            "Iceberg {fpp_key} cannot fit in write.parquet.bloom-filter-max-bytes={max_bytes}"
+        );
+    }
+    Ok((fpp, ndv.min(limit)))
+}
+
 fn parse_usize_property(key: &str, value: &str) -> Result<usize> {
     value.parse::<usize>().map_err(|_| {
         DataFusionError::Plan(format!(
@@ -444,6 +590,110 @@ mod tests {
             assert!(err.is_err(), "expected error for {invalid}");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn floating_column_settings_cannot_enable_signed_zero_pruning() -> Result<()> {
+        use crate::spec::{NestedField, PrimitiveType, Type};
+
+        for ty in [PrimitiveType::Float, PrimitiveType::Double] {
+            let schema = crate::spec::Schema::builder()
+                .with_fields([Arc::new(NestedField::optional(1, "v", Type::Primitive(ty)))])
+                .build()
+                .map_err(DataFusionError::Plan)?;
+            let properties = HashMap::from([
+                (
+                    "write.parquet.bloom-filter-enabled.column.v".into(),
+                    "true".into(),
+                ),
+                (
+                    "write.parquet.dict-encoding-enabled.column.v".into(),
+                    "true".into(),
+                ),
+            ]);
+            let props = apply_column_properties(WriterProperties::default(), &properties, &schema)?;
+            let path = "v".into();
+            assert!(!props.dictionary_enabled(&path));
+            assert!(props.bloom_filter_properties(&path).is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn column_settings_control_persisted_parquet_filters_and_statistics() -> Result<()> {
+        use parquet::bloom_filter::Sbbf;
+
+        use crate::spec::{NestedField, PrimitiveType, Type};
+        let iceberg = crate::spec::Schema::builder()
+            .with_fields(["key", "payload"].into_iter().enumerate().map(|(i, name)| {
+                Arc::new(NestedField::optional(
+                    i as i32 + 1,
+                    name,
+                    Type::Primitive(PrimitiveType::Int),
+                ))
+            }))
+            .build()
+            .map_err(DataFusionError::Plan)?;
+        let schema = Arc::new(crate::datasource::type_converter::iceberg_schema_to_arrow(
+            &iceberg,
+        )?);
+        let mut properties = HashMap::from([
+            (
+                "write.parquet.bloom-filter-enabled.column.key".into(),
+                "true".into(),
+            ),
+            (
+                "write.parquet.bloom-filter-ndv.column.key".into(),
+                "100000".into(),
+            ),
+            (
+                "write.parquet.bloom-filter-fpp.column.key".into(),
+                "0.001".into(),
+            ),
+            ("write.parquet.bloom-filter-max-bytes".into(), "100".into()),
+            (
+                "write.parquet.bloom-filter-ndv.column.payload".into(),
+                "2".into(),
+            ),
+            (
+                "write.parquet.stats-enabled.column.payload".into(),
+                "false".into(),
+            ),
+        ]);
+        let props = apply_column_properties(WriterProperties::default(), &properties, &iceberg)?;
+        let filter = props
+            .bloom_filter_properties(&"key".into())
+            .expect("key filter");
+        assert_eq!(filter.fpp(), 0.001);
+        let mut writer = ArrowParquetWriter::try_new(&schema, props, Vec::new())
+            .map_err(DataFusionError::Execution)?;
+        let values = Arc::new(Int32Array::from_iter_values(0..100));
+        writer
+            .write_batch(&RecordBatch::try_new(schema, vec![values.clone(), values])?)
+            .await
+            .map_err(DataFusionError::Execution)?;
+        let (bytes, meta) = writer.close().await.map_err(DataFusionError::Execution)?;
+        let bytes = bytes::Bytes::from(bytes);
+        let group = meta.parquet_metadata.row_group(0);
+        let filter =
+            Sbbf::read_from_column_chunk(group.column(0), &bytes)?.expect("persisted filter");
+        assert_eq!(filter.num_blocks(), 2);
+        assert!((0i32..100).all(|v| filter.check(&v)));
+        assert!(group.column(0).statistics().is_some());
+        assert!(group.column(1).statistics().is_none());
+        assert!(Sbbf::read_from_column_chunk(group.column(1), &bytes)?.is_none());
+        for (key, value) in [("fpp", "0"), ("fpp", "NaN"), ("fpp", "1"), ("ndv", "0")] {
+            let key = format!("write.parquet.bloom-filter-{key}.column.key");
+            let prev = properties
+                .insert(key.clone(), value.into())
+                .expect("property");
+            assert!(
+                apply_column_properties(WriterProperties::default(), &properties, &iceberg)
+                    .is_err()
+            );
+            properties.insert(key, prev);
+        }
         Ok(())
     }
 

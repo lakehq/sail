@@ -202,7 +202,19 @@ impl r#gen::IcebergReadOptions {
     pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         validate_snapshot_selectors(&options)?;
         let mut partial = r#gen::IcebergReadPartialOptions::initialize();
-        for layer in options {
+        for mut layer in options {
+            // Iceberg's SparkConfParser tries the hyphenated key before its
+            // camel-case alias, independent of the order in the options map.
+            if let OptionLayer::OptionList { items } = &mut layer {
+                for (key, alias) in [
+                    ("split-size", "splitSize"),
+                    ("file-open-cost", "fileOpenCost"),
+                ] {
+                    if items.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                        items.retain(|(k, _)| !k.eq_ignore_ascii_case(alias));
+                    }
+                }
+            }
             partial.merge(layer.build_partial_options()?);
         }
         partial.finalize()

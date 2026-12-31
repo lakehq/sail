@@ -290,6 +290,8 @@ impl Table {
 
     /// Build an Iceberg table scan that reflects the requested snapshot options.
     pub fn new_scan(&self, options: &IcebergReadOptions) -> Result<IcebergScan> {
+        let splits =
+            crate::datasource::splits::SplitOptions::new(options, &self.metadata.properties)?;
         if options.start_snapshot_id.is_none()
             && self.metadata.current_snapshot().is_none()
             && !options.has_snapshot_selector()
@@ -303,6 +305,7 @@ impl Table {
                 self.metadata.partition_specs.clone(),
                 self.metadata.default_spec_id,
             )?;
+            read_scan.splits = splits;
             read_scan.set_table_metadata(&self.metadata)?;
             return Ok(read_scan
                 .with_metadata_as_data_read(options.metadata_as_data_read)
@@ -316,6 +319,7 @@ impl Table {
             partition_specs,
             self.metadata.default_spec_id,
         )?;
+        read_scan.splits = splits;
         read_scan.set_table_metadata(&self.metadata)?;
         if let Some(start) = options.start_snapshot_id {
             // The lazy manifest reader can only scan one snapshot, and incremental appends

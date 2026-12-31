@@ -5,19 +5,41 @@ use std::collections::HashMap;
 use datafusion_common::{DataFusionError, Result};
 use url::Url;
 
+use crate::operations::write::file_writer::location_generator::object_storage_enabled;
+
 pub(crate) fn resolve_data_location_from_options_and_properties(
     write_data_path: Option<&str>,
     write_folder_storage_path: Option<&str>,
     properties: &HashMap<String, String>,
     table_url: &Url,
 ) -> Result<Url> {
-    if let Some(data_location) = resolve_data_location_from_property_value(
-        write_data_path.or(write_folder_storage_path),
+    // Catalog options can already include the legacy folder property. In object
+    // storage mode it must come after both the data path and object storage path.
+    let write_data_path = write_data_path.filter(|v| !v.trim().is_empty());
+    let write_folder_storage_path = write_folder_storage_path.filter(|v| !v.trim().is_empty());
+    let property = |name: &str| properties.get(name).map(String::as_str);
+    let path = if object_storage_enabled(properties) {
+        write_data_path
+            .or_else(|| property("write.data.path"))
+            .or_else(|| property("write.object-storage.path"))
+            .or(write_folder_storage_path)
+    } else {
+        write_data_path
+            .or(write_folder_storage_path)
+            .or_else(|| property("write.data.path"))
+    };
+    resolve_data_location_from_property_value(
+        path.or_else(|| property("write.folder-storage.path")),
         table_url,
-    )? {
-        return Ok(data_location);
-    }
-    resolve_data_location_from_properties(properties, table_url)
+    )?
+    .map_or_else(
+        || {
+            table_url.join("data/").map_err(|error| {
+                DataFusionError::Plan(format!("Invalid default Iceberg data path: {error}"))
+            })
+        },
+        Ok,
+    )
 }
 
 pub(crate) fn resolve_data_location_from_property_value(
@@ -220,21 +242,7 @@ pub(crate) fn resolve_data_location_from_properties(
     properties: &HashMap<String, String>,
     table_url: &Url,
 ) -> Result<Url> {
-    resolve_data_location_from_property_value(
-        properties
-            .get("write.data.path")
-            .or_else(|| properties.get("write.folder-storage.path"))
-            .map(String::as_str),
-        table_url,
-    )?
-    .map_or_else(
-        || {
-            table_url.join("data/").map_err(|error| {
-                DataFusionError::Plan(format!("Invalid default Iceberg data path: {error}"))
-            })
-        },
-        Ok,
-    )
+    resolve_data_location_from_options_and_properties(None, None, properties, table_url)
 }
 
 pub(crate) fn parquet_file_name(file_prefix: &str) -> String {

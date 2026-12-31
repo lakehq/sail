@@ -48,6 +48,7 @@ use crate::lake_source::{IcebergReadPurpose, load_iceberg_read_table};
 use crate::operations::snapshot::{CreatedPathCleanup, assign_manifest_row_ids};
 use crate::operations::write::arrow_parquet::ArrowParquetWriter;
 use crate::operations::write::base_writer::DataFileWriter;
+use crate::operations::write::file_writer::location_generator::DataLocation;
 use crate::options::session_snapshot_properties;
 use crate::physical_plan::write_location;
 use crate::spec::delete_index::{PartitionKey, PositionDeleteFile};
@@ -1147,6 +1148,7 @@ impl RewritePositionDeleteFiles {
         };
         let data_url =
             write_location::resolve_data_location_from_properties(&metadata.properties, table_url)?;
+        let data_url = DataLocation::new(data_url, table_url, &metadata.properties);
 
         let current_schema = metadata.current_schema().ok_or_else(|| {
             DataFusionError::Execution("Iceberg table metadata is missing current schema".into())
@@ -1785,6 +1787,8 @@ impl RewritePositionDeleteFiles {
                     let staged_budget = Arc::clone(&staged_budget);
                     let cleanup = Arc::clone(cleanup);
                     let data_url = data_url.clone();
+                    let specs_by_id = &specs_by_id;
+                    let source_schema_by_spec = &source_schema_by_spec;
                     let parquet_properties = parquet_properties.clone();
                     async move {
                         let live_in_partition = live_data_files.get(&group.partition_key);
@@ -1802,10 +1806,25 @@ impl RewritePositionDeleteFiles {
                                 MemoryGuard::new(Arc::clone(&staged_budget.memory_tracker)),
                             )
                         } else {
+                            let spec = specs_by_id.get(&group.spec_id).ok_or_else(|| {
+                                DataFusionError::Execution(format!(
+                                    "Missing partition spec {}",
+                                    group.spec_id
+                                ))
+                            })?;
+                            let schema = source_schema_by_spec
+                                .get(&group.spec_id)
+                                .map_or(current_schema, |(schema, _)| schema.as_ref());
+                            let partition_dir = data_url.layout.delete_partition_dir(
+                                spec,
+                                schema,
+                                &group.partition,
+                            )?;
                             encode_v2_position_delete_files(
                                 &store,
                                 &cleanup,
                                 &data_url,
+                                &partition_dir,
                                 group.spec_id,
                                 &group.partition,
                                 tracked,
@@ -3081,7 +3100,8 @@ impl<'a> StringColumnRef<'a> {
 async fn encode_v2_position_delete_files(
     store: &StoreContext,
     cleanup: &Mutex<TrackedCleanup>,
-    data_url: &Url,
+    data_url: &DataLocation,
+    partition_dir: &str,
     spec_id: i32,
     partition: &[Option<Literal>],
     tracked: TrackedPositionMap,
@@ -3153,6 +3173,7 @@ async fn encode_v2_position_delete_files(
                     drop(writer_mem_guard);
                     let (file_path, bytes, df, guard) = finish_v2_delete_parquet(
                         data_url,
+                        partition_dir,
                         spec_id,
                         partition,
                         writer,
@@ -3286,9 +3307,15 @@ async fn encode_v2_position_delete_files(
                 } else {
                     None
                 };
-                let (file_path, bytes, df, guard) =
-                    finish_v2_delete_parquet(data_url, spec_id, partition, writer, single_ref)
-                        .await?;
+                let (file_path, bytes, df, guard) = finish_v2_delete_parquet(
+                    data_url,
+                    partition_dir,
+                    spec_id,
+                    partition,
+                    writer,
+                    single_ref,
+                )
+                .await?;
                 stage_object_now(store, cleanup, &file_path, bytes, guard).await?;
                 out_guard.try_grow(
                     estimate_data_file_bytes(&df)
@@ -3303,7 +3330,8 @@ async fn encode_v2_position_delete_files(
 }
 
 async fn finish_v2_delete_parquet(
-    data_url: &Url,
+    data_url: &DataLocation,
+    partition_dir: &str,
     spec_id: i32,
     partition: &[Option<Literal>],
     writer: ArrowParquetWriter<BudgetedParquetBuffer>,
@@ -3311,8 +3339,10 @@ async fn finish_v2_delete_parquet(
 ) -> Result<(String, object_store::PutPayload, DataFile, StagedBytesGuard)> {
     let (buffer, meta) = writer.close().await.map_err(DataFusionError::Execution)?;
     let (payload, guard) = buffer.into_parts();
-    let relative_path = write_location::parquet_file_name("delete");
-    let delete_file_path = write_location::manifest_file_path(data_url, &relative_path);
+    let relative_path = data_url
+        .layout
+        .relative_path(partition_dir, write_location::parquet_file_name("delete"));
+    let delete_file_path = write_location::manifest_file_path(&data_url.url, &relative_path);
     let mut delete_file =
         DataFileWriter::new(spec_id, delete_file_path.clone(), partition.to_vec())
             .finish_without_bounds(meta)
@@ -3876,7 +3906,8 @@ mod tests {
     #[tokio::test]
     async fn enforces_read_budget_on_precounted_data_manifests_and_memory_limits() {
         let table_url = Url::parse("memory://bucket/table/").expect("url");
-        let data_url = Url::parse("memory://bucket/table/data/").expect("data url");
+        let data_url =
+            DataLocation::from(Url::parse("memory://bucket/table/data/").expect("data url"));
         let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
 
         let schema = Arc::new(
@@ -3913,6 +3944,7 @@ mod tests {
             &store,
             &setup_cleanup,
             &data_url,
+            "",
             0,
             &[],
             tracked,
@@ -4141,7 +4173,8 @@ mod tests {
         use datafusion::logical_expr::{col, lit};
 
         let table_url = Url::parse("memory://bucket/part-table/").expect("url");
-        let data_url = Url::parse("memory://bucket/part-table/data/").expect("data url");
+        let data_url =
+            DataLocation::from(Url::parse("memory://bucket/part-table/data/").expect("data url"));
         let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
 
         let schema = Arc::new(
@@ -4189,6 +4222,7 @@ mod tests {
             &store,
             &setup_cleanup,
             &data_url,
+            "",
             0,
             &p1,
             tracked,
@@ -4494,7 +4528,8 @@ mod tests {
     #[tokio::test]
     async fn concurrent_v2_encoders_share_staged_output_budget_and_memory_tracker() {
         let table_url = Url::parse("memory://bucket/table/").expect("table url");
-        let data_url = Url::parse("memory://bucket/table/data/").expect("data url");
+        let data_url =
+            DataLocation::from(Url::parse("memory://bucket/table/data/").expect("data url"));
         let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
         let probe_tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
@@ -4515,6 +4550,7 @@ mod tests {
             &store,
             &probe_cleanup,
             &data_url,
+            "",
             0,
             &[],
             probe_map,
@@ -4551,6 +4587,7 @@ mod tests {
             &store,
             &cleanup,
             &data_url,
+            "",
             0,
             &[],
             map,
@@ -4574,7 +4611,8 @@ mod tests {
     #[tokio::test]
     async fn single_group_rolling_multiple_v2_files_exceeds_working_budget() {
         let table_url = Url::parse("memory://bucket/roll-table/").expect("table url");
-        let data_url = Url::parse("memory://bucket/roll-table/data/").expect("data url");
+        let data_url =
+            DataLocation::from(Url::parse("memory://bucket/roll-table/data/").expect("data url"));
         let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
         let probe_tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
@@ -4595,6 +4633,7 @@ mod tests {
             &store,
             &probe_cleanup,
             &data_url,
+            "",
             0,
             &[],
             probe_map,
@@ -4630,6 +4669,7 @@ mod tests {
             &store,
             &cleanup,
             &data_url,
+            "",
             0,
             &[],
             group_map,
@@ -4658,7 +4698,8 @@ mod tests {
     #[tokio::test]
     async fn v2_budgeted_parquet_sink_enforces_limit_during_write() {
         let table_url = Url::parse("memory://bucket/table/").expect("table url");
-        let data_url = Url::parse("memory://bucket/table/data/").expect("data url");
+        let data_url =
+            DataLocation::from(Url::parse("memory://bucket/table/data/").expect("data url"));
         let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
         let tracker = CoordinatorMemoryTracker::new(&pool, 10 * 1024 * 1024);
@@ -4676,6 +4717,7 @@ mod tests {
             &store,
             &cleanup,
             &data_url,
+            "",
             0,
             &[],
             map,
@@ -4900,7 +4942,8 @@ mod tests {
 
     #[test]
     fn v3_puffin_encoding_releases_source_guard_before_staging_output() {
-        let data_url = Url::parse("memory://bucket/table/data/").expect("data url");
+        let data_url =
+            DataLocation::from(Url::parse("memory://bucket/table/data/").expect("data url"));
         let bitmap = RoaringTreemap::from_iter((0..10_000).map(|i| i * 3));
         let path = "memory://bucket/table/data/data-0.parquet";
         let entry_bytes = TrackedPositionMap::estimate_entry_bytes(path, &bitmap);
@@ -4946,7 +4989,8 @@ mod tests {
     #[tokio::test]
     async fn incremental_staging_bounds_working_memory_instead_of_total_rewrite_output() {
         let table_url = Url::parse("memory://bucket/inc-table/").expect("url");
-        let data_url = Url::parse("memory://bucket/inc-table/data/").expect("data url");
+        let data_url =
+            DataLocation::from(Url::parse("memory://bucket/inc-table/data/").expect("data url"));
         let store = StoreContext::new(Arc::new(InMemory::new()), &table_url).expect("store");
 
         let schema = Arc::new(
@@ -5048,6 +5092,7 @@ mod tests {
                 &store,
                 &setup_cleanup,
                 &data_url,
+                "",
                 0,
                 &p_lit,
                 tracked,
@@ -5199,7 +5244,9 @@ mod tests {
         use object_store::ObjectStore;
 
         let table_url = Url::parse("memory://bucket/err-clean-table/").expect("url");
-        let data_url = Url::parse("memory://bucket/err-clean-table/data/").expect("data url");
+        let data_url = DataLocation::from(
+            Url::parse("memory://bucket/err-clean-table/data/").expect("data url"),
+        );
         let raw_store = Arc::new(InMemory::new());
         let store = StoreContext::new(raw_store.clone(), &table_url).expect("store");
 
@@ -5248,6 +5295,7 @@ mod tests {
             &store,
             &setup_cleanup,
             &data_url,
+            "",
             0,
             &p1,
             tracked,

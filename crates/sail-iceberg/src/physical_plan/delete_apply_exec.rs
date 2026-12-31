@@ -1477,7 +1477,7 @@ mod tests {
         };
         let vectors = crate::io::deletion_vector::write_deletion_vectors(
             &store_ctx,
-            &table_url,
+            &table_url.clone().into(),
             vec![crate::io::deletion_vector::DeletionVector {
                 referenced_data_file: data_file_path.to_string(),
                 partition_spec_id: 0,
