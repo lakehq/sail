@@ -1095,3 +1095,199 @@ def test_populated_map_with_timestamp_ntz_and_struct_in_session_timezone_struct_
                 assert tuple(row) == (*exp_prefix, exp_map)
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Tests Arrow non-microsecond Timestamp(s|ms|ns, tz) map keys inside nested Struct casts",
+)
+def test_struct_cast_with_non_microsecond_zoned_map_keys_and_struct_values(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        la_tz = "America/Los_Angeles"
+        for unit in ("s", "ms", "ns"):
+            la_dir = tmp_path / f"la_map_{unit}"
+            la_dir.mkdir(parents=True, exist_ok=True)
+            la_struct_ty = pa.struct(
+                [
+                    pa.field("a", pa.timestamp("us", tz=la_tz)),
+                    pa.field("d", pa.timestamp("us", tz=la_tz)),
+                    pa.field("m", pa.map_(pa.timestamp(unit, tz=la_tz), pa.struct([pa.field("x", pa.int32())]))),
+                ]
+            )
+            la_tbl = pa.table(
+                {
+                    "id": pa.array([0], type=pa.int32()),
+                    "s_target": pa.array(
+                        [
+                            {
+                                "a": datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc),
+                                "d": datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc),
+                                "m": [(datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc), {"x": 7})],
+                            }
+                        ],
+                        type=la_struct_ty,
+                    ),
+                }
+            )
+            with pa.OSFile(str(la_dir / "part-0.arrow"), "wb") as sink, pa.ipc.new_file(sink, la_tbl.schema) as writer:
+                writer.write_table(la_tbl)
+
+            spark.conf.set("spark.sql.session.timeZone", la_tz)
+            spark.sql("DROP TABLE IF EXISTS t_non_us_zoned_map_target")
+            spark.sql(f"CREATE TABLE t_non_us_zoned_map_target USING arrow LOCATION '{la_dir}'")
+            spark.sql(
+                """
+                INSERT INTO t_non_us_zoned_map_target
+                SELECT 1, named_struct(
+                    'a', CASE WHEN id = 0 THEN TIMESTAMP_NTZ '2024-03-10 02:30:00' END,
+                    'd', CASE WHEN id = 0 THEN DATE '2024-03-10' END,
+                    'm', NULL
+                )
+                FROM RANGE(1)
+                """
+            )
+            spark.sql(
+                """
+                INSERT INTO t_non_us_zoned_map_target
+                SELECT 2, named_struct(
+                    'a', CASE WHEN id = 0 THEN TIMESTAMP_NTZ '2024-11-03 01:30:00' END,
+                    'd', CASE WHEN id = 0 THEN DATE '2024-11-03' END,
+                    'm', NULL
+                )
+                FROM RANGE(1)
+                """
+            )
+            spark.sql(
+                """
+                INSERT INTO t_non_us_zoned_map_target
+                SELECT 3, named_struct(
+                    'a', CASE WHEN id = 0 THEN TIMESTAMP_NTZ '2024-11-03 01:30:00' END,
+                    'd', CASE WHEN id = 0 THEN DATE '2024-11-03' END,
+                    'm', map()
+                )
+                FROM RANGE(1)
+                """
+            )
+            spark.sql(
+                """
+                INSERT INTO t_non_us_zoned_map_target
+                SELECT 4, named_struct(
+                    'a', TIMESTAMP_NTZ '2024-11-03 01:30:00',
+                    'd', DATE '2024-11-03',
+                    'm', s_target.m
+                )
+                FROM t_non_us_zoned_map_target
+                WHERE id = 0
+                """
+            )
+            la_rows = spark.sql(
+                """
+                SELECT id, unix_seconds(s_target.a), unix_seconds(s_target.d), get(map_values(s_target.m), 0).x, CAST(s_target.m AS STRING)
+                FROM t_non_us_zoned_map_target
+                WHERE id IN (1, 2, 3, 4)
+                ORDER BY id
+                """
+            ).collect()
+            assert [tuple(r) for r in la_rows] == [
+                (1, 1710066600, 1710057600, None, None),
+                (2, 1730622600, 1730617200, None, None),
+                (3, 1730622600, 1730617200, None, "{}"),
+                (4, 1730622600, 1730617200, 7, "{2023-12-31 16:00:00 -> {7}}"),
+            ]
+
+        spark.conf.set("spark.sql.session.timeZone", "+05:30:45")
+        for unit in ("s", "ms", "ns"):
+            utc_dir = tmp_path / f"submin_utc_map_{unit}"
+            utc_dir.mkdir(parents=True, exist_ok=True)
+            utc_struct_ty = pa.struct(
+                [
+                    pa.field("a", pa.timestamp("us", tz="UTC")),
+                    pa.field("d", pa.timestamp("us", tz="UTC")),
+                    pa.field(
+                        "m",
+                        pa.map_(
+                            pa.timestamp(unit, tz="UTC"),
+                            pa.struct([pa.field("x", pa.int32()), pa.field("ntz", pa.timestamp("us", tz=None))]),
+                        ),
+                    ),
+                ]
+            )
+            utc_tbl = pa.table(
+                {
+                    "id": pa.array([0], type=pa.int32()),
+                    "s_target": pa.array(
+                        [
+                            {
+                                "a": datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc),
+                                "d": datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc),
+                                "m": [
+                                    (
+                                        datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc),
+                                        {"x": 7, "ntz": 1706832000_000_000},
+                                    )
+                                ],
+                            }
+                        ],
+                        type=utc_struct_ty,
+                    ),
+                }
+            )
+            with (
+                pa.OSFile(str(utc_dir / "part-0.arrow"), "wb") as sink,
+                pa.ipc.new_file(sink, utc_tbl.schema) as writer,
+            ):
+                writer.write_table(utc_tbl)
+
+            spark.sql("DROP TABLE IF EXISTS t_non_us_zoned_map_target")
+            spark.sql(f"CREATE TABLE t_non_us_zoned_map_target USING arrow LOCATION '{utc_dir}'")
+            spark.sql(
+                """
+                INSERT INTO t_non_us_zoned_map_target
+                SELECT 1, named_struct(
+                    'a', CASE WHEN id = 0 THEN TIMESTAMP_NTZ '2024-03-10 02:30:00' END,
+                    'd', CASE WHEN id = 0 THEN DATE '2024-03-10' END,
+                    'm', NULL
+                )
+                FROM RANGE(1)
+                """
+            )
+            spark.sql(
+                """
+                INSERT INTO t_non_us_zoned_map_target
+                SELECT 2, named_struct(
+                    'a', CASE WHEN id = 0 THEN TIMESTAMP_NTZ '2024-03-10 02:30:00' END,
+                    'd', CASE WHEN id = 0 THEN DATE '2024-03-10' END,
+                    'm', map()
+                )
+                FROM RANGE(1)
+                """
+            )
+            spark.sql(
+                """
+                INSERT INTO t_non_us_zoned_map_target
+                SELECT 3, named_struct(
+                    'a', TIMESTAMP_NTZ '2024-03-10 02:30:00',
+                    'd', DATE '2024-03-10',
+                    'm', s_target.m
+                )
+                FROM t_non_us_zoned_map_target
+                WHERE id = 0
+                """
+            )
+            utc_rows = spark.sql(
+                """
+                SELECT id, unix_seconds(s_target.a), unix_seconds(s_target.d), get(map_values(s_target.m), 0).x, CAST(s_target.m AS STRING)
+                FROM t_non_us_zoned_map_target
+                WHERE id IN (1, 2, 3)
+                ORDER BY id
+                """
+            ).collect()
+            assert [tuple(r) for r in utc_rows] == [
+                (1, 1710017955, 1710008955, None, None),
+                (2, 1710017955, 1710008955, None, "{}"),
+                (3, 1710017955, 1710008955, 7, "{2024-01-01 05:30:45 -> {7, 2024-02-02 00:00:00}}"),
+            ]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS t_non_us_zoned_map_target")
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
