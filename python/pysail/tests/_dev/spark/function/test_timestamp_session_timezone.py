@@ -9,6 +9,7 @@ import pytest
 from pyspark.sql.types import (
     ArrayType,
     IntegerType,
+    LongType,
     MapType,
     NullType,
     StringType,
@@ -1613,6 +1614,111 @@ def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coe
                 with pytest.raises(Exception, match="cannot contain nulls"):
                     tight_invalid.collect()
 
+                tight_map_val_schema = StructType(
+                    [
+                        StructField(
+                            "s",
+                            StructType(
+                                [
+                                    StructField("ts", TimestampType(), True),
+                                    StructField(
+                                        "mk",
+                                        MapType(
+                                            IntegerType(),
+                                            StructType([StructField("x", LongType(), False)]),
+                                            valueContainsNull=False,
+                                        ),
+                                        True,
+                                    ),
+                                    StructField(
+                                        "mp",
+                                        MapType(IntegerType(), IntegerType(), valueContainsNull=False),
+                                        True,
+                                    ),
+                                    StructField(
+                                        "sub",
+                                        StructType([StructField("v", LongType(), False)]),
+                                        False,
+                                    ),
+                                ]
+                            ),
+                            True,
+                            metadata={"comment": "tight_map_val"},
+                        )
+                    ]
+                )
+                tight_val_valid = spark.sql(
+                    f"""
+                    SELECT CAST(
+                        CASE WHEN id = 0 THEN named_struct(
+                            'ts', TIMESTAMP_NTZ '{gap_lit}',
+                            'mk', map(1, named_struct('x', 7)),
+                            'mp', map(1, 10),
+                            'sub', named_struct('v', 10)
+                        ) ELSE NULL END
+                        AS STRUCT<
+                            ts: TIMESTAMP_NTZ,
+                            mk: MAP<INT, STRUCT<x: INT>>,
+                            mp: MAP<INT, INT>,
+                            sub: STRUCT<v: INT>
+                        >
+                    ) AS s
+                    FROM range(2)
+                    """  # noqa: S608
+                ).to(tight_map_val_schema)
+                assert tight_val_valid.schema["s"].metadata == {"comment": "tight_map_val"}
+                assert sorted(
+                    [
+                        tuple(r)
+                        for r in tight_val_valid.selectExpr(
+                            "unix_seconds(s.ts)", "s.mk[1].x", "s.mp[1]", "s.sub.v"
+                        ).collect()
+                    ],
+                    key=lambda row: (row[0] is None, row),
+                ) == [(gap_sec, 7, 10, 10), (None, None, None, None)]
+
+                tight_val_null_entry = spark.sql(
+                    f"""
+                    SELECT CAST(
+                        named_struct(
+                            'ts', TIMESTAMP_NTZ '{gap_lit}',
+                            'mk', map(1, named_struct('x', 7)),
+                            'mp', map(1, CAST(NULL AS INT)),
+                            'sub', named_struct('v', 10)
+                        )
+                        AS STRUCT<
+                            ts: TIMESTAMP_NTZ,
+                            mk: MAP<INT, STRUCT<x: INT>>,
+                            mp: MAP<INT, INT>,
+                            sub: STRUCT<v: INT>
+                        >
+                    ) AS s
+                    """
+                ).to(tight_map_val_schema)
+                with pytest.raises(Exception, match="null"):
+                    tight_val_null_entry.collect()
+
+                tight_val_null_field = spark.sql(
+                    f"""
+                    SELECT CAST(
+                        named_struct(
+                            'ts', TIMESTAMP_NTZ '{gap_lit}',
+                            'mk', map(1, named_struct('x', CAST(NULL AS INT))),
+                            'mp', map(1, 10),
+                            'sub', named_struct('v', 10)
+                        )
+                        AS STRUCT<
+                            ts: TIMESTAMP_NTZ,
+                            mk: MAP<INT, STRUCT<x: INT>>,
+                            mp: MAP<INT, INT>,
+                            sub: STRUCT<v: INT>
+                        >
+                    ) AS s
+                    """
+                ).to(tight_map_val_schema)
+                with pytest.raises(Exception, match="null"):
+                    tight_val_null_field.collect()
+
             target_df = spark.sql(
                 f"SELECT named_struct('ts', TIMESTAMP '{ref_lit}', 'a', array(), 'aa', array(array()), 'ma', map(1, array())) AS s"
             ).withMetadata("s", {"comment": "user_col_doc"})
@@ -1724,5 +1830,23 @@ def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coe
                 coerced_v.selectExpr("to_json(named_struct('v', v)) AS j").orderBy("j").collect()
                 == df_v.selectExpr("to_json(named_struct('v', v)) AS j").orderBy("j").collect()
             )
+
+        dup_wide = spark.sql("SELECT struct(1 AS a, CAST(10 AS BIGINT) AS a) AS s")
+        dup_wide_meta = dup_wide.withMetadata("s", {"comment": "m1"})
+        dup_narrow = spark.sql("SELECT struct(2 AS a, 20 AS a) AS s")
+        dup_meta = dup_narrow.withMetadata("s", {"comment": "m2"})
+        dup_union_uncoerced_first = dup_wide_meta.unionAll(dup_narrow)
+        assert dup_union_uncoerced_first.schema["s"].metadata == {"comment": "m1"}
+        assert sorted([r[0] for r in dup_union_uncoerced_first.selectExpr("CAST(s AS STRING)").collect()]) == [
+            "{1, 10}",
+            "{2, 20}",
+        ]
+        if not is_jvm_spark():
+            for dup_union in (dup_wide.unionAll(dup_meta), dup_meta.unionAll(dup_wide)):
+                assert dup_union.schema["s"].metadata == {"comment": "m2"}
+                assert sorted([r[0] for r in dup_union.selectExpr("CAST(s AS STRING)").collect()]) == [
+                    "{1, 10}",
+                    "{2, 20}",
+                ]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)

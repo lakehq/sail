@@ -893,8 +893,14 @@ fn nested_session_cast_types_inner(
             timezone,
             in_map_key,
         )?;
+        let pre_nullable = to.is_nullable() || from.is_nullable();
         Some(NestedSessionCastTypes {
-            pre_cast: f(with_field_data_type(to, types.pre_cast)),
+            pre_cast: f(Arc::new(
+                to.as_ref()
+                    .clone()
+                    .with_data_type(types.pre_cast)
+                    .with_nullable(pre_nullable),
+            )),
             masked_ntz: f(with_field_data_type(to, types.masked_ntz)),
             unmasked_out: f(with_field_data_type(to, types.unmasked_out)),
             converted: types.converted,
@@ -1019,24 +1025,47 @@ fn nested_session_cast_types_inner(
                 timezone,
                 in_map_key,
             )?;
-            let build_map = |kd: DataType, vd: DataType| {
-                DataType::Map(
-                    with_field_data_type(
-                        to,
-                        DataType::Struct(
-                            vec![
-                                with_field_data_type(to_k, kd),
-                                with_field_data_type(to_v, vd),
-                            ]
-                            .into(),
+            let build_map =
+                |kd: DataType, vd: DataType, entries_nullable: bool, val_nullable: bool| {
+                    DataType::Map(
+                        Arc::new(
+                            to.as_ref()
+                                .clone()
+                                .with_data_type(DataType::Struct(
+                                    vec![
+                                        with_field_data_type(to_k, kd),
+                                        Arc::new(
+                                            to_v.as_ref()
+                                                .clone()
+                                                .with_data_type(vd)
+                                                .with_nullable(val_nullable),
+                                        ),
+                                    ]
+                                    .into(),
+                                ))
+                                .with_nullable(entries_nullable),
                         ),
-                    ),
-                    *sorted,
-                )
-            };
-            let pre_cast_map = build_map(k_types.pre_cast, v_types.pre_cast);
-            let masked_map = build_map(k_types.masked_ntz, v_types.masked_ntz);
-            let unmasked_map = build_map(k_types.unmasked_out, v_types.unmasked_out);
+                        *sorted,
+                    )
+                };
+            let pre_cast_map = build_map(
+                k_types.pre_cast,
+                v_types.pre_cast,
+                to.is_nullable() || from.is_nullable(),
+                to_v.is_nullable() || from_v.is_nullable(),
+            );
+            let masked_map = build_map(
+                k_types.masked_ntz,
+                v_types.masked_ntz,
+                to.is_nullable(),
+                to_v.is_nullable(),
+            );
+            let unmasked_map = build_map(
+                k_types.unmasked_out,
+                v_types.unmasked_out,
+                to.is_nullable(),
+                to_v.is_nullable(),
+            );
             if (requires_nested_struct_cast(&from_map, &pre_cast_map)
                 && validate_data_type_compatibility("", &from_map, &pre_cast_map).is_err())
                 || (!k_types.timestamp_is_target
@@ -1075,7 +1104,7 @@ fn nested_session_cast_types_inner(
                         }
                         (
                             from_field.data_type(),
-                            to_field.is_nullable() || (in_map_key && from_field.is_nullable()),
+                            to_field.is_nullable() || from_field.is_nullable(),
                         )
                     } else if to_field.is_nullable() {
                         (&DataType::Null, true)

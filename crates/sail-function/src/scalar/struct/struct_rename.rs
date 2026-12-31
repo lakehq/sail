@@ -984,14 +984,32 @@ fn cast_struct_with_mode(
         StructCastMode::Coercion => build_rename_target_type_with_mode(from, to, &unique_to, mode),
     };
 
+    let rename_to_target = |expr: Expr| {
+        let mut rename = StructRename::new(to.clone());
+        if let Some(tf) = target_field
+            && !tf.metadata().is_empty()
+        {
+            rename = rename.with_target_metadata(tf.metadata());
+        }
+        ScalarUDF::new_from_impl(rename).call(vec![expr])
+    };
+
     if renamed_type == unique_to {
+        if has_duplicate_names {
+            let has_target_meta = target_field.is_some_and(|tf| !tf.metadata().is_empty());
+            return if from != to || has_target_meta {
+                rename_to_target(expr)
+            } else {
+                expr
+            };
+        }
         let renamed = if from != to {
             ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![expr])
         } else {
             expr
         };
         return match target_field {
-            Some(tf) if !tf.metadata().is_empty() && !has_duplicate_names => {
+            Some(tf) if !tf.metadata().is_empty() => {
                 emit_cast_field(renamed, Arc::clone(tf), is_try)
             }
             _ => renamed,
@@ -1017,7 +1035,7 @@ fn cast_struct_with_mode(
     };
 
     if has_duplicate_names {
-        ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![converted])
+        rename_to_target(converted)
     } else {
         converted
     }
