@@ -342,9 +342,8 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
     /// so that the catalog is not asked again. The catalog answers with a conflict when the
     /// table has changed since then.
     ///
-    /// When another writer wins the version, a blind append is checked against the commits
-    /// of the other writers and staged again on top of them. Any other commit fails, since
-    /// what it read from the table is not known here.
+    /// When another writer wins the version, check every intervening commit against the
+    /// original read scope before staging the actions again on the new snapshot.
     pub(crate) async fn commit_actions(
         &self,
         table: &DeltaCatalogManagedTable,
@@ -371,6 +370,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             .filter(|commits| reference.version() == commits.latest_table_version)
             .cloned();
         let mut conflict: Option<(i64, String)> = None;
+        let mut refresh_retries = 0;
         let mut retries = 0;
         loop {
             let response = match resolved.take() {
@@ -408,8 +408,14 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             if let Some((version, message)) = &conflict
                 && latest_version < *version
             {
-                // The catalog refused the version although no other writer has it.
-                return Err(commit_conflict_error(message));
+                // A catalog read can lag the conflict response. Only refresh the commits
+                // until the winning version is visible for conflict checking.
+                if refresh_retries >= MAX_CONFLICT_REFRESH_RETRIES {
+                    return Err(commit_conflict_error(message));
+                }
+                refresh_retries += 1;
+                commit_retry_backoff(refresh_retries + 1).await;
+                continue;
             }
             if latest_version >= 0 && reference.version() > latest_version {
                 return Err(NonRetryableError::wrap(DataFusionError::Internal(format!(
@@ -510,6 +516,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                     }
                     retries += 1;
                     conflict = Some((staged.version, message));
+                    refresh_retries = 0;
                     commit_retry_backoff(retries as usize).await;
                 }
             }
@@ -579,6 +586,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         Ok(Arc::new(snapshot))
     }
 }
+
+/// Extra catalog reads after a conflict when the winning version is not yet visible.
+const MAX_CONFLICT_REFRESH_RETRIES: usize = 2;
 
 /// The number of times that a commit request is sent again when its outcome is not known or
 /// the catalog throttles it.
