@@ -9,12 +9,12 @@ use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::time::Time;
 
-use super::datetime::to_timestamp;
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::error::PlanResult;
+use crate::builtin::scalar::datetime::to_timestamp;
+use crate::error::PlanFunctionResult;
 use crate::kernel::{BoundExpr, call_udf, cast};
 
-pub(crate) fn cast_to_date(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+pub(crate) fn cast_to_date(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arg = input.arguments.one()?;
     let data_type = arg.data_type()?;
     if matches!(
@@ -27,7 +27,7 @@ pub(crate) fn cast_to_date(input: ScalarFunctionInput) -> PlanResult<BoundExpr> 
     }
 }
 
-fn cast_to_time(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn cast_to_time(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arg = input.arguments.one()?;
     let data_type = arg.data_type()?;
     if matches!(
@@ -40,16 +40,16 @@ fn cast_to_time(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     }
 }
 
-fn cast_to_timestamp(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn cast_to_timestamp(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     if input.arguments.len() != 1 {
-        return Err(crate::error::PlanError::invalid(
+        return Err(crate::error::PlanFunctionError::invalid(
             "timestamp requires 1 argument",
         ));
     }
     to_timestamp(input, false)
 }
 
-fn cast_to_string(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn cast_to_string(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let value = input.arguments.one()?;
     let data_type = value.data_type()?;
     if matches!(

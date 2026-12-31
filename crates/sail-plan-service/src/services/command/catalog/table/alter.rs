@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use arrow_schema::{Field, Schema};
 use async_trait::async_trait;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
+use datafusion_expr::{Expr, LogicalPlanBuilder};
 use sail_catalog::command;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
@@ -20,6 +23,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeWriteRequirementsRequest, WriteOutputKind,
 };
+use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::{data_type_to_arrow, metadata_to_arrow, relation_schema_to_arrow};
@@ -43,8 +47,9 @@ use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
 use crate::services::command::catalog::table::create::normalize_table_location_url;
 use crate::services::command::write::constraint::{
-    are_delta_constraint_names_equal, build_raise_error_expr, validate_check_graph_expr,
-    validate_resolved_delta_check_expression, validate_resolved_delta_check_graph_expr,
+    are_delta_constraint_names_equal, build_raise_error_expr,
+    validate_analyzed_delta_check_expression, validate_check_expression,
+    validate_resolved_delta_check_expression,
 };
 use crate::services::command::write::partition::convert_partition_transform;
 use crate::services::command::write::target::resolve_write_lakehouse_table;
@@ -106,7 +111,7 @@ pub(crate) async fn resolve(
                 source_str.as_deref(),
             )
             .await?;
-            let output_schema = Arc::new(arrow_schema::Schema::empty());
+            let output_schema = Arc::new(Schema::empty());
             let mut desc = build_schema_description_with_contract(
                 &output_schema,
                 Some(CommandResultContract::empty()),
@@ -168,7 +173,7 @@ pub(crate) async fn analyze(
             "ALTER TABLE ADD CONSTRAINT `{name_str}` requires SQL source text for the CHECK expression"
         ))
     })?;
-    validate_resolved_delta_check_graph_expr(op, graph, &name_str, &source_str, *expression)?;
+    validate_analyzed_delta_check_expression(op, graph, &name_str, &source_str, *expression)?;
     Ok(ExternalCommandAnalysis::done())
 }
 
@@ -224,7 +229,7 @@ async fn validate_delta_add_check_constraint(
     name: &str,
     expression: ExpressionId,
     source: Option<&str>,
-) -> PlanServiceResult<Option<Arc<arrow_schema::Schema>>> {
+) -> PlanServiceResult<Option<Arc<Schema>>> {
     if name.eq_ignore_ascii_case("__CHAR_VARCHAR_STRING_LENGTH_CHECK__") {
         return Err(PlanServiceError::InvalidInput(
             "Cannot use reserved constraint name `__CHAR_VARCHAR_STRING_LENGTH_CHECK__`"
@@ -305,7 +310,7 @@ async fn validate_delta_add_check_constraint(
             LakeWriteRequirementsRequest {
                 table_properties: effective_properties.clone(),
                 write_options: Vec::new(),
-                schema: Arc::new(arrow_schema::Schema::empty()),
+                schema: Arc::new(Schema::empty()),
                 kind: WriteOutputKind::Insert,
                 is_replace: false,
             },
@@ -325,7 +330,7 @@ async fn validate_delta_add_check_constraint(
         .await
     {
         Ok(meta) => meta.schema,
-        Err(_) => Arc::new(arrow_schema::Schema::new(
+        Err(_) => Arc::new(Schema::new(
             columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
         )),
     };
@@ -334,7 +339,7 @@ async fn validate_delta_add_check_constraint(
         .iter()
         .map(|f| f.name().clone())
         .collect();
-    validate_check_graph_expr(
+    validate_check_expression(
         context,
         graph,
         expression,
@@ -344,60 +349,6 @@ async fn validate_delta_add_check_constraint(
         config.case_sensitive,
     )?;
     Ok(Some(live_schema))
-}
-
-fn build_and_validate_add_check_expr(
-    op: &PlanningOperation,
-    graph: &PlanGraph,
-    command: &Command,
-    name: &str,
-    expression: ExpressionId,
-    source: Option<&str>,
-) -> PlanServiceResult<(String, datafusion_expr::Expr)> {
-    let expression_source = source.map(ToString::to_string).ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!(
-            "ALTER TABLE ADD CONSTRAINT `{name}` requires SQL source text for the CHECK expression"
-        ))
-    })?;
-    if is_expression_volatile(graph, expression) {
-        return Err(PlanServiceError::InvalidInput(format!(
-            "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use non-deterministic expressions"
-        )));
-    }
-    let relation_schema = command
-        .schema_bindings
-        .first()
-        .map(|b| &b.schema)
-        .ok_or_else(|| {
-            PlanServiceError::InvalidInput(
-                "missing target schema for ALTER TABLE ADD CONSTRAINT".to_string(),
-            )
-        })?;
-    let live_schema = Arc::new(relation_schema_to_arrow(
-        graph.symbols(),
-        graph.data_types(),
-        relation_schema,
-    )?);
-    let resolved_expr = build_datafusion_expression_for_schema(
-        graph,
-        expression,
-        &live_schema,
-        Some(relation_schema),
-        op.kernels.as_ref(),
-        &op.registry,
-    )?
-    .ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!(
-            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] Unable to build CHECK constraint `{name}`"
-        ))
-    })?;
-    validate_resolved_delta_check_expression(
-        name,
-        &expression_source,
-        &resolved_expr,
-        &live_schema,
-    )?;
-    Ok((expression_source, resolved_expr))
 }
 
 async fn build_delta_add_check_constraint(
@@ -475,7 +426,7 @@ async fn build_delta_add_check_constraint(
             validated_version,
         },
     };
-    let output_schema = Arc::new(arrow_schema::Schema::empty());
+    let output_schema = Arc::new(Schema::empty());
     Ok(Arc::new(DeltaAddCheckConstraintBuilder {
         lake_source,
         source_info: probe_source_info,
@@ -490,14 +441,68 @@ async fn build_delta_add_check_constraint(
     }))
 }
 
+fn build_and_validate_add_check_expr(
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    command: &Command,
+    name: &str,
+    expression: ExpressionId,
+    source: Option<&str>,
+) -> PlanServiceResult<(String, Expr)> {
+    let expression_source = source.map(ToString::to_string).ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!(
+            "ALTER TABLE ADD CONSTRAINT `{name}` requires SQL source text for the CHECK expression"
+        ))
+    })?;
+    if is_expression_volatile(graph, expression) {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use non-deterministic expressions"
+        )));
+    }
+    let relation_schema = command
+        .schema_bindings
+        .first()
+        .map(|b| &b.schema)
+        .ok_or_else(|| {
+            PlanServiceError::InvalidInput(
+                "missing target schema for ALTER TABLE ADD CONSTRAINT".to_string(),
+            )
+        })?;
+    let live_schema = Arc::new(relation_schema_to_arrow(
+        graph.symbols(),
+        graph.data_types(),
+        relation_schema,
+    )?);
+    let resolved_expr = build_datafusion_expression_for_schema(
+        graph,
+        expression,
+        &live_schema,
+        Some(relation_schema),
+        op.kernels.as_ref(),
+        &op.registry,
+    )?
+    .ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] Unable to build CHECK constraint `{name}`"
+        ))
+    })?;
+    validate_resolved_delta_check_expression(
+        name,
+        &expression_source,
+        &resolved_expr,
+        &live_schema,
+    )?;
+    Ok((expression_source, resolved_expr))
+}
+
 struct DeltaAddCheckConstraintBuilder {
     lake_source: Arc<dyn LakeSource>,
     source_info: SourceInfo,
     table_name: String,
-    resolved_expr: datafusion_expr::Expr,
-    validation_error_expr: datafusion_expr::Expr,
+    resolved_expr: Expr,
+    validation_error_expr: Expr,
     command: command::CatalogCommand,
-    output_schema: Arc<arrow_schema::Schema>,
+    output_schema: Arc<Schema>,
 }
 
 #[async_trait]
@@ -516,10 +521,8 @@ impl PinnedPlanBuilder for DeltaAddCheckConstraintBuilder {
             .create_source(state, self.source_info.clone())
             .await?;
         let validation_logical =
-            datafusion_expr::LogicalPlanBuilder::scan(self.table_name.clone(), table_source, None)?
-                .filter(datafusion_expr::Expr::IsNotTrue(Box::new(
-                    self.resolved_expr.clone(),
-                )))?
+            LogicalPlanBuilder::scan(self.table_name.clone(), table_source, None)?
+                .filter(Expr::IsNotTrue(Box::new(self.resolved_expr.clone())))?
                 .limit(0, Some(1))?
                 .project(vec![
                     self.validation_error_expr
@@ -532,67 +535,7 @@ impl PinnedPlanBuilder for DeltaAddCheckConstraintBuilder {
             self.command.clone(),
             Arc::clone(&self.output_schema),
         ));
-        Ok(Arc::new(sail_physical_plan::barrier::BarrierExec::new(
-            vec![validation_phys],
-            cmd_phys,
-        )))
-    }
-}
-
-fn convert_snapshot_reference_op(
-    graph: &PlanGraph,
-    op: GraphSnapshotReferenceOp,
-) -> PlanServiceResult<SnapshotReferenceOperation> {
-    let conv_type = |t: GraphSnapshotReferenceType| match t {
-        GraphSnapshotReferenceType::Branch => SnapshotReferenceType::Branch,
-        GraphSnapshotReferenceType::Tag => SnapshotReferenceType::Tag,
-    };
-    match op {
-        GraphSnapshotReferenceOp::Create {
-            name,
-            reference_type,
-            mode,
-            snapshot_id,
-            max_ref_age_ms,
-            min_snapshots_to_keep,
-            max_snapshot_age_ms,
-        } => Ok(SnapshotReferenceOperation::Create {
-            name: symbol_string(graph, name)?,
-            kind: conv_type(reference_type),
-            mode: match mode {
-                GraphSnapshotReferenceCreateMode::Create => SnapshotReferenceCreateMode::Create,
-                GraphSnapshotReferenceCreateMode::CreateIfNotExists => {
-                    SnapshotReferenceCreateMode::CreateIfNotExists
-                }
-                GraphSnapshotReferenceCreateMode::CreateOrReplace => {
-                    SnapshotReferenceCreateMode::CreateOrReplace
-                }
-                GraphSnapshotReferenceCreateMode::Replace => SnapshotReferenceCreateMode::Replace,
-            },
-            snapshot_id,
-            max_ref_age_ms,
-            min_snapshots_to_keep,
-            max_snapshot_age_ms,
-        }),
-        GraphSnapshotReferenceOp::Drop {
-            name,
-            reference_type,
-            if_exists,
-        } => Ok(SnapshotReferenceOperation::Drop {
-            name: symbol_string(graph, name)?,
-            kind: conv_type(reference_type),
-            if_exists,
-        }),
-    }
-}
-
-fn convert_column_position(
-    graph: &PlanGraph,
-    pos: GraphColumnPosition,
-) -> PlanServiceResult<ColumnPosition> {
-    match pos {
-        GraphColumnPosition::First => Ok(ColumnPosition::First),
-        GraphColumnPosition::After(sym) => Ok(ColumnPosition::After(symbol_string(graph, sym)?)),
+        Ok(Arc::new(BarrierExec::new(vec![validation_phys], cmd_phys)))
     }
 }
 
@@ -684,7 +627,7 @@ fn convert_alter_table_op(
                     field_meta.insert("comment".to_string(), c);
                 }
                 fields.push(Arc::new(
-                    arrow_schema::Field::new(name, arrow_dt, *nullable).with_metadata(field_meta),
+                    Field::new(name, arrow_dt, *nullable).with_metadata(field_meta),
                 ));
             }
             Ok(AlterTableOptions::ReplaceColumns {
@@ -708,8 +651,7 @@ fn convert_alter_table_op(
                         let arrow_dt =
                             data_type_to_arrow(graph.symbols(), graph.data_types(), *data_type)?;
                         let arrow_meta = metadata_to_arrow(graph.symbols(), metadata)?;
-                        let btree_meta: std::collections::BTreeMap<String, String> =
-                            arrow_meta.into_iter().collect();
+                        let btree_meta: BTreeMap<String, String> = arrow_meta.into_iter().collect();
                         ColumnChange::Add {
                             path: column_path_parts(graph, path)?,
                             data_type: arrow_dt,
@@ -822,5 +764,62 @@ fn convert_alter_table_op(
         AlterTableOperation::Unknown => Err(PlanServiceError::Unsupported(
             "unknown ALTER TABLE operation".to_string(),
         )),
+    }
+}
+
+fn convert_snapshot_reference_op(
+    graph: &PlanGraph,
+    op: GraphSnapshotReferenceOp,
+) -> PlanServiceResult<SnapshotReferenceOperation> {
+    let conv_type = |t: GraphSnapshotReferenceType| match t {
+        GraphSnapshotReferenceType::Branch => SnapshotReferenceType::Branch,
+        GraphSnapshotReferenceType::Tag => SnapshotReferenceType::Tag,
+    };
+    match op {
+        GraphSnapshotReferenceOp::Create {
+            name,
+            reference_type,
+            mode,
+            snapshot_id,
+            max_ref_age_ms,
+            min_snapshots_to_keep,
+            max_snapshot_age_ms,
+        } => Ok(SnapshotReferenceOperation::Create {
+            name: symbol_string(graph, name)?,
+            kind: conv_type(reference_type),
+            mode: match mode {
+                GraphSnapshotReferenceCreateMode::Create => SnapshotReferenceCreateMode::Create,
+                GraphSnapshotReferenceCreateMode::CreateIfNotExists => {
+                    SnapshotReferenceCreateMode::CreateIfNotExists
+                }
+                GraphSnapshotReferenceCreateMode::CreateOrReplace => {
+                    SnapshotReferenceCreateMode::CreateOrReplace
+                }
+                GraphSnapshotReferenceCreateMode::Replace => SnapshotReferenceCreateMode::Replace,
+            },
+            snapshot_id,
+            max_ref_age_ms,
+            min_snapshots_to_keep,
+            max_snapshot_age_ms,
+        }),
+        GraphSnapshotReferenceOp::Drop {
+            name,
+            reference_type,
+            if_exists,
+        } => Ok(SnapshotReferenceOperation::Drop {
+            name: symbol_string(graph, name)?,
+            kind: conv_type(reference_type),
+            if_exists,
+        }),
+    }
+}
+
+fn convert_column_position(
+    graph: &PlanGraph,
+    pos: GraphColumnPosition,
+) -> PlanServiceResult<ColumnPosition> {
+    match pos {
+        GraphColumnPosition::First => Ok(ColumnPosition::First),
+        GraphColumnPosition::After(sym) => Ok(ColumnPosition::After(symbol_string(graph, sym)?)),
     }
 }

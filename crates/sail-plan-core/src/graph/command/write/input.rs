@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
-use crate::graph::command::catalog::table::definition::{
+use crate::graph::command::catalog::{
     BucketBy, PartitionTransform, are_partition_transforms_valid, is_bucket_by_valid,
 };
 use crate::graph::command::{
@@ -28,7 +28,7 @@ pub enum ColumnMapping {
 }
 
 impl ColumnMapping {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             ColumnMapping::ByPosition | ColumnMapping::ByName => true,
             ColumnMapping::ByColumns(cols) => are_symbols_valid(graph, cols.as_slice()),
@@ -50,7 +50,7 @@ pub struct WriteOptions {
 }
 
 impl WriteOptions {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         are_options_valid(graph, self.options.as_slice())
             && are_write_sorts_valid(graph, self.sort_columns.as_slice())
             && are_partition_transforms_valid(graph, self.partitioning_columns.as_slice())
@@ -71,7 +71,7 @@ pub struct WriteInput {
 }
 
 impl WriteInput {
-    pub fn remap_relations(
+    pub(crate) fn remap_relations(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         origin: Origin,
@@ -83,7 +83,7 @@ impl WriteInput {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_relation_valid(graph, self.relation)
             && self.mapping.is_valid(graph)
             && self.options.is_valid(graph)

@@ -16,6 +16,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::config::{InitialConfigOptions, builtin_config_entries};
 use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::resolver::PlanResolver;
+use sail_plan_service::migration::build_physical_plan_with_placement;
 use sail_session::unified_planner::Planner;
 use sail_sql_analyzer::parser::parse_native_config_value;
 
@@ -151,7 +152,7 @@ async fn execute_native_config(
         }
         Planner::Unified(unified) => {
             let service_config = spark.service_plan_config(ctx)?;
-            let built = sail_plan_service::migration::build_physical_plan_with_placement(
+            let built = build_physical_plan_with_placement(
                 ctx,
                 &service_config,
                 unified.kernels_for_config(&service_config),

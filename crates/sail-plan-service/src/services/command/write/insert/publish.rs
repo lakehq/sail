@@ -2,11 +2,14 @@
 
 use std::sync::Arc;
 
+use arrow_schema::Schema;
 use datafusion::execution::{SessionState, TaskContext};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::prelude::SessionContext;
-use datafusion_common::DataFusionError;
+use datafusion_common::{
+    DataFusionError, Result as DataFusionResult, exec_datafusion_err, plan_datafusion_err,
+};
 use sail_catalog::command;
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{
@@ -28,7 +31,7 @@ use crate::config::ServicePlanConfig;
 use crate::services::command::catalog::table::create::resolve_create_or_replace_location;
 use crate::services::command::write::insert::normalize::find_option_ci;
 use crate::services::command::write::insert::sink::{
-    PreparedTablePublication, build_streaming_writer, build_streaming_writer_with_cluster,
+    PreparedTablePublication, StreamingWriterRequest, build_streaming_writer,
     filter_create_table_properties, normalize_cluster_by_paths,
     validate_write_options_before_create,
 };
@@ -46,7 +49,7 @@ pub(crate) async fn execute_table_publication(
     state: &SessionState,
     input: Arc<dyn ExecutionPlan>,
     plan: PreparedTablePublication,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     let table_parts = plan.table;
     let definition = plan.definition;
     let format = definition
@@ -60,7 +63,7 @@ pub(crate) async fn execute_table_publication(
     if let Some(delta_path) = manager
         .delta_table_path(&table_parts)
         .await
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+        .map_err(|e| plan_datafusion_err!("{e}"))?
     {
         let sink_mode = match definition.mode {
             CreateTableMode::Create => SinkMode::ErrorIfExists,
@@ -75,15 +78,21 @@ pub(crate) async fn execute_table_publication(
             context,
             state,
             config,
-            input,
-            path_format,
-            delta_path.to_string(),
-            sink_mode,
-            definition.properties,
-            definition.options,
-            definition.partition_by,
-            None,
-            false,
+            StreamingWriterRequest {
+                input,
+                format: path_format,
+                path: delta_path.to_string(),
+                mode: sink_mode,
+                table_properties: definition.properties,
+                options: definition.options,
+                partition_by: definition.partition_by,
+                lakehouse_table: None,
+                sql_insert: false,
+                identity_columns_to_track: Vec::new(),
+                overwrite_static_partition: Vec::new(),
+                cluster_by: None,
+                metadata_only: false,
+            },
         )
         .await;
     }
@@ -109,7 +118,7 @@ pub(crate) async fn execute_table_publication(
         definition.mode.is_replace(),
     )
     .await
-    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    .map_err(|e| plan_datafusion_err!("{e}"))?;
 
     let schema = input.schema();
     let columns: Vec<CreateTableColumnOptions> = schema
@@ -171,7 +180,7 @@ pub(crate) async fn execute_table_publication(
         match manager.get_table(&table_parts).await {
             Ok(_) => {
                 let empty_schema = if plan.empty_result {
-                    Arc::new(arrow_schema::Schema::empty())
+                    Arc::new(Schema::empty())
                 } else {
                     lake_output_schema(context, &format, WriteOutputKind::CreateTableAsSelect)
                 };
@@ -214,25 +223,30 @@ pub(crate) async fn execute_table_publication(
         )
         .await?
     {
-        return build_streaming_writer_with_cluster(
+        return build_streaming_writer(
             context,
             state,
             config,
-            input,
-            format,
-            out_path,
-            SinkMode::ReplaceTable {
-                replacement: Box::new(replacement),
-                mode: SaveMode::Overwrite,
-                replace_metadata: definition.mode.is_replace(),
-                case_sensitive: config.case_sensitive,
+            StreamingWriterRequest {
+                input,
+                format,
+                path: out_path,
+                mode: SinkMode::ReplaceTable {
+                    replacement: Box::new(replacement),
+                    mode: SaveMode::Overwrite,
+                    replace_metadata: definition.mode.is_replace(),
+                    case_sensitive: config.case_sensitive,
+                },
+                table_properties: properties,
+                options: pub_options,
+                partition_by,
+                lakehouse_table,
+                sql_insert: false,
+                identity_columns_to_track: Vec::new(),
+                overwrite_static_partition: Vec::new(),
+                cluster_by,
+                metadata_only: false,
             },
-            properties,
-            pub_options,
-            partition_by,
-            lakehouse_table,
-            false,
-            cluster_by,
         )
         .await;
     }
@@ -248,20 +262,25 @@ pub(crate) async fn execute_table_publication(
         )
         .await?
     {
-        return build_streaming_writer_with_cluster(
+        return build_streaming_writer(
             context,
             state,
             config,
-            input,
-            format,
-            out_path,
-            SinkMode::ReplaceTableDefinition(Box::new(replacement)),
-            properties,
-            pub_options,
-            partition_by,
-            Some(lakehouse_table),
-            false,
-            cluster_by,
+            StreamingWriterRequest {
+                input,
+                format,
+                path: out_path,
+                mode: SinkMode::ReplaceTableDefinition(Box::new(replacement)),
+                table_properties: properties,
+                options: pub_options,
+                partition_by,
+                lakehouse_table: Some(lakehouse_table),
+                sql_insert: false,
+                identity_columns_to_track: Vec::new(),
+                overwrite_static_partition: Vec::new(),
+                cluster_by,
+                metadata_only: false,
+            },
         )
         .await;
     }
@@ -273,11 +292,11 @@ pub(crate) async fn execute_table_publication(
     create_cmd
         .execute(task_ctx.as_ref(), manager.as_ref())
         .await
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
     let status = manager
         .get_table(&table_parts)
         .await
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
     let (out_format, out_path, out_parts, out_props) = match status.kind {
         TableKind::Table {
             location: Some(loc),
@@ -312,20 +331,25 @@ pub(crate) async fn execute_table_publication(
     } else {
         SinkMode::Append
     };
-    build_streaming_writer_with_cluster(
+    build_streaming_writer(
         context,
         state,
         config,
-        input,
-        out_format,
-        out_path,
-        sink_mode,
-        out_props,
-        pub_options,
-        out_parts,
-        lakehouse_table,
-        false,
-        cluster_by,
+        StreamingWriterRequest {
+            input,
+            format: out_format,
+            path: out_path,
+            mode: sink_mode,
+            table_properties: out_props,
+            options: pub_options,
+            partition_by: out_parts,
+            lakehouse_table,
+            sql_insert: false,
+            identity_columns_to_track: Vec::new(),
+            overwrite_static_partition: Vec::new(),
+            cluster_by,
+            metadata_only: false,
+        },
     )
     .await
 }
@@ -336,11 +360,10 @@ async fn try_prepare_delta_in_place_replace(
     format: &str,
     create_options: &CreateTableOptions,
     replace_properties: &[(String, String)],
-) -> datafusion_common::Result<Option<(String, LakehouseExecutionContext, TableDefinitionReplace)>>
-{
+) -> DataFusionResult<Option<(String, LakehouseExecutionContext, TableDefinitionReplace)>> {
     let fqn = manager
         .resolve_fully_qualified_object_name(table_parts)
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        .map_err(|e| plan_datafusion_err!("{e}"))?;
     let status = match manager.get_table(&fqn).await {
         Ok(status) => status,
         Err(CatalogError::NotFound(_, _)) => return Ok(None),
@@ -380,7 +403,7 @@ async fn try_prepare_delta_in_place_replace(
             },
         )
         .await
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+        .map_err(|e| plan_datafusion_err!("{e}"))?
     else {
         return Ok(None);
     };
@@ -404,21 +427,20 @@ async fn stage_iceberg_table_replacement(
     manager: &CatalogManager,
     table_parts: &[String],
     create_options: CreateTableOptions,
-) -> datafusion_common::Result<Option<(TableReplacement, Option<LakehouseExecutionContext>, String)>>
-{
+) -> DataFusionResult<Option<(TableReplacement, Option<LakehouseExecutionContext>, String)>> {
     let fqn = manager
         .resolve_fully_qualified_object_name(table_parts)
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        .map_err(|e| plan_datafusion_err!("{e}"))?;
     let Some(mut staged) = manager
         .stage_table_replacement(&fqn, create_options)
         .await
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+        .map_err(|e| plan_datafusion_err!("{e}"))?
     else {
         return Ok(None);
     };
     let _cleanup = install_replacement_storage_credentials(session_ctx, &fqn, &mut staged)
         .await
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        .map_err(|e| exec_datafusion_err!("{e}"))?;
     let replacement = staged.replacement;
     let lakehouse_table = replacement.authority.execution().cloned();
     let out_path = replacement.location.clone();

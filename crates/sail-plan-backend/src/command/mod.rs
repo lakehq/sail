@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-pub mod display;
+mod display;
 
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Schema};
 use datafusion::arrow::array::{BooleanArray, Int64Array};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -19,15 +20,12 @@ use crate::registry::ExecutionLease;
 /// command is a `Noop` or resolved to a skipped outcome.
 pub(crate) fn build_skipped_or_noop_plan(
     command: &Command,
-    output_schema: Arc<arrow_schema::Schema>,
+    output_schema: Arc<Schema>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let contract = match command.result {
-        Deferred::Ready(contract) => contract,
-        Deferred::Pending(()) => {
-            return Err(PlanBackendError::Admission(
-                "command result contract is pending".to_string(),
-            ));
-        }
+    let Deferred::Ready(contract) = command.result else {
+        return Err(PlanBackendError::Admission(
+            "command result contract is pending".to_string(),
+        ));
     };
     let production = if command.skipped {
         contract.skipped_production
@@ -38,7 +36,7 @@ pub(crate) fn build_skipped_or_noop_plan(
         CommandResultProduction::Empty => Ok(Arc::new(EmptyExec::new(output_schema))),
         CommandResultProduction::ConstantBool(value) => {
             if output_schema.fields().len() != 1
-                || output_schema.field(0).data_type() != &arrow_schema::DataType::Boolean
+                || output_schema.field(0).data_type() != &DataType::Boolean
             {
                 return Err(PlanBackendError::Admission(
                     "ConstantBool command result requires a single Boolean output field"
@@ -57,7 +55,7 @@ pub(crate) fn build_skipped_or_noop_plan(
         }
         CommandResultProduction::AffectedRows
             if output_schema.fields().len() == 1
-                && output_schema.field(0).data_type() == &arrow_schema::DataType::Int64 =>
+                && output_schema.field(0).data_type() == &DataType::Int64 =>
         {
             let batch = RecordBatch::try_new(
                 Arc::clone(&output_schema),
@@ -79,7 +77,7 @@ pub(crate) async fn build_command_execution_plan(
     command_id: CommandId,
     command: &Command,
     child_plans: Vec<Arc<dyn ExecutionPlan>>,
-    output_schema: Arc<arrow_schema::Schema>,
+    output_schema: Arc<Schema>,
     lease: &ExecutionLease,
     state: &SessionState,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {

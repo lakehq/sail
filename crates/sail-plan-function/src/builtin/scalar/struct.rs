@@ -4,10 +4,10 @@ use datafusion_expr::ScalarUDF;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::error::PlanResult;
+use crate::error::PlanFunctionResult;
 use crate::kernel::{BoundExpr, call_udf, udf_fn};
 
-fn r#struct(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn r#struct(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let field_names: Vec<String> = input
         .arguments
         .iter()
@@ -29,7 +29,7 @@ fn r#struct(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn named_struct(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn named_struct(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (pairs, remainder) = input.arguments.as_chunks::<2>();
     if !pairs.is_empty() && remainder.is_empty() {
         let names = pairs

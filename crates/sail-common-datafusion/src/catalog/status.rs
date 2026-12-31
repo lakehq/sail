@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
-use datafusion::arrow::datatypes::{DataType, Field, Fields, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::datasource::TableProvider;
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::LogicalPlan;
+use educe::Educe;
+use sail_common::table::ColumnChange;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +16,7 @@ use crate::catalog::display::PropertyRedactor;
 use crate::catalog::{
     CatalogPartitionField, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
 };
+use crate::column_change::alter_schema;
 use crate::column_features::{ColumnFeatureKey, ColumnFeaturesBuilder};
 use crate::session::plan::PlanFormatter;
 use crate::uuid::UUID_EXTENSION_NAME;
@@ -179,9 +182,10 @@ pub enum TableKind {
 }
 
 /// A captured live table or lakehouse path reference stored inside a unified temporary view
-/// so reads can validate the underlying schema against Spark's `ALLOW_NEW_TOP_LEVEL_FIELDS` rules
-/// and preserve creating-session catalog access for global temporary views.
-#[derive(Clone)]
+/// so reads can validate the underlying schema against the Spark `ALLOW_NEW_TOP_LEVEL_FIELDS`
+/// rules and preserve creating-session catalog access for global temporary views.
+#[derive(Clone, Educe)]
+#[educe(Debug, PartialEq, Eq)]
 pub struct UnifiedViewCapturedSource {
     /// Fully qualified table name for catalog tables, or `None` for lakehouse path scans.
     pub table_name: Option<Vec<String>>,
@@ -197,35 +201,9 @@ pub struct UnifiedViewCapturedSource {
     pub read_case_sensitive: bool,
     /// Optional creating-session `CatalogProvider` (type-erased `Arc<dyn CatalogProvider>`)
     /// for global temporary views referencing session-local catalogs.
+    #[educe(Debug(ignore), PartialEq(ignore))]
     pub session_catalog: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
-
-impl std::fmt::Debug for UnifiedViewCapturedSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UnifiedViewCapturedSource")
-            .field("table_name", &self.table_name)
-            .field("format_required", &self.format_required)
-            .field("paths", &self.paths)
-            .field("options", &self.options)
-            .field("schema", &self.schema)
-            .field("read_case_sensitive", &self.read_case_sensitive)
-            .field("has_session_catalog", &self.session_catalog.is_some())
-            .finish()
-    }
-}
-
-impl PartialEq for UnifiedViewCapturedSource {
-    fn eq(&self, other: &Self) -> bool {
-        self.table_name == other.table_name
-            && self.format_required == other.format_required
-            && self.paths == other.paths
-            && self.options == other.options
-            && self.schema == other.schema
-            && self.read_case_sensitive == other.read_case_sensitive
-    }
-}
-
-impl Eq for UnifiedViewCapturedSource {}
 
 /// Stored definition of a temporary or global temporary view.
 ///
@@ -233,7 +211,8 @@ impl Eq for UnifiedViewCapturedSource {}
 /// with its analyzed Arrow schema so temporary views compose natively into `PlanGraph` without
 /// materializing into `MemTable`, re-translating `spec::Plan`, or bridging through DataFusion
 /// `LogicalPlan`.
-#[derive(Clone)]
+#[derive(Clone, Educe)]
+#[educe(Debug)]
 pub enum TemporaryViewPlan {
     Logical(Arc<LogicalPlan>),
     TableProvider {
@@ -241,32 +220,11 @@ pub enum TemporaryViewPlan {
         provider: Arc<dyn TableProvider>,
     },
     Unified {
+        #[educe(Debug(ignore))]
         definition: Arc<dyn std::any::Any + Send + Sync>,
         schema: SchemaRef,
         captured_sources: Vec<UnifiedViewCapturedSource>,
     },
-}
-
-impl std::fmt::Debug for TemporaryViewPlan {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Logical(plan) => f.debug_tuple("Logical").field(plan).finish(),
-            Self::TableProvider { logical, provider } => f
-                .debug_struct("TableProvider")
-                .field("logical", logical)
-                .field("provider", provider)
-                .finish(),
-            Self::Unified {
-                schema,
-                captured_sources,
-                ..
-            } => f
-                .debug_struct("Unified")
-                .field("schema", schema)
-                .field("captured_sources", captured_sources)
-                .finish(),
-        }
-    }
 }
 
 impl PartialEq for TemporaryViewPlan {
@@ -791,24 +749,21 @@ pub fn identity_partition_fields(columns: &[String]) -> Vec<CatalogPartitionFiel
 
 pub fn alter_columns(
     columns: &mut Vec<TableColumnStatus>,
-    changes: &[sail_common::table::ColumnChange<DataType>],
+    changes: &[ColumnChange<DataType>],
     case_sensitive: bool,
 ) -> Result<()> {
-    let schema = datafusion::arrow::datatypes::Schema::new(
+    let schema = Schema::new(
         columns
             .iter()
             .map(TableColumnStatus::field)
             .collect::<Vec<_>>(),
     );
-    let schema = crate::column_change::alter_schema(&schema, changes, case_sensitive)?;
+    let schema = alter_schema(&schema, changes, case_sensitive)?;
     replace_columns(columns, &schema);
     Ok(())
 }
 
-pub fn replace_columns(
-    columns: &mut Vec<TableColumnStatus>,
-    schema: &datafusion::arrow::datatypes::Schema,
-) {
+pub fn replace_columns(columns: &mut Vec<TableColumnStatus>, schema: &Schema) {
     *columns = schema
         .fields()
         .iter()

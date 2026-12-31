@@ -14,7 +14,9 @@ use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::{DFSchema, DFSchemaRef, Result, internal_err, not_impl_err, plan_err};
 use datafusion_expr::{Expr, UserDefinedLogicalNodeCore};
 use educe::Educe;
-use sail_common_datafusion::datasource::{DataSource, SinkInfo, SinkMode, SourceInfo};
+use sail_common_datafusion::datasource::{
+    DataSource, PhysicalSinkInfo, SinkInfo, SinkMode, SourceInfo,
+};
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -77,7 +79,7 @@ impl DataSource for ConsoleDataSource {
     async fn create_physical_writer(
         &self,
         ctx: &dyn Session,
-        info: sail_common_datafusion::datasource::PhysicalSinkInfo,
+        info: PhysicalSinkInfo,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if !matches!(info.mode, SinkMode::Append) {
             return not_impl_err!("the console data source only supports append mode");

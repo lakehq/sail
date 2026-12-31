@@ -11,10 +11,10 @@ use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{BoundExpr, call_udf, cast, lit, udf_fn, when};
 
-fn size(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn size(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let value = input.arguments.one()?;
 
     let result = match value.data_type()? {
@@ -24,7 +24,7 @@ fn size(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         | DataType::LargeList(_)
         | DataType::LargeListView(_) => Ok(cast(udf_fn::array_length(value), DataType::Int32)),
         DataType::Map(..) => Ok(cast(udf_fn::cardinality(value), DataType::Int32)),
-        wrong_type => Err(PlanError::InvalidArgument(format!(
+        wrong_type => Err(PlanFunctionError::InvalidArgument(format!(
             "size expects List or Map as argument, got {wrong_type:?}"
         ))),
     }?;
@@ -40,7 +40,7 @@ fn size(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     }
 }
 
-fn element_at(input: ScalarFunctionInput, is_try: bool) -> PlanResult<BoundExpr> {
+fn element_at(input: ScalarFunctionInput, is_try: bool) -> PlanFunctionResult<BoundExpr> {
     let (collection, element) = input.arguments.two()?;
     let name = if is_try {
         "try_element_at"

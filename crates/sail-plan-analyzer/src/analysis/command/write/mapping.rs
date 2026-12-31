@@ -30,82 +30,68 @@ pub enum ColumnMappingError {
     DuplicateInputColumn(SymbolId),
 }
 
-fn is_symbol_in_list(
+/// Resolves positional, name-based, or explicit column-list mapping between `input_fields` and
+/// `target_fields`, accounting for static partition columns excluded from positional inputs.
+pub fn resolve_column_mapping(
     symbols: &SymbolTable,
-    target: SymbolId,
-    list: &[SymbolId],
+    mapping: &ColumnMapping,
+    target_fields: &[Field],
+    input_fields: &[Field],
+    static_partition_names: &[SymbolId],
     case_sensitive: bool,
-) -> bool {
-    let mut found = false;
-    let mut i = 0usize;
-    while i < list.len() && !found {
-        if symbols.matches(target, list[i], case_sensitive) {
-            found = true;
+    allow_nullable_omission: bool,
+) -> Result<ResolvedColumnMapping, ColumnMappingError> {
+    let mut writable_targets = Vec::new();
+    let mut ti = 0usize;
+    while ti < target_fields.len() {
+        if !is_symbol_in_list(
+            symbols,
+            target_fields[ti].name,
+            static_partition_names,
+            case_sensitive,
+        ) {
+            writable_targets.push(ti);
         }
-        i += 1;
+        ti += 1;
     }
-    found
-}
 
-fn find_field_index(
-    symbols: &SymbolTable,
-    fields: &[Field],
-    name: SymbolId,
-    case_sensitive: bool,
-) -> Option<usize> {
-    let mut found = None;
-    let mut i = 0usize;
-    while i < fields.len() && found.is_none() {
-        if symbols.matches(fields[i].name, name, case_sensitive) {
-            found = Some(i);
+    match mapping {
+        ColumnMapping::ByPosition => {
+            if input_fields.len() != writable_targets.len() {
+                return Err(ColumnMappingError::ColumnCountMismatch {
+                    expected: writable_targets.len(),
+                    actual: input_fields.len(),
+                });
+            }
+            let mut columns = Vec::with_capacity(writable_targets.len());
+            let mut i = 0usize;
+            while i < writable_targets.len() {
+                columns.push(MappedWriteColumn {
+                    target_index: writable_targets[i],
+                    input_index: Some(i),
+                });
+                i += 1;
+            }
+            Ok(ResolvedColumnMapping { columns })
         }
-        i += 1;
+        ColumnMapping::ByName => resolve_mapping_by_name(
+            symbols,
+            target_fields,
+            input_fields,
+            writable_targets.as_slice(),
+            case_sensitive,
+            allow_nullable_omission,
+        ),
+        ColumnMapping::ByColumns(requested) => resolve_mapping_by_columns(
+            symbols,
+            requested.as_slice(),
+            target_fields,
+            input_fields,
+            writable_targets.as_slice(),
+            case_sensitive,
+            allow_nullable_omission,
+        ),
     }
-    found
-}
-
-fn find_duplicate_after(
-    symbols: &SymbolTable,
-    fields: &[Field],
-    start: usize,
-    name: SymbolId,
-    case_sensitive: bool,
-) -> Option<SymbolId> {
-    let mut found = None;
-    let mut j = start;
-    while j < fields.len() && found.is_none() {
-        if symbols.matches(name, fields[j].name, case_sensitive) {
-            found = Some(fields[j].name);
-        }
-        j += 1;
-    }
-    found
-}
-
-fn find_first_duplicate_field(
-    symbols: &SymbolTable,
-    fields: &[Field],
-    case_sensitive: bool,
-) -> Option<SymbolId> {
-    let mut found = None;
-    let mut i = 0usize;
-    while i < fields.len() && found.is_none() {
-        found = find_duplicate_after(symbols, fields, i + 1, fields[i].name, case_sensitive);
-        i += 1;
-    }
-    found
-}
-
-fn find_usize_index(list: &[usize], needle: usize) -> Option<usize> {
-    let mut found = None;
-    let mut i = 0usize;
-    while i < list.len() && found.is_none() {
-        if list[i] == needle {
-            found = Some(i);
-        }
-        i += 1;
-    }
-    found
 }
 
 fn resolve_mapping_by_name(
@@ -222,66 +208,80 @@ fn resolve_mapping_by_columns(
     }
 }
 
-/// Resolves positional, name-based, or explicit column-list mapping between `input_fields` and
-/// `target_fields`, accounting for static partition columns excluded from positional inputs.
-pub fn resolve_column_mapping(
+fn is_symbol_in_list(
     symbols: &SymbolTable,
-    mapping: &ColumnMapping,
-    target_fields: &[Field],
-    input_fields: &[Field],
-    static_partition_names: &[SymbolId],
+    target: SymbolId,
+    list: &[SymbolId],
     case_sensitive: bool,
-    allow_nullable_omission: bool,
-) -> Result<ResolvedColumnMapping, ColumnMappingError> {
-    let mut writable_targets = Vec::new();
-    let mut ti = 0usize;
-    while ti < target_fields.len() {
-        if !is_symbol_in_list(
-            symbols,
-            target_fields[ti].name,
-            static_partition_names,
-            case_sensitive,
-        ) {
-            writable_targets.push(ti);
+) -> bool {
+    let mut found = false;
+    let mut i = 0usize;
+    while i < list.len() && !found {
+        if symbols.matches(target, list[i], case_sensitive) {
+            found = true;
         }
-        ti += 1;
+        i += 1;
     }
+    found
+}
 
-    match mapping {
-        ColumnMapping::ByPosition => {
-            if input_fields.len() != writable_targets.len() {
-                return Err(ColumnMappingError::ColumnCountMismatch {
-                    expected: writable_targets.len(),
-                    actual: input_fields.len(),
-                });
-            }
-            let mut columns = Vec::with_capacity(writable_targets.len());
-            let mut i = 0usize;
-            while i < writable_targets.len() {
-                columns.push(MappedWriteColumn {
-                    target_index: writable_targets[i],
-                    input_index: Some(i),
-                });
-                i += 1;
-            }
-            Ok(ResolvedColumnMapping { columns })
+fn find_field_index(
+    symbols: &SymbolTable,
+    fields: &[Field],
+    name: SymbolId,
+    case_sensitive: bool,
+) -> Option<usize> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < fields.len() && found.is_none() {
+        if symbols.matches(fields[i].name, name, case_sensitive) {
+            found = Some(i);
         }
-        ColumnMapping::ByName => resolve_mapping_by_name(
-            symbols,
-            target_fields,
-            input_fields,
-            writable_targets.as_slice(),
-            case_sensitive,
-            allow_nullable_omission,
-        ),
-        ColumnMapping::ByColumns(requested) => resolve_mapping_by_columns(
-            symbols,
-            requested.as_slice(),
-            target_fields,
-            input_fields,
-            writable_targets.as_slice(),
-            case_sensitive,
-            allow_nullable_omission,
-        ),
+        i += 1;
     }
+    found
+}
+
+fn find_duplicate_after(
+    symbols: &SymbolTable,
+    fields: &[Field],
+    start: usize,
+    name: SymbolId,
+    case_sensitive: bool,
+) -> Option<SymbolId> {
+    let mut found = None;
+    let mut j = start;
+    while j < fields.len() && found.is_none() {
+        if symbols.matches(name, fields[j].name, case_sensitive) {
+            found = Some(fields[j].name);
+        }
+        j += 1;
+    }
+    found
+}
+
+fn find_first_duplicate_field(
+    symbols: &SymbolTable,
+    fields: &[Field],
+    case_sensitive: bool,
+) -> Option<SymbolId> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < fields.len() && found.is_none() {
+        found = find_duplicate_after(symbols, fields, i + 1, fields[i].name, case_sensitive);
+        i += 1;
+    }
+    found
+}
+
+fn find_usize_index(list: &[usize], needle: usize) -> Option<usize> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < list.len() && found.is_none() {
+        if list[i] == needle {
+            found = Some(i);
+        }
+        i += 1;
+    }
+    found
 }

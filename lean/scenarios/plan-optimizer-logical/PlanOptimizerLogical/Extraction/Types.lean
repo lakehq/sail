@@ -44,6 +44,15 @@ structure logical.optimize_projections.OptimizeProjectionsRelationRewriter
 @[reducible]
 def logical.push_down_filter.PushDownFilter := Unit
 
+/-- [sail_plan_optimizer::logical::push_down_filter::ClassifiedJoinConjuncts]
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 504:0-510:1 -/
+structure logical.push_down_filter.ClassifiedJoinConjuncts where
+  left_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
+  right_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
+  equi_keys : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair
+  join_residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
+  top_residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
+
 /-- [sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter]
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 65:0-69:1 -/
 structure logical.push_down_filter.PushDownFilterRelationRewriter where
@@ -58,13 +67,13 @@ structure logical.push_down_filter.PushDownFilterExpressionRewriter where
     sail_plan_core.graph.id.AttributeId)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 36:0-36:30
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 37:0-37:30
     Visibility: public -/
 @[reducible]
 def logical.simplify_predicates.SimplifyPredicates := Unit
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 187:0-192:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 188:0-193:1 -/
 structure logical.simplify_predicates.SimplifyPredicatesExpressionRewriter
   where
   boolean_type : sail_plan_core.graph.id.DataTypeId
@@ -73,7 +82,7 @@ structure logical.simplify_predicates.SimplifyPredicatesExpressionRewriter
   changed : Bool
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 65:0-70:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 66:0-71:1 -/
 structure logical.simplify_predicates.SimplifyPredicatesRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   and_name : sail_plan_core.graph.id.SymbolId

@@ -25,11 +25,11 @@ pub struct Load {
 }
 
 impl Load {
-    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+    pub(crate) fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
         push_partition_scoped_expressions(self.partition.as_slice(), out);
     }
 
-    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
         let mut i = 0usize;
         while i < self.partition.len() {
             if let Some(expr) = self.partition[i].value {
@@ -39,7 +39,7 @@ impl Load {
         }
     }
 
-    pub fn remap_expressions(
+    pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,
         origin: Origin,
@@ -53,7 +53,7 @@ impl Load {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_symbol_valid(graph, self.location)
             && is_name_valid(graph, &self.target)
             && are_partition_items_valid(graph, self.partition.as_slice())

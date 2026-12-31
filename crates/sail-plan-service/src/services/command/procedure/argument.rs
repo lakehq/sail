@@ -25,7 +25,7 @@ pub(super) enum BoundProcedureArg {
     Expr(ExpressionId),
 }
 
-pub(super) fn expr_arrow_data_type(
+pub(super) fn expression_arrow_data_type(
     graph: &PlanGraph,
     expr_id: ExpressionId,
 ) -> PlanServiceResult<DataType> {
@@ -52,38 +52,6 @@ pub(super) fn evaluate_literal_string_argument(
         other => Err(PlanServiceError::InvalidInput(format!(
             "cannot pass table target string for procedure argument type {other:?}"
         ))),
-    }
-}
-
-fn procedure_target_arrow_type(data_type: LakeProcedureDataType, timezone: &str) -> DataType {
-    match data_type {
-        LakeProcedureDataType::Boolean => DataType::Boolean,
-        LakeProcedureDataType::Int32 => DataType::Int32,
-        LakeProcedureDataType::Int64 => DataType::Int64,
-        LakeProcedureDataType::Utf8
-        | LakeProcedureDataType::SqlPredicate
-        | LakeProcedureDataType::RelationName => DataType::Utf8,
-        LakeProcedureDataType::TimestampMicros => {
-            let tz_label = arrow_timezone_label(timezone);
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(tz_label.as_ref())))
-        }
-        LakeProcedureDataType::StringArray => {
-            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
-        }
-        LakeProcedureDataType::Int64Array => {
-            DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
-        }
-        LakeProcedureDataType::StringMap => DataType::Map(
-            Arc::new(Field::new(
-                "entries",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("key", DataType::Utf8, false),
-                    Field::new("value", DataType::Utf8, true),
-                ])),
-                false,
-            )),
-            false,
-        ),
     }
 }
 
@@ -217,6 +185,38 @@ pub(super) fn bind_procedure_arguments<T>(
             None => Ok(None),
         })
         .collect()
+}
+
+fn procedure_target_arrow_type(data_type: LakeProcedureDataType, timezone: &str) -> DataType {
+    match data_type {
+        LakeProcedureDataType::Boolean => DataType::Boolean,
+        LakeProcedureDataType::Int32 => DataType::Int32,
+        LakeProcedureDataType::Int64 => DataType::Int64,
+        LakeProcedureDataType::Utf8
+        | LakeProcedureDataType::SqlPredicate
+        | LakeProcedureDataType::RelationName => DataType::Utf8,
+        LakeProcedureDataType::TimestampMicros => {
+            let tz_label = arrow_timezone_label(timezone);
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(tz_label.as_ref())))
+        }
+        LakeProcedureDataType::StringArray => {
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
+        }
+        LakeProcedureDataType::Int64Array => {
+            DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
+        }
+        LakeProcedureDataType::StringMap => DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, true),
+                ])),
+                false,
+            )),
+            false,
+        ),
+    }
 }
 
 fn scalar_to_procedure_value(value: ScalarValue) -> PlanServiceResult<LakeProcedureValue> {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
+
 use sail_plan_core::error::PlanError;
-use sail_plan_core::graph::{Origin, OriginId};
+use sail_plan_core::graph::{ExpressionId, Origin, OriginId, PlanGraph};
 
 /// Structured diagnostic context attached to an expression origin by an owning command rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,12 +98,12 @@ impl OriginMap {
     /// Attaches structured diagnostic context to every origin reachable from `root` in `graph`.
     pub fn attach_expression_tree_context(
         &mut self,
-        graph: &sail_plan_core::graph::PlanGraph,
-        root: sail_plan_core::graph::ExpressionId,
+        graph: &PlanGraph,
+        root: ExpressionId,
         context: DiagnosticContext,
     ) {
         let mut stack = vec![root];
-        let mut visited = std::collections::HashSet::new();
+        let mut visited = HashSet::new();
         while let Some(expr_id) = stack.pop() {
             if !visited.insert(expr_id) {
                 continue;
@@ -210,6 +212,11 @@ impl StructuredDiagnostic {
     }
 }
 
+/// Renders a redacted, client-facing diagnostic message from a pure `PlanError` and `OriginMap`.
+pub fn format_plan_error(error: &PlanError, origins: &OriginMap) -> String {
+    StructuredDiagnostic::from_plan_error(*error, origins).render_spark_message()
+}
+
 fn base_message(error: &PlanError) -> &'static str {
     match error {
         PlanError::InvalidStorage { .. } => "internal plan storage error",
@@ -232,9 +239,4 @@ fn base_message(error: &PlanError) -> &'static str {
         PlanError::InvalidFragment { .. } => "invalid plan fragment",
         PlanError::NotImplemented { .. } => "feature not yet implemented in unified query plan",
     }
-}
-
-/// Renders a redacted, client-facing diagnostic message from a pure `PlanError` and `OriginMap`.
-pub fn format_plan_error(error: &PlanError, origins: &OriginMap) -> String {
-    StructuredDiagnostic::from_plan_error(*error, origins).render_spark_message()
 }

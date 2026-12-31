@@ -2,7 +2,9 @@
 
 use alloc::vec::Vec;
 
-use crate::graph::{ExchangeDistribution, ExchangeInputMode, PlanGraph, Relation, RelationKind};
+use crate::graph::{
+    ExchangeDistribution, ExchangeInputMode, PlanGraph, Relation, RelationId, RelationKind,
+};
 use crate::rule::Constraint;
 
 /// Exchange endpoints agree on routing, placement, sharing, blocking, and limits.
@@ -67,7 +69,7 @@ fn is_relation_exchange_valid(graph: &PlanGraph, relation: &Relation) -> bool {
     }
 }
 
-fn are_non_exchange_inputs_valid(graph: &PlanGraph, inputs: &[crate::graph::RelationId]) -> bool {
+fn are_non_exchange_inputs_valid(graph: &PlanGraph, inputs: &[RelationId]) -> bool {
     for &input in inputs {
         match graph.relation(input) {
             Some(child) => {

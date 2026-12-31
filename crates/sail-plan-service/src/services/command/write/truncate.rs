@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+use arrow_schema::{Field, Schema};
 use async_trait::async_trait;
 use datafusion::execution::SessionState;
 use datafusion::functions::core::get_field;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion_common::Column;
+use datafusion_expr::{Expr, col, lit};
 use sail_catalog::command;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
@@ -19,6 +23,7 @@ use sail_common_datafusion::lakesource::{
     LakeSource, PhysicalDeleteRequest, PhysicalTruncateRequest,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_physical_plan::barrier::BarrierExec;
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::registry::PinnedPlanBuilder;
@@ -79,7 +84,7 @@ pub(crate) async fn resolve(
         Err(err) => return Err(err.into()),
     };
     let schema = if is_lake {
-        Arc::new(arrow_schema::Schema::empty())
+        Arc::new(Schema::empty())
     } else {
         command::CatalogCommand::TruncateTable {
             table: table_parts,
@@ -91,6 +96,161 @@ pub(crate) async fn resolve(
     let mut desc = build_schema_description(&schema, None, CommandEffects::data_only(), !is_lake)?;
     desc.executable_inputs = Some(Vec::new());
     Ok(desc)
+}
+
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    cmd: &Truncate,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let _ = build_truncate_builder(op, graph, cmd).await?;
+    Ok(ExternalCommandAnalysis::done())
+}
+
+pub(crate) async fn prepare(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    site: u32,
+    scope_id: u32,
+    cmd: &Truncate,
+) -> PlanServiceResult<CommandPrepareResponse> {
+    let builder = build_truncate_builder(op, graph, cmd).await?;
+    op.registry.register_site_builder(scope_id, site, builder);
+    Ok(noop_prepare_response())
+}
+
+pub(crate) async fn resolve_truncate_lake_table(
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    table: &[String],
+    partition: &[(String, Option<ExpressionId>)],
+) -> PlanServiceResult<(Arc<Schema>, CommandEffects, Arc<dyn PinnedPlanBuilder>)> {
+    let context = &op.context;
+    let config = &op.config;
+    let resolved = resolve_row_level_target(context, config, table).await?;
+    let output_schema = Arc::new(Schema::empty());
+    if partition.is_empty() {
+        let request = PhysicalTruncateRequest {
+            source_info: resolved.source_info,
+            target: resolved.target,
+        };
+        let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalTruncateBuilder {
+            lake_source: resolved.lake_source,
+            request,
+        });
+        return Ok((output_schema, CommandEffects::data_only(), builder));
+    }
+    let table_name = resolved.target.table_name.join(".");
+    let partition_by = if resolved.lake_source.write_capabilities().partition_writes {
+        identity_partition_fields(&resolved.target.partition_by)
+    } else {
+        let metadata = resolved
+            .lake_source
+            .infer_metadata(
+                &context.state(),
+                SourceInfo {
+                    paths: vec![resolved.target.location.clone()],
+                    lakehouse_table: resolved.target.lakehouse_table.clone(),
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: resolved.target.options.clone(),
+                    read_case_sensitive: config.case_sensitive,
+                    snapshot_pins: None,
+                },
+            )
+            .await?;
+        metadata.partition_by.unwrap_or_default()
+    };
+    if partition_by.is_empty() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "Operation not allowed: TRUNCATE TABLE on a non-partitioned table `{table_name}` with a partition spec."
+        )));
+    }
+    let matches_col = |left: &str, right: &str| {
+        left == right || (!config.case_sensitive && spark_case_insensitive_name_eq(left, right))
+    };
+    let mut seen = HashSet::new();
+    let mut predicates: Vec<Expr> = Vec::with_capacity(partition.len());
+    for (req_name, value_opt) in partition {
+        let mut matched_fields = partition_by
+            .iter()
+            .filter(|f| matches_col(&f.column, req_name));
+        let Some(part_field) = matched_fields.next() else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "`{req_name}` is not a valid partition column in table `{table_name}`."
+            )));
+        };
+        if matched_fields.next().is_some() {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "ambiguous partition column `{req_name}`"
+            )));
+        }
+        if !seen.insert(part_field.column.as_str()) {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "duplicate partition column `{}` in TRUNCATE TABLE PARTITION",
+                part_field.column
+            )));
+        }
+        if !matches!(
+            part_field.transform.unwrap_or_default(),
+            PartitionTransform::Identity
+        ) {
+            return Err(PlanServiceError::Unsupported(format!(
+                "TRUNCATE TABLE PARTITION is only supported on identity partition columns, but `{}` uses transform {:?}",
+                part_field.column, part_field.transform
+            )));
+        }
+        let Some(value_expression) = value_opt else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "TRUNCATE TABLE PARTITION requires a value for partition column `{}`",
+                part_field.column
+            )));
+        };
+        let (col_expr, leaf_field) = resolve_lakehouse_truncate_partition_column(
+            resolved.schema.as_ref(),
+            &part_field.column,
+            config.case_sensitive,
+        )?;
+        let scalar = resolve_truncate_partition_scalar(
+            op,
+            graph,
+            *value_expression,
+            leaf_field.as_ref(),
+            false,
+        )?;
+        let pred = if scalar.is_null() {
+            col_expr.is_null()
+        } else {
+            col_expr.eq(lit(scalar))
+        };
+        predicates.push(pred);
+    }
+    let combined = predicates.into_iter().reduce(Expr::and).ok_or_else(|| {
+        PlanServiceError::InvalidInput(
+            "TRUNCATE TABLE PARTITION requires at least one partition column".to_string(),
+        )
+    })?;
+    let request = PhysicalDeleteRequest {
+        source_info: resolved.source_info,
+        target: resolved.target,
+        table_alias: None,
+        condition: Some(ExprWithSource::new(combined, None)),
+        case_sensitive: config.case_sensitive,
+    };
+    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalDeleteBuilder {
+        lake_source: resolved.lake_source,
+        request,
+        empty_output: true,
+    });
+    Ok((output_schema, CommandEffects::data_only(), builder))
+}
+
+pub(crate) fn wrap_empty_barrier(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+    Arc::new(BarrierExec::new(vec![plan], empty))
 }
 
 async fn build_truncate_builder(
@@ -191,163 +351,11 @@ async fn build_truncate_builder(
     Ok(builder)
 }
 
-pub(crate) async fn analyze(
-    op: &mut PlanningOperation,
-    graph: &PlanGraph,
-    cmd: &Truncate,
-) -> PlanServiceResult<ExternalCommandAnalysis> {
-    let _ = build_truncate_builder(op, graph, cmd).await?;
-    Ok(ExternalCommandAnalysis::done())
-}
-
-pub(crate) async fn prepare(
-    op: &mut PlanningOperation,
-    graph: &PlanGraph,
-    site: u32,
-    scope_id: u32,
-    cmd: &Truncate,
-) -> PlanServiceResult<CommandPrepareResponse> {
-    let builder = build_truncate_builder(op, graph, cmd).await?;
-    op.registry.register_site_builder(scope_id, site, builder);
-    Ok(noop_prepare_response())
-}
-
-pub(crate) async fn resolve_truncate_lake_table(
-    op: &PlanningOperation,
-    graph: &PlanGraph,
-    table: &[String],
-    partition: &[(String, Option<ExpressionId>)],
-) -> PlanServiceResult<(
-    Arc<arrow_schema::Schema>,
-    CommandEffects,
-    Arc<dyn PinnedPlanBuilder>,
-)> {
-    let context = &op.context;
-    let config = &op.config;
-    let resolved = resolve_row_level_target(context, config, table).await?;
-    let output_schema = Arc::new(arrow_schema::Schema::empty());
-    if partition.is_empty() {
-        let request = PhysicalTruncateRequest {
-            source_info: resolved.source_info,
-            target: resolved.target,
-        };
-        let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalTruncateBuilder {
-            lake_source: resolved.lake_source,
-            request,
-        });
-        return Ok((output_schema, CommandEffects::data_only(), builder));
-    }
-    let table_name = resolved.target.table_name.join(".");
-    let partition_by = if resolved.lake_source.write_capabilities().partition_writes {
-        identity_partition_fields(&resolved.target.partition_by)
-    } else {
-        let metadata = resolved
-            .lake_source
-            .infer_metadata(
-                &context.state(),
-                SourceInfo {
-                    paths: vec![resolved.target.location.clone()],
-                    lakehouse_table: resolved.target.lakehouse_table.clone(),
-                    schema: None,
-                    constraints: Default::default(),
-                    partition_by: vec![],
-                    bucket_by: None,
-                    sort_order: vec![],
-                    options: resolved.target.options.clone(),
-                    read_case_sensitive: config.case_sensitive,
-                    snapshot_pins: None,
-                },
-            )
-            .await?;
-        metadata.partition_by.unwrap_or_default()
-    };
-    if partition_by.is_empty() {
-        return Err(PlanServiceError::InvalidInput(format!(
-            "Operation not allowed: TRUNCATE TABLE on a non-partitioned table `{table_name}` with a partition spec."
-        )));
-    }
-    let matches_col = |left: &str, right: &str| {
-        left == right || (!config.case_sensitive && spark_case_insensitive_name_eq(left, right))
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut predicates: Vec<datafusion_expr::Expr> = Vec::with_capacity(partition.len());
-    for (req_name, value_opt) in partition {
-        let mut matched_fields = partition_by
-            .iter()
-            .filter(|f| matches_col(&f.column, req_name));
-        let Some(part_field) = matched_fields.next() else {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "`{req_name}` is not a valid partition column in table `{table_name}`."
-            )));
-        };
-        if matched_fields.next().is_some() {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "ambiguous partition column `{req_name}`"
-            )));
-        }
-        if !seen.insert(part_field.column.as_str()) {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "duplicate partition column `{}` in TRUNCATE TABLE PARTITION",
-                part_field.column
-            )));
-        }
-        if !matches!(
-            part_field.transform.unwrap_or_default(),
-            PartitionTransform::Identity
-        ) {
-            return Err(PlanServiceError::Unsupported(format!(
-                "TRUNCATE TABLE PARTITION is only supported on identity partition columns, but `{}` uses transform {:?}",
-                part_field.column, part_field.transform
-            )));
-        }
-        let Some(value_expr) = value_opt else {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "TRUNCATE TABLE PARTITION requires a value for partition column `{}`",
-                part_field.column
-            )));
-        };
-        let (col_expr, leaf_field) = resolve_lakehouse_truncate_partition_column(
-            resolved.schema.as_ref(),
-            &part_field.column,
-            config.case_sensitive,
-        )?;
-        let scalar =
-            resolve_truncate_partition_scalar(op, graph, *value_expr, leaf_field.as_ref(), false)?;
-        let pred = if scalar.is_null() {
-            col_expr.is_null()
-        } else {
-            col_expr.eq(datafusion_expr::lit(scalar))
-        };
-        predicates.push(pred);
-    }
-    let combined = predicates
-        .into_iter()
-        .reduce(datafusion_expr::Expr::and)
-        .ok_or_else(|| {
-            PlanServiceError::InvalidInput(
-                "TRUNCATE TABLE PARTITION requires at least one partition column".to_string(),
-            )
-        })?;
-    let request = PhysicalDeleteRequest {
-        source_info: resolved.source_info,
-        target: resolved.target,
-        table_alias: None,
-        condition: Some(ExprWithSource::new(combined, None)),
-        case_sensitive: config.case_sensitive,
-    };
-    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalDeleteBuilder {
-        lake_source: resolved.lake_source,
-        request,
-        empty_output: true,
-    });
-    Ok((output_schema, CommandEffects::data_only(), builder))
-}
-
 fn resolve_lakehouse_truncate_partition_column(
-    schema: &arrow_schema::Schema,
+    schema: &Schema,
     column_name: &str,
     case_sensitive: bool,
-) -> PlanServiceResult<(datafusion_expr::Expr, Arc<arrow_schema::Field>)> {
+) -> PlanServiceResult<(Expr, Arc<Field>)> {
     let matches_col = |left: &str, right: &str| {
         left == right || (!case_sensitive && spark_case_insensitive_name_eq(left, right))
     };
@@ -362,7 +370,7 @@ fn resolve_lakehouse_truncate_partition_column(
             )));
         }
         return Ok((
-            datafusion_expr::col(datafusion_common::Column::new_unqualified(field.name())),
+            col(Column::new_unqualified(field.name())),
             Arc::clone(field),
         ));
     }
@@ -392,9 +400,7 @@ fn resolve_lakehouse_truncate_partition_column(
             "ambiguous partition column `{column_name}`"
         )));
     }
-    let mut expr = datafusion_expr::col(datafusion_common::Column::new_unqualified(
-        root_field.name(),
-    ));
+    let mut expr = col(Column::new_unqualified(root_field.name()));
     let mut current_field = Arc::clone(root_field);
     for segment in rest {
         let DataType::Struct(children) = current_field.data_type() else {
@@ -413,7 +419,7 @@ fn resolve_lakehouse_truncate_partition_column(
                 "ambiguous partition column `{column_name}`"
             )));
         }
-        expr = get_field().call(vec![expr, datafusion_expr::lit(child.name().clone())]);
+        expr = get_field().call(vec![expr, lit(child.name().clone())]);
         current_field = Arc::clone(child);
     }
     Ok((expr, current_field))
@@ -438,13 +444,4 @@ impl PinnedPlanBuilder for PhysicalTruncateBuilder {
         let plan = optimize_required_physical_plan(plan, state.config_options().as_ref())?;
         Ok(wrap_empty_barrier(plan))
     }
-}
-
-pub(crate) fn wrap_empty_barrier(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let empty: Arc<dyn ExecutionPlan> =
-        Arc::new(EmptyExec::new(Arc::new(arrow_schema::Schema::empty())));
-    Arc::new(sail_physical_plan::barrier::BarrierExec::new(
-        vec![plan],
-        empty,
-    ))
 }

@@ -70,7 +70,7 @@ pub struct Merge {
 }
 
 impl Merge {
-    pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
+    pub(crate) fn push_input_relations(&self, out: &mut Vec<RelationId>) {
         out.push(self.target.relation);
         out.push(self.source);
     }
@@ -148,7 +148,7 @@ impl Merge {
         }
     }
 
-    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
         out.push(self.condition);
         let mut ci = 0usize;
         while ci < self.clauses.len() {
@@ -179,7 +179,7 @@ impl Merge {
         }
     }
 
-    pub fn remap_ids(
+    pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         expression_map: Option<&[Option<ExpressionId>]>,
@@ -197,7 +197,7 @@ impl Merge {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         self.target.is_valid(graph)
             && is_relation_valid(graph, self.source)
             && is_optional_symbol_valid(graph, self.source_alias)

@@ -9,7 +9,7 @@ use crate::error::PlanServiceResult;
 use crate::migration::translate::SpecTranslator;
 
 impl SpecTranslator<'_> {
-    pub(super) fn translate_streaming_command(
+    pub(crate) fn translate_streaming_command(
         &mut self,
         ws: &spec::WriteStream,
         plan_id: Option<i64>,

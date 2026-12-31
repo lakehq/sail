@@ -271,8 +271,8 @@ fn rewrite_coalesce_to_case(
                 (cond, Arc::clone(a))
             })
             .collect();
-        let else_expr = Some(Arc::clone(&args[args.len() - 1]));
-        let case_expr = CaseExpr::try_new(None, when_then, else_expr)?;
+        let else_expression = Some(Arc::clone(&args[args.len() - 1]));
+        let case_expr = CaseExpr::try_new(None, when_then, else_expression)?;
         Ok(Transformed::yes(
             Arc::new(case_expr) as Arc<dyn PhysicalExpr>
         ))

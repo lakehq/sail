@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::graph::expression::SortOrderExpr;
+use crate::graph::expression::SortOrderExpression;
 use crate::graph::id::{ExpressionId, RelationId};
 
 /// Sort relation operator.
@@ -10,7 +10,7 @@ use crate::graph::id::{ExpressionId, RelationId};
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Sort {
     pub input: RelationId,
-    pub order: Vec<SortOrderExpr>,
+    pub order: Vec<SortOrderExpression>,
     pub is_global: bool,
     pub fetch: Option<u64>,
 }

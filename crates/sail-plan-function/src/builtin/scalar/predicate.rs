@@ -7,10 +7,10 @@ use sail_function::scalar::predicate::rewrite_like_pattern::RewriteLikePatternFu
 use sail_function::scalar::predicate::rlike::RLike;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{BoundExpr, call_udf, in_list, like, lit, not, udf_fn};
 
-fn extract_escape_char(escape_expr: &BoundExpr) -> PlanResult<Option<char>> {
+fn extract_escape_char(escape_expr: &BoundExpr) -> PlanFunctionResult<Option<char>> {
     match escape_expr.as_literal() {
         Some(
             ScalarValue::Utf8(Some(s))
@@ -20,18 +20,21 @@ fn extract_escape_char(escape_expr: &BoundExpr) -> PlanResult<Option<char>> {
             let mut chars = s.chars();
             match (chars.next(), chars.next()) {
                 (Some(c), None) => Ok(Some(c)),
-                _ => Err(PlanError::invalid(
+                _ => Err(PlanFunctionError::invalid(
                     "escape character must be a single character",
                 )),
             }
         }
-        _ => Err(PlanError::invalid(
+        _ => Err(PlanFunctionError::invalid(
             "escape character must be a string literal",
         )),
     }
 }
 
-fn build_like_expr(input: ScalarFunctionInput, case_insensitive: bool) -> PlanResult<BoundExpr> {
+fn build_like_expr(
+    input: ScalarFunctionInput,
+    case_insensitive: bool,
+) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let n = arguments.len();
     match n {
@@ -54,13 +57,13 @@ fn build_like_expr(input: ScalarFunctionInput, case_insensitive: bool) -> PlanRe
             };
             Ok(like(false, value, pattern, escape_char, case_insensitive))
         }
-        _ => Err(PlanError::invalid(format!(
+        _ => Err(PlanFunctionError::invalid(format!(
             "like/ilike expects 2 or 3 arguments, got {n}"
         ))),
     }
 }
 
-fn is_in_list(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn is_in_list(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let (value, list) = arguments.at_least_one()?;
     Ok(in_list(value, list, false))

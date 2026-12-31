@@ -90,6 +90,30 @@ pub fn is_decorrelated(graph: &PlanGraph) -> bool {
         && are_expressions_decorrelated(graph)
 }
 
+/// Checks that every reachable command declares its schema, result contract, effects,
+/// executable inputs, and placement.
+pub fn are_effects_planned(graph: &PlanGraph) -> bool {
+    if !graph.is_valid_storage() {
+        return false;
+    }
+    let reachable = graph.reachable_commands();
+    for (i, command) in graph.commands().iter().enumerate() {
+        if i < reachable.len()
+            && reachable[i]
+            && !(command.schema.is_ready()
+                && command.result.is_ready()
+                && command.effects.is_ready()
+                && command.placement.is_ready()
+                && command.executable_inputs.is_ready()
+                && !command.defer_command_expressions
+                && !command.needs_command_analysis())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn are_relations_decorrelated(graph: &PlanGraph) -> bool {
     let reachable_relations = graph.reachable_relations();
     for (i, relation) in graph.relations().iter().enumerate() {
@@ -117,12 +141,12 @@ fn delete_or_update_target(graph: &PlanGraph) -> Option<RelationId> {
                         current = explain.target;
                         steps += 1;
                     }
-                    CommandKind::Write(WriteCommand::Delete(cmd)) => {
-                        result = Some(cmd.target.relation);
+                    CommandKind::Write(WriteCommand::Delete(command)) => {
+                        result = Some(command.target.relation);
                         break;
                     }
-                    CommandKind::Write(WriteCommand::Update(cmd)) => {
-                        result = Some(cmd.target.relation);
+                    CommandKind::Write(WriteCommand::Update(command)) => {
+                        result = Some(command.target.relation);
                         break;
                     }
                     _ => break,
@@ -151,56 +175,32 @@ fn are_expressions_decorrelated(graph: &PlanGraph) -> bool {
 }
 
 fn are_relation_subtree_expressions_decorrelated(graph: &PlanGraph, root: RelationId) -> bool {
-    let mut visited_rels = vec![false; graph.relations().len()];
-    let mut visited_exprs = vec![false; graph.expressions().len()];
-    let mut rel_stack = vec![root];
-    let mut expr_stack: Vec<ExpressionId> = Vec::new();
-    while let Some(rel_id) = rel_stack.pop() {
-        let idx = rel_id.0 as usize;
-        if idx >= visited_rels.len() || visited_rels[idx] {
+    let mut visited_relations = vec![false; graph.relations().len()];
+    let mut visited_expressions = vec![false; graph.expressions().len()];
+    let mut relation_stack = vec![root];
+    let mut expression_stack: Vec<ExpressionId> = Vec::new();
+    while let Some(relation_id) = relation_stack.pop() {
+        let index = relation_id.0 as usize;
+        if index >= visited_relations.len() || visited_relations[index] {
             continue;
         }
-        visited_rels[idx] = true;
-        if let Some(rel) = graph.relation(rel_id) {
-            rel.kind.push_inputs(&mut rel_stack);
-            rel.kind.push_root_expressions(&mut expr_stack);
+        visited_relations[index] = true;
+        if let Some(relation) = graph.relation(relation_id) {
+            relation.kind.push_inputs(&mut relation_stack);
+            relation.kind.push_root_expressions(&mut expression_stack);
         }
     }
-    while let Some(expr_id) = expr_stack.pop() {
-        let idx = expr_id.0 as usize;
-        if idx >= visited_exprs.len() || visited_exprs[idx] {
+    while let Some(expression_id) = expression_stack.pop() {
+        let index = expression_id.0 as usize;
+        if index >= visited_expressions.len() || visited_expressions[index] {
             continue;
         }
-        visited_exprs[idx] = true;
-        if let Some(expr) = graph.expression(expr_id) {
-            if expr.kind.is_correlated_or_subquery() {
+        visited_expressions[index] = true;
+        if let Some(expression) = graph.expression(expression_id) {
+            if expression.kind.is_correlated_or_subquery() {
                 return false;
             }
-            expr.push_children(&mut expr_stack);
-        }
-    }
-    true
-}
-
-/// Checks that every reachable command declares its schema, result contract, effects,
-/// executable inputs, and placement.
-pub fn are_effects_planned(graph: &PlanGraph) -> bool {
-    if !graph.is_valid_storage() {
-        return false;
-    }
-    let reachable = graph.reachable_commands();
-    for (i, command) in graph.commands().iter().enumerate() {
-        if i < reachable.len()
-            && reachable[i]
-            && !(command.schema.is_ready()
-                && command.result.is_ready()
-                && command.effects.is_ready()
-                && command.placement.is_ready()
-                && command.executable_inputs.is_ready()
-                && !command.defer_command_expressions
-                && !command.needs_command_analysis())
-        {
-            return false;
+            expression.push_children(&mut expression_stack);
         }
     }
     true

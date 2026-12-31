@@ -2,14 +2,19 @@
 
 use std::sync::Arc;
 
+use arrow_schema::Schema;
 use datafusion::arrow::compute::SortOptions;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::functions_aggregate::first_last::first_value_udaf;
+use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::windows::{WindowAggExec, create_window_expr};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::{JoinType, NullEquality};
 use datafusion_expr::{WindowFrame, WindowFunctionDefinition};
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
@@ -25,16 +30,16 @@ use crate::registry::{BoundFunctionLookup, FunctionKernels};
 pub fn build_distinct_execution_plan(
     graph: &PlanGraph,
     distinct: &Distinct,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
     bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
-    match &distinct.on_exprs {
+    match &distinct.on_expressions {
         None => build_full_distinct(input, expected_schema),
-        Some(on_exprs) => {
-            let group_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = on_exprs
+        Some(on_expressions) => {
+            let group_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = on_expressions
                 .iter()
                 .enumerate()
                 .map(|(i, &id)| {
@@ -51,7 +56,7 @@ pub fn build_distinct_execution_plan(
             let key_count = group_exprs.len();
             let group_by = PhysicalGroupBy::new_single(group_exprs);
 
-            let first_udf = datafusion::functions_aggregate::first_last::first_value_udaf();
+            let first_udf = first_value_udaf();
             let aggr_exprs = input_schema
                 .fields()
                 .iter()
@@ -97,13 +102,10 @@ pub fn build_distinct_execution_plan(
 
 fn build_full_distinct(
     input: Arc<dyn ExecutionPlan>,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
     if input_schema.fields().is_empty() {
-        use datafusion::physical_plan::ExecutionPlanProperties;
-        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-        use datafusion::physical_plan::limit::GlobalLimitExec;
         let single_part: Arc<dyn ExecutionPlan> =
             if input.output_partitioning().partition_count() > 1 {
                 Arc::new(CoalescePartitionsExec::new(input))
@@ -136,7 +138,7 @@ fn build_full_distinct(
 /// Builds a physical plan for `SetOperation` (`Union`, `Intersect`, `Except`).
 pub fn build_set_op_execution_plan(
     op: &SetOperation,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
@@ -227,7 +229,7 @@ pub fn build_set_op_execution_plan(
 fn build_multiset_set_op(
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
     join_type: JoinType,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let left_tagged = attach_multiset_row_number(left, "__sail_multiset_rn_l")?;
@@ -296,7 +298,7 @@ fn attach_multiset_row_number(
         None => plan,
     };
     let sorted_schema = sorted.schema();
-    let rn_udf = datafusion::functions_window::row_number::row_number_udwf();
+    let rn_udf = row_number_udwf();
     let win_expr = create_window_expr(
         &WindowFunctionDefinition::WindowUDF(rn_udf),
         rn_col_name.to_string(),
@@ -318,7 +320,7 @@ fn attach_multiset_row_number(
 
 fn align_plan_names(
     plan: Arc<dyn ExecutionPlan>,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let actual = plan.schema();
     let needs_rename = actual

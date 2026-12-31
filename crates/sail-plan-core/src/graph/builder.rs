@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
@@ -10,11 +11,11 @@ use crate::graph::deferred::Deferred;
 use crate::graph::expression::{
     BinaryOperator, CallArgument, CaseExpression, CastExpression, CastNaming, ColumnReference,
     Expression, ExpressionKind, ExpressionProperties, FunctionCall, FunctionSyntax,
-    InListExpression, LikeExpression, SortOrderExpr, UnaryOperator, UnresolvedColumn,
+    InListExpression, LikeExpression, SortOrderExpression, UnaryOperator, UnresolvedColumn,
 };
 use crate::graph::id::{
-    AttributeId, CommandId, DataTypeId, ExpressionId, FunctionId, RelationId, SiteId, SnapshotId,
-    SourceId, SymbolId, ValueId,
+    AttributeId, CommandId, DataTypeId, ExpressionId, FunctionId, OriginId, RelationId, SiteId,
+    SnapshotId, SourceId, SymbolId, ValueId,
 };
 use crate::graph::origin::Origin;
 use crate::graph::relation::Relation;
@@ -248,7 +249,7 @@ impl PlanGraph {
     // --- Shared Graph Builder Helpers ---
 
     /// Builds a typed literal expression with constant, non-fallible properties.
-    pub fn build_literal(
+    pub fn add_literal(
         &mut self,
         typed_value: TypedValue,
         name: SymbolId,
@@ -264,7 +265,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved column reference expression.
-    pub fn build_unresolved_column(
+    pub fn add_unresolved_column(
         &mut self,
         qualifier: Vec<SymbolId>,
         name: SymbolId,
@@ -285,7 +286,7 @@ impl PlanGraph {
     }
 
     /// Builds a column reference expression from a `ColumnReference`.
-    pub fn build_column(
+    pub fn add_column(
         &mut self,
         reference: ColumnReference,
         field: Deferred<Field>,
@@ -301,7 +302,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved unary operator expression.
-    pub fn build_unary(
+    pub fn add_unary(
         &mut self,
         operator: UnaryOperator,
         expression: ExpressionId,
@@ -317,7 +318,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved binary operator expression.
-    pub fn build_binary(
+    pub fn add_binary(
         &mut self,
         operator: BinaryOperator,
         left: ExpressionId,
@@ -335,7 +336,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved cast expression.
-    pub fn build_cast(
+    pub fn add_cast(
         &mut self,
         expression: ExpressionId,
         target_type: DataTypeId,
@@ -355,7 +356,7 @@ impl PlanGraph {
     }
 
     /// Builds a typed cast expression with explicit result field and semantic properties.
-    pub fn build_typed_cast(
+    pub fn add_typed_cast(
         &mut self,
         expression: ExpressionId,
         target_type: DataTypeId,
@@ -379,25 +380,25 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved CASE expression.
-    pub fn build_case(
+    pub fn add_case(
         &mut self,
         operand: Option<ExpressionId>,
         when_then: Vec<(ExpressionId, ExpressionId)>,
-        else_expr: Option<ExpressionId>,
+        else_expression: Option<ExpressionId>,
         origin: Origin,
     ) -> PlanResult<ExpressionId> {
         self.add_expression(Expression::new(
             ExpressionKind::Case(CaseExpression {
                 operand,
                 when_then,
-                else_expr,
+                else_expression,
             }),
             origin,
         ))
     }
 
     /// Builds an unresolved IN-list expression.
-    pub fn build_in_list(
+    pub fn add_in_list(
         &mut self,
         expression: ExpressionId,
         list: Vec<ExpressionId>,
@@ -415,7 +416,7 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved LIKE expression.
-    pub fn build_like(
+    pub fn add_like(
         &mut self,
         expression: ExpressionId,
         pattern: ExpressionId,
@@ -440,7 +441,7 @@ impl PlanGraph {
 
     /// Builds an unresolved named function call with a freshly allocated site ID.
     #[expect(clippy::too_many_arguments)]
-    pub fn build_named_call(
+    pub fn add_named_call(
         &mut self,
         name: Vec<SymbolId>,
         arguments: Vec<CallArgument>,
@@ -449,7 +450,7 @@ impl PlanGraph {
         is_internal: Option<bool>,
         ignore_nulls: Option<bool>,
         filter: Option<ExpressionId>,
-        order_by: Vec<SortOrderExpr>,
+        order_by: Vec<SortOrderExpression>,
         origin: Origin,
     ) -> PlanResult<ExpressionId> {
         let site = self.allocate_site_id()?;
@@ -480,18 +481,18 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved internal system-generated built-in call that bypasses user shadowing.
-    pub fn build_system_call(
+    pub fn add_system_call(
         &mut self,
         name: SymbolId,
         arguments: Vec<CallArgument>,
         is_distinct: bool,
         ignore_nulls: Option<bool>,
         filter: Option<ExpressionId>,
-        order_by: Vec<SortOrderExpr>,
+        order_by: Vec<SortOrderExpression>,
         origin: Origin,
     ) -> PlanResult<ExpressionId> {
-        self.build_named_call(
-            alloc::vec![name],
+        self.add_named_call(
+            vec![name],
             arguments,
             is_distinct,
             false,
@@ -505,7 +506,7 @@ impl PlanGraph {
 
     /// Builds an unresolved inline user-defined function call referencing an operation-wide
     /// `inline_id` without fabricating synthetic function names.
-    pub fn build_inline_call(
+    pub fn add_inline_call(
         &mut self,
         display_name: SymbolId,
         inline_id: u32,
@@ -519,7 +520,7 @@ impl PlanGraph {
             ExpressionKind::FunctionCall(FunctionCall {
                 site,
                 function: Deferred::Pending(FunctionSyntax {
-                    name: alloc::vec![display_name],
+                    name: vec![display_name],
                     inline_id: Some(inline_id),
                     inline_is_aggregate,
                     is_distinct,
@@ -543,14 +544,14 @@ impl PlanGraph {
 
     /// Builds a bound function call with an existing `FunctionId`, result field, and properties.
     #[expect(clippy::too_many_arguments)]
-    pub fn build_bound_call(
+    pub fn add_bound_call(
         &mut self,
         function_id: FunctionId,
         arguments: Vec<CallArgument>,
         is_distinct: bool,
         ignore_nulls: Option<bool>,
         filter: Option<ExpressionId>,
-        order_by: Vec<SortOrderExpr>,
+        order_by: Vec<SortOrderExpression>,
         field: Field,
         properties: ExpressionProperties,
         origin: Origin,
@@ -574,7 +575,7 @@ impl PlanGraph {
     }
 
     /// Builds an expression fragment parameter placeholder slot.
-    pub fn build_argument_slot(
+    pub fn add_argument_slot(
         &mut self,
         index: u32,
         field: Field,
@@ -593,7 +594,7 @@ impl PlanGraph {
     /// imported view or fragment retains both specific source spans and nested scope context.
     pub fn remap_origins(&mut self, offset: u32, fallback: Origin) {
         let map_origin = |orig: Origin| match orig.id {
-            Some(id) => Origin::new(crate::graph::OriginId(id.0.saturating_add(offset))),
+            Some(id) => Origin::new(OriginId(id.0.saturating_add(offset))),
             None => fallback,
         };
         let mut r = 0usize;

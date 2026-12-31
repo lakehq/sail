@@ -70,7 +70,7 @@ def test_unified_planner_parquet_scan_filter_project(spark, tmp_path, capsys):
         (3, None, None),
     ]
 
-    # AnalyzePlan::Explain runs through the unified planner without executing the query.
+    # `AnalyzePlan::Explain` runs through the unified planner without executing the query.
     sql_df.explain(extended=True)
     explain_out = capsys.readouterr().out
     assert "Analyzed Unified Plan" in explain_out
@@ -287,7 +287,6 @@ def test_unified_planner_udtf_plan_time_evaluation_safety(remote, tmp_path):
     from pyspark.sql.udtf import AnalyzeArgument, AnalyzeResult
 
     counter_file = tmp_path / "udf_invocations.txt"
-    counter_path = str(counter_file)
 
     def read_count() -> int:
         if not counter_file.exists():
@@ -300,7 +299,7 @@ def test_unified_planner_udtf_plan_time_evaluation_safety(remote, tmp_path):
 
     def make_counting_udf():
         def count_call(x: int) -> int:
-            with open(counter_path, "a", encoding="utf-8") as fh:
+            with counter_file.open("a", encoding="utf-8") as fh:
                 fh.write("1\n")
             return x + 1
 
@@ -323,15 +322,15 @@ def test_unified_planner_udtf_plan_time_evaluation_safety(remote, tmp_path):
             def eval(self, v: int):
                 yield (v,)
 
-        # Registered UDTFs: one with explicit returnType and one using analyze().
+        # Registered UDTFs: one with explicit `returnType` and one using `analyze()`.
         session.udtf.register("reg_typed_udtf", udtf(TypedUdtf, returnType="out_v: int"))
         session.udtf.register("reg_analyzed_udtf", udtf(AnalyzedUdtf))
 
-        # Inline UDTFs: one with explicit returnType and one using analyze().
+        # Inline UDTFs: one with explicit `returnType` and one using `analyze()`.
         inline_typed_udtf = udtf(TypedUdtf, returnType="out_v: int")
         inline_analyzed_udtf = udtf(AnalyzedUdtf)
 
-        # Registered UDTF with declared returnType: analysis and EXPLAIN must not invoke UDF.
+        # Registered UDTF with declared `returnType`: analysis and `EXPLAIN` must not invoke UDF.
         reset_count()
         df_reg_typed = session.sql("SELECT * FROM reg_typed_udtf(udtf_probe_counter(5))")
         assert [f.name for f in df_reg_typed.schema.fields] == ["out_v"]
@@ -340,7 +339,7 @@ def test_unified_planner_udtf_plan_time_evaluation_safety(remote, tmp_path):
         assert [(r.out_v,) for r in df_reg_typed.collect()] == [(6,)]
         assert read_count() >= 1
 
-        # Registered UDTF with analyze(): analysis and EXPLAIN must not invoke UDF.
+        # Registered UDTF with `analyze()`: analysis and `EXPLAIN` must not invoke UDF.
         reset_count()
         df_reg_analyzed = session.sql("SELECT * FROM reg_analyzed_udtf(udtf_probe_counter(7))")
         assert [f.name for f in df_reg_analyzed.schema.fields] == ["out_v"]
@@ -349,7 +348,7 @@ def test_unified_planner_udtf_plan_time_evaluation_safety(remote, tmp_path):
         assert [(r.out_v,) for r in df_reg_analyzed.collect()] == [(8,)]
         assert read_count() >= 1
 
-        # Inline UDTF with declared returnType: analysis and EXPLAIN must not invoke UDF.
+        # Inline UDTF with declared `returnType`: analysis and `EXPLAIN` must not invoke UDF.
         reset_count()
         df_inline_typed = inline_typed_udtf(inline_counter(lit(9)))
         assert [f.name for f in df_inline_typed.schema.fields] == ["out_v"]
@@ -358,7 +357,7 @@ def test_unified_planner_udtf_plan_time_evaluation_safety(remote, tmp_path):
         assert [(r.out_v,) for r in df_inline_typed.collect()] == [(10,)]
         assert read_count() >= 1
 
-        # Inline UDTF with analyze(): analysis and EXPLAIN must not invoke UDF.
+        # Inline UDTF with `analyze()`: analysis and `EXPLAIN` must not invoke UDF.
         reset_count()
         df_inline_analyzed = inline_analyzed_udtf(inline_counter(lit(11)))
         assert [f.name for f in df_inline_analyzed.schema.fields] == ["out_v"]
@@ -521,7 +520,7 @@ def test_unified_planner_rollback_to_legacy_and_streaming(remote, monkeypatch):
         finally:
             l_session.stop()
 
-    # Default planner with no SAIL_PLANNER override remains legacy.
+    # Default planner with no `SAIL_PLANNER` override remains legacy.
     monkeypatch.delenv("SAIL_PLANNER", raising=False)
     with spark_connect_server() as default_server:
         d_session = SparkSession.builder.remote(default_server.remote).create()

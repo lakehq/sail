@@ -22,6 +22,8 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
 use sail_plan::config::PlanConfig;
 use sail_plan::resolve_and_execute_plan;
+use sail_plan_service::config::ServicePlanConfig;
+use sail_plan_service::migration::build_physical_plan_with_placement;
 use sail_session::session_manager::SessionManager;
 use sail_session::shutdown;
 use sail_session::unified_planner::Planner;
@@ -121,12 +123,11 @@ impl SailFlightSqlService {
                 (schema, stream)
             }
             Planner::Unified(unified) => {
-                let mut unified_config =
-                    sail_session::unified_planner::ServicePlanConfig::from_session(&ctx);
+                let mut unified_config = ServicePlanConfig::from_session(&ctx);
                 if let Some(tz) = &time_zone {
                     unified_config.session_timezone = tz.as_str().to_string();
                 }
-                let built = sail_plan_service::migration::build_physical_plan_with_placement(
+                let built = build_physical_plan_with_placement(
                     &ctx,
                     &unified_config,
                     unified.kernels_for_config(&unified_config),

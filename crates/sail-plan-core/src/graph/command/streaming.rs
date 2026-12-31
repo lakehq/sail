@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::effect::CommandEffects;
-use crate::graph::command::write::input::WriteOptions;
+use crate::graph::command::write::WriteOptions;
 use crate::graph::command::{
     ObjectName, are_symbols_valid, is_name_valid, is_optional_symbol_valid, is_relation_valid,
     is_symbol_valid, map_relation,
@@ -67,7 +67,7 @@ impl StreamingCommand {
         }
     }
 
-    pub fn remap_relations(
+    pub(crate) fn remap_relations(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         origin: Origin,
@@ -88,7 +88,7 @@ impl StreamingCommand {
         }
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             StreamingCommand::Start(cmd) => {
                 let sink_ok = match &cmd.sink {

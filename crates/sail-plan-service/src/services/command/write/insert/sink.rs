@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
+use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
+use arrow_schema::Schema;
 use async_trait::async_trait;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
@@ -12,9 +14,10 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, execute_stream,
 };
 use datafusion::prelude::SessionContext;
-use datafusion_common::DataFusionError;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use futures::TryStreamExt;
+use datafusion_common::{DataFusionError, Result as DataFusionResult, plan_datafusion_err};
+use educe::Educe;
+use futures::{TryStreamExt, stream};
 use sail_common::table::SaveMode;
 use sail_common_datafusion::catalog::{CatalogPartitionField, LakehouseExecutionContext};
 use sail_common_datafusion::datasource::{
@@ -171,43 +174,188 @@ impl PinnedPlanBuilder for DeferredWriteBuilder {
     }
 }
 
+pub(crate) struct StreamingWriterRequest {
+    pub input: Arc<dyn ExecutionPlan>,
+    pub format: String,
+    pub path: String,
+    pub mode: SinkMode,
+    pub table_properties: Vec<(String, String)>,
+    pub options: Vec<(String, String)>,
+    pub partition_by: Vec<CatalogPartitionField>,
+    pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub sql_insert: bool,
+    pub identity_columns_to_track: Vec<String>,
+    pub overwrite_static_partition: Vec<(String, String)>,
+    pub cluster_by: Option<Vec<Vec<String>>>,
+    pub metadata_only: bool,
+}
+
+pub(crate) async fn build_streaming_writer(
+    context: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    mut request: StreamingWriterRequest,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let registry = context.extension::<DataSourceRegistry>()?;
+    let data_source = registry.get_data_source(&request.format)?;
+    if !request
+        .options
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("path"))
+    {
+        request
+            .options
+            .push(("path".to_string(), request.path.clone()));
+    }
+    let mut option_layers = vec![OptionLayer::TableLocation {
+        value: request.path,
+    }];
+    if !request.table_properties.is_empty() {
+        option_layers.push(OptionLayer::TablePropertyList {
+            items: request.table_properties,
+        });
+    }
+    if !config.lakehouse_options.is_empty() {
+        option_layers.push(OptionLayer::OptionList {
+            items: config.lakehouse_options.clone(),
+        });
+    }
+    option_layers.push(OptionLayer::OptionList {
+        items: request.options,
+    });
+    let sink_info = PhysicalSinkInfo {
+        input: request.input,
+        identity_columns_to_track: request.identity_columns_to_track,
+        sql_insert: request.sql_insert,
+        metadata_only: request.metadata_only,
+        mode: request.mode,
+        delta_append_predicate: None,
+        partition_by: request.partition_by,
+        bucket_by: None,
+        sort_order: Vec::new(),
+        cluster_by: request.cluster_by,
+        options: option_layers,
+        lakehouse_table: request.lakehouse_table,
+        snapshot_pins: None,
+        overwrite_static_partition: request.overwrite_static_partition,
+        catalog_commit: None,
+    };
+    data_source.create_physical_writer(state, sink_info).await
+}
+
+pub(crate) fn filter_create_table_properties(
+    context: &SessionContext,
+    format: &str,
+    base_properties: Vec<(String, String)>,
+    options: &[(String, String)],
+) -> Vec<(String, String)> {
+    let lake_source = lake_source_for_format(context, format);
+    base_properties
+        .into_iter()
+        .chain(options.iter().filter_map(|(k, v)| {
+            if k.eq_ignore_ascii_case("path")
+                || k.eq_ignore_ascii_case("location")
+                || k.eq_ignore_ascii_case("partitionOverwriteMode")
+                || k.eq_ignore_ascii_case("partition_overwrite_mode")
+                || lake_source
+                    .as_ref()
+                    .is_some_and(|src| src.is_ephemeral_write_option(k))
+            {
+                None
+            } else {
+                Some((format!("option.{k}"), v.clone()))
+            }
+        }))
+        .collect()
+}
+
+pub(crate) fn validate_write_options_before_create(
+    context: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    format: &str,
+    table_properties: &[(String, String)],
+    options: &[(String, String)],
+    is_replace: bool,
+) -> DataFusionResult<()> {
+    let registry = context.extension::<DataSourceRegistry>()?;
+    let Some(data_source) = registry.get_data_source_if_registered(format)? else {
+        return Ok(());
+    };
+    let mut option_layers = Vec::new();
+    if !table_properties.is_empty() {
+        option_layers.push(OptionLayer::TablePropertyList {
+            items: table_properties.to_vec(),
+        });
+    }
+    if !config.lakehouse_options.is_empty() {
+        option_layers.push(OptionLayer::OptionList {
+            items: config.lakehouse_options.clone(),
+        });
+    }
+    if !options.is_empty() {
+        option_layers.push(OptionLayer::OptionList {
+            items: options.to_vec(),
+        });
+    }
+    data_source.validate_write_options(state, &option_layers, is_replace)
+}
+
+pub(crate) fn parse_cluster_by_identifiers(
+    columns: &[String],
+) -> DataFusionResult<Option<Vec<Vec<String>>>> {
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let parsed = columns
+        .iter()
+        .map(|ident| parse_multipart_identifier(ident).map_err(|e| plan_datafusion_err!("{e}")))
+        .collect::<DataFusionResult<Vec<Vec<String>>>>()?;
+    Ok(Some(parsed))
+}
+
+pub(crate) fn normalize_cluster_by_paths(
+    cluster_by: Option<Vec<Vec<String>>>,
+) -> DataFusionResult<Option<Vec<Vec<String>>>> {
+    let Some(cols) = cluster_by else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(cols.len());
+    for parts in cols {
+        if parts.len() == 1 && (parts[0].contains('.') || parts[0].contains('`')) {
+            out.push(
+                parse_multipart_identifier(&parts[0]).map_err(|e| plan_datafusion_err!("{e}"))?,
+            );
+        } else {
+            out.push(parts);
+        }
+    }
+    Ok(Some(out))
+}
+
+pub(crate) fn save_mode_to_sink_mode(mode: Option<&SaveMode>) -> SinkMode {
+    match mode.unwrap_or(&SaveMode::ErrorIfExists) {
+        SaveMode::Append => SinkMode::Append,
+        SaveMode::Overwrite => SinkMode::Overwrite,
+        SaveMode::ErrorIfExists => SinkMode::ErrorIfExists,
+        SaveMode::IgnoreIfExists => SinkMode::IgnoreIfExists,
+    }
+}
+
 /// Streams `input` directly into a format `DataSource::create_physical_writer` when executed.
 ///
 /// Building this plan (including for `EXPLAIN`) performs zero catalog mutations, zero storage
 /// writes, zero semantic re-parsing, and zero `MemTable` buffering.
+#[derive(Educe)]
+#[educe(Debug)]
 struct DeferredWriteExec {
     input: Arc<dyn ExecutionPlan>,
     plan: PreparedWritePlan,
     pre_analyzed: Arc<PreAnalyzedWriteMetadata>,
     config: ServicePlanConfig,
+    #[educe(Debug(ignore))]
     context: SessionContext,
     properties: Arc<PlanProperties>,
-}
-
-impl std::fmt::Debug for DeferredWriteExec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DeferredWriteExec")
-            .field("plan", &self.plan)
-            .finish()
-    }
-}
-
-fn deferred_write_output_schema(
-    context: &SessionContext,
-    plan: &PreparedWritePlan,
-    config: &ServicePlanConfig,
-) -> Arc<arrow_schema::Schema> {
-    if let PreparedWritePlan::TablePublication(pub_plan) = plan
-        && !pub_plan.empty_result
-    {
-        let format = pub_plan
-            .definition
-            .file_format
-            .as_deref()
-            .unwrap_or(&config.default_table_file_format);
-        return lake_output_schema(context, format, WriteOutputKind::CreateTableAsSelect);
-    }
-    Arc::new(arrow_schema::Schema::empty())
 }
 
 impl DeferredWriteExec {
@@ -262,18 +410,19 @@ impl ExecutionPlan for DeferredWriteExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
-    ) -> datafusion_common::Result<TreeNodeRecursion> {
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        let child = children.into_iter().next().ok_or_else(|| {
-            DataFusionError::Plan("DeferredWriteExec requires 1 child".to_string())
-        })?;
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let child = children
+            .into_iter()
+            .next()
+            .ok_or_else(|| plan_datafusion_err!("DeferredWriteExec requires 1 child"))?;
         Ok(Arc::new(Self::new(
             child,
             self.plan.clone(),
@@ -287,7 +436,7 @@ impl ExecutionPlan for DeferredWriteExec {
         &self,
         _partition: usize,
         task_ctx: Arc<TaskContext>,
-    ) -> datafusion_common::Result<SendableRecordBatchStream> {
+    ) -> DataFusionResult<SendableRecordBatchStream> {
         let input = Arc::clone(&self.input);
         let plan = self.plan.clone();
         let pre_analyzed = Arc::clone(&self.pre_analyzed);
@@ -295,7 +444,7 @@ impl ExecutionPlan for DeferredWriteExec {
         let session_ctx = self.context.clone();
         let output_schema = Arc::clone(self.properties.equivalence_properties().schema());
         let stream_schema = Arc::clone(&output_schema);
-        let stream = futures::stream::once(async move {
+        let stream = stream::once(async move {
             let writer_plan = prepare_physical_writer(
                 &session_ctx,
                 &config,
@@ -327,8 +476,7 @@ impl ExecutionPlan for DeferredWriteExec {
                 if batches.is_empty() {
                     Ok(RecordBatch::new_empty(output_schema))
                 } else {
-                    arrow::compute::concat_batches(&output_schema, &batches)
-                        .map_err(DataFusionError::from)
+                    concat_batches(&output_schema, &batches).map_err(DataFusionError::from)
                 }
             }
         });
@@ -339,6 +487,24 @@ impl ExecutionPlan for DeferredWriteExec {
     }
 }
 
+fn deferred_write_output_schema(
+    context: &SessionContext,
+    plan: &PreparedWritePlan,
+    config: &ServicePlanConfig,
+) -> Arc<Schema> {
+    if let PreparedWritePlan::TablePublication(pub_plan) = plan
+        && !pub_plan.empty_result
+    {
+        let format = pub_plan
+            .definition
+            .file_format
+            .as_deref()
+            .unwrap_or(&config.default_table_file_format);
+        return lake_output_schema(context, format, WriteOutputKind::CreateTableAsSelect);
+    }
+    Arc::new(Schema::empty())
+}
+
 async fn prepare_physical_writer(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -346,7 +512,7 @@ async fn prepare_physical_writer(
     input: Arc<dyn ExecutionPlan>,
     plan: PreparedWritePlan,
     pre_analyzed: &PreAnalyzedWriteMetadata,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     let state = context.state();
     match plan {
         PreparedWritePlan::Path(path_plan) => {
@@ -367,336 +533,5 @@ async fn prepare_physical_writer(
         PreparedWritePlan::TablePublication(pub_plan) => {
             execute_table_publication(context, config, task_ctx, &state, input, pub_plan).await
         }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
-)]
-pub(crate) async fn build_streaming_writer(
-    context: &SessionContext,
-    state: &SessionState,
-    config: &ServicePlanConfig,
-    input: Arc<dyn ExecutionPlan>,
-    format: String,
-    path: String,
-    mode: SinkMode,
-    table_properties: Vec<(String, String)>,
-    options: Vec<(String, String)>,
-    partition_by: Vec<CatalogPartitionField>,
-    lakehouse_table: Option<LakehouseExecutionContext>,
-    sql_insert: bool,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    build_streaming_writer_full(
-        context,
-        state,
-        config,
-        input,
-        format,
-        path,
-        mode,
-        table_properties,
-        options,
-        partition_by,
-        lakehouse_table,
-        sql_insert,
-        Vec::new(),
-        Vec::new(),
-        None,
-    )
-    .await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
-)]
-pub(crate) async fn build_streaming_writer_with_cluster(
-    context: &SessionContext,
-    state: &SessionState,
-    config: &ServicePlanConfig,
-    input: Arc<dyn ExecutionPlan>,
-    format: String,
-    path: String,
-    mode: SinkMode,
-    table_properties: Vec<(String, String)>,
-    options: Vec<(String, String)>,
-    partition_by: Vec<CatalogPartitionField>,
-    lakehouse_table: Option<LakehouseExecutionContext>,
-    sql_insert: bool,
-    cluster_by: Option<Vec<Vec<String>>>,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    build_streaming_writer_full(
-        context,
-        state,
-        config,
-        input,
-        format,
-        path,
-        mode,
-        table_properties,
-        options,
-        partition_by,
-        lakehouse_table,
-        sql_insert,
-        Vec::new(),
-        Vec::new(),
-        cluster_by,
-    )
-    .await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
-)]
-pub(crate) async fn build_streaming_writer_with_identities(
-    context: &SessionContext,
-    state: &SessionState,
-    config: &ServicePlanConfig,
-    input: Arc<dyn ExecutionPlan>,
-    format: String,
-    path: String,
-    mode: SinkMode,
-    table_properties: Vec<(String, String)>,
-    options: Vec<(String, String)>,
-    partition_by: Vec<CatalogPartitionField>,
-    lakehouse_table: Option<LakehouseExecutionContext>,
-    sql_insert: bool,
-    identity_columns_to_track: Vec<String>,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    build_streaming_writer_full(
-        context,
-        state,
-        config,
-        input,
-        format,
-        path,
-        mode,
-        table_properties,
-        options,
-        partition_by,
-        lakehouse_table,
-        sql_insert,
-        identity_columns_to_track,
-        Vec::new(),
-        None,
-    )
-    .await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
-)]
-pub(crate) async fn build_streaming_writer_metadata_only(
-    context: &SessionContext,
-    state: &SessionState,
-    config: &ServicePlanConfig,
-    input: Arc<dyn ExecutionPlan>,
-    format: String,
-    path: String,
-    mode: SinkMode,
-    table_properties: Vec<(String, String)>,
-    mut options: Vec<(String, String)>,
-    partition_by: Vec<CatalogPartitionField>,
-    lakehouse_table: Option<LakehouseExecutionContext>,
-    sql_insert: bool,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    let registry = context.extension::<DataSourceRegistry>()?;
-    let data_source = registry.get_data_source(&format)?;
-    if !options.iter().any(|(k, _)| k.eq_ignore_ascii_case("path")) {
-        options.push(("path".to_string(), path.clone()));
-    }
-    let mut option_layers = vec![OptionLayer::TableLocation { value: path }];
-    if !table_properties.is_empty() {
-        option_layers.push(OptionLayer::TablePropertyList {
-            items: table_properties,
-        });
-    }
-    if !config.lakehouse_options.is_empty() {
-        option_layers.push(OptionLayer::OptionList {
-            items: config.lakehouse_options.clone(),
-        });
-    }
-    option_layers.push(OptionLayer::OptionList { items: options });
-    let sink_info = PhysicalSinkInfo {
-        input,
-        identity_columns_to_track: Vec::new(),
-        sql_insert,
-        metadata_only: true,
-        mode,
-        delta_append_predicate: None,
-        partition_by,
-        bucket_by: None,
-        sort_order: Vec::new(),
-        cluster_by: None,
-        options: option_layers,
-        lakehouse_table,
-        snapshot_pins: None,
-        overwrite_static_partition: Vec::new(),
-        catalog_commit: None,
-    };
-    data_source.create_physical_writer(state, sink_info).await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
-)]
-pub(crate) async fn build_streaming_writer_full(
-    context: &SessionContext,
-    state: &SessionState,
-    config: &ServicePlanConfig,
-    input: Arc<dyn ExecutionPlan>,
-    format: String,
-    path: String,
-    mode: SinkMode,
-    table_properties: Vec<(String, String)>,
-    mut options: Vec<(String, String)>,
-    partition_by: Vec<CatalogPartitionField>,
-    lakehouse_table: Option<LakehouseExecutionContext>,
-    sql_insert: bool,
-    identity_columns_to_track: Vec<String>,
-    overwrite_static_partition: Vec<(String, String)>,
-    cluster_by: Option<Vec<Vec<String>>>,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    let registry = context.extension::<DataSourceRegistry>()?;
-    let data_source = registry.get_data_source(&format)?;
-    if !options.iter().any(|(k, _)| k.eq_ignore_ascii_case("path")) {
-        options.push(("path".to_string(), path.clone()));
-    }
-    let mut option_layers = vec![OptionLayer::TableLocation { value: path }];
-    if !table_properties.is_empty() {
-        option_layers.push(OptionLayer::TablePropertyList {
-            items: table_properties,
-        });
-    }
-    if !config.lakehouse_options.is_empty() {
-        option_layers.push(OptionLayer::OptionList {
-            items: config.lakehouse_options.clone(),
-        });
-    }
-    option_layers.push(OptionLayer::OptionList { items: options });
-    let sink_info = PhysicalSinkInfo {
-        input,
-        identity_columns_to_track,
-        sql_insert,
-        metadata_only: false,
-        mode,
-        delta_append_predicate: None,
-        partition_by,
-        bucket_by: None,
-        sort_order: Vec::new(),
-        cluster_by,
-        options: option_layers,
-        lakehouse_table,
-        snapshot_pins: None,
-        overwrite_static_partition,
-        catalog_commit: None,
-    };
-    data_source.create_physical_writer(state, sink_info).await
-}
-
-pub(crate) fn filter_create_table_properties(
-    context: &SessionContext,
-    format: &str,
-    base_properties: Vec<(String, String)>,
-    options: &[(String, String)],
-) -> Vec<(String, String)> {
-    let lake_source = lake_source_for_format(context, format);
-    base_properties
-        .into_iter()
-        .chain(options.iter().filter_map(|(k, v)| {
-            if k.eq_ignore_ascii_case("path")
-                || k.eq_ignore_ascii_case("location")
-                || k.eq_ignore_ascii_case("partitionOverwriteMode")
-                || k.eq_ignore_ascii_case("partition_overwrite_mode")
-                || lake_source
-                    .as_ref()
-                    .is_some_and(|src| src.is_ephemeral_write_option(k))
-            {
-                None
-            } else {
-                Some((format!("option.{k}"), v.clone()))
-            }
-        }))
-        .collect()
-}
-
-pub(crate) fn validate_write_options_before_create(
-    context: &SessionContext,
-    state: &SessionState,
-    config: &ServicePlanConfig,
-    format: &str,
-    table_properties: &[(String, String)],
-    options: &[(String, String)],
-    is_replace: bool,
-) -> datafusion_common::Result<()> {
-    let registry = context.extension::<DataSourceRegistry>()?;
-    let Some(data_source) = registry.get_data_source_if_registered(format)? else {
-        return Ok(());
-    };
-    let mut option_layers = Vec::new();
-    if !table_properties.is_empty() {
-        option_layers.push(OptionLayer::TablePropertyList {
-            items: table_properties.to_vec(),
-        });
-    }
-    if !config.lakehouse_options.is_empty() {
-        option_layers.push(OptionLayer::OptionList {
-            items: config.lakehouse_options.clone(),
-        });
-    }
-    if !options.is_empty() {
-        option_layers.push(OptionLayer::OptionList {
-            items: options.to_vec(),
-        });
-    }
-    data_source.validate_write_options(state, &option_layers, is_replace)
-}
-
-pub(crate) fn parse_cluster_by_identifiers(
-    columns: &[String],
-) -> datafusion_common::Result<Option<Vec<Vec<String>>>> {
-    if columns.is_empty() {
-        return Ok(None);
-    }
-    let parsed = columns
-        .iter()
-        .map(|ident| {
-            parse_multipart_identifier(ident).map_err(|e| DataFusionError::Plan(e.to_string()))
-        })
-        .collect::<datafusion_common::Result<Vec<Vec<String>>>>()?;
-    Ok(Some(parsed))
-}
-
-pub(crate) fn normalize_cluster_by_paths(
-    cluster_by: Option<Vec<Vec<String>>>,
-) -> datafusion_common::Result<Option<Vec<Vec<String>>>> {
-    let Some(cols) = cluster_by else {
-        return Ok(None);
-    };
-    let mut out = Vec::with_capacity(cols.len());
-    for parts in cols {
-        if parts.len() == 1 && (parts[0].contains('.') || parts[0].contains('`')) {
-            out.push(
-                parse_multipart_identifier(&parts[0])
-                    .map_err(|e| DataFusionError::Plan(e.to_string()))?,
-            );
-        } else {
-            out.push(parts);
-        }
-    }
-    Ok(Some(out))
-}
-
-pub(crate) fn save_mode_to_sink_mode(mode: Option<&SaveMode>) -> SinkMode {
-    match mode.unwrap_or(&SaveMode::ErrorIfExists) {
-        SaveMode::Append => SinkMode::Append,
-        SaveMode::Overwrite => SinkMode::Overwrite,
-        SaveMode::ErrorIfExists => SinkMode::ErrorIfExists,
-        SaveMode::IgnoreIfExists => SinkMode::IgnoreIfExists,
     }
 }

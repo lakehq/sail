@@ -13,18 +13,18 @@ use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 
-use super::lambda::lambda_with_fresh_parameter;
 use crate::builtin::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::builtin::datetime_utils::{
     cast_to_session_timestamp, coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
 };
-use crate::error::{PlanError, PlanResult};
+use crate::builtin::scalar::lambda::lambda_with_fresh_parameter;
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{
     BoundExpr, call_higher_order, call_udf, case_expr, cast, lit, private_cast, try_cast, udf_fn,
     when,
 };
 
-fn case(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn case(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -51,24 +51,25 @@ fn case(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(case_expr(None, when_then, values.next()))
 }
 
-fn if_expr(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn if_expr(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
-    let (when_expr, then_expr, else_expr) = arguments.three()?;
-    let values = coerce_date_timestamp_values(vec![then_expr, else_expr], &function_context)?;
+    let (when_expr, then_expr, else_expression) = arguments.three()?;
+    let values = coerce_date_timestamp_values(vec![then_expr, else_expression], &function_context)?;
     let values =
         crate::builtin::common::coerce_ansi_integral_float_values(values, &function_context)?;
-    let (then_expr, else_expr) = coerce_string_temporal_values(values, &function_context)?.two()?;
+    let (then_expr, else_expression) =
+        coerce_string_temporal_values(values, &function_context)?.two()?;
     Ok(case_expr(
         None,
         vec![(when_expr, then_expr)],
-        Some(else_expr),
+        Some(else_expression),
     ))
 }
 
-fn coalesce(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn coalesce(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -90,7 +91,7 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         let arg_fields = arguments
             .iter()
             .map(|arg| arg.field_ref())
-            .collect::<PlanResult<Vec<_>>>()?;
+            .collect::<PlanFunctionResult<Vec<_>>>()?;
         let arg_types = arg_fields
             .iter()
             .map(|f| f.data_type().clone())
@@ -126,7 +127,7 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         let mut iter = arguments.into_iter();
         let first = iter
             .next()
-            .ok_or_else(|| PlanError::invalid("coalesce requires arguments"))?;
+            .ok_or_else(|| PlanFunctionError::invalid("coalesce requires arguments"))?;
         let lazy_args: Vec<BoundExpr> = std::iter::once(first)
             .chain(iter.map(|arg| lambda_with_fresh_parameter(arg, "_coalesce")))
             .collect();
@@ -143,7 +144,7 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(call_udf(ScalarUDF::from(CoalesceFunc::new()), arguments))
 }
 
-fn nvl2(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn nvl2(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -155,7 +156,7 @@ fn nvl2(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     })
 }
 
-fn nullif(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn nullif(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -181,7 +182,7 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     when(condition, lit(ScalarValue::try_from(&left_type)?)).otherwise(left)
 }
 
-fn nvl(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn nvl(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -196,11 +197,11 @@ fn nvl(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
 fn coerce_date_timestamp_values(
     values: Vec<BoundExpr>,
     function_context: &FunctionContextInput<'_>,
-) -> PlanResult<Vec<BoundExpr>> {
+) -> PlanFunctionResult<Vec<BoundExpr>> {
     let data_types = values
         .iter()
         .map(|value| value.data_type())
-        .collect::<PlanResult<Vec<_>>>()?;
+        .collect::<PlanFunctionResult<Vec<_>>>()?;
     if data_types.iter().any(is_string_type) || !data_types.iter().any(is_date_type) {
         return Ok(values);
     }
@@ -240,11 +241,11 @@ fn coerce_date_timestamp_values(
 fn coerce_string_temporal_values(
     arguments: Vec<BoundExpr>,
     function_context: &FunctionContextInput<'_>,
-) -> PlanResult<Vec<BoundExpr>> {
+) -> PlanFunctionResult<Vec<BoundExpr>> {
     let data_types = arguments
         .iter()
         .map(|arg| arg.data_type())
-        .collect::<PlanResult<Vec<_>>>()?;
+        .collect::<PlanFunctionResult<Vec<_>>>()?;
     let has_string = data_types.iter().any(is_string_type);
     let temporal_type =
         common_temporal_type(&data_types, &function_context.plan_config.session_timezone);
@@ -255,7 +256,7 @@ fn coerce_string_temporal_values(
                     .into_iter()
                     .zip(data_types.iter())
                     .map(|(arg, data_type)| coerce_to_temporal(arg, data_type, &temporal_type))
-                    .collect::<PlanResult<Vec<_>>>()?
+                    .collect::<PlanFunctionResult<Vec<_>>>()?
             } else {
                 arguments
                     .into_iter()
@@ -287,7 +288,7 @@ fn coerce_to_temporal(
     arg: BoundExpr,
     data_type: &DataType,
     target_type: &DataType,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     if data_type == target_type {
         return Ok(arg);
     }
@@ -362,7 +363,7 @@ pub(super) fn list_built_in_conditional_functions() -> Vec<(&'static str, Scalar
     ]
 }
 
-fn nullifzero(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn nullifzero(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -383,7 +384,7 @@ fn nullifzero(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             arg.clone().eq(lit(0_i32))
         }
         data_type => {
-            return Err(PlanError::invalid(format!(
+            return Err(PlanFunctionError::invalid(format!(
                 "nullifzero cannot compare data type {data_type} with an integer zero"
             )));
         }
@@ -391,7 +392,7 @@ fn nullifzero(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     when(condition, lit(ScalarValue::Null)).otherwise(arg)
 }
 
-fn zeroifnull(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn zeroifnull(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -419,7 +420,7 @@ fn zeroifnull(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         }
         data_type if data_type.is_numeric() || data_type == DataType::Null => (arg, lit(0_i32)),
         data_type => {
-            return Err(PlanError::invalid(format!(
+            return Err(PlanFunctionError::invalid(format!(
                 "zeroifnull cannot combine data type {data_type} with an integer zero"
             )));
         }

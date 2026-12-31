@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::Field;
+use arrow_schema::{Fields, Schema};
 use async_trait::async_trait;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::execution::SessionState;
 use datafusion::physical_expr::expressions;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_common::{Column, ScalarValue};
-use datafusion_expr::lit;
+use datafusion_expr::{Expr, Operator, lit};
 use sail_common_datafusion::datasource::{
     DeltaCheckConstraintExpr, MergeMatchedClause, MergeNotMatchedBySourceClause,
     MergeNotMatchedByTargetClause, RowLevelTarget, SourceInfo,
@@ -35,18 +36,18 @@ pub(crate) struct PhysicalMergeBuilder {
     pub target_alias: Option<String>,
     pub source_alias: Option<String>,
     pub with_schema_evolution: bool,
-    pub write_fields: Option<arrow_schema::Fields>,
+    pub write_fields: Option<Fields>,
     pub source_column_aliases: Vec<(String, String)>,
     pub on_condition: ExprWithSource,
     pub matched_clauses: Vec<MergeMatchedClause>,
     pub not_matched_by_source_clauses: Vec<MergeNotMatchedBySourceClause>,
     pub not_matched_by_target_clauses: Vec<MergeNotMatchedByTargetClause>,
-    pub join_key_pairs: Vec<(datafusion_expr::Expr, datafusion_expr::Expr)>,
-    pub residual_predicates: Vec<datafusion_expr::Expr>,
-    pub target_only_predicates: Vec<datafusion_expr::Expr>,
-    pub generated_column_exprs: Vec<(String, datafusion_expr::Expr)>,
-    pub default_column_exprs: Vec<(String, datafusion_expr::Expr)>,
-    pub check_constraint_exprs: Vec<DeltaCheckConstraintExpr>,
+    pub join_key_pairs: Vec<(Expr, Expr)>,
+    pub residual_predicates: Vec<Expr>,
+    pub target_only_predicates: Vec<Expr>,
+    pub generated_column_expressions: Vec<(String, Expr)>,
+    pub default_column_expressions: Vec<(String, Expr)>,
+    pub check_constraint_expressions: Vec<DeltaCheckConstraintExpr>,
 }
 
 #[async_trait]
@@ -97,9 +98,9 @@ impl PinnedPlanBuilder for PhysicalMergeBuilder {
             join_key_pairs: self.join_key_pairs.clone(),
             residual_predicates: self.residual_predicates.clone(),
             target_only_predicates: self.target_only_predicates.clone(),
-            generated_column_exprs: self.generated_column_exprs.clone(),
-            default_column_exprs: self.default_column_exprs.clone(),
-            check_constraint_exprs: self.check_constraint_exprs.clone(),
+            generated_column_expressions: self.generated_column_expressions.clone(),
+            default_column_expressions: self.default_column_expressions.clone(),
+            check_constraint_expressions: self.check_constraint_expressions.clone(),
         };
         let plan = self.lake_source.plan_physical_merge(state, request).await?;
         Ok(optimize_required_physical_plan(
@@ -110,14 +111,11 @@ impl PinnedPlanBuilder for PhysicalMergeBuilder {
 }
 
 pub(crate) fn build_merge_read_target(
-    original_schema: &Arc<arrow_schema::Schema>,
+    original_schema: &Arc<Schema>,
     write_fields: &[Field],
     case_sensitive: bool,
     tz_label: &str,
-) -> PlanServiceResult<(
-    Arc<arrow_schema::Schema>,
-    HashMap<String, datafusion_expr::Expr>,
-)> {
+) -> PlanServiceResult<(Arc<Schema>, HashMap<String, Expr>)> {
     let mut columns: Vec<Arc<Field>> = Vec::with_capacity(write_fields.len());
     let mut bindings = HashMap::new();
     for (idx, field) in write_fields.iter().enumerate() {
@@ -127,7 +125,7 @@ pub(crate) fn build_merge_read_target(
                 continue;
             }
             let aligned = align_row_level_value(
-                datafusion_expr::Expr::Column(Column::from_name(original.name())),
+                Expr::Column(Column::from_name(original.name())),
                 original.data_type(),
                 field.data_type(),
                 case_sensitive,
@@ -146,7 +144,7 @@ pub(crate) fn build_merge_read_target(
         return Ok((Arc::clone(original_schema), bindings));
     }
     Ok((
-        Arc::new(arrow_schema::Schema::new_with_metadata(
+        Arc::new(Schema::new_with_metadata(
             columns,
             original_schema.metadata().clone(),
         )),
@@ -155,15 +153,15 @@ pub(crate) fn build_merge_read_target(
 }
 
 pub(crate) fn bind_merge_expression(
-    expr: datafusion_expr::Expr,
-    bindings: &HashMap<String, datafusion_expr::Expr>,
-) -> PlanServiceResult<datafusion_expr::Expr> {
+    expr: Expr,
+    bindings: &HashMap<String, Expr>,
+) -> PlanServiceResult<Expr> {
     if bindings.is_empty() {
         return Ok(expr);
     }
     Ok(expr
         .transform_up(|node| {
-            if let datafusion_expr::Expr::Column(col) = &node
+            if let Expr::Column(col) = &node
                 && let Some(replacement) = bindings.get(&col.name)
             {
                 return Ok(Transformed::yes(replacement.clone()));
@@ -174,22 +172,18 @@ pub(crate) fn bind_merge_expression(
 }
 
 pub(crate) fn split_merge_on_predicates(
-    expr: &datafusion_expr::Expr,
-    target_cols: &std::collections::HashSet<String>,
-    source_cols: &std::collections::HashSet<String>,
-) -> (
-    Vec<(datafusion_expr::Expr, datafusion_expr::Expr)>,
-    Vec<datafusion_expr::Expr>,
-    Vec<datafusion_expr::Expr>,
-) {
+    expr: &Expr,
+    target_cols: &HashSet<String>,
+    source_cols: &HashSet<String>,
+) -> (Vec<(Expr, Expr)>, Vec<Expr>, Vec<Expr>) {
     let mut conjuncts = Vec::new();
     collect_and_conjuncts(expr, &mut conjuncts);
     let mut join_keys = Vec::new();
     let mut residuals = Vec::new();
     let mut target_only = Vec::new();
     for c in conjuncts {
-        if let datafusion_expr::Expr::BinaryExpr(bin) = &c
-            && bin.op == datafusion_expr::Operator::Eq
+        if let Expr::BinaryExpr(bin) = &c
+            && bin.op == Operator::Eq
         {
             let l_cols = expr_column_names(&bin.left);
             let r_cols = expr_column_names(&bin.right);
@@ -215,9 +209,9 @@ pub(crate) fn split_merge_on_predicates(
     (join_keys, residuals, target_only)
 }
 
-fn collect_and_conjuncts(expr: &datafusion_expr::Expr, out: &mut Vec<datafusion_expr::Expr>) {
-    if let datafusion_expr::Expr::BinaryExpr(bin) = expr
-        && bin.op == datafusion_expr::Operator::And
+fn collect_and_conjuncts(expr: &Expr, out: &mut Vec<Expr>) {
+    if let Expr::BinaryExpr(bin) = expr
+        && bin.op == Operator::And
     {
         collect_and_conjuncts(&bin.left, out);
         collect_and_conjuncts(&bin.right, out);
@@ -226,11 +220,10 @@ fn collect_and_conjuncts(expr: &datafusion_expr::Expr, out: &mut Vec<datafusion_
     }
 }
 
-fn expr_column_names(expr: &datafusion_expr::Expr) -> Vec<String> {
-    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+fn expr_column_names(expr: &Expr) -> Vec<String> {
     let mut names = Vec::new();
     let _ = expr.apply(|node| {
-        if let datafusion_expr::Expr::Column(col) = node {
+        if let Expr::Column(col) = node {
             names.push(col.name.clone());
         }
         Ok(TreeNodeRecursion::Continue)

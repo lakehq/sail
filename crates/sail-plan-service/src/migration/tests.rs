@@ -3803,7 +3803,7 @@ async fn prepared_optimizer_calls_survive_user_shadowing_and_emit_no_pending_ste
 }
 
 #[tokio::test]
-async fn native_command_matches_migration_adapter_for_schema_effects_placement_and_execution()
+async fn direct_command_matches_migration_adapter_for_schema_effects_placement_and_execution()
 -> Result<(), Box<dyn std::error::Error>> {
     use sail_plan_core::graph::{
         CatalogCommand, Command, CommandKind, CreateTemporaryView, Explain, ExplainMode, PlanGraph,
@@ -3839,20 +3839,24 @@ async fn native_command_matches_migration_adapter_for_schema_effects_placement_a
             .map_err(|e| format!("{e:?}"))?;
         let site = g_native.allocate_site_id().map_err(|e| format!("{e:?}"))?;
         let cmd = g_native
-            .add_command(Command::with_site(
-                CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
-                    view: view_sym,
-                    is_global: false,
-                    input: range,
-                    columns: None,
-                    if_not_exists: false,
-                    replace: true,
-                    comment: None,
-                    properties: Vec::new(),
-                })),
-                site,
-                Origin::none(),
-            ))
+            .add_command(
+                Command::new(
+                    CommandKind::Catalog(CatalogCommand::CreateTemporaryView(
+                        CreateTemporaryView {
+                            view: view_sym,
+                            is_global: false,
+                            input: range,
+                            columns: None,
+                            if_not_exists: false,
+                            replace: true,
+                            comment: None,
+                            properties: Vec::new(),
+                        },
+                    )),
+                    Origin::none(),
+                )
+                .with_site(site),
+            )
             .map_err(|e| format!("{e:?}"))?;
         g_native
             .set_command_root(cmd)
@@ -3923,14 +3927,16 @@ async fn native_command_matches_migration_adapter_for_schema_effects_placement_a
             .map_err(|e| format!("{e:?}"))?;
         let site = g_native.allocate_site_id().map_err(|e| format!("{e:?}"))?;
         let cmd = g_native
-            .add_command(Command::with_site(
-                CommandKind::Session(SessionCommand::SetVariable(SetVariable {
-                    variable: var_sym,
-                    value: val_sym,
-                })),
-                site,
-                Origin::none(),
-            ))
+            .add_command(
+                Command::new(
+                    CommandKind::Session(SessionCommand::SetVariable(SetVariable {
+                        variable: var_sym,
+                        value: val_sym,
+                    })),
+                    Origin::none(),
+                )
+                .with_site(site),
+            )
             .map_err(|e| format!("{e:?}"))?;
         g_native
             .set_command_root(cmd)

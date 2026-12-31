@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use datafusion::arrow::datatypes::{DataType, Field};
+use sail_common::table::SnapshotReferenceOperation;
 pub use sail_common::table::{ColumnChange, CreateTableMode};
 use sail_common_datafusion::catalog::delta::DeltaProtocolInfo;
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
@@ -285,7 +286,7 @@ pub struct DropTemporaryViewOptions {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum AlterTableOptions {
     AlterSnapshotReference {
-        operation: sail_common::table::SnapshotReferenceOperation,
+        operation: SnapshotReferenceOperation,
     },
     AlterIdentifierFields {
         names: Vec<Vec<String>>,
@@ -313,7 +314,7 @@ pub enum AlterTableOptions {
         case_sensitive: bool,
     },
     AlterColumns {
-        changes: Vec<sail_common::table::ColumnChange<DataType>>,
+        changes: Vec<ColumnChange<DataType>>,
         #[serde(default)]
         case_sensitive: bool,
     },

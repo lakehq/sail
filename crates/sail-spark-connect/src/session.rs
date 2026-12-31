@@ -8,11 +8,13 @@ use std::time::Duration;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::StringifiedPlan;
+use datafusion::prelude::SessionContext;
 use sail_common::runtime::RuntimeHandle;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtension;
 use sail_common_datafusion::session::config::SessionConfigProvider;
-use sail_plan::config::PlanConfig;
+use sail_plan::config::{self as plan_config, DefaultTimestampType, MapKeyDedupPolicy, PlanConfig};
+use sail_plan_service::config::{self as service_config, ServicePlanConfig};
 
 use crate::config::{ConfigKeyValue, SparkRuntimeConfig};
 use crate::error::{SparkError, SparkResult, SparkThrowable};
@@ -133,17 +135,16 @@ impl SparkSession {
 
     pub(crate) fn service_plan_config(
         &self,
-        ctx: &datafusion::prelude::SessionContext,
-    ) -> SparkResult<sail_session::unified_planner::ServicePlanConfig> {
+        ctx: &SessionContext,
+    ) -> SparkResult<ServicePlanConfig> {
         let plan_config = self.plan_config()?;
-        let mut service_config =
-            sail_session::unified_planner::ServicePlanConfig::from_session(ctx);
+        let mut service_config = ServicePlanConfig::from_session(ctx);
         service_config.ansi_mode = plan_config.ansi_mode;
         service_config.case_sensitive = plan_config.case_sensitive;
         service_config.session_timezone = plan_config.session_timezone_id.to_string();
         service_config.default_timestamp_type_ntz = matches!(
             plan_config.default_timestamp_type,
-            sail_plan::config::DefaultTimestampType::TimestampNtz
+            DefaultTimestampType::TimestampNtz
         );
         service_config.group_by_aliases = plan_config.group_by_aliases;
         service_config.group_by_ordinal = plan_config.group_by_ordinal;
@@ -153,21 +154,17 @@ impl SparkSession {
         service_config.session_user_id = plan_config.session_user_id.clone();
         service_config.dynamic_partition_overwrite = plan_config.dynamic_partition_overwrite;
         service_config.store_assignment_policy = match plan_config.store_assignment_policy {
-            sail_plan::config::StoreAssignmentPolicy::Ansi => {
-                sail_session::unified_planner::StoreAssignmentPolicy::Ansi
+            plan_config::StoreAssignmentPolicy::Ansi => service_config::StoreAssignmentPolicy::Ansi,
+            plan_config::StoreAssignmentPolicy::Strict => {
+                service_config::StoreAssignmentPolicy::Strict
             }
-            sail_plan::config::StoreAssignmentPolicy::Strict => {
-                sail_session::unified_planner::StoreAssignmentPolicy::Strict
-            }
-            sail_plan::config::StoreAssignmentPolicy::Legacy => {
-                sail_session::unified_planner::StoreAssignmentPolicy::Legacy
+            plan_config::StoreAssignmentPolicy::Legacy => {
+                service_config::StoreAssignmentPolicy::Legacy
             }
         };
         service_config.merge_nested_type_coercion = plan_config.merge_nested_type_coercion;
-        service_config.map_key_dedup_policy_last_win = matches!(
-            plan_config.map_key_dedup_policy,
-            sail_plan::config::MapKeyDedupPolicy::LastWin
-        );
+        service_config.map_key_dedup_policy_last_win =
+            matches!(plan_config.map_key_dedup_policy, MapKeyDedupPolicy::LastWin);
         service_config.legacy_size_of_null = plan_config.legacy_size_of_null;
         service_config.json_generator_ignore_null_fields =
             plan_config.json_generator_ignore_null_fields;

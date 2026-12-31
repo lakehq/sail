@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
+use arrow_schema::Schema;
 use async_trait::async_trait;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
@@ -12,8 +13,10 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
 use datafusion::prelude::SessionContext;
+use datafusion_common::Result as DataFusionResult;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_expr::{LogicalPlan, ResetVariable, SetVariable, Statement};
+use educe::Educe;
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_catalog::command;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -24,6 +27,7 @@ use sail_plan_analyzer::analysis::ExternalSchemaDescription;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{CommandEffects, PlanGraph, SessionCommand};
+use sail_sql_analyzer::parser::parse_native_config_value;
 
 use crate::error::PlanServiceResult;
 use crate::operation::PlanningOperation;
@@ -73,7 +77,7 @@ pub(crate) fn resolve(
             CommandEffects::session_only(),
         )?,
         SessionCommand::SetVariable(c) => {
-            let schema = Arc::new(arrow_schema::Schema::empty());
+            let schema = Arc::new(Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(SetVariableBuilder {
                 context: context.clone(),
                 variable: symbol_string(graph, c.variable)?,
@@ -82,7 +86,7 @@ pub(crate) fn resolve(
             (schema, CommandEffects::session_only(), builder)
         }
         SessionCommand::ResetVariable(c) => {
-            let schema = Arc::new(arrow_schema::Schema::empty());
+            let schema = Arc::new(Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(SetVariableBuilder {
                 context: context.clone(),
                 variable: optional_symbol_string(graph, c.variable)?.unwrap_or_default(),
@@ -91,7 +95,7 @@ pub(crate) fn resolve(
             (schema, CommandEffects::session_only(), builder)
         }
         SessionCommand::Checkpoint(c) => {
-            let schema = Arc::new(arrow_schema::Schema::empty());
+            let schema = Arc::new(Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(RemoteCheckpointBuilder {
                 relation_id: symbol_string(graph, c.relation_id)?,
             });
@@ -152,14 +156,6 @@ impl PinnedPlanBuilder for RemoteCheckpointBuilder {
     }
 }
 
-fn normalize_session_variable_name(variable: String) -> String {
-    if variable.eq_ignore_ascii_case("timezone") || variable.eq_ignore_ascii_case("time.zone") {
-        "datafusion.execution.time_zone".to_string()
-    } else {
-        variable
-    }
-}
-
 struct SetVariableBuilder {
     context: SessionContext,
     variable: String,
@@ -185,25 +181,19 @@ impl PinnedPlanBuilder for SetVariableBuilder {
     }
 }
 
+#[derive(Educe)]
+#[educe(Debug)]
 struct SetVariableExec {
+    #[educe(Debug(ignore))]
     context: SessionContext,
     variable: String,
     value: Option<String>,
     properties: Arc<PlanProperties>,
 }
 
-impl std::fmt::Debug for SetVariableExec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SetVariableExec")
-            .field("variable", &self.variable)
-            .field("value", &self.value)
-            .finish()
-    }
-}
-
 impl SetVariableExec {
     fn new(context: SessionContext, variable: String, value: Option<String>) -> Self {
-        let schema = Arc::new(arrow_schema::Schema::empty());
+        let schema = Arc::new(Schema::empty());
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(1),
@@ -243,15 +233,15 @@ impl ExecutionPlan for SetVariableExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
-    ) -> datafusion_common::Result<TreeNodeRecursion> {
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
         self: Arc<Self>,
         _children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         Ok(self)
     }
 
@@ -259,18 +249,17 @@ impl ExecutionPlan for SetVariableExec {
         &self,
         _partition: usize,
         _context: Arc<TaskContext>,
-    ) -> datafusion_common::Result<SendableRecordBatchStream> {
+    ) -> DataFusionResult<SendableRecordBatchStream> {
         let session_ctx = self.context.clone();
         let variable = self.variable.clone();
         let value = self.value.clone();
-        let empty = Arc::new(arrow_schema::Schema::empty());
+        let empty = Arc::new(Schema::empty());
         let stream = futures::stream::once(async move {
             let logical = match value {
                 Some(val) => {
                     let normalized = normalize_session_variable_name(variable);
                     if normalized.starts_with("datafusion.") {
-                        let parsed = sail_sql_analyzer::parser::parse_native_config_value(&val)
-                            .unwrap_or(val);
+                        let parsed = parse_native_config_value(&val).unwrap_or(val);
                         Some(LogicalPlan::Statement(Statement::SetVariable(
                             SetVariable {
                                 variable: normalized,
@@ -303,8 +292,16 @@ impl ExecutionPlan for SetVariableExec {
             Ok(RecordBatch::new_empty(empty))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            Arc::new(arrow_schema::Schema::empty()),
+            Arc::new(Schema::empty()),
             stream,
         )))
+    }
+}
+
+fn normalize_session_variable_name(variable: String) -> String {
+    if variable.eq_ignore_ascii_case("timezone") || variable.eq_ignore_ascii_case("time.zone") {
+        "datafusion.execution.time_zone".to_string()
+    } else {
+        variable
     }
 }

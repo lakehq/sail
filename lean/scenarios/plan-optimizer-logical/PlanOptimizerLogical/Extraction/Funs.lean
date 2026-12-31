@@ -31,7 +31,7 @@ noncomputable section
 namespace sail_plan_optimizer
 
 /-- [sail_plan_optimizer::logical::helpers::remap_relation_list]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 179:4-183:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 180:4-184:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_relation_list_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -63,7 +63,7 @@ def logical.helpers.remap_relation_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_relation_list]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 179:4-183:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 180:4-184:1 -/
 @[rust_loop]
 def logical.helpers.remap_relation_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -79,7 +79,7 @@ def logical.helpers.remap_relation_list_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_relation_list]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 173:0-183:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 174:0-184:1 -/
 def logical.helpers.remap_relation_list
   (ids : Slice sail_plan_core.graph.id.RelationId)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -95,7 +95,7 @@ def logical.helpers.remap_relation_list
   logical.helpers.remap_relation_list_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_relation_children]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 19:0-171:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 20:0-172:1 -/
 def logical.helpers.remap_relation_children
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
@@ -631,7 +631,7 @@ def logical.helpers.remap_relation_children
       graph1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 356:4-360:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 357:4-361:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_expr_list_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -664,7 +664,7 @@ def logical.helpers.remap_expr_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_expr_list]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 356:4-360:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 357:4-361:1 -/
 @[rust_loop]
 def logical.helpers.remap_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -680,7 +680,7 @@ def logical.helpers.remap_expr_list_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_expr_list]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 350:0-360:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 351:0-361:1 -/
 def logical.helpers.remap_expr_list
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -697,7 +697,7 @@ def logical.helpers.remap_expr_list
   logical.helpers.remap_expr_list_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_grouping_sets]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 446:4-450:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 447:4-451:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_grouping_sets_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -731,7 +731,7 @@ def logical.helpers.remap_grouping_sets_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_grouping_sets]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 446:4-450:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 447:4-451:1 -/
 @[rust_loop]
 def logical.helpers.remap_grouping_sets_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -748,7 +748,7 @@ def logical.helpers.remap_grouping_sets_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_grouping_sets]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 440:0-450:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 441:0-451:1 -/
 def logical.helpers.remap_grouping_sets
   (sets : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -766,7 +766,7 @@ def logical.helpers.remap_grouping_sets
   logical.helpers.remap_grouping_sets_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_window_boundary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 421:0-438:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 422:0-439:1 -/
 def logical.helpers.remap_window_boundary
   (boundary : sail_plan_core.graph.expression.WindowFrameBoundary)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -825,7 +825,7 @@ def logical.helpers.remap_window_boundary
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::helpers::remap_window_frame]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 406:0-419:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 407:0-420:1 -/
 def logical.helpers.remap_window_frame
   (frame : core.option.Option sail_plan_core.graph.expression.WindowFrame)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -858,17 +858,18 @@ def logical.helpers.remap_window_frame
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::helpers::remap_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 394:4-404:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 395:4-405:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_sort_orders_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr) :
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.expression.SortOrderExpression)
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression) :
   RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.expression.SortOrderExpr) × (alloc.vec.Vec
-    sail_plan_core.graph.expression.SortOrderExpr)) (core.result.Result
-    (alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr)
+    sail_plan_core.graph.expression.SortOrderExpression) × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SortOrderExpression)) (core.result.Result
+    (alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression)
     sail_plan_core.error.PlanError))
   := do
   let (o, iter1) ←
@@ -887,20 +888,21 @@ def logical.helpers.remap_sort_orders_loop.body
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr)
+          (alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression)
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 394:4-404:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 395:4-405:1 -/
 @[rust_loop]
 def logical.helpers.remap_sort_orders_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.expression.SortOrderExpression)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr) :
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression) :
   RustM (core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.SortOrderExpr)
+    sail_plan_core.graph.expression.SortOrderExpression)
     sail_plan_core.error.PlanError)
   := do
   loop
@@ -909,25 +911,26 @@ def logical.helpers.remap_sort_orders_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_sort_orders]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 388:0-404:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 389:0-405:1 -/
 def logical.helpers.remap_sort_orders
-  (orders : Slice sail_plan_core.graph.expression.SortOrderExpr)
+  (orders : Slice sail_plan_core.graph.expression.SortOrderExpression)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM (core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.SortOrderExpr)
+    sail_plan_core.graph.expression.SortOrderExpression)
     sail_plan_core.error.PlanError)
   := do
   let i ← core.slice.Slice.len orders
   let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.SortOrderExpr i
+    alloc.vec.Vec.with_capacity
+      sail_plan_core.graph.expression.SortOrderExpression i
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       orders
   logical.helpers.remap_sort_orders_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_case_branches]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 379:4-386:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 380:4-387:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_case_branches_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -980,7 +983,7 @@ def logical.helpers.remap_case_branches_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_case_branches]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 379:4-386:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 380:4-387:1 -/
 @[rust_loop]
 def logical.helpers.remap_case_branches_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -999,7 +1002,7 @@ def logical.helpers.remap_case_branches_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_case_branches]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 373:0-386:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 374:0-387:1 -/
 def logical.helpers.remap_case_branches
   (branches : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -1019,7 +1022,7 @@ def logical.helpers.remap_case_branches
   logical.helpers.remap_case_branches_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_opt_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 362:0-371:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 363:0-372:1 -/
 def logical.helpers.remap_opt_expr
   (expr : core.option.Option sail_plan_core.graph.id.ExpressionId)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -1044,7 +1047,7 @@ def logical.helpers.remap_opt_expr
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::helpers::rebuild_analyzed_expression_kind]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 186:0-333:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 187:0-334:1 -/
 def logical.helpers.rebuild_analyzed_expression_kind
   (kind : sail_plan_core.graph.expression.ExpressionKind)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -1121,13 +1124,14 @@ def logical.helpers.rebuild_analyzed_expression_kind
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let r2 ← logical.helpers.remap_opt_expr case.else_expr mapped origin
+        let r2 ←
+          logical.helpers.remap_opt_expr case.else_expression mapped origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           ok (core.result.Result.Ok
             (sail_plan_core.graph.expression.ExpressionKind.Case
-            { operand := val, when_then := val1, else_expr := val2 }))
+            { operand := val, when_then := val1, else_expression := val2 }))
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
             sail_plan_core.graph.expression.ExpressionKind
@@ -1229,17 +1233,18 @@ def logical.helpers.rebuild_analyzed_expression_kind
   | sail_plan_core.graph.expression.ExpressionKind.UpdateFields update =>
     let r ←
       sail_plan_core.rewrite.expression.require_mapped_expression mapped
-        update.struct_expr origin
+        update.struct_expression origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let r1 ← logical.helpers.remap_opt_expr update.value_expr mapped origin
+      let r1 ←
+        logical.helpers.remap_opt_expr update.value_expression mapped origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         ok (core.result.Result.Ok
           (sail_plan_core.graph.expression.ExpressionKind.UpdateFields
-          { update with struct_expr := val, value_expr := val1 }))
+          { update with struct_expression := val, value_expression := val1 }))
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           sail_plan_core.graph.expression.ExpressionKind
@@ -1375,7 +1380,7 @@ def logical.helpers.rebuild_analyzed_expression_kind
     ok (core.result.Result.Ok kind)
   | sail_plan_core.graph.expression.ExpressionKind.GroupingSet grouping =>
     match grouping with
-    | sail_plan_core.graph.expression.GroupingSetExpr.Rollup items =>
+    | sail_plan_core.graph.expression.GroupingSetExpression.Rollup items =>
       let s ← alloc.vec.Vec.as_slice items
       let r ← logical.helpers.remap_expr_list s mapped origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
@@ -1383,12 +1388,12 @@ def logical.helpers.rebuild_analyzed_expression_kind
       | core.ops.control_flow.ControlFlow.Continue val =>
         ok (core.result.Result.Ok
           (sail_plan_core.graph.expression.ExpressionKind.GroupingSet
-          (sail_plan_core.graph.expression.GroupingSetExpr.Rollup val)))
+          (sail_plan_core.graph.expression.GroupingSetExpression.Rollup val)))
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           sail_plan_core.graph.expression.ExpressionKind
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-    | sail_plan_core.graph.expression.GroupingSetExpr.Cube items =>
+    | sail_plan_core.graph.expression.GroupingSetExpression.Cube items =>
       let s ← alloc.vec.Vec.as_slice items
       let r ← logical.helpers.remap_expr_list s mapped origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
@@ -1396,12 +1401,13 @@ def logical.helpers.rebuild_analyzed_expression_kind
       | core.ops.control_flow.ControlFlow.Continue val =>
         ok (core.result.Result.Ok
           (sail_plan_core.graph.expression.ExpressionKind.GroupingSet
-          (sail_plan_core.graph.expression.GroupingSetExpr.Cube val)))
+          (sail_plan_core.graph.expression.GroupingSetExpression.Cube val)))
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           sail_plan_core.graph.expression.ExpressionKind
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-    | sail_plan_core.graph.expression.GroupingSetExpr.GroupingSets sets =>
+    | sail_plan_core.graph.expression.GroupingSetExpression.GroupingSets sets
+      =>
       let s ← alloc.vec.Vec.as_slice sets
       let r ← logical.helpers.remap_grouping_sets s mapped origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
@@ -1409,7 +1415,8 @@ def logical.helpers.rebuild_analyzed_expression_kind
       | core.ops.control_flow.ControlFlow.Continue val =>
         ok (core.result.Result.Ok
           (sail_plan_core.graph.expression.ExpressionKind.GroupingSet
-          (sail_plan_core.graph.expression.GroupingSetExpr.GroupingSets val)))
+          (sail_plan_core.graph.expression.GroupingSetExpression.GroupingSets
+          val)))
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           sail_plan_core.graph.expression.ExpressionKind
@@ -1472,7 +1479,7 @@ def logical.helpers.rebuild_analyzed_expression_kind
       (sail_plan_core.error.PlanError.ConstraintViolation origin))
 
 /-- [sail_plan_optimizer::logical::helpers::rebuild_analyzed_expression]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 335:0-348:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 336:0-349:1 -/
 def logical.helpers.rebuild_analyzed_expression
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expression : sail_plan_core.graph.expression.Expression)
@@ -2301,7 +2308,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::push_down_filter::all_attrs_in_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 519:4-525:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 517:4-523:1 -/
 @[rust_loop_body]
 def logical.push_down_filter.all_attrs_in_schema_loop.body
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2322,7 +2329,7 @@ def logical.push_down_filter.all_attrs_in_schema_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::all_attrs_in_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 519:4-525:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 517:4-523:1 -/
 @[rust_loop]
 def logical.push_down_filter.all_attrs_in_schema_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -2335,7 +2342,7 @@ def logical.push_down_filter.all_attrs_in_schema_loop
     iter
 
 /-- [sail_plan_optimizer::logical::push_down_filter::all_attrs_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 518:0-525:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 516:0-523:1 -/
 def logical.push_down_filter.all_attrs_in_schema
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
   (schema : sail_plan_core.graph.data_type.RelationSchema) :
@@ -2347,7 +2354,7 @@ def logical.push_down_filter.all_attrs_in_schema
   logical.push_down_filter.all_attrs_in_schema_loop iter schema
 
 /-- [sail_plan_optimizer::logical::push_down_filter::try_extract_join_equi_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 527:0-571:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 525:0-569:1 -/
 def logical.push_down_filter.try_extract_join_equi_pair
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -2617,7 +2624,7 @@ def logical.push_down_filter.try_extract_join_equi_pair
       sail_plan_core.graph.relation.join.JoinKeyPair residual
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_join_filter_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 586:4-618:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 583:4-621:1 -/
 @[rust_loop_body]
 def logical.push_down_filter.classify_join_filter_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2627,7 +2634,7 @@ def logical.push_down_filter.classify_join_filter_conjuncts_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
   (left_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (right_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (new_equi : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
+  (equi_keys : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
   (join_residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (top_residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
   RustM (ControlFlow ((core.slice.iter.Iter
@@ -2636,36 +2643,32 @@ def logical.push_down_filter.classify_join_filter_conjuncts_loop.body
     sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
     sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId)) ((core.result.Result Unit
-    sail_plan_core.error.PlanError) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId)))
+    sail_plan_core.graph.id.ExpressionId)) (core.result.Result
+    logical.push_down_filter.ClassifiedJoinConjuncts
+    sail_plan_core.error.PlanError))
   := do
   let (o, iter1) ←
     core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
   match o with
   | core.option.Option.None =>
-    ok (done (core.result.Result.Ok (), left_only, right_only, new_equi,
-      join_residuals, top_residuals))
-  | core.option.Option.Some c =>
+    ok (done (core.result.Result.Ok
+      { left_only, right_only, equi_keys, join_residuals, top_residuals }))
+  | core.option.Option.Some conjunct =>
     let b ←
-      sail_plan_core.rewrite.predicate.is_pure_total_expression graph1 c
+      sail_plan_core.rewrite.predicate.is_pure_total_expression graph1 conjunct
     if b
     then
       let r ←
         sail_plan_core.rewrite.expression.collect_referenced_attributes graph1
-          c
+          conjunct
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         let b1 ← alloc.vec.Vec.is_empty val
         if b1
         then
-          let left_only1 ← alloc.vec.Vec.push left_only c
-          ok (cont (iter1, left_only1, right_only, new_equi, join_residuals,
+          let left_only1 ← alloc.vec.Vec.push left_only conjunct
+          ok (cont (iter1, left_only1, right_only, equi_keys, join_residuals,
             top_residuals))
         else
           let s ← alloc.vec.Vec.as_slice val
@@ -2687,109 +2690,113 @@ def logical.push_down_filter.classify_join_filter_conjuncts_loop.body
                     then
                       let o1 ←
                         logical.push_down_filter.try_extract_join_equi_pair
-                          graph1 c left_schema right_schema
+                          graph1 conjunct left_schema right_schema
                       match o1 with
                       | core.option.Option.None =>
                         if is_inner_or_cross
                         then
                           let join_residuals1 ←
-                            alloc.vec.Vec.push join_residuals c
-                          ok (cont (iter1, left_only, right_only, new_equi,
+                            alloc.vec.Vec.push join_residuals conjunct
+                          ok (cont (iter1, left_only, right_only, equi_keys,
                             join_residuals1, top_residuals))
                         else
                           let top_residuals1 ←
-                            alloc.vec.Vec.push top_residuals c
-                          ok (cont (iter1, left_only, right_only, new_equi,
+                            alloc.vec.Vec.push top_residuals conjunct
+                          ok (cont (iter1, left_only, right_only, equi_keys,
                             join_residuals, top_residuals1))
                       | core.option.Option.Some pair =>
-                        let new_equi1 ← alloc.vec.Vec.push new_equi pair
-                        ok (cont (iter1, left_only, right_only, new_equi1,
+                        let equi_keys1 ← alloc.vec.Vec.push equi_keys pair
+                        ok (cont (iter1, left_only, right_only, equi_keys1,
                           join_residuals, top_residuals))
                     else
                       if is_inner_or_cross
                       then
                         let join_residuals1 ←
-                          alloc.vec.Vec.push join_residuals c
-                        ok (cont (iter1, left_only, right_only, new_equi,
+                          alloc.vec.Vec.push join_residuals conjunct
+                        ok (cont (iter1, left_only, right_only, equi_keys,
                           join_residuals1, top_residuals))
                       else
                         let top_residuals1 ←
-                          alloc.vec.Vec.push top_residuals c
-                        ok (cont (iter1, left_only, right_only, new_equi,
+                          alloc.vec.Vec.push top_residuals conjunct
+                        ok (cont (iter1, left_only, right_only, equi_keys,
                           join_residuals, top_residuals1))
                   else
-                    let right_only1 ← alloc.vec.Vec.push right_only c
-                    ok (cont (iter1, left_only, right_only1, new_equi,
+                    let right_only1 ← alloc.vec.Vec.push right_only conjunct
+                    ok (cont (iter1, left_only, right_only1, equi_keys,
                       join_residuals, top_residuals))
                 else
                   if is_inner_or_cross
                   then
                     let o1 ←
                       logical.push_down_filter.try_extract_join_equi_pair
-                        graph1 c left_schema right_schema
+                        graph1 conjunct left_schema right_schema
                     match o1 with
                     | core.option.Option.None =>
                       if is_inner_or_cross
                       then
                         let join_residuals1 ←
-                          alloc.vec.Vec.push join_residuals c
-                        ok (cont (iter1, left_only, right_only, new_equi,
+                          alloc.vec.Vec.push join_residuals conjunct
+                        ok (cont (iter1, left_only, right_only, equi_keys,
                           join_residuals1, top_residuals))
                       else
                         let top_residuals1 ←
-                          alloc.vec.Vec.push top_residuals c
-                        ok (cont (iter1, left_only, right_only, new_equi,
+                          alloc.vec.Vec.push top_residuals conjunct
+                        ok (cont (iter1, left_only, right_only, equi_keys,
                           join_residuals, top_residuals1))
                     | core.option.Option.Some pair =>
-                      let new_equi1 ← alloc.vec.Vec.push new_equi pair
-                      ok (cont (iter1, left_only, right_only, new_equi1,
+                      let equi_keys1 ← alloc.vec.Vec.push equi_keys pair
+                      ok (cont (iter1, left_only, right_only, equi_keys1,
                         join_residuals, top_residuals))
                   else
                     if is_inner_or_cross
                     then
                       let join_residuals1 ←
-                        alloc.vec.Vec.push join_residuals c
-                      ok (cont (iter1, left_only, right_only, new_equi,
+                        alloc.vec.Vec.push join_residuals conjunct
+                      ok (cont (iter1, left_only, right_only, equi_keys,
                         join_residuals1, top_residuals))
                     else
-                      let top_residuals1 ← alloc.vec.Vec.push top_residuals c
-                      ok (cont (iter1, left_only, right_only, new_equi,
+                      let top_residuals1 ←
+                        alloc.vec.Vec.push top_residuals conjunct
+                      ok (cont (iter1, left_only, right_only, equi_keys,
                         join_residuals, top_residuals1))
               else
                 if is_inner_or_cross
                 then
                   let o1 ←
                     logical.push_down_filter.try_extract_join_equi_pair graph1
-                      c left_schema right_schema
+                      conjunct left_schema right_schema
                   match o1 with
                   | core.option.Option.None =>
                     if is_inner_or_cross
                     then
                       let join_residuals1 ←
-                        alloc.vec.Vec.push join_residuals c
-                      ok (cont (iter1, left_only, right_only, new_equi,
+                        alloc.vec.Vec.push join_residuals conjunct
+                      ok (cont (iter1, left_only, right_only, equi_keys,
                         join_residuals1, top_residuals))
                     else
-                      let top_residuals1 ← alloc.vec.Vec.push top_residuals c
-                      ok (cont (iter1, left_only, right_only, new_equi,
+                      let top_residuals1 ←
+                        alloc.vec.Vec.push top_residuals conjunct
+                      ok (cont (iter1, left_only, right_only, equi_keys,
                         join_residuals, top_residuals1))
                   | core.option.Option.Some pair =>
-                    let new_equi1 ← alloc.vec.Vec.push new_equi pair
-                    ok (cont (iter1, left_only, right_only, new_equi1,
+                    let equi_keys1 ← alloc.vec.Vec.push equi_keys pair
+                    ok (cont (iter1, left_only, right_only, equi_keys1,
                       join_residuals, top_residuals))
                 else
                   if is_inner_or_cross
                   then
-                    let join_residuals1 ← alloc.vec.Vec.push join_residuals c
-                    ok (cont (iter1, left_only, right_only, new_equi,
+                    let join_residuals1 ←
+                      alloc.vec.Vec.push join_residuals conjunct
+                    ok (cont (iter1, left_only, right_only, equi_keys,
                       join_residuals1, top_residuals))
                   else
-                    let top_residuals1 ← alloc.vec.Vec.push top_residuals c
-                    ok (cont (iter1, left_only, right_only, new_equi,
+                    let top_residuals1 ←
+                      alloc.vec.Vec.push top_residuals conjunct
+                    ok (cont (iter1, left_only, right_only, equi_keys,
                       join_residuals, top_residuals1))
             else
-              let left_only1 ← alloc.vec.Vec.push left_only c
-              ok (cont (iter1, left_only1, right_only, new_equi,
+              let left_only1 ← alloc.vec.Vec.push left_only conjunct
+              ok (cont (iter1, left_only1, right_only, equi_keys,
                 join_residuals, top_residuals))
           else
             if is_inner_or_cross
@@ -2802,122 +2809,129 @@ def logical.push_down_filter.classify_join_filter_conjuncts_loop.body
                   then
                     let o1 ←
                       logical.push_down_filter.try_extract_join_equi_pair
-                        graph1 c left_schema right_schema
+                        graph1 conjunct left_schema right_schema
                     match o1 with
                     | core.option.Option.None =>
                       if is_inner_or_cross
                       then
                         let join_residuals1 ←
-                          alloc.vec.Vec.push join_residuals c
-                        ok (cont (iter1, left_only, right_only, new_equi,
+                          alloc.vec.Vec.push join_residuals conjunct
+                        ok (cont (iter1, left_only, right_only, equi_keys,
                           join_residuals1, top_residuals))
                       else
                         let top_residuals1 ←
-                          alloc.vec.Vec.push top_residuals c
-                        ok (cont (iter1, left_only, right_only, new_equi,
+                          alloc.vec.Vec.push top_residuals conjunct
+                        ok (cont (iter1, left_only, right_only, equi_keys,
                           join_residuals, top_residuals1))
                     | core.option.Option.Some pair =>
-                      let new_equi1 ← alloc.vec.Vec.push new_equi pair
-                      ok (cont (iter1, left_only, right_only, new_equi1,
+                      let equi_keys1 ← alloc.vec.Vec.push equi_keys pair
+                      ok (cont (iter1, left_only, right_only, equi_keys1,
                         join_residuals, top_residuals))
                   else
                     if is_inner_or_cross
                     then
                       let join_residuals1 ←
-                        alloc.vec.Vec.push join_residuals c
-                      ok (cont (iter1, left_only, right_only, new_equi,
+                        alloc.vec.Vec.push join_residuals conjunct
+                      ok (cont (iter1, left_only, right_only, equi_keys,
                         join_residuals1, top_residuals))
                     else
-                      let top_residuals1 ← alloc.vec.Vec.push top_residuals c
-                      ok (cont (iter1, left_only, right_only, new_equi,
+                      let top_residuals1 ←
+                        alloc.vec.Vec.push top_residuals conjunct
+                      ok (cont (iter1, left_only, right_only, equi_keys,
                         join_residuals, top_residuals1))
                 else
-                  let right_only1 ← alloc.vec.Vec.push right_only c
-                  ok (cont (iter1, left_only, right_only1, new_equi,
+                  let right_only1 ← alloc.vec.Vec.push right_only conjunct
+                  ok (cont (iter1, left_only, right_only1, equi_keys,
                     join_residuals, top_residuals))
               else
                 if is_inner_or_cross
                 then
                   let o1 ←
                     logical.push_down_filter.try_extract_join_equi_pair graph1
-                      c left_schema right_schema
+                      conjunct left_schema right_schema
                   match o1 with
                   | core.option.Option.None =>
                     if is_inner_or_cross
                     then
                       let join_residuals1 ←
-                        alloc.vec.Vec.push join_residuals c
-                      ok (cont (iter1, left_only, right_only, new_equi,
+                        alloc.vec.Vec.push join_residuals conjunct
+                      ok (cont (iter1, left_only, right_only, equi_keys,
                         join_residuals1, top_residuals))
                     else
-                      let top_residuals1 ← alloc.vec.Vec.push top_residuals c
-                      ok (cont (iter1, left_only, right_only, new_equi,
+                      let top_residuals1 ←
+                        alloc.vec.Vec.push top_residuals conjunct
+                      ok (cont (iter1, left_only, right_only, equi_keys,
                         join_residuals, top_residuals1))
                   | core.option.Option.Some pair =>
-                    let new_equi1 ← alloc.vec.Vec.push new_equi pair
-                    ok (cont (iter1, left_only, right_only, new_equi1,
+                    let equi_keys1 ← alloc.vec.Vec.push equi_keys pair
+                    ok (cont (iter1, left_only, right_only, equi_keys1,
                       join_residuals, top_residuals))
                 else
                   if is_inner_or_cross
                   then
-                    let join_residuals1 ← alloc.vec.Vec.push join_residuals c
-                    ok (cont (iter1, left_only, right_only, new_equi,
+                    let join_residuals1 ←
+                      alloc.vec.Vec.push join_residuals conjunct
+                    ok (cont (iter1, left_only, right_only, equi_keys,
                       join_residuals1, top_residuals))
                   else
-                    let top_residuals1 ← alloc.vec.Vec.push top_residuals c
-                    ok (cont (iter1, left_only, right_only, new_equi,
+                    let top_residuals1 ←
+                      alloc.vec.Vec.push top_residuals conjunct
+                    ok (cont (iter1, left_only, right_only, equi_keys,
                       join_residuals, top_residuals1))
             else
               if is_inner_or_cross
               then
                 let o1 ←
-                  logical.push_down_filter.try_extract_join_equi_pair graph1 c
-                    left_schema right_schema
+                  logical.push_down_filter.try_extract_join_equi_pair graph1
+                    conjunct left_schema right_schema
                 match o1 with
                 | core.option.Option.None =>
                   if is_inner_or_cross
                   then
-                    let join_residuals1 ← alloc.vec.Vec.push join_residuals c
-                    ok (cont (iter1, left_only, right_only, new_equi,
+                    let join_residuals1 ←
+                      alloc.vec.Vec.push join_residuals conjunct
+                    ok (cont (iter1, left_only, right_only, equi_keys,
                       join_residuals1, top_residuals))
                   else
-                    let top_residuals1 ← alloc.vec.Vec.push top_residuals c
-                    ok (cont (iter1, left_only, right_only, new_equi,
+                    let top_residuals1 ←
+                      alloc.vec.Vec.push top_residuals conjunct
+                    ok (cont (iter1, left_only, right_only, equi_keys,
                       join_residuals, top_residuals1))
                 | core.option.Option.Some pair =>
-                  let new_equi1 ← alloc.vec.Vec.push new_equi pair
-                  ok (cont (iter1, left_only, right_only, new_equi1,
+                  let equi_keys1 ← alloc.vec.Vec.push equi_keys pair
+                  ok (cont (iter1, left_only, right_only, equi_keys1,
                     join_residuals, top_residuals))
               else
                 if is_inner_or_cross
                 then
-                  let join_residuals1 ← alloc.vec.Vec.push join_residuals c
-                  ok (cont (iter1, left_only, right_only, new_equi,
+                  let join_residuals1 ←
+                    alloc.vec.Vec.push join_residuals conjunct
+                  ok (cont (iter1, left_only, right_only, equi_keys,
                     join_residuals1, top_residuals))
                 else
-                  let top_residuals1 ← alloc.vec.Vec.push top_residuals c
-                  ok (cont (iter1, left_only, right_only, new_equi,
+                  let top_residuals1 ←
+                    alloc.vec.Vec.push top_residuals conjunct
+                  ok (cont (iter1, left_only, right_only, equi_keys,
                     join_residuals, top_residuals1))
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r1 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-            residual
-        ok (done (r1, left_only, right_only, new_equi, join_residuals,
-          top_residuals))
+            logical.push_down_filter.ClassifiedJoinConjuncts
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (done r1)
     else
       if is_inner_or_cross
       then
-        let join_residuals1 ← alloc.vec.Vec.push join_residuals c
-        ok (cont (iter1, left_only, right_only, new_equi, join_residuals1,
+        let join_residuals1 ← alloc.vec.Vec.push join_residuals conjunct
+        ok (cont (iter1, left_only, right_only, equi_keys, join_residuals1,
           top_residuals))
       else
-        let top_residuals1 ← alloc.vec.Vec.push top_residuals c
-        ok (cont (iter1, left_only, right_only, new_equi, join_residuals,
+        let top_residuals1 ← alloc.vec.Vec.push top_residuals conjunct
+        ok (cont (iter1, left_only, right_only, equi_keys, join_residuals,
           top_residuals1))
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_join_filter_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 586:4-618:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 583:4-621:1 -/
 @[rust_loop]
 def logical.push_down_filter.classify_join_filter_conjuncts_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -2927,53 +2941,43 @@ def logical.push_down_filter.classify_join_filter_conjuncts_loop
   (is_inner_or_cross : Bool)
   (left_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (right_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (new_equi : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
+  (equi_keys : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
   (join_residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (top_residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
-  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId))
+  RustM (core.result.Result logical.push_down_filter.ClassifiedJoinConjuncts
+    sail_plan_core.error.PlanError)
   := do
   loop
-    (fun (iter1, left_only1, right_only1, new_equi1, join_residuals1,
+    (fun (iter1, left_only1, right_only1, equi_keys1, join_residuals1,
       top_residuals1) =>
       logical.push_down_filter.classify_join_filter_conjuncts_loop.body graph1
       left_schema right_schema is_inner_or_cross iter1 left_only1 right_only1
-      new_equi1 join_residuals1 top_residuals1)
-    (iter, left_only, right_only, new_equi, join_residuals, top_residuals)
+      equi_keys1 join_residuals1 top_residuals1)
+    (iter, left_only, right_only, equi_keys, join_residuals, top_residuals)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_join_filter_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 574:0-618:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 571:0-621:1 -/
 def logical.push_down_filter.classify_join_filter_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (conjuncts : Slice sail_plan_core.graph.id.ExpressionId)
   (left_schema : sail_plan_core.graph.data_type.RelationSchema)
   (right_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (is_inner_or_cross : Bool)
-  (left_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (right_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (new_equi : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
-  (join_residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (top_residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
-  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId))
+  (is_inner_or_cross : Bool) :
+  RustM (core.result.Result logical.push_down_filter.ClassifiedJoinConjuncts
+    sail_plan_core.error.PlanError)
   := do
+  let left_only ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+  let equi_keys ←
+    alloc.vec.Vec.new sail_plan_core.graph.relation.join.JoinKeyPair
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       conjuncts
   logical.push_down_filter.classify_join_filter_conjuncts_loop iter graph1
-    left_schema right_schema is_inner_or_cross left_only right_only new_equi
-    join_residuals top_residuals
+    left_schema right_schema is_inner_or_cross left_only left_only equi_keys
+    left_only left_only
 
 /-- [sail_plan_optimizer::logical::push_down_filter::is_inner_or_cross_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 514:0-516:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 512:0-514:1 -/
 def logical.push_down_filter.is_inner_or_cross_join
   (kind : sail_plan_core.graph.relation.join.JoinKind) : RustM Bool := do
   match kind with
@@ -3098,11 +3102,11 @@ def
         residual
     ok (r1, self, graph2, cond, kind)
 
-/-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_apply_new_equi_keys]: loop body 0:
+/-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_apply_equi_keys]: loop body 0:
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 357:12-359:13 -/
 @[rust_loop_body]
 def
-  logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_new_equi_keys_loop.body
+  logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_equi_keys_loop.body
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_core.graph.relation.join.JoinKeyPair)
   (cond : sail_plan_core.graph.relation.join.JoinCondition) :
@@ -3119,11 +3123,11 @@ def
     let v ← alloc.vec.Vec.push cond.equi_keys pair
     ok (cont (iter1, { cond with equi_keys := v }))
 
-/-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_apply_new_equi_keys]: loop 0:
+/-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_apply_equi_keys]: loop 0:
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 357:12-359:13 -/
 @[rust_loop]
 def
-  logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_new_equi_keys_loop
+  logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_equi_keys_loop
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_core.graph.relation.join.JoinKeyPair)
   (cond : sail_plan_core.graph.relation.join.JoinCondition) :
@@ -3131,31 +3135,32 @@ def
   := do
   loop
     (fun (iter1, cond1) =>
-      logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_new_equi_keys_loop.body
+      logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_equi_keys_loop.body
       iter1 cond1)
     (iter, cond)
 
-/-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_apply_new_equi_keys]:
+/-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_apply_equi_keys]:
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 349:4-364:5 -/
 def
-  logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_new_equi_keys
+  logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_equi_keys
   (self : logical.push_down_filter.PushDownFilterRelationRewriter)
   (cond : sail_plan_core.graph.relation.join.JoinCondition)
   (kind : sail_plan_core.graph.relation.join.JoinKind)
-  (new_equi : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair) :
+  (extracted_equi_keys : alloc.vec.Vec
+  sail_plan_core.graph.relation.join.JoinKeyPair) :
   RustM (logical.push_down_filter.PushDownFilterRelationRewriter ×
     sail_plan_core.graph.relation.join.JoinCondition ×
     sail_plan_core.graph.relation.join.JoinKind)
   := do
-  let b ← alloc.vec.Vec.is_empty new_equi
+  let b ← alloc.vec.Vec.is_empty extracted_equi_keys
   if b
   then ok (self, cond, kind)
   else
     let iter ←
       alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
-        new_equi
+        extracted_equi_keys
     let cond1 ←
-      logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_new_equi_keys_loop
+      logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_equi_keys_loop
         iter cond
     let b1 ←
       graph.relation.join.JoinKind.Insts.CoreCmpPartialEqJoinKind.eq kind
@@ -3209,7 +3214,7 @@ def
     ok (r1, self, graph2)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::push_filter_into_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 430:4-511:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 430:4-501:5 -/
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.push_filter_into_join
   (self : logical.push_down_filter.PushDownFilterRelationRewriter)
@@ -3256,38 +3261,32 @@ def
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           let is_inner_or_cross ←
             logical.push_down_filter.is_inner_or_cross_join join.kind
-          let left_only ←
-            alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
-          let new_equi ←
-            alloc.vec.Vec.new sail_plan_core.graph.relation.join.JoinKeyPair
           let s ← alloc.vec.Vec.as_slice val2
-          let (r3, left_only1, right_only, new_equi1, join_residuals,
-            top_residuals) ←
+          let r3 ←
             logical.push_down_filter.classify_join_filter_conjuncts graph1 s
-              left_schema right_schema is_inner_or_cross left_only left_only
-              new_equi left_only left_only
+              left_schema right_schema is_inner_or_cross
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
-          | core.ops.control_flow.ControlFlow.Continue _ =>
-            let s1 ← alloc.vec.Vec.as_slice left_only1
+          | core.ops.control_flow.ControlFlow.Continue val3 =>
+            let s1 ← alloc.vec.Vec.as_slice val3.left_only
             let (r4, self1, graph2) ←
               logical.push_down_filter.PushDownFilterRelationRewriter.maybe_wrap_side_filter
                 self graph1 join.left s1 left_schema filter_origin
             let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
             match cf4 with
-            | core.ops.control_flow.ControlFlow.Continue val3 =>
-              let s2 ← alloc.vec.Vec.as_slice right_only
+            | core.ops.control_flow.ControlFlow.Continue val4 =>
+              let s2 ← alloc.vec.Vec.as_slice val3.right_only
               let (r5, self2, graph3) ←
                 logical.push_down_filter.PushDownFilterRelationRewriter.maybe_wrap_side_filter
                   self1 graph2 join.right s2 right_schema filter_origin
               let cf5 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
               match cf5 with
-              | core.ops.control_flow.ControlFlow.Continue val4 =>
+              | core.ops.control_flow.ControlFlow.Continue val5 =>
                 let (self3, cond1, kind) ←
-                  logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_new_equi_keys
-                    self2 cond join.kind new_equi1
-                let s3 ← alloc.vec.Vec.as_slice join_residuals
+                  logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_equi_keys
+                    self2 cond join.kind val3.equi_keys
+                let s3 ← alloc.vec.Vec.as_slice val3.join_residuals
                 let (r6, self4, graph4, cond2, kind1) ←
                   logical.push_down_filter.PushDownFilterRelationRewriter.maybe_merge_join_residuals
                     self3 graph3 cond1 kind s3 filter_origin
@@ -3311,8 +3310,8 @@ def
                             {
                               join
                                 with
-                                left := val3,
-                                right := val4,
+                                left := val4,
+                                right := val5,
                                 kind := kind1,
                                 condition :=
                                   (sail_plan_core.graph.deferred.Deferred.Ready
@@ -3325,11 +3324,11 @@ def
                   let cf7 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r7
                   match cf7 with
-                  | core.ops.control_flow.ControlFlow.Continue val5 =>
-                    let s4 ← alloc.vec.Vec.as_slice top_residuals
+                  | core.ops.control_flow.ControlFlow.Continue val6 =>
+                    let s4 ← alloc.vec.Vec.as_slice val3.top_residuals
                     let (r8, graph6) ←
                       logical.push_down_filter.PushDownFilterRelationRewriter.maybe_wrap_top_filter
-                        self4 graph5 val5 s4 join_schema filter_origin
+                        self4 graph5 val6 s4 join_schema filter_origin
                     ok (r8, self4, graph6)
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     let r8 ←
@@ -4959,7 +4958,7 @@ def logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleTrackedRule
 }
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2
     Visibility: public -/
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule.requires
@@ -4968,7 +4967,7 @@ def
     graph1
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2
     Visibility: public -/
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule.preserves
@@ -5023,7 +5022,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2
     Visibility: public -/
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule.ensures
@@ -5032,7 +5031,7 @@ def
     graph1
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::boolean_literal_value]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 462:0-473:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 463:0-474:1 -/
 def logical.simplify_predicates.boolean_literal_value
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -5184,7 +5183,7 @@ def logical.simplify_predicates.boolean_literal_value
       Bool residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter}::add_boolean_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 437:4-459:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 438:4-460:5 -/
 def
   logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.add_boolean_literal
   (self : logical.simplify_predicates.SimplifyPredicatesExpressionRewriter)
@@ -5224,7 +5223,7 @@ def
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::all_branches_pure]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 690:4-697:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 691:4-698:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.all_branches_pure_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5244,7 +5243,7 @@ def logical.simplify_predicates.all_branches_pure_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::all_branches_pure]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 690:4-697:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 691:4-698:1 -/
 @[rust_loop]
 def logical.simplify_predicates.all_branches_pure_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5257,7 +5256,7 @@ def logical.simplify_predicates.all_branches_pure_loop
     i
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::all_branches_pure]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 688:0-697:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 689:0-698:1 -/
 @[reducible]
 def logical.simplify_predicates.all_branches_pure
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5267,7 +5266,7 @@ def logical.simplify_predicates.all_branches_pure
   logical.simplify_predicates.all_branches_pure_loop graph1 branches 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::extract_commutative_binary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 731:0-751:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 730:0-750:1 -/
 def logical.simplify_predicates.extract_commutative_binary
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -5407,7 +5406,7 @@ def logical.simplify_predicates.extract_commutative_binary
       sail_plan_core.graph.id.ExpressionId) residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::expressions_structurally_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 712:0-729:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 713:0-728:1 -/
 def logical.simplify_predicates.expressions_structurally_equal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_root : sail_plan_core.graph.id.ExpressionId)
@@ -5415,7 +5414,8 @@ def logical.simplify_predicates.expressions_structurally_equal
   RustM Bool
   := do
   let b ←
-    sail_plan_core.graph.compare.exprs_equal_bound graph1 left_root right_root
+    sail_plan_core.graph.compare.expression.expressions_equal_bound graph1
+      left_root right_root
   if b
   then ok true
   else
@@ -5438,14 +5438,17 @@ def logical.simplify_predicates.expressions_structurally_equal
         if b1
         then
           let b2 ←
-            sail_plan_core.graph.compare.exprs_equal_bound graph1 la rb
+            sail_plan_core.graph.compare.expression.expressions_equal_bound
+              graph1 la rb
           if b2
-          then sail_plan_core.graph.compare.exprs_equal_bound graph1 ra lb
+          then
+            sail_plan_core.graph.compare.expression.expressions_equal_bound
+              graph1 ra lb
           else ok false
         else ok false
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 704:4-710:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 705:4-711:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.contains_equivalent_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5467,7 +5470,7 @@ def logical.simplify_predicates.contains_equivalent_expr_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 704:4-710:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 705:4-711:1 -/
 @[rust_loop]
 def logical.simplify_predicates.contains_equivalent_expr_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -5482,7 +5485,7 @@ def logical.simplify_predicates.contains_equivalent_expr_loop
     iter
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 699:0-710:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 700:0-711:1 -/
 def logical.simplify_predicates.contains_equivalent_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (haystack : Slice sail_plan_core.graph.id.ExpressionId)
@@ -5495,7 +5498,7 @@ def logical.simplify_predicates.contains_equivalent_expr
   logical.simplify_predicates.contains_equivalent_expr_loop iter graph1 needle
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_non_common_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 653:4-659:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 654:4-660:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.filter_non_common_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5520,7 +5523,7 @@ def logical.simplify_predicates.filter_non_common_conjuncts_loop.body
   else ok (done kept)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_non_common_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 653:4-659:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 654:4-660:5 -/
 @[rust_loop]
 def logical.simplify_predicates.filter_non_common_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5536,7 +5539,7 @@ def logical.simplify_predicates.filter_non_common_conjuncts_loop
     (kept, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_non_common_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 646:0-661:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 647:0-662:1 -/
 def logical.simplify_predicates.filter_non_common_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch : Slice sail_plan_core.graph.id.ExpressionId)
@@ -5548,7 +5551,7 @@ def logical.simplify_predicates.filter_non_common_conjuncts
     common kept 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::build_remaining_branches]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 674:4-686:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 675:4-687:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.build_remaining_branches_loop.body
   (branch_conjuncts : Slice (alloc.vec.Vec
@@ -5601,7 +5604,7 @@ def logical.simplify_predicates.build_remaining_branches_loop.body
       graph1))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::build_remaining_branches]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 674:4-686:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 675:4-687:1 -/
 @[rust_loop]
 def logical.simplify_predicates.build_remaining_branches_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5625,7 +5628,7 @@ def logical.simplify_predicates.build_remaining_branches_loop
     (graph1, remaining_branches, has_true_branch, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::build_remaining_branches]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 663:0-686:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 664:0-687:1 -/
 def logical.simplify_predicates.build_remaining_branches
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch_conjuncts : Slice (alloc.vec.Vec
@@ -5646,7 +5649,7 @@ def logical.simplify_predicates.build_remaining_branches
     false 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_in_all_branches]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 613:4-620:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 614:4-621:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.is_in_all_branches_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5668,7 +5671,7 @@ def logical.simplify_predicates.is_in_all_branches_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_in_all_branches]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 613:4-620:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 614:4-621:1 -/
 @[rust_loop]
 def logical.simplify_predicates.is_in_all_branches_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5682,7 +5685,7 @@ def logical.simplify_predicates.is_in_all_branches_loop
     i
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_in_all_branches]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 607:0-620:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 608:0-621:1 -/
 @[reducible]
 def logical.simplify_predicates.is_in_all_branches
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5694,7 +5697,7 @@ def logical.simplify_predicates.is_in_all_branches
     0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::find_common_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 633:4-642:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 634:4-643:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.find_common_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5735,7 +5738,7 @@ def logical.simplify_predicates.find_common_conjuncts_loop.body
   else ok (done common)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::find_common_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 633:4-642:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 634:4-643:5 -/
 @[rust_loop]
 def logical.simplify_predicates.find_common_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5752,7 +5755,7 @@ def logical.simplify_predicates.find_common_conjuncts_loop
     (common, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::find_common_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 622:0-644:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 623:0-645:1 -/
 def logical.simplify_predicates.find_common_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch_conjuncts : Slice (alloc.vec.Vec
@@ -5775,7 +5778,7 @@ def logical.simplify_predicates.find_common_conjuncts
       rest 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::collect_branch_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 600:4-605:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 601:4-606:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.collect_branch_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5807,7 +5810,7 @@ def logical.simplify_predicates.collect_branch_conjuncts_loop.body
   else ok (done (core.result.Result.Ok branch_conjuncts))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::collect_branch_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 600:4-605:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 601:4-606:1 -/
 @[rust_loop]
 def logical.simplify_predicates.collect_branch_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5824,7 +5827,7 @@ def logical.simplify_predicates.collect_branch_conjuncts_loop
     (branch_conjuncts, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::collect_branch_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 594:0-605:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 595:0-606:1 -/
 def logical.simplify_predicates.collect_branch_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (disjuncts : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -5839,7 +5842,7 @@ def logical.simplify_predicates.collect_branch_conjuncts
     branch_conjuncts 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_or]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 547:0-575:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 548:0-576:1 -/
 def logical.simplify_predicates.combine_or
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -5914,7 +5917,7 @@ def logical.simplify_predicates.combine_or
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_disjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 588:4-592:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 589:4-593:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.combine_disjuncts_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -5951,7 +5954,7 @@ def logical.simplify_predicates.combine_disjuncts_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_disjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 588:4-592:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 589:4-593:1 -/
 @[rust_loop]
 def logical.simplify_predicates.combine_disjuncts_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -5971,7 +5974,7 @@ def logical.simplify_predicates.combine_disjuncts_loop
     (iter, graph1, combined)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_disjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 577:0-592:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 578:0-593:1 -/
 def logical.simplify_predicates.combine_disjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (disjuncts : Slice sail_plan_core.graph.id.ExpressionId)
@@ -5998,7 +6001,7 @@ def logical.simplify_predicates.combine_disjuncts
       «name» origin combined
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::split_disjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 513:4-545:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 514:4-546:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.split_disjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6251,7 +6254,7 @@ def logical.simplify_predicates.split_disjuncts_loop.body
           ok (done r1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::split_disjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 513:4-545:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 514:4-546:1 -/
 @[rust_loop]
 def logical.simplify_predicates.split_disjuncts_loop
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
@@ -6268,7 +6271,7 @@ def logical.simplify_predicates.split_disjuncts_loop
     (stack, disjuncts, active)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::split_disjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 503:0-545:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 504:0-546:1 -/
 def logical.simplify_predicates.split_disjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -6289,7 +6292,7 @@ def logical.simplify_predicates.split_disjuncts
     active
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter}::try_factor_or_common_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 379:4-435:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 380:4-436:5 -/
 def
   logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.try_factor_or_common_conjuncts
   (self : logical.simplify_predicates.SimplifyPredicatesExpressionRewriter)
@@ -6428,7 +6431,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter}::simplify_binary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 326:4-377:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 327:4-378:5 -/
 def
   logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.simplify_binary
   (self : logical.simplify_predicates.SimplifyPredicatesExpressionRewriter)
@@ -6802,7 +6805,7 @@ def
               ok (r, self, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_non_null_pure_total]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 496:0-501:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 497:0-502:1 -/
 def logical.simplify_predicates.is_non_null_pure_total
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -6817,7 +6820,7 @@ def logical.simplify_predicates.is_non_null_pure_total
     else sail_plan_core.rewrite.predicate.is_pure_total_expression graph1 id
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::inner_not_child]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 485:0-494:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 486:0-495:1 -/
 def logical.simplify_predicates.inner_not_child
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -6921,7 +6924,7 @@ def logical.simplify_predicates.inner_not_child
       sail_plan_core.graph.id.ExpressionId residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_null_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 475:0-483:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 476:0-484:1 -/
 def logical.simplify_predicates.is_null_literal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -6980,7 +6983,7 @@ def logical.simplify_predicates.is_null_literal
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter}::simplify_unary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 247:4-324:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 248:4-325:5 -/
 def
   logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.simplify_unary
   (self : logical.simplify_predicates.SimplifyPredicatesExpressionRewriter)
@@ -7190,7 +7193,7 @@ def
     ok (r, self, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 195:4-243:5
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 196:4-244:5
     Visibility: public -/
 def
   logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -7378,7 +7381,7 @@ def
       ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 194:0-244:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 195:0-245:1 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -7389,7 +7392,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter}::simplify_expression]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 171:4-184:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 172:4-185:5 -/
 def
   logical.simplify_predicates.SimplifyPredicatesRelationRewriter.simplify_expression
   (self : logical.simplify_predicates.SimplifyPredicatesRelationRewriter)
@@ -7420,7 +7423,7 @@ def
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter}::simplify_project_item]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 133:4-169:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 134:4-170:5 -/
 def
   logical.simplify_predicates.SimplifyPredicatesRelationRewriter.simplify_project_item
   (self : logical.simplify_predicates.SimplifyPredicatesRelationRewriter)
@@ -7499,7 +7502,7 @@ def
     ok (core.result.Result.Ok si, self, graph1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter}::simplify_project_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 127:8-131:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 128:8-132:5 -/
 @[rust_loop_body]
 def
   logical.simplify_predicates.SimplifyPredicatesRelationRewriter.simplify_project_items_loop.body
@@ -7540,7 +7543,7 @@ def
       ok (done (r1, self1, graph2))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter}::simplify_project_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 127:8-131:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 128:8-132:5 -/
 @[rust_loop]
 def
   logical.simplify_predicates.SimplifyPredicatesRelationRewriter.simplify_project_items_loop
@@ -7561,7 +7564,7 @@ def
     (iter, self, graph1, simplified_items)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter}::simplify_project_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 121:4-131:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 122:4-132:5 -/
 def
   logical.simplify_predicates.SimplifyPredicatesRelationRewriter.simplify_project_items
   (self : logical.simplify_predicates.SimplifyPredicatesRelationRewriter)
@@ -7582,7 +7585,7 @@ def
     iter self graph1 simplified_items
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 73:4-117:5
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 74:4-118:5
     Visibility: public -/
 def
   logical.simplify_predicates.SimplifyPredicatesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -7818,7 +7821,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 72:0-118:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 73:0-119:1 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicatesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -7829,7 +7832,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::run_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 44:4-56:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 45:4-57:5 -/
 def logical.simplify_predicates.SimplifyPredicates.run_tracked
   (self : logical.simplify_predicates.SimplifyPredicates)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -7885,7 +7888,7 @@ def logical.simplify_predicates.SimplifyPredicates.run_tracked
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::run]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 39:4-42:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 40:4-43:5 -/
 def logical.simplify_predicates.SimplifyPredicates.run
   (self : logical.simplify_predicates.SimplifyPredicates)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -7905,7 +7908,7 @@ def logical.simplify_predicates.SimplifyPredicates.run
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2
     Visibility: public -/
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule.apply
@@ -7917,7 +7920,7 @@ def
   logical.simplify_predicates.SimplifyPredicates.run self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
   : sail_plan_core.rule.Rule logical.simplify_predicates.SimplifyPredicates
@@ -7933,7 +7936,7 @@ def logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleApplicable
@@ -7946,7 +7949,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -7962,7 +7965,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDecorrelated
@@ -7978,7 +7981,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -7993,7 +7996,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
@@ -8009,7 +8012,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
@@ -8025,7 +8028,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -8041,7 +8044,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
@@ -8057,7 +8060,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 23:0-36:2 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMWellTyped
@@ -8071,7 +8074,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::apply_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 60:4-62:5
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 61:4-63:5
     Visibility: public -/
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleTrackedRule.apply_tracked
@@ -8083,7 +8086,7 @@ def
   logical.simplify_predicates.SimplifyPredicates.run_tracked self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 59:0-63:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 60:0-64:1 -/
 @[reducible]
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleTrackedRule

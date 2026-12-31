@@ -4,32 +4,9 @@ use alloc::vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Command, CommandEffects, CommandKind, Deferred, PlanGraph, RelationKind, WritePublication,
+    Command, CommandEffects, CommandKind, Deferred, PlanGraph, RelationId, RelationKind,
+    WritePublication,
 };
-
-/// Collects the union of execution effects declared on reachable `RelationKind::Extension` nodes
-/// inside `executable_inputs`.
-fn collect_input_extension_effects(
-    graph: &PlanGraph,
-    executable_inputs: &[sail_plan_core::graph::RelationId],
-) -> CommandEffects {
-    let mut effects = CommandEffects::read_only();
-    let mut visited = vec![false; graph.relations().len()];
-    let mut stack = executable_inputs.to_vec();
-    while let Some(rel_id) = stack.pop() {
-        let idx = rel_id.0 as usize;
-        if idx < visited.len() && !visited[idx] {
-            visited[idx] = true;
-            if let Some(rel) = graph.relation(rel_id) {
-                if let RelationKind::Extension(ext) = &rel.kind {
-                    effects = effects.union(ext.effect);
-                }
-                rel.kind.push_inputs(&mut stack);
-            }
-        }
-    }
-    effects
-}
 
 /// Resolves the complete, independent `CommandEffects` for `command`, composing provider-supplied
 /// extra effects and executable input extension effects.
@@ -39,7 +16,7 @@ fn collect_input_extension_effects(
 pub(crate) fn resolve_command_effects(
     graph: &PlanGraph,
     command: &Command,
-    executable_inputs: &[sail_plan_core::graph::RelationId],
+    executable_inputs: &[RelationId],
 ) -> PlanResult<CommandEffects> {
     if command.skipped {
         return Ok(CommandEffects::read_only());
@@ -69,4 +46,29 @@ pub(crate) fn resolve_command_effects(
         .union(publication_effects)
         .union(command.physical_requirements.extra_effects)
         .union(input_effects))
+}
+
+/// Collects the union of execution effects declared on reachable `RelationKind::Extension` nodes
+/// inside `executable_inputs`.
+fn collect_input_extension_effects(
+    graph: &PlanGraph,
+    executable_inputs: &[RelationId],
+) -> CommandEffects {
+    let mut effects = CommandEffects::read_only();
+    let mut visited = vec![false; graph.relations().len()];
+    let mut stack = executable_inputs.to_vec();
+    while let Some(relation_id) = stack.pop() {
+        let index = relation_id.0 as usize;
+        if index < visited.len() && !visited[index] {
+            visited[index] = true;
+            let Some(relation) = graph.relation(relation_id) else {
+                continue;
+            };
+            if let RelationKind::Extension(ext) = &relation.kind {
+                effects = effects.union(ext.effect);
+            }
+            relation.kind.push_inputs(&mut stack);
+        }
+    }
+    effects
 }

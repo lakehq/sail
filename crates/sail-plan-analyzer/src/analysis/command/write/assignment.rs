@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::graph::{
@@ -49,24 +50,24 @@ pub enum AssignmentDestinationError {
 
 /// Returns `Some(origin)` when `expr_id` is an unshadowed unqualified `DEFAULT` column keyword
 /// reference against `active_schema`.
-pub fn is_unshadowed_default_keyword(
+pub(crate) fn is_unshadowed_default_keyword(
     graph: &PlanGraph,
     expr_id: ExpressionId,
     active_schema: &RelationSchema,
     case_sensitive: bool,
 ) -> Option<Origin> {
     let expr = graph.expression(expr_id)?;
-    let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind else {
+    let ExpressionKind::Column(ColumnReference::Unresolved(unresolved)) = &expr.kind else {
         return None;
     };
-    if !u.qualifier.is_empty()
-        || u.plan_id.is_some()
-        || u.is_metadata_column
-        || u.resolved_index.is_some()
+    if !unresolved.qualifier.is_empty()
+        || unresolved.plan_id.is_some()
+        || unresolved.is_metadata_column
+        || unresolved.resolved_index.is_some()
     {
         return None;
     }
-    let name_str = graph.symbols().get(u.name)?;
+    let name_str = graph.symbols().get(unresolved.name)?;
     if !name_str.eq_ignore_ascii_case("DEFAULT") {
         return None;
     }
@@ -74,12 +75,117 @@ pub fn is_unshadowed_default_keyword(
     let mut i = 0usize;
     while i < active_schema.attributes.len() {
         let attr_name = active_schema.attributes[i].field.name;
-        if graph.symbols().matches(attr_name, u.name, case_sensitive) {
+        if graph
+            .symbols()
+            .matches(attr_name, unresolved.name, case_sensitive)
+        {
             shadowed = true;
         }
         i += 1;
     }
     if shadowed { None } else { Some(expr.origin) }
+}
+
+/// Validates and resolves destination column paths (including nested struct fields) for a list of
+/// write assignments against `target_fields`, rejecting unknown or duplicate destinations.
+pub fn resolve_assignment_destinations(
+    symbols: &SymbolTable,
+    data_types: &[DataType],
+    assignments: &[Assignment],
+    target_fields: &[Field],
+    case_sensitive: bool,
+) -> Result<Vec<ResolvedAssignmentDestination>, AssignmentDestinationError> {
+    let mut resolved = Vec::with_capacity(assignments.len());
+    let mut error = None;
+    let mut assignment_index = 0usize;
+    while assignment_index < assignments.len() && error.is_none() {
+        let parts = assignments[assignment_index].column.parts();
+        if parts.is_empty() {
+            error = Some(AssignmentDestinationError::EmptyPath { assignment_index });
+        } else if has_prior_assignment_path(
+            symbols,
+            assignments,
+            assignment_index,
+            parts,
+            case_sensitive,
+        ) {
+            error = Some(AssignmentDestinationError::DuplicateTarget {
+                assignment_index,
+                name: parts[0],
+            });
+        } else if let Some(target_index) =
+            find_field_in_slice(symbols, target_fields, parts[0], case_sensitive)
+        {
+            match resolve_nested_destination_type(
+                symbols,
+                data_types,
+                assignment_index,
+                parts,
+                target_fields[target_index].data_type,
+                case_sensitive,
+            ) {
+                Ok(target_type) => {
+                    resolved.push(ResolvedAssignmentDestination {
+                        assignment_index,
+                        target_index,
+                        target_type,
+                        is_nested: parts.len() > 1,
+                    });
+                }
+                Err(err) => error = Some(err),
+            }
+        } else {
+            error = Some(AssignmentDestinationError::UnknownColumn {
+                assignment_index,
+                name: parts[0],
+            });
+        }
+        assignment_index += 1;
+    }
+    match error {
+        Some(err) => Err(err),
+        None => Ok(resolved),
+    }
+}
+
+/// Checks whether a value of portable `source_id` can be stored into a target column of
+/// `target_id` under `mode`.
+pub fn is_store_assignment_compatible(
+    data_types: &[DataType],
+    source_id: DataTypeId,
+    target_id: DataTypeId,
+    mode: StoreAssignmentMode,
+) -> bool {
+    let mut stack = vec![(source_id, target_id)];
+    let mut remaining = 256usize;
+    while let Some((src_id, dst_id)) = stack.pop() {
+        if src_id == dst_id {
+            continue;
+        }
+        if remaining == 0 {
+            return false;
+        }
+        remaining -= 1;
+        let Some(source) = data_types.get(src_id.0 as usize) else {
+            return false;
+        };
+        let Some(target) = data_types.get(dst_id.0 as usize) else {
+            return false;
+        };
+        if source == target || matches!(source, DataType::Null) {
+            continue;
+        }
+        if let Some(ok) = push_compound_store_pairs(source, target, &mut stack) {
+            if !ok {
+                return false;
+            }
+            continue;
+        }
+        if !is_scalar_store_compatible(source, target, mode) {
+            return false;
+        }
+    }
+    true
 }
 
 fn find_field_in_slice(
@@ -141,6 +247,30 @@ fn has_prior_assignment_path(
     false
 }
 
+fn resolve_nested_destination_type(
+    symbols: &SymbolTable,
+    data_types: &[DataType],
+    assignment_index: usize,
+    parts: &[SymbolId],
+    mut current_type: DataTypeId,
+    case_sensitive: bool,
+) -> Result<DataTypeId, AssignmentDestinationError> {
+    let mut part_index = 1usize;
+    while part_index < parts.len() {
+        current_type = step_nested_destination_type(
+            symbols,
+            data_types,
+            assignment_index,
+            parts[part_index - 1],
+            parts[part_index],
+            current_type,
+            case_sensitive,
+        )?;
+        part_index += 1;
+    }
+    Ok(current_type)
+}
+
 fn step_nested_destination_type(
     symbols: &SymbolTable,
     data_types: &[DataType],
@@ -164,88 +294,6 @@ fn step_nested_destination_type(
             assignment_index,
             name: parent_name,
         }),
-    }
-}
-
-fn resolve_nested_destination_type(
-    symbols: &SymbolTable,
-    data_types: &[DataType],
-    assignment_index: usize,
-    parts: &[SymbolId],
-    mut current_type: DataTypeId,
-    case_sensitive: bool,
-) -> Result<DataTypeId, AssignmentDestinationError> {
-    let mut pi = 1usize;
-    while pi < parts.len() {
-        current_type = step_nested_destination_type(
-            symbols,
-            data_types,
-            assignment_index,
-            parts[pi - 1],
-            parts[pi],
-            current_type,
-            case_sensitive,
-        )?;
-        pi += 1;
-    }
-    Ok(current_type)
-}
-
-/// Validates and resolves destination column paths (including nested struct fields) for a list of
-/// write assignments against `target_fields`, rejecting unknown or duplicate destinations.
-pub fn resolve_assignment_destinations(
-    symbols: &SymbolTable,
-    data_types: &[DataType],
-    assignments: &[Assignment],
-    target_fields: &[Field],
-    case_sensitive: bool,
-) -> Result<Vec<ResolvedAssignmentDestination>, AssignmentDestinationError> {
-    let mut resolved = Vec::with_capacity(assignments.len());
-    let mut error = None;
-    let mut ai = 0usize;
-    while ai < assignments.len() && error.is_none() {
-        let parts = assignments[ai].column.parts();
-        if parts.is_empty() {
-            error = Some(AssignmentDestinationError::EmptyPath {
-                assignment_index: ai,
-            });
-        } else if has_prior_assignment_path(symbols, assignments, ai, parts, case_sensitive) {
-            error = Some(AssignmentDestinationError::DuplicateTarget {
-                assignment_index: ai,
-                name: parts[0],
-            });
-        } else if let Some(target_index) =
-            find_field_in_slice(symbols, target_fields, parts[0], case_sensitive)
-        {
-            match resolve_nested_destination_type(
-                symbols,
-                data_types,
-                ai,
-                parts,
-                target_fields[target_index].data_type,
-                case_sensitive,
-            ) {
-                Ok(target_type) => {
-                    resolved.push(ResolvedAssignmentDestination {
-                        assignment_index: ai,
-                        target_index,
-                        target_type,
-                        is_nested: parts.len() > 1,
-                    });
-                }
-                Err(err) => error = Some(err),
-            }
-        } else {
-            error = Some(AssignmentDestinationError::UnknownColumn {
-                assignment_index: ai,
-                name: parts[0],
-            });
-        }
-        ai += 1;
-    }
-    match error {
-        Some(err) => Err(err),
-        None => Ok(resolved),
     }
 }
 
@@ -396,44 +444,4 @@ fn push_compound_store_pairs(
         },
         _ => None,
     }
-}
-
-/// Checks whether a value of portable `source_id` can be stored into a target column of
-/// `target_id` under `mode`.
-pub fn is_store_assignment_compatible(
-    data_types: &[DataType],
-    source_id: DataTypeId,
-    target_id: DataTypeId,
-    mode: StoreAssignmentMode,
-) -> bool {
-    let mut stack = alloc::vec![(source_id, target_id)];
-    let mut remaining = 256usize;
-    while let Some((src_id, dst_id)) = stack.pop() {
-        if src_id == dst_id {
-            continue;
-        }
-        if remaining == 0 {
-            return false;
-        }
-        remaining -= 1;
-        let Some(source) = data_types.get(src_id.0 as usize) else {
-            return false;
-        };
-        let Some(target) = data_types.get(dst_id.0 as usize) else {
-            return false;
-        };
-        if source == target || matches!(source, DataType::Null) {
-            continue;
-        }
-        if let Some(ok) = push_compound_store_pairs(source, target, &mut stack) {
-            if !ok {
-                return false;
-            }
-            continue;
-        }
-        if !is_scalar_store_compatible(source, target, mode) {
-            return false;
-        }
-    }
-    true
 }

@@ -38,6 +38,63 @@ pub(super) struct ResolvedLakeProcedure {
     pub procedure: LakeProcedure,
 }
 
+/// Resolves procedure existence, target, parameter arity, output schema, and execution effects
+/// during scheduled source resolution.
+pub(crate) async fn resolve(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    cmd: &ProcedureCommand,
+) -> PlanServiceResult<ExternalSchemaDescription> {
+    let (resolved, positional, named) = find_procedure_for_command(&op.context, graph, cmd).await?;
+    resolved.procedure.validate()?;
+    let _ = bind_procedure_arguments(&resolved.procedure, positional, named)?;
+    let output_schema = resolved.procedure.schema();
+    let effects = CommandEffects {
+        session: resolved.procedure.effects.session,
+        catalog: resolved.procedure.effects.catalog,
+        data: resolved.procedure.effects.data,
+        external: resolved.procedure.effects.external,
+    };
+    build_schema_description(output_schema.as_ref(), None, effects, false)
+}
+
+/// Runs scheduled post-input procedure analysis in the authoritative `PlanGraph`, importing any
+/// `RelationName` input scan into `executable_inputs` and any `SqlPredicate` expression into
+/// `dynamic_expressions` so no child compilation or temporary graph is needed.
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    _site: u32,
+    _scope_id: u32,
+    round: u8,
+    cmd: &ProcedureCommand,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let (resolved, positional, named) = find_procedure_for_command(&op.context, graph, cmd).await?;
+    analyze_lake_procedure(op, graph, command_id, round, resolved, positional, named).await
+}
+
+/// Evaluates analyzed and bound procedure arguments and pins the lazy `LakeProcedureBuilder`
+/// inside `op.registry` under `scope_id`.
+pub(crate) async fn prepare(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    site: u32,
+    scope_id: u32,
+    _for_explain: bool,
+    cmd: &ProcedureCommand,
+) -> PlanServiceResult<CommandPrepareResponse> {
+    let (resolved, positional, named) = find_procedure_for_command(&op.context, graph, cmd).await?;
+    let builder = plan_lake_procedure(op, graph, command_id, resolved, positional, named).await?;
+    op.registry.register_site_builder(scope_id, site, builder);
+    Ok(noop_prepare_response())
+}
+
+pub(super) fn is_procedure_path(path: &str) -> bool {
+    Path::new(path).is_absolute() || path.starts_with('/') || path.contains(":/")
+}
+
 async fn find_procedure_for_command(
     context: &SessionContext,
     graph: &PlanGraph,
@@ -189,61 +246,4 @@ async fn find_procedure_for_command(
             ))
         }
     }
-}
-
-/// Resolves procedure existence, target, parameter arity, output schema, and execution effects
-/// during scheduled source resolution.
-pub(crate) async fn resolve(
-    op: &mut PlanningOperation,
-    graph: &PlanGraph,
-    cmd: &ProcedureCommand,
-) -> PlanServiceResult<ExternalSchemaDescription> {
-    let (resolved, positional, named) = find_procedure_for_command(&op.context, graph, cmd).await?;
-    resolved.procedure.validate()?;
-    let _ = bind_procedure_arguments(&resolved.procedure, positional, named)?;
-    let output_schema = resolved.procedure.schema();
-    let effects = CommandEffects {
-        session: resolved.procedure.effects.session,
-        catalog: resolved.procedure.effects.catalog,
-        data: resolved.procedure.effects.data,
-        external: resolved.procedure.effects.external,
-    };
-    build_schema_description(output_schema.as_ref(), None, effects, false)
-}
-
-/// Runs scheduled post-input procedure analysis in the authoritative `PlanGraph`, importing any
-/// `RelationName` input scan into `executable_inputs` and any `SqlPredicate` expression into
-/// `dynamic_expressions` so no child compilation or temporary graph is needed.
-pub(crate) async fn analyze(
-    op: &mut PlanningOperation,
-    graph: &PlanGraph,
-    command_id: CommandId,
-    _site: u32,
-    _scope_id: u32,
-    round: u8,
-    cmd: &ProcedureCommand,
-) -> PlanServiceResult<ExternalCommandAnalysis> {
-    let (resolved, positional, named) = find_procedure_for_command(&op.context, graph, cmd).await?;
-    analyze_lake_procedure(op, graph, command_id, round, resolved, positional, named).await
-}
-
-/// Evaluates analyzed and bound procedure arguments and pins the lazy `LakeProcedureBuilder`
-/// inside `op.registry` under `scope_id`.
-pub(crate) async fn prepare(
-    op: &mut PlanningOperation,
-    graph: &PlanGraph,
-    command_id: CommandId,
-    site: u32,
-    scope_id: u32,
-    _for_explain: bool,
-    cmd: &ProcedureCommand,
-) -> PlanServiceResult<CommandPrepareResponse> {
-    let (resolved, positional, named) = find_procedure_for_command(&op.context, graph, cmd).await?;
-    let builder = plan_lake_procedure(op, graph, command_id, resolved, positional, named).await?;
-    op.registry.register_site_builder(scope_id, site, builder);
-    Ok(noop_prepare_response())
-}
-
-pub(super) fn is_procedure_path(path: &str) -> bool {
-    Path::new(path).is_absolute() || path.starts_with('/') || path.contains(":/")
 }

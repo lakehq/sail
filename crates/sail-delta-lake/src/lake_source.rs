@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use chrono::Utc;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::Session;
-use datafusion::common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
+use datafusion::common::{
+    DFSchema, DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err,
+};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
@@ -42,9 +44,11 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::error::{NonRetryableError, WriteValidationError};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
-    DeltaCreateOptions, LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
-    LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
-    TableMetadataRequest,
+    DeltaCreateOptions, LakeCheckConstraint, LakeSource, LakeSourceAlterTableOperation,
+    LakeSourceCreateTableColumn, LakeSourceCreateTableInfo, LakeSourceCreateTableResult,
+    LakeSourceMetadata, LakeWriteCapabilities, LakeWriteDistribution, LakeWriteEffects,
+    LakeWritePublication, LakeWriteRequirements, LakeWriteRequirementsRequest, RowLevelOperation,
+    TableMetadataRequest, WriteOutputKind,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
@@ -59,6 +63,7 @@ use sail_data_source::options::ResolveOptions;
 use sail_data_source::resolve_table_url;
 use sail_logical_plan::check_constraints::delta_check_constraint_predicate;
 use sail_physical_plan::barrier::BarrierExec;
+use serde_json::Value;
 use url::Url;
 
 use crate::catalog_managed::{
@@ -69,6 +74,7 @@ use crate::datasource::actions::adds_to_remove_actions;
 use crate::delta_log::{HeaderLoadMode, StorageConfig, has_contiguous_commit_entries_after};
 use crate::options::r#gen::{DeltaReadOptions, DeltaWriteOptions};
 use crate::options::session_replace_where_constraint_check;
+use crate::physical::table_scan_planner::plan_delta_table_scan;
 use crate::physical_plan::DeltaStagedCreate;
 use crate::physical_plan::planner::op_replace_matching::{ReplaceCriteria, build_replace_plan};
 use crate::physical_plan::planner::{DeltaPhysicalPlanner, DeltaPlannerConfig, PlannerContext};
@@ -111,7 +117,7 @@ fn quote_delta_identifier(name: &str) -> String {
 }
 
 fn extract_raw_delta_invariant_metadata(
-    field: &datafusion::arrow::datatypes::Field,
+    field: &Field,
     display_path: &str,
 ) -> Result<Option<String>> {
     if let Some(raw) = field.metadata().get(DELTA_INVARIANTS_METADATA_KEY) {
@@ -120,47 +126,43 @@ fn extract_raw_delta_invariant_metadata(
     let Some(spark_json) = field.metadata().get(SPARK_METADATA_JSON_KEY) else {
         return Ok(None);
     };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(spark_json)
-    else {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(spark_json) else {
         return Ok(None);
     };
     let Some(value) = map.get(DELTA_INVARIANTS_METADATA_KEY) else {
         return Ok(None);
     };
     match value {
-        serde_json::Value::String(raw) => Ok(Some(raw.clone())),
+        Value::String(raw) => Ok(Some(raw.clone())),
         other => plan_err!(
             "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {other}"
         ),
     }
 }
 
-fn delta_invariant_expression(
-    field: &datafusion::arrow::datatypes::Field,
-    display_path: &str,
-) -> Result<Option<String>> {
+fn delta_invariant_expression(field: &Field, display_path: &str) -> Result<Option<String>> {
     let Some(raw) = extract_raw_delta_invariant_metadata(field, display_path)? else {
         return Ok(None);
     };
     let unrecognized = || {
-        datafusion_common::plan_datafusion_err!(
+        plan_datafusion_err!(
             "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {raw}"
         )
     };
-    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| unrecognized())?;
-    let serde_json::Value::Object(outer) = parsed else {
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| unrecognized())?;
+    let Value::Object(outer) = parsed else {
         return Err(unrecognized());
     };
     if outer.len() != 1 {
         return Err(unrecognized());
     }
-    let Some(serde_json::Value::Object(inner)) = outer.get("expression") else {
+    let Some(Value::Object(inner)) = outer.get("expression") else {
         return Err(unrecognized());
     };
     if inner.len() != 1 {
         return Err(unrecognized());
     }
-    let Some(serde_json::Value::String(sql)) = inner.get("expression") else {
+    let Some(Value::String(sql)) = inner.get("expression") else {
         return Err(unrecognized());
     };
     if sql.trim().is_empty() {
@@ -170,9 +172,9 @@ fn delta_invariant_expression(
 }
 
 fn collect_delta_field_constraints(
-    field: &datafusion::arrow::datatypes::Field,
+    field: &Field,
     ancestors: &[&str],
-    out: &mut Vec<sail_common_datafusion::lakesource::LakeCheckConstraint>,
+    out: &mut Vec<LakeCheckConstraint>,
 ) -> Result<()> {
     let mut path = Vec::with_capacity(ancestors.len() + 1);
     path.extend_from_slice(ancestors);
@@ -185,7 +187,7 @@ fn collect_delta_field_constraints(
         .join(".");
 
     if !field.is_nullable() {
-        out.push(sail_common_datafusion::lakesource::LakeCheckConstraint {
+        out.push(LakeCheckConstraint {
             name: format!("{display_path} not null"),
             expression: format!("{quoted_sql_path} IS NOT NULL"),
             violation: DeltaConstraintViolation::NotNull {
@@ -194,7 +196,7 @@ fn collect_delta_field_constraints(
         });
     }
     if let Some(inv_sql) = delta_invariant_expression(field, &display_path)? {
-        out.push(sail_common_datafusion::lakesource::LakeCheckConstraint {
+        out.push(LakeCheckConstraint {
             name: format!("{display_path} invariant"),
             expression: inv_sql,
             violation: DeltaConstraintViolation::Invariant {
@@ -202,8 +204,8 @@ fn collect_delta_field_constraints(
             },
         });
     }
-    if !sail_common_datafusion::variant::is_variant_storage_field(field)
-        && let datafusion::arrow::datatypes::DataType::Struct(children) = field.data_type()
+    if !is_variant_storage_field(field)
+        && let ArrowDataType::Struct(children) = field.data_type()
     {
         for child in children {
             collect_delta_field_constraints(child.as_ref(), &path, out)?;
@@ -433,11 +435,9 @@ impl DataSource for DeltaLakeSource {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        crate::physical::table_scan_planner::plan_delta_table_scan(
-            ctx, &source, projection, filters, limit,
-        )
-        .await?
-        .ok_or_else(|| datafusion_common::plan_datafusion_err!("expected DeltaTableSource"))
+        plan_delta_table_scan(ctx, &source, projection, filters, limit)
+            .await?
+            .ok_or_else(|| plan_datafusion_err!("expected DeltaTableSource"))
     }
 
     async fn create_physical_writer(
@@ -608,8 +608,8 @@ fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstr
 
 #[async_trait]
 impl LakeSource for DeltaLakeSource {
-    fn write_capabilities(&self) -> sail_common_datafusion::lakesource::LakeWriteCapabilities {
-        sail_common_datafusion::lakesource::LakeWriteCapabilities {
+    fn write_capabilities(&self) -> LakeWriteCapabilities {
+        LakeWriteCapabilities {
             append: true,
             overwrite: true,
             conditional_overwrite: true,
@@ -640,11 +640,8 @@ impl LakeSource for DeltaLakeSource {
     async fn write_requirements(
         &self,
         _ctx: &dyn Session,
-        request: sail_common_datafusion::lakesource::LakeWriteRequirementsRequest,
-    ) -> Result<sail_common_datafusion::lakesource::LakeWriteRequirements> {
-        use sail_common_datafusion::column_features::ColumnFeatures;
-        use sail_common_datafusion::lakesource::LakeCheckConstraint;
-
+        request: LakeWriteRequirementsRequest,
+    ) -> Result<LakeWriteRequirements> {
         let mut check_constraints: Vec<LakeCheckConstraint> = Vec::new();
         for field in request.schema.fields() {
             collect_delta_field_constraints(field.as_ref(), &[], &mut check_constraints)?;
@@ -709,19 +706,18 @@ impl LakeSource for DeltaLakeSource {
                 default_columns.push((field.name().clone(), expr));
             }
         }
-        Ok(sail_common_datafusion::lakesource::LakeWriteRequirements {
+        Ok(LakeWriteRequirements {
             check_constraints,
             generated_columns,
             default_columns,
             required_ordering: Vec::new(),
-            required_distribution:
-                sail_common_datafusion::lakesource::LakeWriteDistribution::Unspecified,
+            required_distribution: LakeWriteDistribution::Unspecified,
             publication: if request.is_replace {
-                sail_common_datafusion::lakesource::LakeWritePublication::InPlaceReplace
+                LakeWritePublication::InPlaceReplace
             } else {
-                sail_common_datafusion::lakesource::LakeWritePublication::Atomic
+                LakeWritePublication::Atomic
             },
-            extra_effects: sail_common_datafusion::lakesource::LakeWriteEffects::default(),
+            extra_effects: LakeWriteEffects::default(),
         })
     }
 
@@ -740,22 +736,15 @@ impl LakeSource for DeltaLakeSource {
     }
 
     fn inherits_table_like_property(&self, key: &str) -> bool {
-        !sail_common_datafusion::catalog::delta::is_delta_coordinated_property(key)
+        !is_delta_coordinated_property(key)
     }
 
-    fn write_output_schema(
-        &self,
-        kind: sail_common_datafusion::lakesource::WriteOutputKind,
-    ) -> datafusion::arrow::datatypes::SchemaRef {
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use sail_common_datafusion::command::CommandOutput;
-        use sail_common_datafusion::lakesource::WriteOutputKind;
-
+    fn write_output_schema(&self, kind: WriteOutputKind) -> SchemaRef {
         match kind {
             WriteOutputKind::Delete | WriteOutputKind::Update => {
                 Arc::new(Schema::new(vec![Field::new(
                     "num_affected_rows",
-                    DataType::Int64,
+                    ArrowDataType::Int64,
                     false,
                 )]))
             }

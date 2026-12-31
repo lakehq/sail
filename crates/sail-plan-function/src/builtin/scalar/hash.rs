@@ -9,10 +9,10 @@ use sail_function::scalar::hash::murmur3_hash::Murmur3Hash;
 use sail_function::scalar::string::lower::LowerFunc;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{BoundExpr, call_udf, udf_fn};
 
-fn sha2(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn sha2(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let (expr, bit_length) = arguments.two()?;
     let result = match bit_length.as_literal() {
@@ -23,7 +23,7 @@ fn sha2(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         Some(ScalarValue::Int32(Some(384)) | ScalarValue::Int64(Some(384))) => udf_fn::sha384(expr),
         Some(ScalarValue::Int32(Some(512)) | ScalarValue::Int64(Some(512))) => udf_fn::sha512(expr),
         _ => {
-            return Err(PlanError::invalid(
+            return Err(PlanFunctionError::invalid(
                 "The second argument of sha2 must be a literal integer.",
             ));
         }

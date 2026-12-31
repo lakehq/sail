@@ -10,7 +10,7 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::translate::SpecTranslator;
 
 impl SpecTranslator<'_> {
-    pub(super) fn translate_maintenance_command(
+    pub(crate) fn translate_maintenance_command(
         &mut self,
         node: &spec::CommandNode,
         plan_id: Option<i64>,

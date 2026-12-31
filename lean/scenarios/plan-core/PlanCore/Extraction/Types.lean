@@ -84,6 +84,170 @@ inductive graph.value.Value where
 structure graph.value.ValueStore where
   values : alloc.vec.Vec graph.value.Value
 
+/-- [sail_plan_core::graph::symbol::SymbolTable]
+    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 14:0-16:1
+    Visibility: public -/
+structure graph.symbol.SymbolTable where
+  entries : alloc.vec.Vec alloc.string.String
+
+/-- [sail_plan_core::graph::relation::scan::SourceOption]
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 13:0-16:1
+    Visibility: public -/
+structure graph.relation.scan.SourceOption where
+  key : graph.id.SymbolId
+  value : graph.id.SymbolId
+
+/-- [sail_plan_core::graph::resources::FunctionKind]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 128:0-134:1
+    Visibility: public -/
+@[discriminant isize]
+inductive graph.resources.FunctionKind where
+| Scalar : graph.resources.FunctionKind
+| Aggregate : graph.resources.FunctionKind
+| Window : graph.resources.FunctionKind
+| Generator : graph.resources.FunctionKind
+| InlineUdf : graph.resources.FunctionKind
+
+/-- [sail_plan_core::graph::expression::GeneratorOutputShape]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 220:0-229:1
+    Visibility: public -/
+@[discriminant isize]
+inductive graph.expression.GeneratorOutputShape where
+| None : graph.expression.GeneratorOutputShape
+| SingleColumn : graph.expression.GeneratorOutputShape
+| PosExplode : graph.expression.GeneratorOutputShape
+| Inline : graph.expression.GeneratorOutputShape
+| VariantExplode : graph.expression.GeneratorOutputShape
+| Stack : graph.expression.GeneratorOutputShape
+| TimeWindow : graph.expression.GeneratorOutputShape
+| JsonTuple : graph.expression.GeneratorOutputShape
+
+/-- [sail_plan_core::graph::resources::FunctionOptions]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 95:0-101:1
+    Visibility: public -/
+structure graph.resources.FunctionOptions where
+  deterministic : Bool
+  strict : Bool
+  fallible : Bool
+  foldable : Bool
+  generator_shape : graph.expression.GeneratorOutputShape
+
+/-- [sail_plan_core::graph::resources::FunctionKey]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 87:0-90:1
+    Visibility: public -/
+structure graph.resources.FunctionKey where
+  «name» : graph.id.SymbolId
+  version : Std.U32
+
+/-- [sail_plan_core::graph::resources::FunctionPrimitiveKey]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 79:0-82:1
+    Visibility: public -/
+structure graph.resources.FunctionPrimitiveKey where
+  «name» : graph.id.SymbolId
+  version : Std.U32
+
+/-- [sail_plan_core::graph::resources::FunctionDefinition]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 139:0-144:1
+    Visibility: public -/
+structure graph.resources.FunctionDefinition where
+  key : graph.resources.FunctionKey
+  primitive : graph.resources.FunctionPrimitiveKey
+  kind : graph.resources.FunctionKind
+  options : graph.resources.FunctionOptions
+
+/-- [sail_plan_core::graph::resources::SnapshotMetadata]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 63:0-65:1
+    Visibility: public -/
+structure graph.resources.SnapshotMetadata where
+  row_count_exact : core.option.Option Std.U64
+
+/-- [sail_plan_core::graph::resources::SnapshotKey]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 56:0-58:1
+    Visibility: public -/
+structure graph.resources.SnapshotKey where
+  version : graph.id.SymbolId
+
+/-- [sail_plan_core::graph::id::SourceId]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 8:8-8:34; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 67:0-70:1
+    Visibility: public -/
+@[reducible]
+def graph.id.SourceId := Std.U32
+
+/-- [sail_plan_core::graph::resources::SnapshotDefinition]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 70:0-74:1
+    Visibility: public -/
+structure graph.resources.SnapshotDefinition where
+  source : graph.id.SourceId
+  key : graph.resources.SnapshotKey
+  metadata : graph.resources.SnapshotMetadata
+
+/-- [sail_plan_core::graph::resources::SourceCapabilities]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 26:0-31:1
+    Visibility: public -/
+structure graph.resources.SourceCapabilities where
+  supports_projection_pushdown : Bool
+  supports_filter_pushdown : Bool
+  is_streaming : Bool
+  is_reusable : Bool
+
+/-- [sail_plan_core::graph::resources::SourceKey]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 18:0-21:1
+    Visibility: public -/
+structure graph.resources.SourceKey where
+  format : graph.id.SymbolId
+  identifier : graph.id.SymbolId
+
+/-- [sail_plan_core::graph::metadata::MetadataEntry]
+    Source: 'crates/sail-plan-core/src/graph/metadata.rs', lines 10:0-13:1
+    Visibility: public -/
+structure graph.metadata.MetadataEntry where
+  key : graph.id.SymbolId
+  value : graph.id.SymbolId
+
+/-- [sail_plan_core::graph::metadata::Metadata]
+    Source: 'crates/sail-plan-core/src/graph/metadata.rs', lines 18:0-20:1
+    Visibility: public -/
+structure graph.metadata.Metadata where
+  entries : alloc.vec.Vec graph.metadata.MetadataEntry
+
+/-- [sail_plan_core::graph::id::DataTypeId]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 8:8-8:34; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 27:0-30:1
+    Visibility: public -/
+@[reducible]
+def graph.id.DataTypeId := Std.U32
+
+/-- [sail_plan_core::graph::data_type::Field]
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 215:0-220:1
+    Visibility: public -/
+structure graph.data_type.Field where
+  «name» : graph.id.SymbolId
+  data_type : graph.id.DataTypeId
+  nullable : Bool
+  metadata : graph.metadata.Metadata
+
+/-- [sail_plan_core::graph::data_type::Schema]
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 241:0-244:1
+    Visibility: public -/
+structure graph.data_type.Schema where
+  fields : alloc.vec.Vec graph.data_type.Field
+  metadata : graph.metadata.Metadata
+
+/-- [sail_plan_core::graph::resources::SourceDefinition]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 47:0-51:1
+    Visibility: public -/
+structure graph.resources.SourceDefinition where
+  key : graph.resources.SourceKey
+  schema : graph.data_type.Schema
+  capabilities : graph.resources.SourceCapabilities
+
+/-- [sail_plan_core::graph::resources::PlanResources]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 210:0-214:1
+    Visibility: public -/
+structure graph.resources.PlanResources where
+  sources : alloc.vec.Vec graph.resources.SourceDefinition
+  functions : alloc.vec.Vec graph.resources.FunctionDefinition
+  snapshots : alloc.vec.Vec graph.resources.SnapshotDefinition
+
 /-- [sail_plan_core::graph::id::ExpressionId]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 8:8-8:34; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 22:0-25:1
     Visibility: public -/
@@ -109,12 +273,6 @@ def graph.id.RelationId := Std.U32
 structure graph.relation.window.WindowRelation where
   input : graph.id.RelationId
   items : alloc.vec.Vec graph.relation.window.WindowItem
-
-/-- [sail_plan_core::graph::id::DataTypeId]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 8:8-8:34; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 27:0-30:1
-    Visibility: public -/
-@[reducible]
-def graph.id.DataTypeId := Std.U32
 
 /-- [sail_plan_core::graph::value::TypedValue]
     Source: 'crates/sail-plan-core/src/graph/value.rs', lines 56:0-59:1
@@ -177,7 +335,7 @@ structure graph.relation.surface.ResolvedPivotValue where
     Visibility: public -/
 structure graph.relation.surface.ResolvedPivotData where
   pivot_col_types : alloc.vec.Vec graph.id.DataTypeId
-  agg_names : alloc.vec.Vec graph.id.SymbolId
+  aggregate_names : alloc.vec.Vec graph.id.SymbolId
   uses_pivot_first : Bool
   values : alloc.vec.Vec graph.relation.surface.ResolvedPivotValue
 
@@ -216,40 +374,11 @@ structure graph.relation.surface.PivotSyntax where
     Unit
 
 /-- [sail_plan_core::graph::expression::CallArgument]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 333:0-336:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 337:0-340:1
     Visibility: public -/
 structure graph.expression.CallArgument where
   «name» : core.option.Option graph.id.SymbolId
   expression : graph.id.ExpressionId
-
-/-- [sail_plan_core::graph::metadata::MetadataEntry]
-    Source: 'crates/sail-plan-core/src/graph/metadata.rs', lines 10:0-13:1
-    Visibility: public -/
-structure graph.metadata.MetadataEntry where
-  key : graph.id.SymbolId
-  value : graph.id.SymbolId
-
-/-- [sail_plan_core::graph::metadata::Metadata]
-    Source: 'crates/sail-plan-core/src/graph/metadata.rs', lines 18:0-20:1
-    Visibility: public -/
-structure graph.metadata.Metadata where
-  entries : alloc.vec.Vec graph.metadata.MetadataEntry
-
-/-- [sail_plan_core::graph::data_type::Field]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 215:0-220:1
-    Visibility: public -/
-structure graph.data_type.Field where
-  «name» : graph.id.SymbolId
-  data_type : graph.id.DataTypeId
-  nullable : Bool
-  metadata : graph.metadata.Metadata
-
-/-- [sail_plan_core::graph::data_type::Schema]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 241:0-244:1
-    Visibility: public -/
-structure graph.data_type.Schema where
-  fields : alloc.vec.Vec graph.data_type.Field
-  metadata : graph.metadata.Metadata
 
 /-- [sail_plan_core::graph::relation::surface::SurfaceRelationOp]
     Source: 'crates/sail-plan-core/src/graph/relation/surface.rs', lines 149:0-237:1
@@ -364,7 +493,7 @@ structure graph.relation.surface.PlanIdScope where
   plan_id : Std.I64
 
 /-- [sail_plan_core::graph::expression::WindowFrameBoundary]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 174:0-181:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 178:0-185:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.WindowFrameBoundary where
@@ -376,7 +505,7 @@ inductive graph.expression.WindowFrameBoundary where
 | Value : graph.id.ExpressionId → graph.expression.WindowFrameBoundary
 
 /-- [sail_plan_core::graph::expression::WindowFrameKind]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 166:0-169:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 170:0-173:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.WindowFrameKind where
@@ -384,17 +513,17 @@ inductive graph.expression.WindowFrameKind where
 | Range : graph.expression.WindowFrameKind
 
 /-- [sail_plan_core::graph::expression::WindowFrame]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 186:0-190:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 190:0-194:1
     Visibility: public -/
 structure graph.expression.WindowFrame where
   kind : graph.expression.WindowFrameKind
   lower : graph.expression.WindowFrameBoundary
   upper : graph.expression.WindowFrameBoundary
 
-/-- [sail_plan_core::graph::expression::SortOrderExpr]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:0-161:1
+/-- [sail_plan_core::graph::expression::SortOrderExpression]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 159:0-165:1
     Visibility: public -/
-structure graph.expression.SortOrderExpr where
+structure graph.expression.SortOrderExpression where
   expression : graph.id.ExpressionId
   ascending : Bool
   nulls_first : Bool
@@ -402,7 +531,7 @@ structure graph.expression.SortOrderExpr where
   explicit_nulls : Bool
 
 /-- [sail_plan_core::graph::expression::WindowSpec]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 195:0-203:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 199:0-207:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.WindowSpec where
@@ -410,7 +539,7 @@ inductive graph.expression.WindowSpec where
 | Inline :
   alloc.vec.Vec graph.id.ExpressionId →
   alloc.vec.Vec graph.id.ExpressionId →
-  alloc.vec.Vec graph.expression.SortOrderExpr →
+  alloc.vec.Vec graph.expression.SortOrderExpression →
   core.option.Option graph.expression.WindowFrame →
   graph.expression.WindowSpec
 
@@ -468,7 +597,7 @@ structure graph.relation.sort.Limit where
     Visibility: public -/
 structure graph.relation.sort.Sort where
   input : graph.id.RelationId
-  order : alloc.vec.Vec graph.expression.SortOrderExpr
+  order : alloc.vec.Vec graph.expression.SortOrderExpression
   is_global : Bool
   fetch : core.option.Option Std.U64
 
@@ -523,13 +652,6 @@ inductive graph.relation.scan.SnapshotSelector where
   graph.relation.scan.SnapshotSelector
 | BranchOrTag : graph.id.SymbolId → graph.relation.scan.SnapshotSelector
 
-/-- [sail_plan_core::graph::relation::scan::SourceOption]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 13:0-16:1
-    Visibility: public -/
-structure graph.relation.scan.SourceOption where
-  key : graph.id.SymbolId
-  value : graph.id.SymbolId
-
 /-- [sail_plan_core::graph::relation::scan::SourceSyntax]
     Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 21:0-43:1
     Visibility: public -/
@@ -563,12 +685,6 @@ inductive graph.relation.scan.SourceSyntax where
 @[reducible]
 def graph.id.SnapshotId := Std.U32
 
-/-- [sail_plan_core::graph::id::SourceId]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 8:8-8:34; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 67:0-70:1
-    Visibility: public -/
-@[reducible]
-def graph.id.SourceId := Std.U32
-
 /-- [sail_plan_core::graph::relation::scan::Scan]
     Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 80:0-85:1
     Visibility: public -/
@@ -581,7 +697,7 @@ structure graph.relation.scan.Scan where
   read : graph.deferred.Deferred graph.relation.scan.ScanRead Unit
 
 /-- [sail_plan_core::graph::expression::WildcardReplaceColumn]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 477:0-481:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 481:0-485:1
     Visibility: public -/
 structure graph.expression.WildcardReplaceColumn where
   expression : graph.id.ExpressionId
@@ -589,7 +705,7 @@ structure graph.expression.WildcardReplaceColumn where
   as_keyword : Bool
 
 /-- [sail_plan_core::graph::expression::WildcardOptions]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 486:0-492:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 490:0-496:1
     Visibility: public -/
 structure graph.expression.WildcardOptions where
   ilike_pattern : core.option.Option graph.id.SymbolId
@@ -601,7 +717,7 @@ structure graph.expression.WildcardOptions where
     graph.id.SymbolId))
 
 /-- [sail_plan_core::graph::expression::SelectItem]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 497:0-512:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 501:0-516:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.SelectItem where
@@ -902,25 +1018,27 @@ structure graph.relation.exchange.ExchangeWrite where
     Visibility: public -/
 structure graph.relation.aggregate.Distinct where
   input : graph.id.RelationId
-  on_exprs : core.option.Option (alloc.vec.Vec graph.id.ExpressionId)
+  on_expressions : core.option.Option (alloc.vec.Vec graph.id.ExpressionId)
 
 /-- [sail_plan_core::graph::relation::aggregate::AggregateOutputSlot]
     Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 19:0-24:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.relation.aggregate.AggregateOutputSlot where
-| GroupingExpr : Std.U32 → graph.relation.aggregate.AggregateOutputSlot
-| AggregateExpr : Std.U32 → graph.relation.aggregate.AggregateOutputSlot
+| GroupingExpression : Std.U32 → graph.relation.aggregate.AggregateOutputSlot
+| AggregateExpression :
+  Std.U32 →
+  graph.relation.aggregate.AggregateOutputSlot
 
 /-- [sail_plan_core::graph::relation::aggregate::AggregateSlotMapping]
     Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 30:0-42:1
     Visibility: public -/
 structure graph.relation.aggregate.AggregateSlotMapping where
-  flat_group_exprs : alloc.vec.Vec graph.id.ExpressionId
+  flat_group_expressions : alloc.vec.Vec graph.id.ExpressionId
   grouping_set_masks : alloc.vec.Vec (alloc.vec.Vec Bool)
   has_grouping_sets : Bool
-  grouping_fn_arg_slots : alloc.vec.Vec (core.option.Option (alloc.vec.Vec
-    Std.U32))
+  grouping_function_argument_slots : alloc.vec.Vec (core.option.Option
+    (alloc.vec.Vec Std.U32))
   output_slots : alloc.vec.Vec graph.relation.aggregate.AggregateOutputSlot
 
 /-- [sail_plan_core::graph::relation::aggregate::AggregateMode]
@@ -1052,128 +1170,12 @@ structure graph.data_type.RelationSchema where
   metadata : graph.metadata.Metadata
 
 /-- [sail_plan_core::graph::relation::Relation]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 562:0-566:1
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 115:0-119:1
     Visibility: public -/
 structure graph.relation.Relation where
   kind : graph.relation.RelationKind
   schema : graph.deferred.Deferred graph.data_type.RelationSchema Unit
   origin : graph.origin.Origin
-
-/-- [sail_plan_core::graph::symbol::SymbolTable]
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 14:0-16:1
-    Visibility: public -/
-structure graph.symbol.SymbolTable where
-  entries : alloc.vec.Vec alloc.string.String
-
-/-- [sail_plan_core::graph::resources::FunctionKind]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 128:0-134:1
-    Visibility: public -/
-@[discriminant isize]
-inductive graph.resources.FunctionKind where
-| Scalar : graph.resources.FunctionKind
-| Aggregate : graph.resources.FunctionKind
-| Window : graph.resources.FunctionKind
-| Generator : graph.resources.FunctionKind
-| InlineUdf : graph.resources.FunctionKind
-
-/-- [sail_plan_core::graph::expression::GeneratorOutputShape]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 216:0-225:1
-    Visibility: public -/
-@[discriminant isize]
-inductive graph.expression.GeneratorOutputShape where
-| None : graph.expression.GeneratorOutputShape
-| SingleColumn : graph.expression.GeneratorOutputShape
-| PosExplode : graph.expression.GeneratorOutputShape
-| Inline : graph.expression.GeneratorOutputShape
-| VariantExplode : graph.expression.GeneratorOutputShape
-| Stack : graph.expression.GeneratorOutputShape
-| TimeWindow : graph.expression.GeneratorOutputShape
-| JsonTuple : graph.expression.GeneratorOutputShape
-
-/-- [sail_plan_core::graph::resources::FunctionOptions]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 95:0-101:1
-    Visibility: public -/
-structure graph.resources.FunctionOptions where
-  deterministic : Bool
-  strict : Bool
-  fallible : Bool
-  foldable : Bool
-  generator_shape : graph.expression.GeneratorOutputShape
-
-/-- [sail_plan_core::graph::resources::FunctionKey]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 87:0-90:1
-    Visibility: public -/
-structure graph.resources.FunctionKey where
-  «name» : graph.id.SymbolId
-  version : Std.U32
-
-/-- [sail_plan_core::graph::resources::FunctionPrimitiveKey]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 79:0-82:1
-    Visibility: public -/
-structure graph.resources.FunctionPrimitiveKey where
-  «name» : graph.id.SymbolId
-  version : Std.U32
-
-/-- [sail_plan_core::graph::resources::FunctionDefinition]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 139:0-144:1
-    Visibility: public -/
-structure graph.resources.FunctionDefinition where
-  key : graph.resources.FunctionKey
-  primitive : graph.resources.FunctionPrimitiveKey
-  kind : graph.resources.FunctionKind
-  options : graph.resources.FunctionOptions
-
-/-- [sail_plan_core::graph::resources::SnapshotMetadata]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 63:0-65:1
-    Visibility: public -/
-structure graph.resources.SnapshotMetadata where
-  row_count_exact : core.option.Option Std.U64
-
-/-- [sail_plan_core::graph::resources::SnapshotKey]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 56:0-58:1
-    Visibility: public -/
-structure graph.resources.SnapshotKey where
-  version : graph.id.SymbolId
-
-/-- [sail_plan_core::graph::resources::SnapshotDefinition]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 70:0-74:1
-    Visibility: public -/
-structure graph.resources.SnapshotDefinition where
-  source : graph.id.SourceId
-  key : graph.resources.SnapshotKey
-  metadata : graph.resources.SnapshotMetadata
-
-/-- [sail_plan_core::graph::resources::SourceCapabilities]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 26:0-31:1
-    Visibility: public -/
-structure graph.resources.SourceCapabilities where
-  supports_projection_pushdown : Bool
-  supports_filter_pushdown : Bool
-  is_streaming : Bool
-  is_reusable : Bool
-
-/-- [sail_plan_core::graph::resources::SourceKey]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 18:0-21:1
-    Visibility: public -/
-structure graph.resources.SourceKey where
-  format : graph.id.SymbolId
-  identifier : graph.id.SymbolId
-
-/-- [sail_plan_core::graph::resources::SourceDefinition]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 47:0-51:1
-    Visibility: public -/
-structure graph.resources.SourceDefinition where
-  key : graph.resources.SourceKey
-  schema : graph.data_type.Schema
-  capabilities : graph.resources.SourceCapabilities
-
-/-- [sail_plan_core::graph::resources::PlanResources]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 216:0-220:1
-    Visibility: public -/
-structure graph.resources.PlanResources where
-  sources : alloc.vec.Vec graph.resources.SourceDefinition
-  functions : alloc.vec.Vec graph.resources.FunctionDefinition
-  snapshots : alloc.vec.Vec graph.resources.SnapshotDefinition
 
 /-- [sail_plan_core::graph::id::CommandId]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 8:8-8:34; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 17:0-20:1
@@ -1182,7 +1184,7 @@ structure graph.resources.PlanResources where
 def graph.id.CommandId := Std.U32
 
 /-- [sail_plan_core::graph::PlanRoot]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 114:0-117:1
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 115:0-118:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.PlanRoot where
@@ -1196,7 +1198,7 @@ inductive graph.PlanRoot where
 def graph.id.LambdaId := Std.U32
 
 /-- [sail_plan_core::graph::expression::TemporalLiteralKind]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 466:0-472:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 470:0-476:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.TemporalLiteralKind where
@@ -1207,7 +1209,7 @@ inductive graph.expression.TemporalLiteralKind where
 | TimestampNtz : graph.expression.TemporalLiteralKind
 
 /-- [sail_plan_core::graph::expression::SubqueryRefKind]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 457:0-461:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 461:0-465:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.SubqueryRefKind where
@@ -1215,46 +1217,46 @@ inductive graph.expression.SubqueryRefKind where
 | Scalar : graph.expression.SubqueryRefKind
 | Exists : graph.expression.SubqueryRefKind
 
-/-- [sail_plan_core::graph::expression::LambdaParam]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 440:0-444:1
+/-- [sail_plan_core::graph::expression::LambdaParameter]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 444:0-448:1
     Visibility: public -/
-structure graph.expression.LambdaParam where
+structure graph.expression.LambdaParameter where
   «name» : alloc.vec.Vec graph.id.SymbolId
   id : graph.id.LambdaId
   field : graph.deferred.Deferred graph.data_type.Field Unit
 
 /-- [sail_plan_core::graph::expression::LambdaExpression]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 449:0-452:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 453:0-456:1
     Visibility: public -/
 structure graph.expression.LambdaExpression where
-  parameters : alloc.vec.Vec graph.expression.LambdaParam
+  parameters : alloc.vec.Vec graph.expression.LambdaParameter
   body : graph.id.ExpressionId
 
-/-- [sail_plan_core::graph::expression::GroupingSetExpr]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 431:0-435:1
+/-- [sail_plan_core::graph::expression::GroupingSetExpression]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 435:0-439:1
     Visibility: public -/
 @[discriminant isize]
-inductive graph.expression.GroupingSetExpr where
+inductive graph.expression.GroupingSetExpression where
 | Rollup :
   alloc.vec.Vec graph.id.ExpressionId →
-  graph.expression.GroupingSetExpr
+  graph.expression.GroupingSetExpression
 | Cube :
   alloc.vec.Vec graph.id.ExpressionId →
-  graph.expression.GroupingSetExpr
+  graph.expression.GroupingSetExpression
 | GroupingSets :
   alloc.vec.Vec (alloc.vec.Vec graph.id.ExpressionId) →
-  graph.expression.GroupingSetExpr
+  graph.expression.GroupingSetExpression
 
 /-- [sail_plan_core::graph::expression::UpdateFields]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 422:0-426:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 426:0-430:1
     Visibility: public -/
 structure graph.expression.UpdateFields where
-  struct_expr : graph.id.ExpressionId
+  struct_expression : graph.id.ExpressionId
   field_path : alloc.vec.Vec graph.id.SymbolId
-  value_expr : core.option.Option graph.id.ExpressionId
+  value_expression : core.option.Option graph.id.ExpressionId
 
 /-- [sail_plan_core::graph::expression::GetStructField]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 413:0-417:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 417:0-421:1
     Visibility: public -/
 structure graph.expression.GetStructField where
   expression : graph.id.ExpressionId
@@ -1262,7 +1264,7 @@ structure graph.expression.GetStructField where
   field_name : graph.id.SymbolId
 
 /-- [sail_plan_core::graph::expression::LikeExpression]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 401:0-408:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 405:0-412:1
     Visibility: public -/
 structure graph.expression.LikeExpression where
   expression : graph.id.ExpressionId
@@ -1273,7 +1275,7 @@ structure graph.expression.LikeExpression where
   is_similar_to : Bool
 
 /-- [sail_plan_core::graph::expression::InListExpression]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 392:0-396:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 396:0-400:1
     Visibility: public -/
 structure graph.expression.InListExpression where
   expression : graph.id.ExpressionId
@@ -1281,15 +1283,15 @@ structure graph.expression.InListExpression where
   negated : Bool
 
 /-- [sail_plan_core::graph::expression::CaseExpression]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 383:0-387:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 387:0-391:1
     Visibility: public -/
 structure graph.expression.CaseExpression where
   operand : core.option.Option graph.id.ExpressionId
   when_then : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)
-  else_expr : core.option.Option graph.id.ExpressionId
+  else_expression : core.option.Option graph.id.ExpressionId
 
 /-- [sail_plan_core::graph::expression::BetweenSyntax]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 373:0-378:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 377:0-382:1
     Visibility: public -/
 structure graph.expression.BetweenSyntax where
   expression : graph.id.ExpressionId
@@ -1298,7 +1300,7 @@ structure graph.expression.BetweenSyntax where
   negated : Bool
 
 /-- [sail_plan_core::graph::expression::MultiAliasSyntax]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 364:0-368:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 368:0-372:1
     Visibility: public -/
 structure graph.expression.MultiAliasSyntax where
   expression : graph.id.ExpressionId
@@ -1306,7 +1308,7 @@ structure graph.expression.MultiAliasSyntax where
   metadata : core.option.Option graph.metadata.Metadata
 
 /-- [sail_plan_core::graph::expression::AliasSyntax]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 355:0-359:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 359:0-363:1
     Visibility: public -/
 structure graph.expression.AliasSyntax where
   expression : graph.id.ExpressionId
@@ -1320,7 +1322,7 @@ structure graph.expression.AliasSyntax where
 def graph.id.FunctionId := Std.U32
 
 /-- [sail_plan_core::graph::expression::HigherOrderSignature]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 230:0-239:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 234:0-243:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.HigherOrderSignature where
@@ -1334,7 +1336,7 @@ inductive graph.expression.HigherOrderSignature where
 | MapZipWith : graph.expression.HigherOrderSignature
 
 /-- [sail_plan_core::graph::expression::FunctionInvocationCapabilities]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 244:0-258:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 248:0-262:1
     Visibility: public -/
 structure graph.expression.FunctionInvocationCapabilities where
   is_scalar : Bool
@@ -1352,7 +1354,7 @@ structure graph.expression.FunctionInvocationCapabilities where
   target_handle : core.option.Option Std.U32
 
 /-- [sail_plan_core::graph::expression::FunctionSyntax]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 283:0-294:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 287:0-298:1
     Visibility: public -/
 structure graph.expression.FunctionSyntax where
   «name» : alloc.vec.Vec graph.id.SymbolId
@@ -1363,12 +1365,12 @@ structure graph.expression.FunctionSyntax where
   is_internal : core.option.Option Bool
   ignore_nulls : core.option.Option Bool
   filter : core.option.Option graph.id.ExpressionId
-  order_by : alloc.vec.Vec graph.expression.SortOrderExpr
+  order_by : alloc.vec.Vec graph.expression.SortOrderExpression
   capabilities : graph.deferred.Deferred
     graph.expression.FunctionInvocationCapabilities Unit
 
 /-- [sail_plan_core::graph::expression::FunctionCall]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 341:0-350:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 345:0-354:1
     Visibility: public -/
 structure graph.expression.FunctionCall where
   site : graph.id.SiteId
@@ -1380,17 +1382,17 @@ structure graph.expression.FunctionCall where
   is_distinct : Bool
   ignore_nulls : core.option.Option Bool
   filter : core.option.Option graph.id.ExpressionId
-  order_by : alloc.vec.Vec graph.expression.SortOrderExpr
+  order_by : alloc.vec.Vec graph.expression.SortOrderExpression
 
 /-- [sail_plan_core::graph::expression::WindowExpression]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 208:0-211:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 212:0-215:1
     Visibility: public -/
 structure graph.expression.WindowExpression where
   function : graph.id.ExpressionId
   spec : graph.expression.WindowSpec
 
 /-- [sail_plan_core::graph::expression::CastNaming]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:0-140:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 140:0-144:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.CastNaming where
@@ -1399,7 +1401,7 @@ inductive graph.expression.CastNaming where
 | DataFrameProjectionItem : graph.expression.CastNaming
 
 /-- [sail_plan_core::graph::expression::CastExpression]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:0-150:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 149:0-154:1
     Visibility: public -/
 structure graph.expression.CastExpression where
   expression : graph.id.ExpressionId
@@ -1408,7 +1410,7 @@ structure graph.expression.CastExpression where
   is_try : Bool
 
 /-- [sail_plan_core::graph::expression::BinaryOperator]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 67:0-91:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 71:0-95:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.BinaryOperator where
@@ -1437,7 +1439,7 @@ inductive graph.expression.BinaryOperator where
 | RegexNotMatch : graph.expression.BinaryOperator
 
 /-- [sail_plan_core::graph::expression::UnaryOperator]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 50:0-62:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 54:0-66:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.UnaryOperator where
@@ -1454,7 +1456,7 @@ inductive graph.expression.UnaryOperator where
 | IsNotUnknown : graph.expression.UnaryOperator
 
 /-- [sail_plan_core::graph::expression::UnresolvedColumn]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 27:0-33:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 31:0-37:1
     Visibility: public -/
 structure graph.expression.UnresolvedColumn where
   qualifier : alloc.vec.Vec graph.id.SymbolId
@@ -1470,14 +1472,14 @@ structure graph.expression.UnresolvedColumn where
 def graph.id.InputIndex := Std.U32
 
 /-- [sail_plan_core::graph::expression::InputSlot]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 19:0-22:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 23:0-26:1
     Visibility: public -/
 structure graph.expression.InputSlot where
   input : graph.id.InputIndex
   position : Std.U32
 
 /-- [sail_plan_core::graph::expression::ColumnReference]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 38:0-45:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 42:0-49:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.ColumnReference where
@@ -1491,7 +1493,7 @@ inductive graph.expression.ColumnReference where
   graph.expression.ColumnReference
 
 /-- [sail_plan_core::graph::expression::ExpressionKind]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 553:0-631:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 557:0-635:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.ExpressionKind where
@@ -1537,7 +1539,7 @@ inductive graph.expression.ExpressionKind where
   core.option.Option graph.id.LambdaId →
   graph.expression.ExpressionKind
 | GroupingSet :
-  graph.expression.GroupingSetExpr →
+  graph.expression.GroupingSetExpression →
   graph.expression.ExpressionKind
 | ScalarSubquery : graph.id.RelationId → graph.expression.ExpressionKind
 | Exists : graph.id.RelationId → Bool → graph.expression.ExpressionKind
@@ -1574,11 +1576,11 @@ inductive graph.expression.ExpressionKind where
   graph.id.SymbolId →
   graph.expression.ExpressionKind
 | SortOrder :
-  graph.expression.SortOrderExpr →
+  graph.expression.SortOrderExpression →
   graph.expression.ExpressionKind
 
 /-- [sail_plan_core::graph::expression::ExpressionProperties]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 517:0-521:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 521:0-525:1
     Visibility: public -/
 structure graph.expression.ExpressionProperties where
   volatile : Bool
@@ -1586,7 +1588,7 @@ structure graph.expression.ExpressionProperties where
   constant : Bool
 
 /-- [sail_plan_core::graph::expression::Expression]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 778:0-783:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 640:0-645:1
     Visibility: public -/
 structure graph.expression.Expression where
   kind : graph.expression.ExpressionKind
@@ -1810,7 +1812,7 @@ structure graph.command.scope.SchemaBinding where
   plan_id : core.option.Option Std.I64
 
 /-- [sail_plan_core::graph::command::ObjectName]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 93:0-93:41
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 84:0-84:41
     Visibility: public -/
 @[reducible]
 def graph.command.ObjectName := alloc.vec.Vec graph.id.SymbolId
@@ -1824,7 +1826,7 @@ structure graph.command.write.target.TargetRelation where
   relation : graph.id.RelationId
 
 /-- [sail_plan_core::graph::command::ColumnPath]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 116:0-116:41
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 107:0-107:41
     Visibility: public -/
 @[reducible]
 def graph.command.ColumnPath := alloc.vec.Vec graph.id.SymbolId
@@ -1923,7 +1925,7 @@ structure graph.command.write.target.SinkTarget where
   provider : core.option.Option graph.id.SymbolId
 
 /-- [sail_plan_core::graph::command::CommandOption]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 139:0-142:1
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 130:0-133:1
     Visibility: public -/
 structure graph.command.CommandOption where
   key : graph.id.SymbolId
@@ -2057,7 +2059,7 @@ inductive graph.command.write.insert.InsertMode where
   graph.command.write.insert.InsertMode
 
 /-- [sail_plan_core::graph::command::WriteSortColumn]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 156:0-160:1
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 147:0-151:1
     Visibility: public -/
 structure graph.command.WriteSortColumn where
   column : graph.command.ColumnPath
@@ -2157,7 +2159,7 @@ structure graph.command.write.delete.Delete where
   condition_source : core.option.Option graph.id.SymbolId
 
 /-- [sail_plan_core::graph::command::write::WriteCommand]
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 47:0-54:1
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 43:0-50:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.command.write.WriteCommand where
@@ -2741,7 +2743,7 @@ structure graph.command.catalog.table.clone.CloneTable where
   definition : graph.command.catalog.table.definition.TableDefinition
 
 /-- [sail_plan_core::graph::command::CommandSortOrder]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 147:0-151:1
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 138:0-142:1
     Visibility: public -/
 structure graph.command.CommandSortOrder where
   field : graph.command.catalog.table.definition.PartitionTransform
@@ -3086,7 +3088,7 @@ structure graph.command.catalog.function.ShowFunctions where
   show_system_functions : Bool
 
 /-- [sail_plan_core::graph::command::catalog::CatalogCommand]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 38:0-84:1
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 39:0-85:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.command.catalog.CatalogCommand where
@@ -3271,7 +3273,7 @@ inductive graph.command.cache.CacheCommand where
 | Clear : graph.command.cache.CacheCommand
 
 /-- [sail_plan_core::graph::command::CommandKind]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 245:0-256:1
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 236:0-247:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.command.CommandKind where
@@ -3293,7 +3295,7 @@ inductive graph.command.CommandKind where
 | Noop : graph.command.CommandKind
 
 /-- [sail_plan_core::graph::command::CommandResultProduction]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 174:0-181:1
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 165:0-172:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.command.CommandResultProduction where
@@ -3305,7 +3307,7 @@ inductive graph.command.CommandResultProduction where
 | FormattedText : graph.command.CommandResultProduction
 
 /-- [sail_plan_core::graph::command::CommandResultCardinality]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 165:0-169:1
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 156:0-160:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.command.CommandResultCardinality where
@@ -3314,7 +3316,7 @@ inductive graph.command.CommandResultCardinality where
 | Dynamic : graph.command.CommandResultCardinality
 
 /-- [sail_plan_core::graph::command::CommandResultContract]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 186:0-190:1
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 177:0-181:1
     Visibility: public -/
 structure graph.command.CommandResultContract where
   cardinality : graph.command.CommandResultCardinality
@@ -3360,7 +3362,7 @@ structure graph.command.effect.CommandPhysicalRequirements where
   extra_effects : graph.command.effect.CommandEffects
 
 /-- [sail_plan_core::graph::command::Command]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 262:0-290:1
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 253:0-281:1
     Visibility: public -/
 structure graph.command.Command where
   kind : graph.command.CommandKind
@@ -3383,7 +3385,7 @@ structure graph.command.Command where
   origin : graph.origin.Origin
 
 /-- [sail_plan_core::graph::PlanGraph]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 122:0-134:1
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 123:0-135:1
     Visibility: public -/
 structure graph.PlanGraph where
   root : graph.PlanRoot
@@ -3433,7 +3435,7 @@ structure graph.command.scope.ScopedExpression where
   slot : Std.U32
 
 /-- [sail_plan_core::graph::expression::BinaryOperatorKind]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 96:0-104:1
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 100:0-108:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.expression.BinaryOperatorKind where
@@ -3545,7 +3547,7 @@ structure rule.Constraint (Self : Type _) where
   holds : graph.PlanGraph → RustM Bool
 
 /-- [sail_plan_core::constraint::exchanges::ExchangesValid]
-    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 9:0-9:26
+    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 11:0-11:26
     Visibility: public -/
 @[reducible]
 def constraint.exchanges.ExchangesValid := Unit
@@ -3616,32 +3618,73 @@ def constraint.typing.ColumnsResolved := Unit
 @[reducible]
 def constraint.typing.WellTyped := Unit
 
-/-- [sail_plan_core::graph::resources::LookupMatch]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 207:0-211:1 -/
+/-- [sail_plan_core::graph::resources::store::LookupMatch]
+    Source: 'crates/sail-plan-core/src/graph/resources/store.rs', lines 12:0-16:1 -/
 @[discriminant isize]
-inductive graph.resources.LookupMatch (Id : Type _) where
-| NotFound : graph.resources.LookupMatch Id
-| Matched : Id → graph.resources.LookupMatch Id
-| Conflict : graph.resources.LookupMatch Id
+inductive graph.resources.store.LookupMatch (Id : Type _) where
+| NotFound : graph.resources.store.LookupMatch Id
+| Matched : Id → graph.resources.store.LookupMatch Id
+| Conflict : graph.resources.store.LookupMatch Id
+
+/-- [sail_plan_core::graph::compact::remap::CompactRemapContext]
+    Source: 'crates/sail-plan-core/src/graph/compact/remap.rs', lines 29:0-32:1 -/
+structure graph.compact.remap.CompactRemapContext where
+  expression_map : Slice (core.option.Option graph.id.ExpressionId)
+  relation_map : Slice (core.option.Option graph.id.RelationId)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins::{closure}]
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 595:25-598:9 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 596:25-599:9 -/
 def graph.builder.PlanGraph.remap_origins.closure :=
   Std.U32 × graph.origin.Origin
 
-/-- [sail_plan_core::graph::compare::ExprComparePolicy]
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 19:0-23:1
+/-- [sail_plan_core::graph::compact::ExpressionReplacementContext]
+    Source: 'crates/sail-plan-core/src/graph/compact/mod.rs', lines 143:0-146:1 -/
+structure graph.compact.ExpressionReplacementContext where
+  expressions : Slice graph.expression.Expression
+  replacements : Slice (graph.id.ExpressionId × graph.id.ExpressionId)
+
+/-- [sail_plan_core::graph::compare::ExpressionComparePolicy]
+    Source: 'crates/sail-plan-core/src/graph/compare/mod.rs', lines 17:0-21:1
     Visibility: public -/
 @[discriminant isize]
-inductive graph.compare.ExprComparePolicy where
-| UnresolvedSyntax : Bool → graph.compare.ExprComparePolicy
-| BoundStructure : graph.compare.ExprComparePolicy
-| BoundDisplayKey : graph.compare.ExprComparePolicy
+inductive graph.compare.ExpressionComparePolicy where
+| UnresolvedSyntax : Bool → graph.compare.ExpressionComparePolicy
+| BoundStructure : graph.compare.ExpressionComparePolicy
+| BoundDisplayKey : graph.compare.ExpressionComparePolicy
 
-/-- [sail_plan_core::graph::expr_fragment::ExpressionFragment]
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 36:0-48:1
+/-- [sail_plan_core::graph::compare::expression::ExpressionCompareContext]
+    Source: 'crates/sail-plan-core/src/graph/compare/expression.rs', lines 96:0-99:1 -/
+structure graph.compare.expression.ExpressionCompareContext where
+  graph : graph.PlanGraph
+  policy : graph.compare.ExpressionComparePolicy
+
+/-- [sail_plan_core::graph::expression_fragment::CompactTableBuilder]
+    Source: 'crates/sail-plan-core/src/graph/expression_fragment/mod.rs', lines 95:0-101:1
     Visibility: public -/
-structure graph.expr_fragment.ExpressionFragment where
+structure graph.expression_fragment.CompactTableBuilder where
+  symbols : graph.symbol.SymbolTable
+  data_types : alloc.vec.Vec graph.data_type.DataType
+  values : graph.value.ValueStore
+  type_map : alloc.vec.Vec (core.option.Option graph.id.DataTypeId)
+  value_map : alloc.vec.Vec (core.option.Option graph.id.ValueId)
+
+/-- [sail_plan_core::graph::expression_fragment::extract::FragmentExtractState]
+    Source: 'crates/sail-plan-core/src/graph/expression_fragment/extract.rs', lines 29:0-33:1 -/
+structure graph.expression_fragment.extract.FragmentExtractState where
+  tables : graph.expression_fragment.CompactTableBuilder
+  functions : alloc.vec.Vec graph.resources.FunctionDefinition
+  function_map : alloc.vec.Vec (core.option.Option graph.id.FunctionId)
+
+/-- [sail_plan_core::graph::expression_fragment::extract::FragmentExtractContext]
+    Source: 'crates/sail-plan-core/src/graph/expression_fragment/extract.rs', lines 36:0-39:1 -/
+structure graph.expression_fragment.extract.FragmentExtractContext where
+  graph : graph.PlanGraph
+  expression_map : Slice (core.option.Option graph.id.ExpressionId)
+
+/-- [sail_plan_core::graph::expression_fragment::ExpressionFragment]
+    Source: 'crates/sail-plan-core/src/graph/expression_fragment/mod.rs', lines 37:0-49:1
+    Visibility: public -/
+structure graph.expression_fragment.ExpressionFragment where
   context : graph.context.PlanContext
   input_schema : core.option.Option graph.data_type.RelationSchema
   parameters : alloc.vec.Vec graph.data_type.Field
@@ -3654,15 +3697,20 @@ structure graph.expr_fragment.ExpressionFragment where
   output_field : core.option.Option graph.data_type.Field
   origin : graph.origin.Origin
 
-/-- [sail_plan_core::graph::expr_fragment::CompactTableBuilder]
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 290:0-296:1
-    Visibility: public -/
-structure graph.expr_fragment.CompactTableBuilder where
-  symbols : graph.symbol.SymbolTable
-  data_types : alloc.vec.Vec graph.data_type.DataType
-  values : graph.value.ValueStore
-  type_map : alloc.vec.Vec (core.option.Option graph.id.DataTypeId)
-  value_map : alloc.vec.Vec (core.option.Option graph.id.ValueId)
+/-- [sail_plan_core::graph::expression_fragment::validate::FragmentValidateContext]
+    Source: 'crates/sail-plan-core/src/graph/expression_fragment/validate.rs', lines 23:0-25:1 -/
+structure graph.expression_fragment.validate.FragmentValidateContext where
+  fragment : graph.expression_fragment.ExpressionFragment
+
+/-- [sail_plan_core::graph::expression_fragment::import::FragmentImportContext]
+    Source: 'crates/sail-plan-core/src/graph/expression_fragment/import.rs', lines 34:0-41:1 -/
+structure graph.expression_fragment.import.FragmentImportContext where
+  argument_bindings : Slice graph.id.ExpressionId
+  symbol_map : Slice graph.id.SymbolId
+  type_map : Slice graph.id.DataTypeId
+  value_map : Slice graph.id.ValueId
+  function_map : Slice graph.id.FunctionId
+  origin_override : core.option.Option graph.origin.Origin
 
 /-- [sail_plan_core::graph::resources::ExternalFunctionBinding]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 149:0-165:1
@@ -3683,12 +3731,12 @@ structure graph.resources.ExternalFunctionBinding where
   return_field : graph.data_type.Field
   properties : graph.expression.ExpressionProperties
   folded_literal : core.option.Option graph.value.TypedValue
-  expansion : core.option.Option graph.expr_fragment.ExpressionFragment
+  expansion : core.option.Option graph.expression_fragment.ExpressionFragment
 
-/-- [sail_plan_core::graph::expr_fragment::ImportedFunctionBinding]
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 665:0-671:1
+/-- [sail_plan_core::graph::expression_fragment::ImportedFunctionBinding]
+    Source: 'crates/sail-plan-core/src/graph/expression_fragment/mod.rs', lines 278:0-284:1
     Visibility: public -/
-structure graph.expr_fragment.ImportedFunctionBinding where
+structure graph.expression_fragment.ImportedFunctionBinding where
   function_id : graph.id.FunctionId
   coercions : alloc.vec.Vec (core.option.Option graph.id.DataTypeId)
   argument_constants : alloc.vec.Vec (core.option.Option
@@ -3787,21 +3835,21 @@ structure rewrite.expression.ExpressionVisitor (Self : Type _) where
     rewrite.expression.WalkControl error.PlanError) × Self)
 
 /-- [sail_plan_core::rewrite::expression::CollectReferencedAttributesVisitor]
-    Source: 'crates/sail-plan-core/src/rewrite/expression.rs', lines 177:0-179:1 -/
+    Source: 'crates/sail-plan-core/src/rewrite/expression.rs', lines 203:0-205:1 -/
 structure rewrite.expression.CollectReferencedAttributesVisitor where
   attributes : alloc.vec.Vec graph.id.AttributeId
 
-/-- Trait declaration: [sail_plan_core::rewrite::CommandExprRewriter]
-    Source: 'crates/sail-plan-core/src/rewrite/mod.rs', lines 11:0-20:1
+/-- Trait declaration: [sail_plan_core::rewrite::CommandExpressionRewriter]
+    Source: 'crates/sail-plan-core/src/rewrite/mod.rs', lines 23:0-32:1
     Visibility: public -/
-structure rewrite.CommandExprRewriter (Self : Type _) where
-  rewrite_expr : Self → graph.PlanGraph → graph.id.CommandId →
+structure rewrite.CommandExpressionRewriter (Self : Type _) where
+  rewrite_expression : Self → graph.PlanGraph → graph.id.CommandId →
     graph.id.ExpressionId → graph.command.scope.ExpressionScope →
     graph.command.scope.ExpressionUseContext → RustM ((core.result.Result
     graph.id.ExpressionId error.PlanError) × Self × graph.PlanGraph)
 
 /-- [sail_plan_core::rewrite::predicate::PureTotalVisitor]
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 101:0-103:1 -/
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 113:0-115:1 -/
 structure rewrite.predicate.PureTotalVisitor where
   pure_total : Bool
 

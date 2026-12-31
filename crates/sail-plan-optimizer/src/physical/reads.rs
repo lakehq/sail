@@ -151,25 +151,25 @@ fn seed_root_demand(graph: &PlanGraph, root: PlanRoot, demanded: &mut [Vec<Attri
                 done = true;
             }
             PlanRoot::Command(command_id) => {
-                let cmd_idx = command_id.0 as usize;
-                if cmd_idx >= visited_commands.len() || visited_commands[cmd_idx] {
+                let command_index = command_id.0 as usize;
+                if command_index >= visited_commands.len() || visited_commands[command_index] {
                     done = true;
+                    continue;
+                }
+                visited_commands[command_index] = true;
+                let Some(command) = graph.command(command_id) else {
+                    done = true;
+                    continue;
+                };
+                if let CommandKind::Explain(explain) = &command.kind {
+                    current = explain.target;
                 } else {
-                    visited_commands[cmd_idx] = true;
-                    if let Some(command) = graph.command(command_id) {
-                        if let CommandKind::Explain(explain) = &command.kind {
-                            current = explain.target;
-                        } else {
-                            let mut inputs = Vec::new();
-                            command.push_executable_relations(&mut inputs);
-                            for input in inputs {
-                                seed_relation_demand(graph, input, demanded);
-                            }
-                            done = true;
-                        }
-                    } else {
-                        done = true;
+                    let mut inputs = Vec::new();
+                    command.push_executable_relations(&mut inputs);
+                    for input in inputs {
+                        seed_relation_demand(graph, input, demanded);
                     }
+                    done = true;
                 }
             }
         }

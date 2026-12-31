@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion_expr::TableProviderFilterPushDown;
+use datafusion_expr::{Expr, TableProviderFilterPushDown};
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::kernel::{
     build_datafusion_expression_for_schema, build_datafusion_filter_expression,
@@ -13,7 +13,7 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 
 /// Negotiates filter pushdown (`Exact`, `Inexact`, `Unsupported`) against the pinned `TableProvider`
 /// using the self-contained portable `ExpressionFragment` carried by `ScanReadLookupRequest`.
-pub fn plan_scan_read_request(
+pub(crate) fn plan_scan_read_request(
     registry: &ResourceRegistry,
     kernels: &dyn FunctionKernels,
     request: &ScanReadLookupRequest,
@@ -87,7 +87,7 @@ pub fn plan_scan_read_request(
 
     let mut statuses = vec![FilterPushdownStatus::Unsupported; request.candidate_indices.len()];
     if !translated_filters.is_empty() {
-        let expression_references: Vec<&datafusion_expr::Expr> = translated_filters
+        let expression_references: Vec<&Expr> = translated_filters
             .iter()
             .map(|(_, expression)| expression)
             .collect();

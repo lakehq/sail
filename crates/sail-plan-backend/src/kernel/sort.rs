@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use arrow_schema::Schema;
 use datafusion::arrow::compute::SortOptions;
 use datafusion::physical_expr::OrderingRequirements;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
@@ -12,49 +13,22 @@ use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceC
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
-use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion_expr::JoinType;
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
 use sail_physical_plan::seeded_random::SeededRandomExec;
 use sail_physical_plan::spark_partition_id::SparkPartitionIdExec;
 use sail_physical_plan::tail::TailExec;
-use sail_plan_core::graph::{Limit, PlanGraph, Sort, SortOrderExpr, Tail};
+use sail_plan_core::graph::{Limit, PlanGraph, Sort, SortOrderExpression, Tail};
 
 use crate::error::PlanBackendResult;
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::registry::{BoundFunctionLookup, FunctionKernels};
-
-pub fn build_physical_sort_exprs(
-    graph: &PlanGraph,
-    orders: &[SortOrderExpr],
-    input_schema: &Arc<arrow_schema::Schema>,
-    kernels: &dyn FunctionKernels,
-    bound_functions: &dyn BoundFunctionLookup,
-) -> PlanBackendResult<Vec<PhysicalSortExpr>> {
-    orders
-        .iter()
-        .map(|order| {
-            let expr = build_physical_expression(
-                graph,
-                order.expression,
-                input_schema,
-                kernels,
-                bound_functions,
-            )?;
-            Ok(PhysicalSortExpr {
-                expr,
-                options: SortOptions {
-                    descending: !order.ascending,
-                    nulls_first: order.nulls_first,
-                },
-            })
-        })
-        .collect()
-}
 
 /// Builds a `SortExec` (global or partition-local).
 pub fn build_sort_execution_plan(
@@ -99,15 +73,10 @@ pub fn build_sort_execution_plan(
         let proj_exprs: Vec<_> = (0..orig_len)
             .map(|i| {
                 let name = input_schema.field(i).name().clone();
-                datafusion::physical_plan::projection::ProjectionExpr::new(
-                    Arc::new(datafusion_physical_expr::expressions::Column::new(&name, i)),
-                    name,
-                )
+                ProjectionExpr::new(Arc::new(Column::new(&name, i)), name)
             })
             .collect();
-        exec = Arc::new(
-            datafusion::physical_plan::projection::ProjectionExec::try_new(proj_exprs, exec)?,
-        );
+        exec = Arc::new(ProjectionExec::try_new(proj_exprs, exec)?);
     }
     Ok(exec)
 }
@@ -137,6 +106,34 @@ pub fn build_tail_execution_plan(
     Ok(Arc::new(TailExec::new(pinned, fetch)))
 }
 
+pub fn build_physical_sort_exprs(
+    graph: &PlanGraph,
+    orders: &[SortOrderExpression],
+    input_schema: &Arc<Schema>,
+    kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
+) -> PlanBackendResult<Vec<PhysicalSortExpr>> {
+    orders
+        .iter()
+        .map(|order| {
+            let expr = build_physical_expression(
+                graph,
+                order.expression,
+                input_schema,
+                kernels,
+                bound_functions,
+            )?;
+            Ok(PhysicalSortExpr {
+                expr,
+                options: SortOptions {
+                    descending: !order.ascending,
+                    nulls_first: order.nulls_first,
+                },
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn pin_input_sort(
     plan: Arc<dyn ExecutionPlan>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
@@ -162,10 +159,10 @@ pub(crate) fn pin_input_sort(
     {
         let children = plan.children();
         if children.len() == 2 {
-            let new_left = pin_input_sort(Arc::clone(children[0]))?;
+            let left = pin_input_sort(Arc::clone(children[0]))?;
             let right = Arc::clone(children[1]);
             return Ok(plan.replace_children(
-                vec![new_left, right],
+                vec![left, right],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )?);
         }
@@ -175,10 +172,10 @@ pub(crate) fn pin_input_sort(
     {
         let children = plan.children();
         if children.len() == 2 {
-            let new_left = pin_input_sort(Arc::clone(children[0]))?;
+            let left = pin_input_sort(Arc::clone(children[0]))?;
             let right = Arc::clone(children[1]);
             return Ok(plan.replace_children(
-                vec![new_left, right],
+                vec![left, right],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )?);
         }
@@ -198,10 +195,10 @@ pub(crate) fn pin_input_sort(
     if children.len() != 1 {
         return Ok(plan);
     }
-    let orig_child = Arc::clone(children[0]);
-    let new_child = pin_input_sort(orig_child)?;
+    let child = Arc::clone(children[0]);
+    let child = pin_input_sort(child)?;
     Ok(plan.replace_children(
-        vec![new_child],
+        vec![child],
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
     )?)
 }

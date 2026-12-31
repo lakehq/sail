@@ -6,7 +6,8 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     DataType, DataTypeId, Deferred, Origin, PlanGraph, RelationId, RelationKind, ResolvedPivotData,
-    ResolvedPivotValue, SiteId, SurfaceRelationOp, SymbolId, SymbolTable, TypedValue, ValueStore,
+    ResolvedPivotValue, SiteId, SurfaceRelationOp, SymbolId, SymbolTable, TypedValue, ValueId,
+    ValueStore,
 };
 use sail_plan_macro::rule;
 
@@ -32,7 +33,7 @@ pub struct ExternalPivotResolution {
     pub data_types: Vec<DataType>,
     pub values: ValueStore,
     pub pivot_col_types: Vec<DataTypeId>,
-    pub agg_names: Vec<SymbolId>,
+    pub aggregate_names: Vec<SymbolId>,
     pub uses_pivot_first: bool,
     pub pivot_values: Vec<ResolvedPivotValue>,
 }
@@ -72,6 +73,28 @@ pub fn collect_pending_pivots(graph: &PlanGraph) -> PlanResult<Vec<PendingPivotI
         i += 1;
     }
     Ok(ready)
+}
+
+/// Imports validated external pivot resolutions into pending `PivotSyntax` nodes.
+#[rule(
+    method = run,
+    requires(InputSyntaxValid),
+    ensures(InputSyntaxValid),
+    preserves(),
+)]
+pub struct ImportResolvedPivots {
+    pub resolved: Vec<ResolvedPivotEntry>,
+}
+
+impl ImportResolvedPivots {
+    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let mut i = 0usize;
+        while i < self.resolved.len() {
+            import_resolved_pivot(&mut graph, &self.resolved[i])?;
+            i += 1;
+        }
+        Ok(graph)
+    }
 }
 
 fn step_collect_pending_pivot(
@@ -122,18 +145,6 @@ fn any_input_has_pending_pivot(
     any_subquery_has_pending_pivot(graph, kind, has_pending_pivot)
 }
 
-fn any_subquery_in_list_pending(subqueries: &[RelationId], has_pending_pivot: &[bool]) -> bool {
-    let mut i = 0usize;
-    while i < subqueries.len() {
-        let s_idx = subqueries[i].0 as usize;
-        if s_idx < has_pending_pivot.len() && has_pending_pivot[s_idx] {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 fn any_subquery_has_pending_pivot(
     graph: &PlanGraph,
     kind: &RelationKind,
@@ -161,26 +172,54 @@ fn any_subquery_has_pending_pivot(
     false
 }
 
-/// Imports validated external pivot resolutions into pending `PivotSyntax` nodes.
-#[rule(
-    method = run,
-    requires(InputSyntaxValid),
-    ensures(InputSyntaxValid),
-    preserves(),
-)]
-pub struct ImportResolvedPivots {
-    pub resolved: Vec<ResolvedPivotEntry>,
+fn any_subquery_in_list_pending(subqueries: &[RelationId], has_pending_pivot: &[bool]) -> bool {
+    let mut i = 0usize;
+    while i < subqueries.len() {
+        let s_idx = subqueries[i].0 as usize;
+        if s_idx < has_pending_pivot.len() && has_pending_pivot[s_idx] {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
-impl ImportResolvedPivots {
-    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
-        let mut i = 0usize;
-        while i < self.resolved.len() {
-            import_one_resolved_pivot(&mut graph, &self.resolved[i])?;
-            i += 1;
-        }
-        Ok(graph)
+fn import_resolved_pivot(graph: &mut PlanGraph, entry: &ResolvedPivotEntry) -> PlanResult<()> {
+    let res = &entry.resolution;
+    let symbol_map = remap_symbol_table(graph, &res.symbols)?;
+    let type_map = remap_data_type_table(graph, res.data_types.as_slice(), symbol_map.as_slice())?;
+    let value_map = remap_value_store(graph, &res.values, symbol_map.as_slice())?;
+
+    let pivot_col_types =
+        remap_pivot_col_types(res.pivot_col_types.as_slice(), type_map.as_slice())?;
+    let aggregate_names =
+        remap_pivot_agg_names(res.aggregate_names.as_slice(), symbol_map.as_slice())?;
+    let values = remap_resolved_pivot_values(
+        res.pivot_values.as_slice(),
+        symbol_map.as_slice(),
+        type_map.as_slice(),
+        value_map.as_slice(),
+    )?;
+
+    let Some(relation) = graph.relation_mut(entry.relation) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    let origin = relation.origin;
+    let RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(pivot)) = &mut relation.kind else {
+        return Err(PlanError::InvalidResponse { origin });
+    };
+    if pivot.site != entry.site || !pivot.resolved.is_pending() {
+        return Err(PlanError::InvalidResponse { origin });
     }
+    pivot.resolved = Deferred::Ready(ResolvedPivotData {
+        pivot_col_types,
+        aggregate_names,
+        uses_pivot_first: res.uses_pivot_first,
+        values,
+    });
+    Ok(())
 }
 
 fn remap_pivot_col_types(
@@ -206,55 +245,19 @@ fn remap_pivot_agg_names(names: &[SymbolId], symbol_map: &[SymbolId]) -> PlanRes
     Ok(out)
 }
 
-fn import_one_resolved_pivot(graph: &mut PlanGraph, entry: &ResolvedPivotEntry) -> PlanResult<()> {
-    let res = &entry.resolution;
-    let symbol_map = remap_symbol_table(graph, &res.symbols)?;
-    let type_map = remap_data_type_table(graph, res.data_types.as_slice(), symbol_map.as_slice())?;
-    let value_map = remap_value_store(graph, &res.values, symbol_map.as_slice())?;
-
-    let pivot_col_types =
-        remap_pivot_col_types(res.pivot_col_types.as_slice(), type_map.as_slice())?;
-    let agg_names = remap_pivot_agg_names(res.agg_names.as_slice(), symbol_map.as_slice())?;
-    let values = remap_resolved_pivot_values(
-        res.pivot_values.as_slice(),
-        symbol_map.as_slice(),
-        type_map.as_slice(),
-        value_map.as_slice(),
-    )?;
-
-    let Some(relation) = graph.relation_mut(entry.relation) else {
-        return Err(PlanError::InvalidResponse {
-            origin: Origin::none(),
-        });
-    };
-    let origin = relation.origin;
-    let RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(pivot)) = &mut relation.kind else {
-        return Err(PlanError::InvalidResponse { origin });
-    };
-    if pivot.site != entry.site || !pivot.resolved.is_pending() {
-        return Err(PlanError::InvalidResponse { origin });
-    }
-    pivot.resolved = Deferred::Ready(ResolvedPivotData {
-        pivot_col_types,
-        agg_names,
-        uses_pivot_first: res.uses_pivot_first,
-        values,
-    });
-    Ok(())
-}
-
 fn remap_resolved_pivot_values(
     values: &[ResolvedPivotValue],
     symbol_map: &[SymbolId],
     type_map: &[DataTypeId],
-    value_map: &[sail_plan_core::graph::ValueId],
+    value_map: &[ValueId],
 ) -> PlanResult<Vec<ResolvedPivotValue>> {
     let mut out = Vec::with_capacity(values.len());
-    for pv in values {
-        let alias = require_mapped_symbol(pv.alias, symbol_map)?;
-        let mapped_vals = remap_pivot_typed_values(pv.values.as_slice(), type_map, value_map)?;
+    for pivot_value in values {
+        let alias = require_mapped_symbol(pivot_value.alias, symbol_map)?;
+        let mapped_values =
+            remap_pivot_typed_values(pivot_value.values.as_slice(), type_map, value_map)?;
         out.push(ResolvedPivotValue {
-            values: mapped_vals,
+            values: mapped_values,
             alias,
         });
     }
@@ -264,11 +267,11 @@ fn remap_resolved_pivot_values(
 fn remap_pivot_typed_values(
     values: &[TypedValue],
     type_map: &[DataTypeId],
-    value_map: &[sail_plan_core::graph::ValueId],
+    value_map: &[ValueId],
 ) -> PlanResult<Vec<TypedValue>> {
     let mut out = Vec::with_capacity(values.len());
-    for &tv in values {
-        out.push(remap_typed_value(tv, type_map, value_map)?);
+    for &typed_value in values {
+        out.push(remap_typed_value(typed_value, type_map, value_map)?);
     }
     Ok(out)
 }

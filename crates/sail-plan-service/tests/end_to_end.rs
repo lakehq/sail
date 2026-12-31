@@ -273,7 +273,7 @@ fn create_test_context() -> TestResult<SessionContext> {
     Ok(context)
 }
 
-fn new_native_op(
+fn new_direct_operation(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
@@ -896,7 +896,7 @@ fn unified_planner_spec_and_crate_hierarchy_boundary_check() -> TestResult {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn native_graph_interval_and_udt_metadata_round_trip_without_spec() -> TestResult {
+fn direct_graph_interval_and_udt_metadata_round_trip_without_spec() -> TestResult {
     let interval_meta = HashMap::from([(
         SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
         "INTERVAL DAY TO SECOND".to_string(),
@@ -989,24 +989,26 @@ fn build_create_table_graph(
         options: Vec::new(),
         properties: Vec::new(),
     };
-    let cmd = pe(graph.add_command(Command::with_site(
-        CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
-            name: ObjectName::new(vec![t_sym]),
-            definition: def,
-            mode: GraphCreateTableMode::Create,
-            contents: TableContents::Empty,
-            allow_format_path_write: false,
-            empty_result: false,
-        })),
-        site,
-        Origin::none(),
-    )))?;
+    let cmd = pe(graph.add_command(
+        Command::new(
+            CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
+                name: ObjectName::new(vec![t_sym]),
+                definition: def,
+                mode: GraphCreateTableMode::Create,
+                contents: TableContents::Empty,
+                allow_format_path_write: false,
+                empty_result: false,
+            })),
+            Origin::none(),
+        )
+        .with_site(site),
+    ))?;
     pe(graph.set_command_root(cmd))?;
     Ok(graph)
 }
 
 #[tokio::test]
-async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
+async fn direct_graph_commands_without_spec_or_adapter() -> TestResult {
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
@@ -1014,7 +1016,7 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
 
     // Noop command
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let cmd = pe(graph.add_command(Command::new(CommandKind::Noop, Origin::none())))?;
         pe(graph.set_command_root(cmd))?;
@@ -1026,14 +1028,16 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
 
     // Session command (CurrentCatalog)
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Session(SessionCommand::CurrentCatalog),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Session(SessionCommand::CurrentCatalog),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let batches =
             collect_batches(execute_graph_with_operation(op, OriginMap::new(), graph).await?)
@@ -1048,7 +1052,7 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
 
     // ShowString wrapping a directly constructed Range relation
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 1, 4, 1)?;
         let cmd = pe(graph.add_command(Command::new(
@@ -1086,7 +1090,7 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
     let manager = context.extension::<CatalogManager>()?;
 
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph = build_create_table_graph(op.plan_context(), "native_tbl", &table_loc)?;
         let _schema = analyze_graph_schema(&mut op, graph).await?;
         assert!(
@@ -1098,7 +1102,7 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
     }
 
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph = build_create_table_graph(op.plan_context(), "native_tbl", &table_loc)?;
         let compiled = compile(op, graph).await?;
         assert_eq!(compiled.graph().root_placement(), TaskPlacement::Driver);
@@ -1123,7 +1127,7 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
 
     // Nested CommandKind::Explain wrapping CreateTable: explains without creating the table.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = build_create_table_graph(op.plan_context(), "native_tbl", &table_loc)?;
         let inner_cmd = match graph.root() {
             PlanRoot::Command(c) => c,
@@ -1151,13 +1155,13 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
 
     // Execute CreateTable once: succeeds, and executing a second time fails.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph = build_create_table_graph(op.plan_context(), "native_tbl", &table_loc)?;
         let _ = collect_batches(execute_graph_with_operation(op, OriginMap::new(), graph).await?)
             .await?;
         assert!(manager.get_table(&["native_tbl".to_string()]).await.is_ok());
 
-        let op2 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op2 = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph2 = build_create_table_graph(op2.plan_context(), "native_tbl", &table_loc)?;
         let second = execute_graph_with_operation(op2, OriginMap::new(), graph2).await;
         let second_err = match second {
@@ -1172,30 +1176,32 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
 
     // Native temporary view creation + query from view without spec
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 10, 13, 1)?;
         let site = pe(graph.allocate_site_id())?;
         let view_sym = pe(graph.intern_symbol("native_v"))?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
-                input: range,
-                view: view_sym,
-                columns: None,
-                comment: None,
-                properties: Vec::new(),
-                if_not_exists: false,
-                is_global: false,
-                replace: true,
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
+                    input: range,
+                    view: view_sym,
+                    columns: None,
+                    comment: None,
+                    properties: Vec::new(),
+                    if_not_exists: false,
+                    is_global: false,
+                    replace: true,
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let _ = collect_batches(execute_graph_with_operation(op, OriginMap::new(), graph).await?)
             .await?;
 
-        let op2 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op2 = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut q = PlanGraph::from_empty(op2.plan_context(), false, Origin::none());
         let scan = add_named_scan(&mut q, &["native_v"], Origin::none())?;
         pe(q.set_relation_root(scan))?;
@@ -1209,7 +1215,7 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
 }
 
 #[tokio::test]
-async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec() -> TestResult {
+async fn direct_graph_write_procedure_maintenance_and_row_commands_without_spec() -> TestResult {
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
@@ -1230,38 +1236,40 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
             let site = pe(graph.allocate_site_id())?;
             let fmt_sym = pe(graph.intern_symbol("json"))?;
             let path_sym = pe(graph.intern_symbol(&write_path.to_string_lossy()))?;
-            let cmd = pe(graph.add_command(Command::with_site(
-                CommandKind::Write(WriteCommand::Insert(Insert {
-                    target: WriteTarget::Path(PathTarget {
-                        location: Some(path_sym),
-                        provider: Some(fmt_sym),
-                        local: false,
-                        file_format: None,
-                        row_format: None,
-                        is_directory_insert: false,
-                    }),
-                    input: WriteInput {
-                        relation: range,
-                        mapping: ColumnMapping::ByPosition,
-                        options: WriteOptions {
+            let cmd = pe(graph.add_command(
+                Command::new(
+                    CommandKind::Write(WriteCommand::Insert(Insert {
+                        target: WriteTarget::Path(PathTarget {
+                            location: Some(path_sym),
                             provider: Some(fmt_sym),
-                            ..WriteOptions::default()
+                            local: false,
+                            file_format: None,
+                            row_format: None,
+                            is_directory_insert: false,
+                        }),
+                        input: WriteInput {
+                            relation: range,
+                            mapping: ColumnMapping::ByPosition,
+                            options: WriteOptions {
+                                provider: Some(fmt_sym),
+                                ..WriteOptions::default()
+                            },
                         },
-                    },
-                    mode: InsertMode::Append,
-                    partition: PartitionSpec::default(),
-                    existence: WriteExistencePolicy::ErrorIfExists,
-                    is_sql_insert: false,
-                    resolve_format_path: false,
-                })),
-                site,
-                Origin::none(),
-            )))?;
+                        mode: InsertMode::Append,
+                        partition: PartitionSpec::default(),
+                        existence: WriteExistencePolicy::ErrorIfExists,
+                        is_sql_insert: false,
+                        resolve_format_path: false,
+                    })),
+                    Origin::none(),
+                )
+                .with_site(site),
+            ))?;
             pe(graph.set_command_root(cmd))?;
             Ok(graph)
         };
 
-        let op_explain = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_explain = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let g_explain = build_write_graph(op_explain.plan_context())?;
         let explain_text = explain_graph_with_operation(
             op_explain,
@@ -1273,7 +1281,7 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
         assert!(!explain_text.is_empty());
         assert!(!write_path.exists(), "EXPLAIN must never write files");
 
-        let op_exec = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_exec = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let g_exec = build_write_graph(op_exec.plan_context())?;
         let _ =
             collect_batches(execute_graph_with_operation(op_exec, OriginMap::new(), g_exec).await?)
@@ -1314,7 +1322,7 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
                 },
             )
             .await?;
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 1, 3, 1)?;
         let site = pe(graph.allocate_site_id())?;
@@ -1329,26 +1337,28 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
             },
             Origin::none(),
         )))?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Write(WriteCommand::Insert(Insert {
-                target: WriteTarget::Table(ObjectName::new(vec![tbl_sym])),
-                input: WriteInput {
-                    relation: range,
-                    mapping: ColumnMapping::ByPosition,
-                    options: WriteOptions::default(),
-                },
-                mode: InsertMode::ReplaceWhere(ReplaceWhere {
-                    condition: cond,
-                    condition_source: None,
-                }),
-                partition: PartitionSpec::default(),
-                existence: WriteExistencePolicy::RequireExisting,
-                is_sql_insert: true,
-                resolve_format_path: false,
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Write(WriteCommand::Insert(Insert {
+                    target: WriteTarget::Table(ObjectName::new(vec![tbl_sym])),
+                    input: WriteInput {
+                        relation: range,
+                        mapping: ColumnMapping::ByPosition,
+                        options: WriteOptions::default(),
+                    },
+                    mode: InsertMode::ReplaceWhere(ReplaceWhere {
+                        condition: cond,
+                        condition_source: None,
+                    }),
+                    partition: PartitionSpec::default(),
+                    existence: WriteExistencePolicy::RequireExisting,
+                    is_sql_insert: true,
+                    resolve_format_path: false,
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let compiled = compile(op, graph).await?;
         assert_eq!(compiled.graph().root_placement(), TaskPlacement::Worker);
@@ -1356,19 +1366,21 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
 
     // Procedure command constructed natively
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let proc_sym = pe(graph.intern_symbol("nonexistent_proc"))?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Procedure(ProcedureCommand::CallProcedure(CallProcedure {
-                procedure: ObjectName::new(vec![proc_sym]),
-                arguments: Vec::new(),
-                named_arguments: Vec::new(),
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Procedure(ProcedureCommand::CallProcedure(CallProcedure {
+                    procedure: ObjectName::new(vec![proc_sym]),
+                    arguments: Vec::new(),
+                    named_arguments: Vec::new(),
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let err = match analyze(&mut op, graph).await {
             Ok(_) => return Err("expected procedure error".into()),
@@ -1383,35 +1395,39 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
     // RemoteCheckpoint compiles natively, while RefreshTable and UncacheTable preserve
     // unsupported-feature diagnostics cleanly.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 2, 1)?;
         let site = pe(graph.allocate_site_id())?;
         let rel_sym = pe(graph.intern_symbol("ckpt_rel_1"))?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Session(SessionCommand::Checkpoint(Checkpoint {
-                input: range,
-                relation_id: rel_sym,
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Session(SessionCommand::Checkpoint(Checkpoint {
+                    input: range,
+                    relation_id: rel_sym,
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let compiled = compile(op, graph).await?;
         assert_eq!(compiled.graph().root_placement(), TaskPlacement::Worker);
     }
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let tbl_sym = pe(graph.intern_symbol("native_tbl"))?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Maintenance(MaintenanceCommand::RefreshTable(RefreshTable {
-                table: ObjectName::new(vec![tbl_sym]),
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Maintenance(MaintenanceCommand::RefreshTable(RefreshTable {
+                    table: ObjectName::new(vec![tbl_sym]),
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let err = match analyze(&mut op, graph).await {
             Ok(_) => return Err("expected REFRESH TABLE unsupported error".into()),
@@ -1420,18 +1436,20 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
         assert!(err.to_string().contains("REFRESH TABLE"), "got: {err}");
     }
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let tbl_sym = pe(graph.intern_symbol("missing_cache_tbl"))?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Cache(CacheCommand::Uncache(UncacheTable {
-                table: ObjectName::new(vec![tbl_sym]),
-                if_exists: true,
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Cache(CacheCommand::Uncache(UncacheTable {
+                    table: ObjectName::new(vec![tbl_sym]),
+                    if_exists: true,
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let err = match analyze(&mut op, graph).await {
             Ok(_) => return Err("expected UNCACHE TABLE unsupported error".into()),
@@ -1442,25 +1460,27 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
 
     // Write Delete constructed directly without spec (fails cleanly before any side effect)
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let tbl_sym = pe(graph.intern_symbol("native_tbl"))?;
         let target_scan = add_named_scan(&mut graph, &["native_tbl"], Origin::none())?;
         let pred = add_bool_lit(&mut graph, true, Origin::none())?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Write(WriteCommand::Delete(Delete {
-                target: TargetRelation {
-                    name: ObjectName::new(vec![tbl_sym]),
-                    alias: None,
-                    relation: target_scan,
-                },
-                condition: Some(pred),
-                condition_source: None,
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Write(WriteCommand::Delete(Delete {
+                    target: TargetRelation {
+                        name: ObjectName::new(vec![tbl_sym]),
+                        alias: None,
+                        relation: target_scan,
+                    },
+                    condition: Some(pred),
+                    condition_source: None,
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let err = match analyze(&mut op, graph).await {
             Ok(_) => return Err("expected write error on non-lakehouse table".into()),
@@ -1480,7 +1500,7 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn native_callable_boundaries_analyze_optimize_build_match_compile() -> TestResult {
+async fn callable_boundaries_analyze_optimize_build_match_compile() -> TestResult {
     let context = create_test_context()?;
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -1503,7 +1523,7 @@ async fn native_callable_boundaries_analyze_optimize_build_match_compile() -> Te
         let x_col = add_col(&mut graph, &[], "x", Origin::none())?;
         let s_col = add_col(&mut graph, &[], "s", Origin::none())?;
         let abs_sym = pe(graph.intern_symbol("abs"))?;
-        let abs_call = pe(graph.build_named_call(
+        let abs_call = pe(graph.add_named_call(
             vec![abs_sym],
             vec![CallArgument {
                 name: None,
@@ -1518,7 +1538,7 @@ async fn native_callable_boundaries_analyze_optimize_build_match_compile() -> Te
             Origin::none(),
         ))?;
         let lower_sym = pe(graph.intern_symbol("lower"))?;
-        let lower_call = pe(graph.build_named_call(
+        let lower_call = pe(graph.add_named_call(
             vec![lower_sym],
             vec![CallArgument {
                 name: None,
@@ -1557,7 +1577,7 @@ async fn native_callable_boundaries_analyze_optimize_build_match_compile() -> Te
     };
 
     // Path A: explicit analyze -> optimize -> build
-    let mut op_a = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut op_a = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let mut origins_a = OriginMap::new();
     let mut metrics_a = PlanningMetrics::default();
     let g_a = build_query(op_a.plan_context())?;
@@ -1573,7 +1593,7 @@ async fn native_callable_boundaries_analyze_optimize_build_match_compile() -> Te
     let rows_a = collect_batches(execute_built_plan(&context, built_a).await?).await?;
 
     // Path B: convenience compile -> build
-    let op_b = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op_b = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let mut metrics_b = PlanningMetrics::default();
     let g_b = build_query(op_b.plan_context())?;
     let compiled_b =
@@ -1588,7 +1608,7 @@ async fn native_callable_boundaries_analyze_optimize_build_match_compile() -> Te
     // Path C: disabled observation creates zero snapshots and identical metrics
     let rendered_flag = Arc::new(AtomicBool::new(false));
     let rendered_flag_cb = Arc::clone(&rendered_flag);
-    let op_c = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op_c = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let g_c = build_query(op_c.plan_context())?;
     let observed_off = compile_observed_with_operation(
         op_c,
@@ -1613,7 +1633,7 @@ async fn native_callable_boundaries_analyze_optimize_build_match_compile() -> Te
     assert_eq!(observed_off.metrics, metrics_b);
 
     // Path D: enabled observation yields equal metrics and non-empty steps
-    let op_d = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op_d = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let g_d = build_query(op_d.plan_context())?;
     let observed_on = compile_observed_with_operation(
         op_d,
@@ -1709,7 +1729,7 @@ impl ScalarUDFImpl for CountingUdf {
 }
 
 #[tokio::test]
-async fn native_plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> TestResult {
+async fn plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> TestResult {
     let context = create_test_context()?;
     let counter = Arc::new(AtomicUsize::new(0));
     context.register_udf(ScalarUDF::from(CountingUdf::new(
@@ -1730,7 +1750,7 @@ async fn native_plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> 
         let range = add_range(&mut graph, 0, 1, 1)?;
         let lit = add_int32_lit(&mut graph, 7, Origin::none())?;
         let fn_sym = pe(graph.intern_symbol("counting_det"))?;
-        let call = pe(graph.build_named_call(
+        let call = pe(graph.add_named_call(
             vec![fn_sym],
             vec![CallArgument {
                 name: None,
@@ -1761,7 +1781,7 @@ async fn native_plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> 
 
     // Schema analysis: zero invocations.
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph = build_udf_query(op.plan_context())?;
         let schema = analyze_graph_schema(&mut op, graph).await?;
         assert_eq!(schema.field(0).data_type(), &DataType::Int32);
@@ -1770,7 +1790,7 @@ async fn native_plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> 
 
     // EXPLAIN: zero invocations.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph = build_udf_query(op.plan_context())?;
         let _ = explain_graph_with_operation(op, OriginMap::new(), graph, ExplainMode::Extended)
             .await?;
@@ -1779,7 +1799,7 @@ async fn native_plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> 
 
     // Execution: invoked during execution and returns 70.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph = build_udf_query(op.plan_context())?;
         let batches =
             collect_batches(execute_graph_with_operation(op, OriginMap::new(), graph).await?)
@@ -1797,7 +1817,7 @@ async fn native_plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> 
     // Lazy branch in ANSI mode: `CASE WHEN true THEN 42 ELSE 1 / 0 END` must succeed without
     // eagerly evaluating the unreachable `1 / 0` branch.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let cond = add_bool_lit(&mut graph, true, Origin::none())?;
@@ -1816,7 +1836,7 @@ async fn native_plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> 
             ExpressionKind::Case(CaseExpression {
                 operand: None,
                 when_then: vec![(cond, then_val)],
-                else_expr: Some(div_zero),
+                else_expression: Some(div_zero),
             }),
             Origin::none(),
         )))?;
@@ -1846,8 +1866,7 @@ async fn native_plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> 
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn native_typed_resources_pinned_functions_interleaved_sessions_and_epoch_zero() -> TestResult
-{
+async fn typed_resources_pinned_functions_interleaved_sessions_and_epoch_zero() -> TestResult {
     let session_a = create_test_context()?;
     let session_b = create_test_context()?;
     let counter_a1 = Arc::new(AtomicUsize::new(0));
@@ -1875,7 +1894,7 @@ async fn native_typed_resources_pinned_functions_interleaved_sessions_and_epoch_
         let range = add_range(&mut graph, 0, 1, 1)?;
         let lit = add_int32_lit(&mut graph, arg, Origin::none())?;
         let sym = pe(graph.intern_symbol("shared_fn"))?;
-        let call = pe(graph.build_named_call(
+        let call = pe(graph.add_named_call(
             vec![sym],
             vec![CallArgument {
                 name: None,
@@ -1905,7 +1924,7 @@ async fn native_typed_resources_pinned_functions_interleaved_sessions_and_epoch_
     };
 
     // Analyze in session_a (pins v1: multiplier = 2).
-    let mut op_a = new_native_op(&session_a, &config, Arc::clone(&kernels));
+    let mut op_a = new_direct_operation(&session_a, &config, Arc::clone(&kernels));
     let g_a = build_call(op_a.plan_context(), 5)?;
     let analyzed_a = analyze(&mut op_a, g_a).await?;
 
@@ -1918,7 +1937,7 @@ async fn native_typed_resources_pinned_functions_interleaved_sessions_and_epoch_
     )));
 
     // Compile and execute interleaved session_b (multiplier = 100).
-    let op_b = new_native_op(&session_b, &config, Arc::clone(&kernels));
+    let op_b = new_direct_operation(&session_b, &config, Arc::clone(&kernels));
     let g_b = build_call(op_b.plan_context(), 5)?;
     let compiled_b = compile(op_b, g_b).await?;
     let built_b = build(&session_b, &compiled_b).await?;
@@ -1991,14 +2010,14 @@ async fn native_typed_resources_pinned_functions_interleaved_sessions_and_epoch_
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn native_structured_portable_diagnostics_preserve_origin_and_nested_scope() -> TestResult {
+async fn structured_portable_diagnostics_preserve_origin_and_nested_scope() -> TestResult {
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
     // Unresolved column with explicit Origin in OriginMap
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut origins = OriginMap::new();
         let bad_origin = origins.record_detailed(
             "line 3, col 12",
@@ -2040,14 +2059,14 @@ async fn native_structured_portable_diagnostics_preserve_origin_and_nested_scope
 
     // Unresolved function binding failure preserving Origin, identifier, and Spark rendering
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut origins = OriginMap::new();
         let fn_origin = origins.record("line 7, col 5", Some(99));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 2, 1)?;
         let arg = add_int32_lit(&mut graph, 1, Origin::none())?;
         let fn_sym = pe(graph.intern_symbol("no_such_func_xyz"))?;
-        let call = pe(graph.build_named_call(
+        let call = pe(graph.add_named_call(
             vec![fn_sym],
             vec![CallArgument {
                 name: None,
@@ -2096,7 +2115,7 @@ async fn native_structured_portable_diagnostics_preserve_origin_and_nested_scope
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn native_identity_traversal_self_join_and_fragment_validation() -> TestResult {
+async fn identity_traversal_self_join_and_fragment_validation() -> TestResult {
     let context = create_test_context()?;
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
@@ -2108,7 +2127,7 @@ async fn native_identity_traversal_self_join_and_fragment_validation() -> TestRe
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
     // Self-join with aliased left/right scans of the same table.
-    let op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
     let left_scan = add_named_scan(&mut graph, &["nodes"], Origin::none())?;
     let right_scan = add_named_scan(&mut graph, &["nodes"], Origin::none())?;
@@ -2221,7 +2240,7 @@ async fn native_identity_traversal_self_join_and_fragment_validation() -> TestRe
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn native_deterministic_planning_across_registration_order() -> TestResult {
+async fn deterministic_planning_across_registration_order() -> TestResult {
     let make_context = |reverse_order: bool| async move {
         let ctx = create_test_context()?;
         let t1 = RecordBatch::try_new(
@@ -2249,7 +2268,7 @@ async fn native_deterministic_planning_across_registration_order() -> TestResult
         let config = config.clone();
         let kernels = Arc::clone(&kernels);
         async move {
-            let op = new_native_op(&ctx, &config, kernels);
+            let op = new_direct_operation(&ctx, &config, kernels);
             let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
             let s1 = add_named_scan(&mut graph, &["t1"], Origin::none())?;
             let s2 = add_named_scan(&mut graph, &["t2"], Origin::none())?;
@@ -2329,7 +2348,7 @@ async fn native_deterministic_planning_across_registration_order() -> TestResult
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn native_callable_boundaries_handle_explain_consistently() -> TestResult {
+async fn callable_boundaries_handle_explain_consistently() -> TestResult {
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
@@ -2338,17 +2357,19 @@ async fn native_callable_boundaries_handle_explain_consistently() -> TestResult 
         let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
         let db_sym = pe(graph.intern_symbol(db_name))?;
         let site = pe(graph.allocate_site_id())?;
-        let inner_cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Catalog(CatalogCommand::CreateDatabase(CreateDatabase {
-                database: ObjectName::new(vec![db_sym]),
-                if_not_exists: false,
-                comment: None,
-                location: None,
-                properties: Vec::new(),
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let inner_cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Catalog(CatalogCommand::CreateDatabase(CreateDatabase {
+                    database: ObjectName::new(vec![db_sym]),
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: Vec::new(),
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         let explain_cmd = pe(graph.add_command(Command::new(
             CommandKind::Explain(Explain {
                 mode: ExplainMode::Simple,
@@ -2361,7 +2382,7 @@ async fn native_callable_boundaries_handle_explain_consistently() -> TestResult 
     };
 
     // Path A: explicit `analyze` -> `optimize` -> `build` -> execute.
-    let mut op_a = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut op_a = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let g_a = build_explain_create_db(op_a.plan_context(), "never_created_explain_db")?;
     let analyzed_a = analyze(&mut op_a, g_a).await?;
     let compiled_a = optimize(op_a, analyzed_a).await?;
@@ -2381,7 +2402,7 @@ async fn native_callable_boundaries_handle_explain_consistently() -> TestResult 
     assert!(text_a.contains("Execution Plan"), "got: {text_a}");
 
     // Path B: convenience `compile` -> `build` -> execute.
-    let op_b = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op_b = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let g_b = build_explain_create_db(op_b.plan_context(), "never_created_explain_db")?;
     let compiled_b = compile(op_b, g_b).await?;
     assert_eq!(compiled_a.output_schema(), compiled_b.output_schema());
@@ -2415,14 +2436,14 @@ async fn native_callable_boundaries_handle_explain_consistently() -> TestResult 
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn native_procedure_with_embedded_expressions_and_mutating_session_command() -> TestResult {
+async fn procedure_with_embedded_expressions_and_mutating_session_command() -> TestResult {
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
     // 1. ProcedureCommand::CallProcedure with embedded scalar expressions.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let proc_sym = pe(graph.intern_symbol("unknown_native_proc"))?;
@@ -2438,15 +2459,17 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
         )))?;
         let arg_name = pe(graph.intern_symbol("limit_rows"))?;
         let named_val = add_int32_lit(&mut graph, 5, Origin::none())?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Procedure(ProcedureCommand::CallProcedure(CallProcedure {
-                procedure: ObjectName::new(vec![proc_sym]),
-                arguments: vec![sum_expr],
-                named_arguments: vec![(arg_name, named_val)],
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Procedure(ProcedureCommand::CallProcedure(CallProcedure {
+                    procedure: ObjectName::new(vec![proc_sym]),
+                    arguments: vec![sum_expr],
+                    named_arguments: vec![(arg_name, named_val)],
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let err = compile(op, graph).await;
         assert!(
@@ -2457,7 +2480,7 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
 
     // 2. ProcedureCommand::CallTableProcedure with embedded named expression argument.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let fmt = pe(graph.intern_symbol("delta"))?;
@@ -2465,16 +2488,18 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
         let tbl = pe(graph.intern_symbol("missing_lake_tbl"))?;
         let arg_k = pe(graph.intern_symbol("retention_hours"))?;
         let arg_v = add_int32_lit(&mut graph, 168, Origin::none())?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Procedure(ProcedureCommand::CallTableProcedure(CallTableProcedure {
-                format: fmt,
-                procedure: proc_sym,
-                target: ProcedureTarget::Table(ObjectName::new(vec![tbl])),
-                arguments: vec![(arg_k, arg_v)],
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Procedure(ProcedureCommand::CallTableProcedure(CallTableProcedure {
+                    format: fmt,
+                    procedure: proc_sym,
+                    target: ProcedureTarget::Table(ObjectName::new(vec![tbl])),
+                    arguments: vec![(arg_k, arg_v)],
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let err = compile(op, graph).await;
         assert!(
@@ -2487,21 +2512,23 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
     //    session default database unchanged. Executing applies the mutation once.
     {
         // Create target database first.
-        let op_create = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_create = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut create_g = PlanGraph::from_empty(op_create.plan_context(), false, Origin::none());
         let db_sym = pe(create_g.intern_symbol("analytics_db"))?;
         let site = pe(create_g.allocate_site_id())?;
-        let cmd = pe(create_g.add_command(Command::with_site(
-            CommandKind::Catalog(CatalogCommand::CreateDatabase(CreateDatabase {
-                database: ObjectName::new(vec![db_sym]),
-                if_not_exists: true,
-                comment: None,
-                location: None,
-                properties: Vec::new(),
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(create_g.add_command(
+            Command::new(
+                CommandKind::Catalog(CatalogCommand::CreateDatabase(CreateDatabase {
+                    database: ObjectName::new(vec![db_sym]),
+                    if_not_exists: true,
+                    comment: None,
+                    location: None,
+                    properties: Vec::new(),
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(create_g.set_command_root(cmd))?;
         let _ = collect_batches(
             execute_graph_with_operation(op_create, OriginMap::new(), create_g).await?,
@@ -2512,13 +2539,15 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
             let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
             let db_sym = pe(graph.intern_symbol("analytics_db"))?;
             let site = pe(graph.allocate_site_id())?;
-            let cmd = pe(graph.add_command(Command::with_site(
-                CommandKind::Session(SessionCommand::SetCurrentDatabase(SetCurrentDatabase {
-                    database: ObjectName::new(vec![db_sym]),
-                })),
-                site,
-                Origin::none(),
-            )))?;
+            let cmd = pe(graph.add_command(
+                Command::new(
+                    CommandKind::Session(SessionCommand::SetCurrentDatabase(SetCurrentDatabase {
+                        database: ObjectName::new(vec![db_sym]),
+                    })),
+                    Origin::none(),
+                )
+                .with_site(site),
+            ))?;
             pe(graph.set_command_root(cmd))?;
             Ok(graph)
         };
@@ -2527,13 +2556,13 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
         let initial_db = manager.default_database()?;
 
         // Analysis does not mutate current database.
-        let mut op_analyze = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op_analyze = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let set_db_graph = build_set_db(op_analyze.plan_context())?;
         let _ = analyze_graph_schema(&mut op_analyze, set_db_graph).await?;
         assert_eq!(manager.default_database()?, initial_db);
 
         // EXPLAIN does not mutate current database.
-        let op_explain = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_explain = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let explain_graph = build_set_db(op_explain.plan_context())?;
         let _ = explain_graph_with_operation(
             op_explain,
@@ -2545,7 +2574,7 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
         assert_eq!(manager.default_database()?, initial_db);
 
         // Compile + build does not mutate current database before execution.
-        let op_exec = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_exec = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let exec_graph = build_set_db(op_exec.plan_context())?;
         let compiled = compile(op_exec, exec_graph).await?;
         assert_eq!(compiled.plan.root_placement(), TaskPlacement::Driver);
@@ -2561,7 +2590,7 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
 }
 
 #[tokio::test]
-async fn native_write_update_and_merge_visibility_scope_checks() -> TestResult {
+async fn write_update_and_merge_visibility_scope_checks() -> TestResult {
     let context = create_test_context()?;
     let target_batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -2592,30 +2621,32 @@ async fn native_write_update_and_merge_visibility_scope_checks() -> TestResult {
     // 1. WriteCommand::Update referencing an unknown target column in SET must fail during
     //    analysis before any storage execution.
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let target_scan = add_named_scan(&mut graph, &["write_target"], Origin::none())?;
         let tbl_sym = pe(graph.intern_symbol("write_target"))?;
         let bad_col_sym = pe(graph.intern_symbol("nonexistent_col"))?;
         let rhs = add_int32_lit(&mut graph, 99, Origin::none())?;
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Write(WriteCommand::Update(Update {
-                target: TargetRelation {
-                    name: ObjectName::new(vec![tbl_sym]),
-                    alias: None,
-                    relation: target_scan,
-                },
-                condition: None,
-                condition_source: None,
-                assignments: vec![Assignment {
-                    column: ColumnPath::new(vec![bad_col_sym]),
-                    value: rhs,
-                }],
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Write(WriteCommand::Update(Update {
+                    target: TargetRelation {
+                        name: ObjectName::new(vec![tbl_sym]),
+                        alias: None,
+                        relation: target_scan,
+                    },
+                    condition: None,
+                    condition_source: None,
+                    assignments: vec![Assignment {
+                        column: ColumnPath::new(vec![bad_col_sym]),
+                        value: rhs,
+                    }],
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         assert!(
             analyze(&mut op, graph).await.is_err(),
@@ -2626,7 +2657,7 @@ async fn native_write_update_and_merge_visibility_scope_checks() -> TestResult {
     // 2. WriteCommand::Merge where NOT MATCHED BY TARGET INSERT references a target-only
     //    column (`t_val`) must be rejected by visibility scoping during analysis.
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let target_scan = add_named_scan(&mut graph, &["write_target"], Origin::none())?;
         let source_scan = add_named_scan(&mut graph, &["write_source"], Origin::none())?;
@@ -2649,35 +2680,37 @@ async fn native_write_update_and_merge_visibility_scope_checks() -> TestResult {
         // Illegal in NOT MATCHED BY TARGET: target-only column `t.t_val`.
         let illegal_t_val = add_col(&mut graph, &["t"], "t_val", Origin::none())?;
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Write(WriteCommand::Merge(Merge {
-                target: TargetRelation {
-                    name: ObjectName::new(vec![tbl_sym]),
-                    alias: Some(t_alias),
-                    relation: target_scan,
-                },
-                source: source_scan,
-                source_alias: Some(s_alias),
-                condition: match_cond,
-                condition_source: None,
-                clauses: vec![MergeClause {
-                    kind: MergeClauseKind::NotMatchedByTarget,
-                    condition: None,
-                    condition_source: None,
-                    action: MergeActionKind::InsertColumns {
-                        columns: vec![
-                            ColumnPath::new(vec![id_sym]),
-                            ColumnPath::new(vec![t_val_sym]),
-                        ],
-                        values: vec![ins_id, illegal_t_val],
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Write(WriteCommand::Merge(Merge {
+                    target: TargetRelation {
+                        name: ObjectName::new(vec![tbl_sym]),
+                        alias: Some(t_alias),
+                        relation: target_scan,
                     },
-                }],
-                schema_evolution: false,
-                target_schema_binding: None,
-            })),
-            site,
-            Origin::none(),
-        )))?;
+                    source: source_scan,
+                    source_alias: Some(s_alias),
+                    condition: match_cond,
+                    condition_source: None,
+                    clauses: vec![MergeClause {
+                        kind: MergeClauseKind::NotMatchedByTarget,
+                        condition: None,
+                        condition_source: None,
+                        action: MergeActionKind::InsertColumns {
+                            columns: vec![
+                                ColumnPath::new(vec![id_sym]),
+                                ColumnPath::new(vec![t_val_sym]),
+                            ],
+                            values: vec![ins_id, illegal_t_val],
+                        },
+                    }],
+                    schema_evolution: false,
+                    target_schema_binding: None,
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         assert!(
             analyze(&mut op, graph).await.is_err(),
@@ -2693,7 +2726,7 @@ async fn native_write_update_and_merge_visibility_scope_checks() -> TestResult {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safety() -> TestResult {
+async fn lazy_boolean_short_circuit_volatile_child_and_constant_arg_safety() -> TestResult {
     let context = create_test_context()?;
     let config = ServicePlanConfig {
         ansi_mode: true,
@@ -2706,7 +2739,7 @@ async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safet
         (BinaryOperator::And, false, false),
         (BinaryOperator::Or, true, true),
     ] {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let lhs = add_bool_lit(&mut graph, lhs_bool, Origin::none())?;
@@ -2763,11 +2796,11 @@ async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safet
 
     // 2. Volatile child blocks folding of an otherwise foldable parent builtin (`abs(rand())`).
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 2, 1)?;
         let rand_sym = pe(graph.intern_symbol("rand"))?;
-        let rand_call = pe(graph.build_named_call(
+        let rand_call = pe(graph.add_named_call(
             vec![rand_sym],
             Vec::new(),
             false,
@@ -2779,7 +2812,7 @@ async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safet
             Origin::none(),
         ))?;
         let abs_sym = pe(graph.intern_symbol("abs"))?;
-        let abs_call = pe(graph.build_named_call(
+        let abs_call = pe(graph.add_named_call(
             vec![abs_sym],
             vec![CallArgument {
                 name: None,
@@ -2855,7 +2888,7 @@ async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safet
             )))?;
             let one = add_int32_lit(&mut graph, 1, Origin::none())?;
             let udf_sym = pe(graph.intern_symbol("counting_scale_udf"))?;
-            let udf_call = pe(graph.build_named_call(
+            let udf_call = pe(graph.add_named_call(
                 vec![udf_sym],
                 vec![CallArgument {
                     name: None,
@@ -2870,7 +2903,7 @@ async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safet
                 Origin::none(),
             ))?;
             let round_sym = pe(graph.intern_symbol("round"))?;
-            let round_call = pe(graph.build_named_call(
+            let round_call = pe(graph.add_named_call(
                 vec![round_sym],
                 vec![
                     CallArgument {
@@ -2905,7 +2938,7 @@ async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safet
             Ok(graph)
         };
 
-        let mut op_a = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op_a = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let round_graph = build_round_graph(op_a.plan_context())?;
         let _ = analyze_graph_schema(&mut op_a, round_graph).await;
         assert_eq!(
@@ -2913,7 +2946,7 @@ async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safet
             0,
             "deterministic user UDF in constant-requiring slot must not run during analysis"
         );
-        let op_e = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_e = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let round_explain_graph = build_round_graph(op_e.plan_context())?;
         let _ = explain_graph_with_operation(
             op_e,
@@ -3033,7 +3066,7 @@ impl AggregateUDFImpl for CountingSumUdaf {
 }
 
 #[tokio::test]
-async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() -> TestResult {
+async fn udaf_reregistration_view_eval_context_and_cancellation_expiry() -> TestResult {
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
@@ -3050,12 +3083,12 @@ async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() 
             calls: Arc::clone(&calls_v1),
         }));
 
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 1, 4, 1)?; // 1 + 2 + 3 = 6
         let id_col = add_col(&mut graph, &[], "id", Origin::none())?;
         let sym = pe(graph.intern_symbol("pinned_udaf"))?;
-        let agg_call = pe(graph.build_named_call(
+        let agg_call = pe(graph.add_named_call(
             vec![sym],
             vec![CallArgument {
                 name: None,
@@ -3128,7 +3161,7 @@ async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() 
         let mut graph = PlanGraph::from_empty(op_create.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let cur_user_sym = pe(graph.intern_symbol("current_user"))?;
-        let user_call = pe(graph.build_named_call(
+        let user_call = pe(graph.add_named_call(
             vec![cur_user_sym],
             Vec::new(),
             false,
@@ -3140,7 +3173,7 @@ async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() 
             Origin::none(),
         ))?;
         let cur_ts_sym = pe(graph.intern_symbol("current_timestamp"))?;
-        let ts_call = pe(graph.build_named_call(
+        let ts_call = pe(graph.add_named_call(
             vec![cur_ts_sym],
             Vec::new(),
             false,
@@ -3173,20 +3206,22 @@ async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() 
         )))?;
         let view_sym = pe(graph.intern_symbol("eval_ctx_view"))?;
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
-                view: view_sym,
-                is_global: false,
-                input: view_body,
-                columns: None,
-                if_not_exists: false,
-                replace: true,
-                comment: None,
-                properties: Vec::new(),
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
+                    view: view_sym,
+                    is_global: false,
+                    input: view_body,
+                    columns: None,
+                    if_not_exists: false,
+                    replace: true,
+                    comment: None,
+                    properties: Vec::new(),
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let _ = collect_batches(
             execute_graph_with_operation(op_create, OriginMap::new(), graph).await?,
@@ -3240,7 +3275,7 @@ async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() 
     // 3. Cancellation mid-suspension via `cancel(state)` + `op.retire_scope(scope)` expires
     //    provisional resources in both `op.registry` and `op.catalog_state`.
     {
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let scan = add_named_scan(&mut graph, &["some_pending_table"], Origin::none())?;
         pe(graph.set_relation_root(scan))?;
@@ -3300,8 +3335,7 @@ async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() 
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn native_pivot_explicit_analyze_optimize_matches_compile_without_repeat_scan() -> TestResult
-{
+async fn pivot_explicit_analyze_optimize_matches_compile_without_repeat_scan() -> TestResult {
     let context = create_test_context()?;
     let sales_batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -3327,7 +3361,7 @@ async fn native_pivot_explicit_analyze_optimize_matches_compile_without_repeat_s
         let qtr_col = add_col(&mut graph, &[], "qtr", Origin::none())?;
         let rev_col = add_col(&mut graph, &[], "rev", Origin::none())?;
         let sum_sym = pe(graph.intern_symbol("sum"))?;
-        let sum_call = pe(graph.build_named_call(
+        let sum_call = pe(graph.add_named_call(
             vec![sum_sym],
             vec![CallArgument {
                 name: None,
@@ -3359,7 +3393,7 @@ async fn native_pivot_explicit_analyze_optimize_matches_compile_without_repeat_s
     };
 
     // Path A: explicit `analyze` -> `optimize` -> `build` under one PlanningOperation.
-    let mut op_a = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut op_a = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let mut origins_a = OriginMap::new();
     let mut analyze_metrics = PlanningMetrics::default();
     let pivot_graph_a = build_pivot_graph(op_a.plan_context())?;
@@ -3383,7 +3417,7 @@ async fn native_pivot_explicit_analyze_optimize_matches_compile_without_repeat_s
     );
 
     // Path B: convenience `compile` -> `build`.
-    let op_b = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op_b = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let mut compile_metrics = PlanningMetrics::default();
     let pivot_graph_b = build_pivot_graph(op_b.plan_context())?;
     let compiled_b = compile_graph_with_operation_metrics(
@@ -3452,7 +3486,7 @@ async fn pinned_function_handle_failure_and_sibling_operation_isolation() -> Tes
 
     // 1. Discover pins the first implementation. Re-register before bind. Valid handle preserves
     //    the original binding, while a missing pinned handle fails explicitly without falling back.
-    let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let discover_req = FunctionDiscoverLookupRequest {
         site: SiteId(1),
         expression: ExpressionId(0),
@@ -3509,7 +3543,7 @@ async fn pinned_function_handle_failure_and_sibling_operation_isolation() -> Tes
         arguments: vec![FunctionBindArgumentDescriptor {
             field: arg_field.clone(),
             alias: None,
-            lambda_params: None,
+            lambda_parameters: None,
             literal_value: None,
             constant_fragment: None,
         }],
@@ -3562,7 +3596,7 @@ async fn pinned_function_handle_failure_and_sibling_operation_isolation() -> Tes
         let range = add_range(&mut graph, 0, 1, 1)?;
         let lit = add_int32_lit(&mut graph, 3, Origin::none())?;
         let sym = pe(graph.intern_symbol(fn_name))?;
-        let call = pe(graph.build_named_call(
+        let call = pe(graph.add_named_call(
             vec![sym],
             vec![CallArgument {
                 name: None,
@@ -3591,7 +3625,7 @@ async fn pinned_function_handle_failure_and_sibling_operation_isolation() -> Tes
         Ok(graph)
     };
 
-    let parent_op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let parent_op = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let sibling_a = parent_op.child();
     context.register_udf(ScalarUDF::from(CountingUdf::new(
         "sib_fn",
@@ -3943,7 +3977,7 @@ async fn semantic_argument_types_coercions_and_strict_kernel_mismatches() -> Tes
 async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_masks() -> TestResult
 {
     use datafusion_expr::{ScalarUDF, Volatility};
-    use sail_plan_core::graph::{Aggregate, AggregateMode, GroupingSetExpr};
+    use sail_plan_core::graph::{Aggregate, AggregateMode, GroupingSetExpression};
 
     let context = create_test_context()?;
     let counter = Arc::new(AtomicUsize::new(0));
@@ -3963,13 +3997,13 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
     //    distinct physical slots and distinct slot masks (`[[false, true], [true, false]]`),
     //    and execute twice (once per occurrence).
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let fn_sym = pe(graph.intern_symbol("vol_group_udf"))?;
         let lit1 = add_int32_lit(&mut graph, 5, Origin::none())?;
         let lit2 = add_int32_lit(&mut graph, 5, Origin::none())?;
-        let occ1 = pe(graph.build_named_call(
+        let occ1 = pe(graph.add_named_call(
             vec![fn_sym],
             vec![CallArgument {
                 name: None,
@@ -3983,7 +4017,7 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
             Vec::new(),
             Origin::none(),
         ))?;
-        let occ2 = pe(graph.build_named_call(
+        let occ2 = pe(graph.add_named_call(
             vec![fn_sym],
             vec![CallArgument {
                 name: None,
@@ -3998,7 +4032,7 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
             Origin::none(),
         ))?;
         let gs = pe(graph.add_expression(Expression::new(
-            ExpressionKind::GroupingSet(GroupingSetExpr::GroupingSets(vec![
+            ExpressionKind::GroupingSet(GroupingSetExpression::GroupingSets(vec![
                 vec![occ1],
                 vec![occ2],
             ])),
@@ -4006,7 +4040,7 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
         )))?;
         let count_sym = pe(graph.intern_symbol("count"))?;
         let one = add_int32_lit(&mut graph, 1, Origin::none())?;
-        let cnt = pe(graph.build_system_call(
+        let cnt = pe(graph.add_system_call(
             count_sym,
             vec![CallArgument {
                 name: None,
@@ -4043,7 +4077,7 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
                 _ => None,
             })
             .ok_or("expected aggregate slot mapping")?;
-        assert_eq!(slot_mapping.flat_group_exprs.len(), 2);
+        assert_eq!(slot_mapping.flat_group_expressions.len(), 2);
         assert_eq!(
             slot_mapping.grouping_set_masks,
             vec![vec![false, true], vec![true, false]]
@@ -4060,21 +4094,22 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
     // 2. Control: a shareable pure duplicate (`id` column) in different grouping sets shares
     //    a single physical slot (`[[false], [false]]`).
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let id_sym = pe(graph.intern_symbol("id"))?;
-        let c1 =
-            pe(graph.build_unresolved_column(Vec::new(), id_sym, None, false, Origin::none()))?;
-        let c2 =
-            pe(graph.build_unresolved_column(Vec::new(), id_sym, None, false, Origin::none()))?;
+        let c1 = pe(graph.add_unresolved_column(Vec::new(), id_sym, None, false, Origin::none()))?;
+        let c2 = pe(graph.add_unresolved_column(Vec::new(), id_sym, None, false, Origin::none()))?;
         let gs = pe(graph.add_expression(Expression::new(
-            ExpressionKind::GroupingSet(GroupingSetExpr::GroupingSets(vec![vec![c1], vec![c2]])),
+            ExpressionKind::GroupingSet(GroupingSetExpression::GroupingSets(vec![
+                vec![c1],
+                vec![c2],
+            ])),
             Origin::none(),
         )))?;
         let count_sym = pe(graph.intern_symbol("count"))?;
         let one = add_int32_lit(&mut graph, 1, Origin::none())?;
-        let cnt = pe(graph.build_system_call(
+        let cnt = pe(graph.add_system_call(
             count_sym,
             vec![CallArgument {
                 name: None,
@@ -4111,7 +4146,7 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
                 _ => None,
             })
             .ok_or("expected aggregate slot mapping")?;
-        assert_eq!(slot_mapping.flat_group_exprs.len(), 1);
+        assert_eq!(slot_mapping.flat_group_expressions.len(), 1);
         assert_eq!(
             slot_mapping.grouping_set_masks,
             vec![vec![false], vec![false]]
@@ -4121,13 +4156,13 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
     // 3. Invalid CUBE dimension (e.g. 64 items) must fail cleanly without shifting overflow or
     //    huge memory allocation.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let id_sym = pe(graph.intern_symbol("id"))?;
         let mut cube_items = Vec::with_capacity(64);
         for _ in 0..64 {
-            cube_items.push(pe(graph.build_unresolved_column(
+            cube_items.push(pe(graph.add_unresolved_column(
                 Vec::new(),
                 id_sym,
                 None,
@@ -4136,12 +4171,12 @@ async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_ma
             ))?);
         }
         let gs = pe(graph.add_expression(Expression::new(
-            ExpressionKind::GroupingSet(GroupingSetExpr::Cube(cube_items)),
+            ExpressionKind::GroupingSet(GroupingSetExpression::Cube(cube_items)),
             Origin::none(),
         )))?;
         let count_sym = pe(graph.intern_symbol("count"))?;
         let one = add_int32_lit(&mut graph, 1, Origin::none())?;
-        let cnt = pe(graph.build_system_call(
+        let cnt = pe(graph.add_system_call(
             count_sym,
             vec![CallArgument {
                 name: None,
@@ -4228,7 +4263,7 @@ async fn operation_stable_builtins_and_aliases_specialize_consistently() -> Test
         let mut items = Vec::with_capacity(stable_fns.len());
         for &fn_name in &stable_fns {
             let sym = pe(graph.intern_symbol(fn_name))?;
-            let call = pe(graph.build_named_call(
+            let call = pe(graph.add_named_call(
                 vec![sym],
                 Vec::new(),
                 false,
@@ -4297,7 +4332,7 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
             let mut target_graph = PlanGraph::from_empty(plan_ctx.clone(), false, Origin::none());
             let range = add_range(&mut target_graph, 0, 10, 1)?;
             let id_sym = pe(target_graph.intern_symbol("id"))?;
-            let id_col = pe(target_graph.build_unresolved_column(
+            let id_col = pe(target_graph.add_unresolved_column(
                 Vec::new(),
                 id_sym,
                 None,
@@ -4351,12 +4386,12 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
         ExplainMode::Verbose,
     ] {
         // Entry 1: `explain_graph_with_operation`
-        let op1 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op1 = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let (target1, _) = build_target_and_explain(op1.plan_context(), mode)?;
         let text1 = explain_graph_with_operation(op1, OriginMap::new(), target1, mode).await?;
 
         // Entry 2: direct `build_graph_with_operation`
-        let op2 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op2 = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let (_, explain2) = build_target_and_explain(op2.plan_context(), mode)?;
         let built2 = build_graph_with_operation(op2, OriginMap::new(), explain2).await?;
         let text2 = read_explain_string(
@@ -4364,7 +4399,7 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
         )?;
 
         // Entry 3: explicit `compile -> build`
-        let op3 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op3 = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let (_, explain3) = build_target_and_explain(op3.plan_context(), mode)?;
         let compiled3 = compile(op3, explain3).await?;
         let built3 = build(&context, &compiled3).await?;
@@ -4373,7 +4408,7 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
         )?;
 
         // Entry 4: explicit `analyze -> optimize -> build`
-        let mut op4 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op4 = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let (_, explain4) = build_target_and_explain(op4.plan_context(), mode)?;
         let analyzed4 = analyze(&mut op4, explain4).await?;
         let compiled4 = optimize(op4, analyzed4).await?;
@@ -4415,7 +4450,7 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
     }
 
     // Ordinary non-EXPLAIN compilation captures zero explain observations.
-    let op_plain = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op_plain = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let (plain_target, _) = build_target_and_explain(op_plain.plan_context(), ExplainMode::Simple)?;
     let compiled_plain = compile(op_plain, plain_target).await?;
     assert!(compiled_plain.observations().is_none());
@@ -4690,11 +4725,11 @@ async fn handle_exhaustion_and_all_unsupported_command_dispositions() -> TestRes
 
     assert_eq!(unsupported_builders.len(), 17);
     for (label, builder) in unsupported_builders {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let kind = pe(builder(&mut graph))?;
-        let cmd = pe(graph.add_command(Command::with_site(kind, site, Origin::none())))?;
+        let cmd = pe(graph.add_command(Command::new(kind, Origin::none()).with_site(site)))?;
         pe(graph.set_command_root(cmd))?;
         let err = compile(op, graph)
             .await
@@ -4722,17 +4757,19 @@ async fn self_contained_command_requests_and_udtf_fragment_scaling() -> TestResu
 
     // 1. A suspended Command source request carries its own self-contained command_fragment and
     //    can be fulfilled after the original PlanGraph is dropped.
-    let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let request = {
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         // Add an unrelated relation to prove the command fragment compacts it away.
         let _unrelated = add_range(&mut graph, 0, 100, 1)?;
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Catalog(CatalogCommand::ListCatalogs(ListCatalogs { pattern: None })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Catalog(CatalogCommand::ListCatalogs(ListCatalogs { pattern: None })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         match start(ScheduleMode::Analyze, graph) {
             PlanningProgress::Suspended { mut requests, .. } => requests.remove(0),
@@ -4911,15 +4948,17 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
         let sys_sym = pe(graph.intern_symbol("system"))?;
         let proc_sym = pe(graph.intern_symbol("probe_proc"))?;
         let arg = build_arg(&mut graph)?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Procedure(ProcedureCommand::CallProcedure(CallProcedure {
-                procedure: ObjectName::new(vec![sys_sym, proc_sym]),
-                arguments: vec![arg],
-                named_arguments: Vec::new(),
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Procedure(ProcedureCommand::CallProcedure(CallProcedure {
+                    procedure: ObjectName::new(vec![sys_sym, proc_sym]),
+                    arguments: vec![arg],
+                    named_arguments: Vec::new(),
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         Ok(graph)
     };
@@ -4934,7 +4973,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
         let make_udf_arg = |graph: &mut PlanGraph| -> TestResult<ExpressionId> {
             let fn_sym = pe(graph.intern_symbol("probe_guard_udf"))?;
             let lit = add_int32_lit(graph, 7, Origin::none())?;
-            pe(graph.build_named_call(
+            pe(graph.add_named_call(
                 vec![fn_sym],
                 vec![CallArgument {
                     name: None,
@@ -4950,7 +4989,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             ))
         };
 
-        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph = build_proc_call_graph(op.plan_context(), &make_udf_arg)?;
         let analyze_err = analyze(&mut op, graph)
             .await
@@ -4962,7 +5001,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
         );
         assert_eq!(counter.load(Ordering::SeqCst), 0);
 
-        let op_compile = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_compile = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph_compile = build_proc_call_graph(op_compile.plan_context(), &make_udf_arg)?;
         let err = compile(op_compile, graph_compile)
             .await
@@ -4974,7 +5013,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
         );
         assert_eq!(counter.load(Ordering::SeqCst), 0);
 
-        let op_exp = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_exp = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph_exp = build_proc_call_graph(op_exp.plan_context(), &make_udf_arg)?;
         let exp_err =
             explain_graph_with_operation(op_exp, OriginMap::new(), graph_exp, ExplainMode::Simple)
@@ -5008,7 +5047,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
                 Origin::none(),
             )))
         };
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph = build_proc_call_graph(op.plan_context(), &make_div_zero_arg)?;
         let res = compile(op, graph).await;
         if ansi_mode {
@@ -5062,7 +5101,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             let lit_true = add_bool_lit(graph, true, Origin::none())?;
             let fn_sym = pe(graph.intern_symbol("probe_guard_udf"))?;
             let udf_arg = add_int32_lit(graph, 1, Origin::none())?;
-            let udf_call_a = pe(graph.build_named_call(
+            let udf_call_a = pe(graph.add_named_call(
                 vec![fn_sym],
                 vec![CallArgument {
                     name: None,
@@ -5076,7 +5115,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
                 Vec::new(),
                 Origin::none(),
             ))?;
-            let udf_call_b = pe(graph.build_named_call(
+            let udf_call_b = pe(graph.add_named_call(
                 vec![fn_sym],
                 vec![CallArgument {
                     name: None,
@@ -5102,12 +5141,12 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
                         (lit_true, forty_two),
                         (non_lit_false, udf_call_b),
                     ],
-                    else_expr: Some(ninety_nine),
+                    else_expression: Some(ninety_nine),
                 }),
                 Origin::none(),
             )))
         };
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let graph = build_proc_call_graph(op.plan_context(), &make_searched_case_arg)?;
         let compiled = compile(op, graph).await?;
         let built = build(&context, &compiled).await?;
@@ -5226,14 +5265,14 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             ansi_mode: true,
             ..ServicePlanConfig::default()
         };
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let tbl_sym = pe(graph.intern_symbol("part_tbl"))?;
         let col_sym = pe(graph.intern_symbol("p"))?;
         let fn_sym = pe(graph.intern_symbol("probe_guard_udf"))?;
         let lit = add_int32_lit(&mut graph, 1, Origin::none())?;
-        let call = pe(graph.build_named_call(
+        let call = pe(graph.add_named_call(
             vec![fn_sym],
             vec![CallArgument {
                 name: None,
@@ -5247,17 +5286,19 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             Vec::new(),
             Origin::none(),
         ))?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Catalog(CatalogCommand::ShowPartitions(ShowPartitions {
-                table: ObjectName::new(vec![tbl_sym]),
-                partition: vec![PartitionItem {
-                    column: col_sym,
-                    value: Some(call),
-                }],
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Catalog(CatalogCommand::ShowPartitions(ShowPartitions {
+                    table: ObjectName::new(vec![tbl_sym]),
+                    partition: vec![PartitionItem {
+                        column: col_sym,
+                        value: Some(call),
+                    }],
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let err = compile(op, graph)
             .await
@@ -5272,7 +5313,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
 
         // Eligible failing constant (`1 / 0`) in ANSI mode surfaces its evaluation error rather
         // than the non-foldable rejection message.
-        let op_fail = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_fail = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph_fail = PlanGraph::from_empty(op_fail.plan_context(), false, Origin::none());
         let site_fail = pe(graph_fail.allocate_site_id())?;
         let tbl_sym_fail = pe(graph_fail.intern_symbol("part_tbl"))?;
@@ -5287,17 +5328,19 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             },
             Origin::none(),
         )))?;
-        let cmd_fail = pe(graph_fail.add_command(Command::with_site(
-            CommandKind::Catalog(CatalogCommand::ShowPartitions(ShowPartitions {
-                table: ObjectName::new(vec![tbl_sym_fail]),
-                partition: vec![PartitionItem {
-                    column: col_sym_fail,
-                    value: Some(div_zero),
-                }],
-            })),
-            site_fail,
-            Origin::none(),
-        )))?;
+        let cmd_fail = pe(graph_fail.add_command(
+            Command::new(
+                CommandKind::Catalog(CatalogCommand::ShowPartitions(ShowPartitions {
+                    table: ObjectName::new(vec![tbl_sym_fail]),
+                    partition: vec![PartitionItem {
+                        column: col_sym_fail,
+                        value: Some(div_zero),
+                    }],
+                })),
+                Origin::none(),
+            )
+            .with_site(site_fail),
+        ))?;
         pe(graph_fail.set_command_root(cmd_fail))?;
         let fail_err = compile(op_fail, graph_fail)
             .await
@@ -5318,7 +5361,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             ansi_mode,
             ..ServicePlanConfig::default()
         };
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let t_lit = add_bool_lit(&mut graph, true, Origin::none())?;
@@ -5334,7 +5377,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             Origin::none(),
         )))?;
         let if_sym = pe(graph.intern_symbol("if"))?;
-        let if_call = pe(graph.build_named_call(
+        let if_call = pe(graph.add_named_call(
             vec![if_sym],
             vec![
                 CallArgument {
@@ -5359,7 +5402,7 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             Origin::none(),
         ))?;
         let coal_sym = pe(graph.intern_symbol("coalesce"))?;
-        let coal_call = pe(graph.build_named_call(
+        let coal_call = pe(graph.add_named_call(
             vec![coal_sym],
             vec![
                 CallArgument {
@@ -5427,7 +5470,7 @@ async fn pinned_aggregate_missing_handle_and_two_signatures() -> TestResult {
         calls: Arc::clone(&calls_v1),
     }));
 
-    let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut op = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let discover_req = FunctionDiscoverLookupRequest {
         site: SiteId(10),
         expression: ExpressionId(0),
@@ -5483,7 +5526,7 @@ async fn pinned_aggregate_missing_handle_and_two_signatures() -> TestResult {
             arguments: vec![FunctionBindArgumentDescriptor {
                 field: GraphField::new(name, ty, true),
                 alias: None,
-                lambda_params: None,
+                lambda_parameters: None,
                 literal_value: None,
                 constant_fragment: None,
             }],
@@ -5532,7 +5575,7 @@ async fn pinned_aggregate_missing_handle_and_two_signatures() -> TestResult {
         arguments: vec![FunctionBindArgumentDescriptor {
             field: GraphField::new(name, ty, true),
             alias: None,
-            lambda_params: None,
+            lambda_parameters: None,
             literal_value: None,
             constant_fragment: None,
         }],
@@ -5676,7 +5719,7 @@ async fn semantic_coercions_mixed_decimals_nested_types_metadata_and_analyzed_vs
             ansi_mode: true,
             ..ServicePlanConfig::default()
         };
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let scan = add_named_scan(&mut graph, &["coerce_check_tbl"], Origin::none())?;
         let c_i32 = add_col(&mut graph, &[], "i32", Origin::none())?;
@@ -5684,7 +5727,7 @@ async fn semantic_coercions_mixed_decimals_nested_types_metadata_and_analyzed_vs
         let c_d = add_col(&mut graph, &[], "d", Origin::none())?;
         let c_i32_2 = add_col(&mut graph, &[], "i32", Origin::none())?;
         let coal_sym = pe(graph.intern_symbol("coalesce"))?;
-        let coal = pe(graph.build_named_call(
+        let coal = pe(graph.add_named_call(
             vec![coal_sym],
             vec![
                 CallArgument {
@@ -5832,7 +5875,7 @@ async fn semantic_coercions_mixed_decimals_nested_types_metadata_and_analyzed_vs
             ansi_mode,
             ..ServicePlanConfig::default()
         };
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let bad_str = add_string_lit(&mut graph, "not_an_int", Origin::none())?;
@@ -5877,7 +5920,7 @@ async fn semantic_coercions_mixed_decimals_nested_types_metadata_and_analyzed_vs
 
 #[tokio::test]
 async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing() -> TestResult {
-    use sail_plan_core::graph::{Aggregate, AggregateMode, GroupingSetExpr};
+    use sail_plan_core::graph::{Aggregate, AggregateMode, GroupingSetExpression};
 
     let context = create_test_context()?;
     let config = ServicePlanConfig {
@@ -5892,7 +5935,7 @@ async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing(
         let div_sym = pe(graph.intern_symbol("/"))?;
         let one_a = add_int32_lit(&mut graph, 10, Origin::none())?;
         let id_a = add_col(&mut graph, &[], "id", Origin::none())?;
-        let div_a = pe(graph.build_named_call(
+        let div_a = pe(graph.add_named_call(
             vec![div_sym],
             vec![
                 CallArgument {
@@ -5914,7 +5957,7 @@ async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing(
         ))?;
         let one_b = add_int32_lit(&mut graph, 10, Origin::none())?;
         let id_b = add_col(&mut graph, &[], "id", Origin::none())?;
-        let div_b = pe(graph.build_named_call(
+        let div_b = pe(graph.add_named_call(
             vec![div_sym],
             vec![
                 CallArgument {
@@ -5935,7 +5978,7 @@ async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing(
             Origin::none(),
         ))?;
         let gs = pe(graph.add_expression(Expression::new(
-            ExpressionKind::GroupingSet(GroupingSetExpr::GroupingSets(vec![
+            ExpressionKind::GroupingSet(GroupingSetExpression::GroupingSets(vec![
                 vec![div_a],
                 vec![div_b],
             ])),
@@ -5943,7 +5986,7 @@ async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing(
         )))?;
         let count_sym = pe(graph.intern_symbol("count"))?;
         let one = add_int32_lit(&mut graph, 1, Origin::none())?;
-        let cnt = pe(graph.build_system_call(
+        let cnt = pe(graph.add_system_call(
             count_sym,
             vec![CallArgument {
                 name: None,
@@ -5975,7 +6018,7 @@ async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing(
     // With `id = 0` in ANSI mode, compilation and EXPLAIN must succeed (error happens only at
     // execution time), while the deterministic fallible grouping key shares one slot across both
     // grouping sets.
-    let op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let graph = build_fallible_gs_graph(op.plan_context(), 0)?;
     let compiled = compile(op, graph).await?;
     let slot_mapping = compiled
@@ -5987,7 +6030,7 @@ async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing(
             _ => None,
         })
         .ok_or("expected aggregate slot mapping")?;
-    assert_eq!(slot_mapping.flat_group_exprs.len(), 1);
+    assert_eq!(slot_mapping.flat_group_expressions.len(), 1);
     assert_eq!(
         slot_mapping.grouping_set_masks,
         vec![vec![false], vec![false]]
@@ -6001,7 +6044,7 @@ async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing(
     );
 
     // With `id = 2`, execution succeeds and produces 2 rows (one per grouping set).
-    let op_ok = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op_ok = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let graph_ok = build_fallible_gs_graph(op_ok.plan_context(), 2)?;
     let batches =
         collect_batches(execute_graph_with_operation(op_ok, OriginMap::new(), graph_ok).await?)
@@ -6042,7 +6085,7 @@ async fn centralized_lookup_namespaces_aliases_table_functions_and_pivot_shadowi
     //    `session.abs` and `system.session.abs` select the user UDF, aliases resolve cleanly,
     //    and unknown qualified namespaces (`other_db.abs`) are rejected.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let neg5_a = add_int32_lit(&mut graph, -5, Origin::none())?;
@@ -6057,7 +6100,7 @@ async fn centralized_lookup_namespaces_aliases_table_functions_and_pivot_shadowi
         let abs_sym = pe(graph.intern_symbol("abs"))?;
         let lcase_sym = pe(graph.intern_symbol("lcase"))?;
 
-        let c_sys_builtin = pe(graph.build_named_call(
+        let c_sys_builtin = pe(graph.add_named_call(
             vec![sys_sym, builtin_sym, abs_sym],
             vec![CallArgument {
                 name: None,
@@ -6071,7 +6114,7 @@ async fn centralized_lookup_namespaces_aliases_table_functions_and_pivot_shadowi
             Vec::new(),
             Origin::none(),
         ))?;
-        let c_builtin = pe(graph.build_named_call(
+        let c_builtin = pe(graph.add_named_call(
             vec![builtin_sym, abs_sym],
             vec![CallArgument {
                 name: None,
@@ -6085,7 +6128,7 @@ async fn centralized_lookup_namespaces_aliases_table_functions_and_pivot_shadowi
             Vec::new(),
             Origin::none(),
         ))?;
-        let c_session = pe(graph.build_named_call(
+        let c_session = pe(graph.add_named_call(
             vec![session_sym, abs_sym],
             vec![CallArgument {
                 name: None,
@@ -6099,7 +6142,7 @@ async fn centralized_lookup_namespaces_aliases_table_functions_and_pivot_shadowi
             Vec::new(),
             Origin::none(),
         ))?;
-        let c_sys_session = pe(graph.build_named_call(
+        let c_sys_session = pe(graph.add_named_call(
             vec![sys_sym, session_sym, abs_sym],
             vec![CallArgument {
                 name: None,
@@ -6113,7 +6156,7 @@ async fn centralized_lookup_namespaces_aliases_table_functions_and_pivot_shadowi
             Vec::new(),
             Origin::none(),
         ))?;
-        let c_alias = pe(graph.build_named_call(
+        let c_alias = pe(graph.add_named_call(
             vec![lcase_sym],
             vec![CallArgument {
                 name: None,
@@ -6213,13 +6256,13 @@ async fn centralized_lookup_namespaces_aliases_table_functions_and_pivot_shadowi
 
     // Unknown qualified namespace (`other_db.abs`) must not fall back to built-ins.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let neg5 = add_int32_lit(&mut graph, -5, Origin::none())?;
         let db_sym = pe(graph.intern_symbol("other_db"))?;
         let abs_sym = pe(graph.intern_symbol("abs"))?;
-        let bad_call = pe(graph.build_named_call(
+        let bad_call = pe(graph.add_named_call(
             vec![db_sym, abs_sym],
             vec![CallArgument {
                 name: None,
@@ -6265,14 +6308,14 @@ async fn centralized_lookup_namespaces_aliases_table_functions_and_pivot_shadowi
         )?;
         register_mem_table(&context, "pivot_shadow_sales", sales_batch).await?;
 
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let scan = add_named_scan(&mut graph, &["pivot_shadow_sales"], Origin::none())?;
         let dept_col = add_col(&mut graph, &[], "dept", Origin::none())?;
         let qtr_col = add_col(&mut graph, &[], "qtr", Origin::none())?;
         let rev_col = add_col(&mut graph, &[], "rev", Origin::none())?;
         let sum_sym = pe(graph.intern_symbol("sum"))?;
-        let sum_call = pe(graph.build_named_call(
+        let sum_call = pe(graph.add_named_call(
             vec![sum_sym],
             vec![CallArgument {
                 name: None,
@@ -6338,7 +6381,7 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
             let qtr_col = add_col(&mut target, &[], "qtr", Origin::none())?;
             let rev_col = add_col(&mut target, &[], "rev", Origin::none())?;
             let sum_sym = pe(target.intern_symbol("sum"))?;
-            let sum_call = pe(target.build_named_call(
+            let sum_call = pe(target.add_named_call(
                 vec![sum_sym],
                 vec![CallArgument {
                     name: None,
@@ -6391,7 +6434,7 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
     // Compare Extended and Verbose explain across compile->build and analyze->optimize->build
     // on a PIVOT query, verifying single pivot read and equal request counts.
     for mode in [ExplainMode::Extended, ExplainMode::Verbose] {
-        let op_compile = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op_compile = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let (_, g_compile) = build_pivot_and_explain(op_compile.plan_context(), mode)?;
         let mut metrics_compile = PlanningMetrics::default();
         let compiled = compile_graph_with_operation_metrics(
@@ -6409,7 +6452,7 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
             .await?,
         )?;
 
-        let mut op_split = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut op_split = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut origins_split = OriginMap::new();
         let (_, g_split) = build_pivot_and_explain(op_split.plan_context(), mode)?;
         let mut metrics_analyze = PlanningMetrics::default();
@@ -6451,25 +6494,27 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
     // EXPLAIN of a mutating DDL command (`CreateTemporaryView`) must perform zero catalog
     // mutations during analysis, build, or EXPLAIN execution.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 0, 1, 1)?;
         let view_sym = pe(graph.intern_symbol("never_created_by_explain_view"))?;
         let site = pe(graph.allocate_site_id())?;
-        let ddl_cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
-                view: view_sym,
-                is_global: false,
-                input: range,
-                columns: None,
-                if_not_exists: false,
-                replace: true,
-                comment: None,
-                properties: Vec::new(),
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let ddl_cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
+                    view: view_sym,
+                    is_global: false,
+                    input: range,
+                    columns: None,
+                    if_not_exists: false,
+                    replace: true,
+                    comment: None,
+                    properties: Vec::new(),
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         let exp_cmd = pe(graph.add_command(Command::new(
             CommandKind::Explain(Explain {
                 mode: ExplainMode::Extended,
@@ -6508,7 +6553,7 @@ async fn write_batched_scoped_expressions_scaling() -> TestResult {
         let config = config.clone();
         let kernels = Arc::clone(&kernels);
         async move {
-            let op = new_native_op(&context, &config, Arc::clone(&kernels));
+            let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
             let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
             let i32_ty = pe(graph.add_data_type(GraphDataType::Int32))?;
             let id_sym = pe(graph.intern_symbol("id"))?;
@@ -6636,7 +6681,7 @@ async fn write_batched_scoped_expressions_scaling() -> TestResult {
 
     // Invalid cross-scope reference (`Target` referencing source-only `c_0`) must fail.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let i32_ty = pe(graph.add_data_type(GraphDataType::Int32))?;
         let id_sym = pe(graph.intern_symbol("id"))?;
@@ -6766,19 +6811,21 @@ async fn command_effects_independent_flags_drop_table_and_explain_read_only() ->
         let kernels = Arc::clone(&kernels);
         let tbl = tbl.to_string();
         async move {
-            let op = new_native_op(&context, &config, kernels);
+            let op = new_direct_operation(&context, &config, kernels);
             let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
             let site = pe(graph.allocate_site_id())?;
             let sym = pe(graph.intern_symbol(&tbl))?;
-            let cmd = pe(graph.add_command(Command::with_site(
-                CommandKind::Catalog(CatalogCommand::DropTable(DropTable {
-                    table: ObjectName::new(vec![sym]),
-                    if_exists: false,
-                    purge: false,
-                })),
-                site,
-                Origin::none(),
-            )))?;
+            let cmd = pe(graph.add_command(
+                Command::new(
+                    CommandKind::Catalog(CatalogCommand::DropTable(DropTable {
+                        table: ObjectName::new(vec![sym]),
+                        if_exists: false,
+                        purge: false,
+                    })),
+                    Origin::none(),
+                )
+                .with_site(site),
+            ))?;
             pe(graph.set_command_root(cmd))?;
             let compiled = compile(op, graph).await?;
             let PlanRoot::Command(root_cmd) = compiled.graph().root() else {
@@ -6803,19 +6850,21 @@ async fn command_effects_independent_flags_drop_table_and_explain_read_only() ->
     );
 
     // Explain wrapping a mutating DropTable remains strictly read-only.
-    let op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
     let site = pe(graph.allocate_site_id())?;
     let sym = pe(graph.intern_symbol("mgr_drop_tbl"))?;
-    let drop_cmd = pe(graph.add_command(Command::with_site(
-        CommandKind::Catalog(CatalogCommand::DropTable(DropTable {
-            table: ObjectName::new(vec![sym]),
-            if_exists: false,
-            purge: false,
-        })),
-        site,
-        Origin::none(),
-    )))?;
+    let drop_cmd = pe(graph.add_command(
+        Command::new(
+            CommandKind::Catalog(CatalogCommand::DropTable(DropTable {
+                table: ObjectName::new(vec![sym]),
+                if_exists: false,
+                purge: false,
+            })),
+            Origin::none(),
+        )
+        .with_site(site),
+    ))?;
     let explain_cmd = pe(graph.add_command(Command::new(
         CommandKind::Explain(Explain {
             mode: ExplainMode::Simple,
@@ -6846,28 +6895,30 @@ async fn write_to_format_path_rewrites_create_table_to_path_insert_in_graph() ->
     let temp_dir = tempfile::tempdir()?;
     let out_path = temp_dir.path().join("format_path_out");
 
-    let op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
     let range = add_range(&mut graph, 0, 3, 1)?;
     let site = pe(graph.allocate_site_id())?;
     let fmt_sym = pe(graph.intern_symbol("json"))?;
     let path_sym = pe(graph.intern_symbol(&out_path.to_string_lossy()))?;
-    let cmd = pe(graph.add_command(Command::with_site(
-        CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
-            name: ObjectName::new(vec![fmt_sym, path_sym]),
-            definition: TableDefinition::default(),
-            mode: GraphCreateTableMode::Create,
-            contents: TableContents::Query(WriteInput {
-                relation: range,
-                mapping: ColumnMapping::ByName,
-                options: WriteOptions::default(),
-            }),
-            empty_result: true,
-            allow_format_path_write: true,
-        })),
-        site,
-        Origin::none(),
-    )))?;
+    let cmd = pe(graph.add_command(
+        Command::new(
+            CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
+                name: ObjectName::new(vec![fmt_sym, path_sym]),
+                definition: TableDefinition::default(),
+                mode: GraphCreateTableMode::Create,
+                contents: TableContents::Query(WriteInput {
+                    relation: range,
+                    mapping: ColumnMapping::ByName,
+                    options: WriteOptions::default(),
+                }),
+                empty_result: true,
+                allow_format_path_write: true,
+            })),
+            Origin::none(),
+        )
+        .with_site(site),
+    ))?;
     pe(graph.set_command_root(cmd))?;
 
     let mut metrics = PlanningMetrics::default();
@@ -6928,30 +6979,32 @@ async fn skipped_table_save_and_temp_view_leases_exclude_inactive_body_scans() -
     // 1. saveAsTable(IgnoreIfExists) on an existing table skips execution, clears executable
     //    inputs, and excludes the inactive source scan from the execution lease.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let scan = add_named_scan(&mut graph, &["lease_src_tbl"], Origin::none())?;
         let site = pe(graph.allocate_site_id())?;
         let tbl_sym = pe(graph.intern_symbol("existing_save_tbl"))?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Write(WriteCommand::Insert(Insert {
-                target: WriteTarget::Table(ObjectName::new(vec![tbl_sym])),
-                input: WriteInput {
-                    relation: scan,
-                    mapping: ColumnMapping::ByName,
-                    options: WriteOptions::default(),
-                },
-                mode: InsertMode::Append,
-                partition: PartitionSpec::default(),
-                existence: WriteExistencePolicy::TableSave {
-                    save_mode: Some(WriteSaveMode::IgnoreIfExists),
-                },
-                is_sql_insert: false,
-                resolve_format_path: true,
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Write(WriteCommand::Insert(Insert {
+                    target: WriteTarget::Table(ObjectName::new(vec![tbl_sym])),
+                    input: WriteInput {
+                        relation: scan,
+                        mapping: ColumnMapping::ByName,
+                        options: WriteOptions::default(),
+                    },
+                    mode: InsertMode::Append,
+                    partition: PartitionSpec::default(),
+                    existence: WriteExistencePolicy::TableSave {
+                        save_mode: Some(WriteSaveMode::IgnoreIfExists),
+                    },
+                    is_sql_insert: false,
+                    resolve_format_path: true,
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let compiled = compile(op, graph).await?;
         let PlanRoot::Command(root_cmd) = compiled.graph().root() else {
@@ -6975,25 +7028,27 @@ async fn skipped_table_save_and_temp_view_leases_exclude_inactive_body_scans() -
     // 2. CreateTemporaryView records empty executable inputs so body scans are not retained
     //    in the command execution lease.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let scan = add_named_scan(&mut graph, &["lease_src_tbl"], Origin::none())?;
         let site = pe(graph.allocate_site_id())?;
         let view_sym = pe(graph.intern_symbol("lease_tmp_v"))?;
-        let cmd = pe(graph.add_command(Command::with_site(
-            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
-                view: view_sym,
-                is_global: false,
-                input: scan,
-                columns: None,
-                if_not_exists: false,
-                replace: true,
-                comment: None,
-                properties: Vec::new(),
-            })),
-            site,
-            Origin::none(),
-        )))?;
+        let cmd = pe(graph.add_command(
+            Command::new(
+                CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
+                    view: view_sym,
+                    is_global: false,
+                    input: scan,
+                    columns: None,
+                    if_not_exists: false,
+                    replace: true,
+                    comment: None,
+                    properties: Vec::new(),
+                })),
+                Origin::none(),
+            )
+            .with_site(site),
+        ))?;
         pe(graph.set_command_root(cmd))?;
         let compiled = compile(op, graph).await?;
         let reachable = collect_reachable_resources(compiled.graph())?;
@@ -7007,7 +7062,7 @@ async fn skipped_table_save_and_temp_view_leases_exclude_inactive_body_scans() -
     // 3. A skipped command with a ConstantBool(true) result contract still produces its
     //    Boolean status row rather than an empty batch.
     {
-        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let res_sym = pe(graph.intern_symbol("result"))?;
         let bool_ty = pe(graph.add_data_type(GraphDataType::Boolean))?;
@@ -7047,7 +7102,7 @@ async fn analyze_expressions_isolates_shared_roots_and_optional_proposals() -> T
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
-    let mut op = new_native_op(&context, &config, kernels);
+    let mut op = new_direct_operation(&context, &config, kernels);
 
     let target_schema = Schema::new(vec![
         Field::new("id", DataType::Int32, false),
@@ -7197,7 +7252,7 @@ async fn command_architecture_scheduled_normalization_and_rewrites()
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
-    let op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
     let one = add_int32_lit(&mut graph, 1, Origin::none())?;
     let rel = pe(graph.add_relation(Relation::new(
@@ -7208,25 +7263,27 @@ async fn command_architecture_scheduled_normalization_and_rewrites()
     )))?;
     let site = pe(graph.allocate_site_id())?;
     let tbl = pe(graph.intern_symbol("save_target_new"))?;
-    let cmd = pe(graph.add_command(Command::with_site(
-        CommandKind::Write(WriteCommand::Insert(Insert {
-            target: WriteTarget::Table(ObjectName::new(vec![tbl])),
-            input: WriteInput {
-                relation: rel,
-                mapping: ColumnMapping::ByName,
-                options: WriteOptions::default(),
-            },
-            mode: InsertMode::Overwrite,
-            partition: PartitionSpec::default(),
-            existence: WriteExistencePolicy::TableSave {
-                save_mode: Some(WriteSaveMode::Overwrite),
-            },
-            is_sql_insert: false,
-            resolve_format_path: false,
-        })),
-        site,
-        Origin::none(),
-    )))?;
+    let cmd = pe(graph.add_command(
+        Command::new(
+            CommandKind::Write(WriteCommand::Insert(Insert {
+                target: WriteTarget::Table(ObjectName::new(vec![tbl])),
+                input: WriteInput {
+                    relation: rel,
+                    mapping: ColumnMapping::ByName,
+                    options: WriteOptions::default(),
+                },
+                mode: InsertMode::Overwrite,
+                partition: PartitionSpec::default(),
+                existence: WriteExistencePolicy::TableSave {
+                    save_mode: Some(WriteSaveMode::Overwrite),
+                },
+                is_sql_insert: false,
+                resolve_format_path: false,
+            })),
+            Origin::none(),
+        )
+        .with_site(site),
+    ))?;
     pe(graph.set_command_root(cmd))?;
     let compiled = compile(op, graph).await?;
     let root_cmd = match compiled.plan.graph().root() {
@@ -7252,7 +7309,7 @@ async fn command_architecture_scheduled_normalization_and_rewrites()
 
     // 3. Option-derived `replaceUsing` on a path write is normalized into typed
     //    `InsertMode::ReplaceUsing` on the authoritative `PlanGraph` before `PhysicalPlan`.
-    let op_opt = new_native_op(&context, &config, Arc::clone(&kernels));
+    let op_opt = new_direct_operation(&context, &config, Arc::clone(&kernels));
     let mut graph_opt = PlanGraph::from_empty(op_opt.plan_context(), false, Origin::none());
     let one_opt = add_int32_lit(&mut graph_opt, 1, Origin::none())?;
     let rel_opt = pe(graph_opt.add_relation(Relation::new(
@@ -7270,30 +7327,32 @@ async fn command_architecture_scheduled_normalization_and_rewrites()
         key: opt_key,
         value: opt_val,
     });
-    let cmd_opt = pe(graph_opt.add_command(Command::with_site(
-        CommandKind::Write(WriteCommand::Insert(Insert {
-            target: WriteTarget::Path(PathTarget {
-                location: Some(loc_sym),
-                provider: None,
-                file_format: None,
-                local: false,
-                row_format: None,
-                is_directory_insert: false,
-            }),
-            input: WriteInput {
-                relation: rel_opt,
-                mapping: ColumnMapping::ByName,
-                options: write_opts,
-            },
-            mode: InsertMode::Overwrite,
-            partition: PartitionSpec::default(),
-            existence: WriteExistencePolicy::CreateIfAbsent,
-            is_sql_insert: false,
-            resolve_format_path: false,
-        })),
-        site_opt,
-        Origin::none(),
-    )))?;
+    let cmd_opt = pe(graph_opt.add_command(
+        Command::new(
+            CommandKind::Write(WriteCommand::Insert(Insert {
+                target: WriteTarget::Path(PathTarget {
+                    location: Some(loc_sym),
+                    provider: None,
+                    file_format: None,
+                    local: false,
+                    row_format: None,
+                    is_directory_insert: false,
+                }),
+                input: WriteInput {
+                    relation: rel_opt,
+                    mapping: ColumnMapping::ByName,
+                    options: write_opts,
+                },
+                mode: InsertMode::Overwrite,
+                partition: PartitionSpec::default(),
+                existence: WriteExistencePolicy::CreateIfAbsent,
+                is_sql_insert: false,
+                resolve_format_path: false,
+            })),
+            Origin::none(),
+        )
+        .with_site(site_opt),
+    ))?;
     pe(graph_opt.set_command_root(cmd_opt))?;
     let compiled_opt = compile(op_opt, graph_opt).await?;
     let opt_root = match compiled_opt.plan.graph().root() {
@@ -7340,29 +7399,33 @@ async fn command_architecture_scheduled_normalization_and_rewrites()
         Origin::none(),
     )))?;
     let create_tv_site = pe(g_explain.allocate_site_id())?;
-    let create_tv_cmd = pe(g_explain.add_command(Command::with_site(
-        CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
-            view: v2_sym,
-            is_global: false,
-            input: scan_rel,
-            columns: None,
-            if_not_exists: false,
-            replace: true,
-            comment: None,
-            properties: Vec::new(),
-        })),
-        create_tv_site,
-        Origin::none(),
-    )))?;
+    let create_tv_cmd = pe(g_explain.add_command(
+        Command::new(
+            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
+                view: v2_sym,
+                is_global: false,
+                input: scan_rel,
+                columns: None,
+                if_not_exists: false,
+                replace: true,
+                comment: None,
+                properties: Vec::new(),
+            })),
+            Origin::none(),
+        )
+        .with_site(create_tv_site),
+    ))?;
     let explain_site = pe(g_explain.allocate_site_id())?;
-    let explain_cmd = pe(g_explain.add_command(Command::with_site(
-        CommandKind::Explain(Explain {
-            target: PlanRoot::Command(create_tv_cmd),
-            mode: ExplainMode::Simple,
-        }),
-        explain_site,
-        Origin::none(),
-    )))?;
+    let explain_cmd = pe(g_explain.add_command(
+        Command::new(
+            CommandKind::Explain(Explain {
+                target: PlanRoot::Command(create_tv_cmd),
+                mode: ExplainMode::Simple,
+            }),
+            Origin::none(),
+        )
+        .with_site(explain_site),
+    ))?;
     pe(g_explain.set_command_root(explain_cmd))?;
     assert!(
         sail_plan_analyzer::analysis::command::is_temp_view_schema_stub_allowed(

@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::Array;
-use arrow::record_batch::RecordBatch;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::prelude::SessionContext;
-use datafusion_common::{DataFusionError, ScalarValue};
+use datafusion_common::{Result as DataFusionResult, ScalarValue, plan_datafusion_err, plan_err};
+use datafusion_expr::ColumnarValue;
 use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, PartitionTransform, TableColumnStatus,
 };
 use sail_data_source::listing::partition_write::format_partition_scalar_value;
+use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::kernel::build_physical_cast;
 use sail_plan_core::graph::{
@@ -27,6 +31,10 @@ use crate::operation::PlanningOperation;
 use crate::services::command::write::lake_write_capabilities;
 use crate::services::command::{symbol_string, symbol_strings};
 use crate::services::function::{ConstantEvalOutcome, evaluate_constant_expression};
+
+pub(crate) struct ResolvedInsertPartitions {
+    pub static_values: Vec<(usize, String, ScalarValue)>,
+}
 
 pub(crate) fn convert_partition_transform(
     graph: &PlanGraph,
@@ -191,10 +199,6 @@ pub(crate) fn evaluate_analyzed_insert_partitions(
     Ok(out)
 }
 
-pub(crate) struct ResolvedInsertPartitions {
-    pub static_values: Vec<(usize, String, ScalarValue)>,
-}
-
 pub(crate) fn resolve_insert_partition_clause(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -203,7 +207,7 @@ pub(crate) fn resolve_insert_partition_clause(
     target_columns: &[TableColumnStatus],
     partition_by: &[CatalogPartitionField],
     is_listing: bool,
-) -> datafusion_common::Result<ResolvedInsertPartitions> {
+) -> DataFusionResult<ResolvedInsertPartitions> {
     if partition.is_empty() {
         return Ok(ResolvedInsertPartitions {
             static_values: Vec::new(),
@@ -211,9 +215,7 @@ pub(crate) fn resolve_insert_partition_clause(
     }
     let supports_partition_writes = lake_write_capabilities(context, format).partition_writes;
     if !supports_partition_writes && !is_listing {
-        return Err(DataFusionError::Plan(format!(
-            "PARTITION for writes is not supported for format '{format}'"
-        )));
+        return plan_err!("PARTITION for writes is not supported for format '{format}'");
     }
     let names_equal = |left: &str, right: &str| {
         if config.case_sensitive {
@@ -222,21 +224,17 @@ pub(crate) fn resolve_insert_partition_clause(
             spark_case_insensitive_name_eq(left, right)
         }
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut static_values = Vec::new();
     for (ident, value_opt) in partition {
         let Some(part_idx) = partition_by
             .iter()
             .position(|p| names_equal(&p.column, ident.as_str()))
         else {
-            return Err(DataFusionError::Plan(format!(
-                "PARTITION clause cannot contain the non-partition column: {ident}"
-            )));
+            return plan_err!("PARTITION clause cannot contain the non-partition column: {ident}");
         };
         if !seen.insert(part_idx) {
-            return Err(DataFusionError::Plan(format!(
-                "duplicate partition column: {ident}"
-            )));
+            return plan_err!("duplicate partition column: {ident}");
         }
         if let Some(raw_scalar) = value_opt {
             let canonical_name = &partition_by[part_idx].column;
@@ -245,13 +243,10 @@ pub(crate) fn resolve_insert_partition_clause(
                 .enumerate()
                 .find(|(_, c)| names_equal(&c.name, canonical_name))
             else {
-                return Err(DataFusionError::Plan(format!(
-                    "partition column missing from table schema: {canonical_name}"
-                )));
+                return plan_err!("partition column missing from table schema: {canonical_name}");
             };
             let target_field = target.field();
             let scalar = coerce_static_partition_scalar(
-                context,
                 config,
                 raw_scalar.clone(),
                 &target_field,
@@ -263,129 +258,37 @@ pub(crate) fn resolve_insert_partition_clause(
     Ok(ResolvedInsertPartitions { static_values })
 }
 
-fn coerce_static_partition_scalar(
-    _context: &SessionContext,
-    config: &ServicePlanConfig,
-    raw_scalar: ScalarValue,
-    target_field: &arrow_schema::Field,
-    is_listing: bool,
-) -> datafusion_common::Result<ScalarValue> {
-    if raw_scalar.is_null() {
-        return ScalarValue::try_from(target_field.data_type());
-    }
-    let empty_schema = Arc::new(arrow_schema::Schema::empty());
-    let one_row = RecordBatch::try_new_with_options(
-        Arc::clone(&empty_schema),
-        vec![],
-        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
-    )?;
-    let utf8_field = arrow_schema::Field::new("p", arrow_schema::DataType::Utf8, true);
-    let phys_str = build_physical_cast(
-        Arc::new(Literal::new(raw_scalar)),
-        &utf8_field,
-        false,
-        true,
-        &config.session_timezone,
-        &empty_schema,
-    )
-    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    let str_scalar = match phys_str.evaluate(&one_row)? {
-        datafusion_expr::ColumnarValue::Scalar(s) => s,
-        datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
-            ScalarValue::try_from_array(&arr, 0)?
-        }
-        _ => ScalarValue::Utf8(None),
-    };
-    if str_scalar.is_null() {
-        return ScalarValue::try_from(target_field.data_type());
-    }
-    if is_listing && str_scalar.try_as_str() == Some(Some("")) {
-        return Err(DataFusionError::Plan(format!(
-            "static partition column {} cannot have an empty string value",
-            target_field.name()
-        )));
-    }
-    if matches!(
-        target_field.data_type(),
-        arrow_schema::DataType::Utf8
-            | arrow_schema::DataType::LargeUtf8
-            | arrow_schema::DataType::Utf8View
-    ) {
-        if target_field.data_type() == &str_scalar.data_type() {
-            return Ok(str_scalar);
-        }
-        let s = str_scalar.try_as_str().flatten().map(str::to_string);
-        return Ok(match target_field.data_type() {
-            arrow_schema::DataType::LargeUtf8 => ScalarValue::LargeUtf8(s),
-            arrow_schema::DataType::Utf8View => ScalarValue::Utf8View(s),
-            _ => ScalarValue::Utf8(s),
-        });
-    }
-    let text = str_scalar
-        .try_as_str()
-        .flatten()
-        .unwrap_or_default()
-        .to_string();
-    let ansi = config.store_assignment_policy != StoreAssignmentPolicy::Legacy;
-    if matches!(
-        target_field.data_type(),
-        arrow_schema::DataType::Boolean
-            | arrow_schema::DataType::Float32
-            | arrow_schema::DataType::Float64
-    ) && text != DEFAULT_PARTITION_NAME
-    {
-        return sail_data_source::listing::cast_catalog_partition_value(
-            text,
-            target_field.data_type(),
-            ansi,
-            &config.session_timezone,
-        );
-    }
-    let phys_target = build_physical_cast(
-        Arc::new(Literal::new(ScalarValue::Utf8(Some(text)))),
-        target_field,
-        false,
-        ansi,
-        &config.session_timezone,
-        &empty_schema,
-    )
-    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    match phys_target.evaluate(&one_row)? {
-        datafusion_expr::ColumnarValue::Scalar(s) => Ok(s),
-        datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
-            ScalarValue::try_from_array(&arr, 0)
-        }
-        _ => ScalarValue::try_from(target_field.data_type()),
-    }
-}
-
 pub(crate) fn resolve_truncate_partition_scalar(
     op: &PlanningOperation,
     graph: &PlanGraph,
-    value_expr: ExpressionId,
-    field: &arrow_schema::Field,
+    value_expression: ExpressionId,
+    field: &Field,
     is_listing: bool,
 ) -> PlanServiceResult<ScalarValue> {
     let config = op.config.clone();
-    let empty_schema = Arc::new(arrow_schema::Schema::empty());
+    let empty_schema = Arc::new(Schema::empty());
     let one_row = RecordBatch::try_new_with_options(
         Arc::clone(&empty_schema),
         Vec::new(),
-        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
+        &RecordBatchOptions::new().with_row_count(Some(1)),
     )
     .map_err(PlanBackendError::from)?;
-    let raw_scalar =
-        match evaluate_constant_expression(graph, value_expr, op.kernels.as_ref(), &op.registry) {
-            ConstantEvalOutcome::Value(s) => s,
-            ConstantEvalOutcome::NotFoldable => {
-                return Err(PlanServiceError::InvalidInput(
-                    "truncate partition value must be a foldable constant".to_string(),
-                ));
-            }
-            ConstantEvalOutcome::Error(e) => {
-                return Err(PlanServiceError::InvalidInput(e.to_string()));
-            }
-        };
+    let raw_scalar = match evaluate_constant_expression(
+        graph,
+        value_expression,
+        op.kernels.as_ref(),
+        &op.registry,
+    ) {
+        ConstantEvalOutcome::Value(s) => s,
+        ConstantEvalOutcome::NotFoldable => {
+            return Err(PlanServiceError::InvalidInput(
+                "truncate partition value must be a foldable constant".to_string(),
+            ));
+        }
+        ConstantEvalOutcome::Error(e) => {
+            return Err(PlanServiceError::InvalidInput(e.to_string()));
+        }
+    };
     if is_listing && raw_scalar.try_as_str() == Some(Some("")) {
         return Err(PlanServiceError::InvalidInput(format!(
             "static partition column {} cannot have an empty string value",
@@ -393,16 +296,16 @@ pub(crate) fn resolve_truncate_partition_scalar(
         )));
     }
     let legacy = config.store_assignment_policy == StoreAssignmentPolicy::Legacy;
-    let use_catalog_cast = |ty: &arrow_schema::DataType| {
+    let use_catalog_cast = |ty: &DataType| {
         matches!(
             ty,
-            arrow_schema::DataType::Boolean
-                | arrow_schema::DataType::Float32
-                | arrow_schema::DataType::Float64
-                | arrow_schema::DataType::Date32
-                | arrow_schema::DataType::Time32(_)
-                | arrow_schema::DataType::Time64(_)
-                | arrow_schema::DataType::Timestamp(_, _)
+            DataType::Boolean
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Date32
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _)
         ) || ty.is_signed_integer()
             || ty.is_decimal()
     };
@@ -410,46 +313,28 @@ pub(crate) fn resolve_truncate_partition_scalar(
         (ty, ScalarValue::Utf8(Some(text)))
             if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
         {
-            sail_data_source::listing::cast_catalog_partition_value(
-                text,
-                ty,
-                !legacy,
-                &config.session_timezone,
-            )
-            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+            cast_catalog_partition_value(text, ty, !legacy, &config.session_timezone)
+                .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
         }
         (ty, ScalarValue::Utf8View(Some(text)))
             if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
         {
-            sail_data_source::listing::cast_catalog_partition_value(
-                text,
-                ty,
-                !legacy,
-                &config.session_timezone,
-            )
-            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+            cast_catalog_partition_value(text, ty, !legacy, &config.session_timezone)
+                .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
         }
         (ty, ScalarValue::LargeUtf8(Some(text)))
             if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
         {
-            sail_data_source::listing::cast_catalog_partition_value(
-                text,
-                ty,
-                !legacy,
-                &config.session_timezone,
-            )
-            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+            cast_catalog_partition_value(text, ty, !legacy, &config.session_timezone)
+                .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
         }
         (
-            arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::YearMonth)
-            | arrow_schema::DataType::Duration(arrow_schema::TimeUnit::Microsecond),
+            DataType::Interval(IntervalUnit::YearMonth) | DataType::Duration(TimeUnit::Microsecond),
             ScalarValue::Utf8(Some(text))
             | ScalarValue::Utf8View(Some(text))
             | ScalarValue::LargeUtf8(Some(text)),
-        ) if text != DEFAULT_PARTITION_NAME => {
-            sail_data_source::listing::cast_interval_partition_value(&text, field)
-                .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
-        }
+        ) if text != DEFAULT_PARTITION_NAME => cast_interval_partition_value(&text, field)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
         (_, other) => other,
     };
     if coerced.is_null() {
@@ -473,8 +358,8 @@ pub(crate) fn resolve_truncate_partition_scalar(
         .evaluate(&one_row)
         .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
     match eval_cast {
-        datafusion_expr::ColumnarValue::Scalar(s) => Ok(s),
-        datafusion_expr::ColumnarValue::Array(arr) => ScalarValue::try_from_array(arr.as_ref(), 0)
+        ColumnarValue::Scalar(s) => Ok(s),
+        ColumnarValue::Array(arr) => ScalarValue::try_from_array(arr.as_ref(), 0)
             .map_err(|e| PlanServiceError::InvalidInput(e.to_string())),
     }
 }
@@ -505,7 +390,7 @@ pub(crate) fn resolve_file_truncate_partition(
                 .then_some(v.as_str())
         })
         .unwrap_or(&config.session_timezone);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut resolved = Vec::with_capacity(partition.len());
     for (name, value) in partition {
         let req_name = name.as_str();
@@ -528,7 +413,7 @@ pub(crate) fn resolve_file_truncate_partition(
                 part_field.column
             )));
         }
-        let Some(value_expr) = value else {
+        let Some(value_expression) = value else {
             return Err(PlanServiceError::InvalidInput(format!(
                 "TRUNCATE TABLE PARTITION requires a value for partition column `{}`",
                 part_field.column
@@ -550,7 +435,7 @@ pub(crate) fn resolve_file_truncate_partition(
             )));
         }
         let field = col_status.field();
-        let scalar = resolve_truncate_partition_scalar(op, graph, *value_expr, &field, true)?;
+        let scalar = resolve_truncate_partition_scalar(op, graph, *value_expression, &field, true)?;
         let hive_val = if scalar.is_null() {
             None
         } else {
@@ -567,4 +452,91 @@ pub(crate) fn resolve_file_truncate_partition(
         resolved.push((part_field.column.clone(), hive_val));
     }
     Ok(resolved)
+}
+
+fn coerce_static_partition_scalar(
+    config: &ServicePlanConfig,
+    raw_scalar: ScalarValue,
+    target_field: &Field,
+    is_listing: bool,
+) -> DataFusionResult<ScalarValue> {
+    if raw_scalar.is_null() {
+        return ScalarValue::try_from(target_field.data_type());
+    }
+    let empty_schema = Arc::new(Schema::empty());
+    let one_row = RecordBatch::try_new_with_options(
+        Arc::clone(&empty_schema),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    let utf8_field = Field::new("p", DataType::Utf8, true);
+    let phys_str = build_physical_cast(
+        Arc::new(Literal::new(raw_scalar)),
+        &utf8_field,
+        false,
+        true,
+        &config.session_timezone,
+        &empty_schema,
+    )
+    .map_err(|e| plan_datafusion_err!("{e}"))?;
+    let str_scalar = match phys_str.evaluate(&one_row)? {
+        ColumnarValue::Scalar(s) => s,
+        ColumnarValue::Array(arr) if !arr.is_empty() => ScalarValue::try_from_array(&arr, 0)?,
+        _ => ScalarValue::Utf8(None),
+    };
+    if str_scalar.is_null() {
+        return ScalarValue::try_from(target_field.data_type());
+    }
+    if is_listing && str_scalar.try_as_str() == Some(Some("")) {
+        return plan_err!(
+            "static partition column {} cannot have an empty string value",
+            target_field.name()
+        );
+    }
+    if matches!(
+        target_field.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) {
+        if target_field.data_type() == &str_scalar.data_type() {
+            return Ok(str_scalar);
+        }
+        let s = str_scalar.try_as_str().flatten().map(str::to_string);
+        return Ok(match target_field.data_type() {
+            DataType::LargeUtf8 => ScalarValue::LargeUtf8(s),
+            DataType::Utf8View => ScalarValue::Utf8View(s),
+            _ => ScalarValue::Utf8(s),
+        });
+    }
+    let text = str_scalar
+        .try_as_str()
+        .flatten()
+        .unwrap_or_default()
+        .to_string();
+    let ansi = config.store_assignment_policy != StoreAssignmentPolicy::Legacy;
+    if matches!(
+        target_field.data_type(),
+        DataType::Boolean | DataType::Float32 | DataType::Float64
+    ) && text != DEFAULT_PARTITION_NAME
+    {
+        return cast_catalog_partition_value(
+            text,
+            target_field.data_type(),
+            ansi,
+            &config.session_timezone,
+        );
+    }
+    let phys_target = build_physical_cast(
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(text)))),
+        target_field,
+        false,
+        ansi,
+        &config.session_timezone,
+        &empty_schema,
+    )
+    .map_err(|e| plan_datafusion_err!("{e}"))?;
+    match phys_target.evaluate(&one_row)? {
+        ColumnarValue::Scalar(s) => Ok(s),
+        ColumnarValue::Array(arr) if !arr.is_empty() => ScalarValue::try_from_array(&arr, 0),
+        _ => ScalarValue::try_from(target_field.data_type()),
+    }
 }

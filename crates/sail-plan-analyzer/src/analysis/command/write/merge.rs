@@ -13,6 +13,42 @@ pub enum MergeClauseOrderViolation {
     NotMatchedByTarget,
 }
 
+/// Validates SQL MERGE clause ordering: an unconditional clause within a clause class
+/// (`MATCHED`, `NOT MATCHED BY TARGET`, or `NOT MATCHED BY SOURCE`) must be the last clause
+/// of that class.
+pub fn check_merge_clause_order(clauses: &[MergeClause]) -> Result<(), MergeClauseOrderViolation> {
+    let mut unconditional_matched = false;
+    let mut unconditional_not_matched = false;
+    let mut unconditional_not_matched_by_source = false;
+    let mut violation = None;
+    let mut i = 0usize;
+    while i < clauses.len() {
+        let next = step_merge_clause_order(
+            &clauses[i],
+            unconditional_matched,
+            unconditional_not_matched,
+            unconditional_not_matched_by_source,
+            violation,
+        );
+        unconditional_matched = next.0;
+        unconditional_not_matched = next.1;
+        unconditional_not_matched_by_source = next.2;
+        violation = next.3;
+        i += 1;
+    }
+    match violation {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+pub fn validate_merge_clause_order(clauses: &[MergeClause], origin: Origin) -> PlanResult<()> {
+    match check_merge_clause_order(clauses) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(PlanError::InvalidGraph { origin }),
+    }
+}
+
 fn step_merge_clause_order(
     clause: &MergeClause,
     unconditional_matched: bool,
@@ -56,41 +92,5 @@ fn step_merge_clause_order(
                 None => None,
             },
         ),
-    }
-}
-
-/// Validates SQL MERGE clause ordering: an unconditional clause within a clause class
-/// (`MATCHED`, `NOT MATCHED BY TARGET`, or `NOT MATCHED BY SOURCE`) must be the last clause
-/// of that class.
-pub fn check_merge_clause_order(clauses: &[MergeClause]) -> Result<(), MergeClauseOrderViolation> {
-    let mut unconditional_matched = false;
-    let mut unconditional_not_matched = false;
-    let mut unconditional_not_matched_by_source = false;
-    let mut violation = None;
-    let mut i = 0usize;
-    while i < clauses.len() {
-        let next = step_merge_clause_order(
-            &clauses[i],
-            unconditional_matched,
-            unconditional_not_matched,
-            unconditional_not_matched_by_source,
-            violation,
-        );
-        unconditional_matched = next.0;
-        unconditional_not_matched = next.1;
-        unconditional_not_matched_by_source = next.2;
-        violation = next.3;
-        i += 1;
-    }
-    match violation {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
-}
-
-pub fn validate_merge_clause_order(clauses: &[MergeClause], origin: Origin) -> PlanResult<()> {
-    match check_merge_clause_order(clauses) {
-        Ok(()) => Ok(()),
-        Err(_) => Err(PlanError::InvalidGraph { origin }),
     }
 }

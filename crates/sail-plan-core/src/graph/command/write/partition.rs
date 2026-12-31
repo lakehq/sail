@@ -32,7 +32,7 @@ impl PartitionSpec {
         self.items.is_empty()
     }
 
-    pub fn remap_expressions(
+    pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,
         origin: Origin,
@@ -43,7 +43,7 @@ impl PartitionSpec {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         are_partition_items_valid(graph, self.items.as_slice())
     }
 }

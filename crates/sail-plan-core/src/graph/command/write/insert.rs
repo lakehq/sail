@@ -97,11 +97,11 @@ pub struct Insert {
 }
 
 impl Insert {
-    pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
+    pub(crate) fn push_input_relations(&self, out: &mut Vec<RelationId>) {
         out.push(self.input.relation);
     }
 
-    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+    pub(crate) fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
         match &self.mode {
             InsertMode::ReplaceWhere(replace) => {
                 let slot = out.len() as u32;
@@ -133,7 +133,7 @@ impl Insert {
         push_partition_scoped_expressions(self.partition.items.as_slice(), out);
     }
 
-    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
         match &self.mode {
             InsertMode::ReplaceWhere(replace) => out.push(replace.condition),
             InsertMode::ReplaceOn(replace) => out.push(replace.condition),
@@ -151,7 +151,7 @@ impl Insert {
         }
     }
 
-    pub fn remap_ids(
+    pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         expression_map: Option<&[Option<ExpressionId>]>,
@@ -183,7 +183,7 @@ impl Insert {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         let mode_ok = match &self.mode {
             InsertMode::Append | InsertMode::Overwrite | InsertMode::OverwritePartitions => true,
             InsertMode::ReplaceWhere(r) => {

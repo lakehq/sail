@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use chumsky::prelude::*;
+use chumsky::prelude::{IterParser, Parser, Rich, choice, end, extra, just, none_of, text};
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
 use datafusion_expr::ScalarUDF;
@@ -12,7 +12,7 @@ use sail_function::scalar::json::{
 };
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{BoundExpr, call_udf, cast, lit, udf_fn, when};
 
 fn parse_json_path(path: &str) -> Option<Vec<BoundExpr>> {
@@ -55,18 +55,19 @@ fn json_path_parser<'src>()
         .then_ignore(end())
 }
 
-fn get_json_object(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn get_json_object(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (expr, path) = input.arguments.two()?;
-    let paths: Vec<BoundExpr> = match path.as_literal() {
-        Some(ScalarValue::Utf8(Some(value))) => match parse_json_path(value) {
-            Some(keys) => keys,
-            None => return Ok(lit(ScalarValue::Utf8(None))),
-        },
-        _ => vec![
+    let paths: Vec<BoundExpr> = if let Some(ScalarValue::Utf8(Some(value))) = path.as_literal() {
+        let Some(keys) = parse_json_path(value) else {
+            return Ok(lit(ScalarValue::Utf8(None)));
+        };
+        keys
+    } else {
+        vec![
             when(path.clone().like(lit("$.%")), udf_fn::substr(path, lit(3)))
                 .when(lit(true), lit(""))
                 .end()?,
-        ],
+        ]
     };
     let mut args = Vec::with_capacity(1 + paths.len());
     args.push(expr);
@@ -85,7 +86,7 @@ fn json_object_keys(json_data: BoundExpr) -> BoundExpr {
     call_udf(json_object_keys_udf(), vec![json_data])
 }
 
-fn to_json(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn to_json(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     match input.arguments.len() {
         1 | 2 => Ok(call_udf(
             ScalarUDF::from(
@@ -99,7 +100,7 @@ fn to_json(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             ),
             input.arguments,
         )),
-        n => Err(PlanError::invalid(format!(
+        n => Err(PlanFunctionError::invalid(format!(
             "to_json expects 1 or 2 arguments, got {n}"
         ))),
     }
@@ -110,16 +111,16 @@ fn from_json(
         arguments,
         function_context,
     }: ScalarFunctionInput,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     let tz = function_context.plan_config.session_timezone.clone();
     Ok(call_udf(ScalarUDF::from(FromJson::new(tz)), arguments))
 }
 
-pub(crate) fn json_tuple(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+pub(crate) fn json_tuple(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
 
     let (_json_expr, field_names) = arguments.split_first().ok_or_else(|| {
-        PlanError::invalid(
+        PlanFunctionError::invalid(
             "json_tuple requires at least 2 arguments (json string and at least one field name)",
         )
     })?;
@@ -128,7 +129,7 @@ pub(crate) fn json_tuple(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         match expr.as_literal() {
             Some(ScalarValue::Utf8(Some(_))) => (),
             _ => {
-                return Err(PlanError::invalid(
+                return Err(PlanFunctionError::invalid(
                     "json_tuple field names must be string literals",
                 ));
             }

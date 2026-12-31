@@ -6,8 +6,8 @@ use crate::graph::{
     Attribute, BinaryOperator, BinaryOperatorKind, ColumnReference, Command, DataType, Deferred,
     ExchangeDistribution, Expression, ExpressionId, ExpressionKind, ExpressionScope, Field,
     JoinKeyPair, PlanGraph, PushedFilter, Relation, RelationKind, RelationSchema, RepartitionKind,
-    Schema, ScopeInput, ScopedExpression, SelectItem, SortOrderExpr, TypedValue, UnaryOperator,
-    WindowItem,
+    Schema, ScopeInput, ScopedExpression, SelectItem, SortOrderExpression, TypedValue,
+    UnaryOperator, WindowItem,
 };
 use crate::rule::Constraint;
 
@@ -215,10 +215,12 @@ fn are_relation_columns_resolved(graph: &PlanGraph, relation: &Relation) -> bool
             let Some(child_schema) = graph.relation_schema(distinct.input) else {
                 return false;
             };
-            match &distinct.on_exprs {
-                Some(on_exprs) => {
-                    are_expression_list_columns_visible(graph, on_exprs.as_slice(), child_schema)
-                }
+            match &distinct.on_expressions {
+                Some(on_expressions) => are_expression_list_columns_visible(
+                    graph,
+                    on_expressions.as_slice(),
+                    child_schema,
+                ),
                 None => true,
             }
         }
@@ -327,7 +329,7 @@ fn are_window_items_columns_visible(
 
 fn are_sort_orders_columns_visible(
     graph: &PlanGraph,
-    orders: &[SortOrderExpr],
+    orders: &[SortOrderExpression],
     child_schema: &RelationSchema,
 ) -> bool {
     for order in orders {

@@ -16,9 +16,9 @@ mod scalar;
 mod window;
 
 pub(crate) use aggregate::{
-    get_built_in_aggregate_function, list_built_in_aggregate_function_names,
+    list_built_in_aggregate_function_names, require_built_in_aggregate_function,
 };
-pub(crate) use window::{get_built_in_window_function, list_built_in_window_function_names};
+pub(crate) use window::{list_built_in_window_function_names, require_built_in_window_function};
 
 lazy_static! {
     pub(crate) static ref BUILT_IN_SCALAR_FUNCTIONS: HashMap<&'static str, ScalarFunction> =

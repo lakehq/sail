@@ -24,10 +24,10 @@ use sail_function::scalar::misc::version::Version;
 use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{BoundExpr, call_udf, cast, lit, not, try_cast, udf_fn, when};
 
-fn assert_true(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn assert_true(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -49,7 +49,7 @@ fn assert_true(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         let (col, err_msg) = arguments.two()?;
         (err_msg, col)
     } else {
-        return Err(PlanError::invalid(format!(
+        return Err(PlanFunctionError::invalid(format!(
             "assert_true expects at most two arguments, got {}",
             arguments.len()
         )));
@@ -62,7 +62,7 @@ fn assert_true(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     .otherwise(lit(ScalarValue::Null))
 }
 
-fn current_catalog(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn current_catalog(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     input.arguments.zero()?;
     if let Some(default_catalog) = input.function_context.default_catalog {
         return Ok(lit(default_catalog.to_string()));
@@ -74,7 +74,7 @@ fn current_catalog(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(lit(catalog_manager.default_catalog()?.to_string()))
 }
 
-fn current_database(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn current_database(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     input.arguments.zero()?;
     if let Some(default_database) = input.function_context.default_database {
         let namespace: sail_catalog::provider::Namespace = default_database
@@ -82,7 +82,7 @@ fn current_database(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             .map(|part| std::sync::Arc::<str>::from(part.as_str()))
             .collect::<Vec<_>>()
             .try_into()
-            .map_err(|_| PlanError::invalid("empty default database namespace"))?;
+            .map_err(|_| PlanFunctionError::invalid("empty default database namespace"))?;
         return Ok(lit(quote_namespace_if_needed(&namespace)));
     }
     let Some(session) = input.function_context.session_context else {
@@ -94,7 +94,7 @@ fn current_database(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     )))
 }
 
-fn current_user(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn current_user(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     input.arguments.zero()?;
     Ok(lit(input
         .function_context
@@ -121,7 +121,7 @@ fn input_file_block_length() -> BoundExpr {
     call_udf(ScalarUDF::from(InputFileBlockLengthFunc::new()), vec![])
 }
 
-fn type_of(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn type_of(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -197,7 +197,7 @@ fn format_arrow_type_simple(dt: &DataType) -> String {
     }
 }
 
-fn bitmap_bit_position(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn bitmap_bit_position(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let value = input.arguments.one()?;
     let num_bits = 8 * 4 * 1024;
     when(
@@ -208,7 +208,7 @@ fn bitmap_bit_position(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     .end()
 }
 
-fn bitmap_bucket_number(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn bitmap_bucket_number(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let value = input.arguments.one()?;
     let num_bits = 8 * 4 * 1024;
     when(
@@ -219,7 +219,7 @@ fn bitmap_bucket_number(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     .end()
 }
 
-fn theta_union(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn theta_union(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let arguments = match arguments.len() {
         2 => {
@@ -231,7 +231,7 @@ fn theta_union(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             vec![first, second, cast(lg_nom_entries, DataType::Int32)]
         }
         count => {
-            return Err(PlanError::invalid(format!(
+            return Err(PlanFunctionError::invalid(format!(
                 "theta_union requires 2 or 3 arguments, got {count}"
             )));
         }
@@ -239,7 +239,7 @@ fn theta_union(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(call_udf(ScalarUDF::from(ThetaUnion::new()), arguments))
 }
 
-fn hll_union(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn hll_union(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let arguments = match arguments.len() {
         2 => {
@@ -255,7 +255,7 @@ fn hll_union(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             ]
         }
         count => {
-            return Err(PlanError::invalid(format!(
+            return Err(PlanFunctionError::invalid(format!(
                 "hll_union requires 2 or 3 arguments, got {count}"
             )));
         }
@@ -283,7 +283,7 @@ fn spark_cast_to_uuid(safe: bool) -> ScalarFunction {
 
 fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
     crate::builtin::common::ScalarFunctionBuilder::custom(move |input| {
-        let (value_expr, qualifier_expr) = input.arguments.two()?;
+        let (value_expression, qualifier_expr) = input.arguments.two()?;
         let qualifier_json = match qualifier_expr.as_literal() {
             Some(
                 ScalarValue::Utf8(Some(s))
@@ -291,14 +291,14 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
                 | ScalarValue::Utf8View(Some(s)),
             ) => s.clone(),
             _ => {
-                return Err(PlanError::invalid(
+                return Err(PlanFunctionError::invalid(
                     "interval cast qualifier must be a string literal",
                 ));
             }
         };
         let meta = sail_common::metadata::SparkIntervalMetadata::from_json(&qualifier_json)
-            .map_err(|e| PlanError::invalid(format!("invalid interval qualifier: {e}")))?;
-        let input_dt = value_expr.field_ref()?.data_type().clone();
+            .map_err(|e| PlanFunctionError::invalid(format!("invalid interval qualifier: {e}")))?;
+        let input_dt = value_expression.field_ref()?.data_type().clone();
         match input_dt {
             arrow_schema::DataType::Utf8
             | arrow_schema::DataType::LargeUtf8
@@ -311,7 +311,7 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
                                 is_try,
                             ),
                         ),
-                        vec![value_expr],
+                        vec![value_expression],
                     ))
                 } else {
                     Ok(call_udf(
@@ -321,7 +321,7 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
                                 is_try,
                             ),
                         ),
-                        vec![value_expr],
+                        vec![value_expression],
                     ))
                 }
             }
@@ -332,15 +332,15 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
                     arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::YearMonth)
                 };
                 let inner = if input_dt == target_dt {
-                    value_expr
+                    value_expression
                 } else if is_try {
-                    try_cast(value_expr, target_dt)
+                    try_cast(value_expression, target_dt)
                 } else {
-                    cast(value_expr, target_dt)
+                    cast(value_expression, target_dt)
                 };
-                let json = meta
-                    .to_json()
-                    .map_err(|e| PlanError::invalid(format!("invalid interval qualifier: {e}")))?;
+                let json = meta.to_json().map_err(|e| {
+                    PlanFunctionError::invalid(format!("invalid interval qualifier: {e}"))
+                })?;
                 Ok(inner.with_metadata(std::collections::HashMap::from([(
                     sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
                     json,
@@ -350,8 +350,8 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
     })
 }
 
-fn spark_cast_to_udt(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
-    let (value_expr, target_expr) = input.arguments.two()?;
+fn spark_cast_to_udt(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
+    let (value_expression, target_expr) = input.arguments.two()?;
     let target_json = match target_expr.as_literal() {
         Some(
             ScalarValue::Utf8(Some(s))
@@ -359,20 +359,20 @@ fn spark_cast_to_udt(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             | ScalarValue::Utf8View(Some(s)),
         ) => s.clone(),
         _ => {
-            return Err(PlanError::invalid(
+            return Err(PlanFunctionError::invalid(
                 "UDT cast metadata must be a string literal",
             ));
         }
     };
     let target: sail_common::metadata::SparkUdtMetadata = serde_json::from_str(&target_json)
-        .map_err(|e| PlanError::internal(format!("invalid UDT metadata: {e}")))?;
-    let source_field = value_expr.field_ref()?;
+        .map_err(|e| PlanFunctionError::internal(format!("invalid UDT metadata: {e}")))?;
+    let source_field = value_expression.field_ref()?;
     if let Some(source_meta) = source_field
         .metadata()
         .get(sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY)
     {
         let source: sail_common::metadata::SparkUdtMetadata = serde_json::from_str(source_meta)
-            .map_err(|e| PlanError::internal(format!("invalid UDT metadata: {e}")))?;
+            .map_err(|e| PlanFunctionError::internal(format!("invalid UDT metadata: {e}")))?;
         let same_type = match (&source.jvm_class, &target.jvm_class) {
             (Some(src), Some(dst)) => src == dst,
             (None, None) => {
@@ -381,18 +381,20 @@ fn spark_cast_to_udt(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             _ => false,
         };
         if same_type {
-            return Ok(value_expr.with_metadata(std::collections::HashMap::from([(
-                sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY.to_string(),
-                source_meta.clone(),
-            )])));
+            return Ok(
+                value_expression.with_metadata(std::collections::HashMap::from([(
+                    sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY.to_string(),
+                    source_meta.clone(),
+                )])),
+            );
         }
         if source.jvm_class.is_none() || target.jvm_class.is_none() {
-            return Err(PlanError::analysis(
+            return Err(PlanFunctionError::analysis(
                 "cannot cast between incompatible user-defined types",
             ));
         }
     }
-    Err(PlanError::unsupported(
+    Err(PlanFunctionError::unsupported(
         "user defined data type should only exist in a field",
     ))
 }

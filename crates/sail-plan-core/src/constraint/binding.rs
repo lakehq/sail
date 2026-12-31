@@ -6,7 +6,7 @@ use crate::constraint::typing::{is_command_expressions_skipped, resolve_command_
 use crate::graph::{
     ColumnReference, Command, Deferred, ExchangeDistribution, ExpressionId, ExpressionKind,
     JoinKeyPair, PlanGraph, PushedFilter, Relation, RelationKind, RelationSchema, RepartitionKind,
-    Schema, ScopedExpression, SelectItem, SortOrderExpr, WindowItem,
+    Schema, ScopedExpression, SelectItem, SortOrderExpression, WindowItem,
 };
 use crate::rule::Constraint;
 
@@ -127,7 +127,7 @@ fn are_relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
                 && are_expression_list_bound(graph, agg.aggregates.as_slice(), child_schema)
                 && are_expression_list_bound(
                     graph,
-                    mapping.flat_group_exprs.as_slice(),
+                    mapping.flat_group_expressions.as_slice(),
                     child_schema,
                 )
         }
@@ -147,7 +147,7 @@ fn are_relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
             let Some(child_schema) = graph.relation_schema(distinct.input) else {
                 return false;
             };
-            match &distinct.on_exprs {
+            match &distinct.on_expressions {
                 Some(exprs) => are_expression_list_bound(graph, exprs.as_slice(), child_schema),
                 None => true,
             }
@@ -241,7 +241,7 @@ fn are_window_items_bound(
 
 fn are_sort_orders_bound(
     graph: &PlanGraph,
-    orders: &[SortOrderExpr],
+    orders: &[SortOrderExpression],
     child_schema: &RelationSchema,
 ) -> bool {
     for order in orders {

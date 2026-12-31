@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt::Write;
+use std::mem::discriminant;
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Field, Schema};
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::physical_plan::displayable;
+use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::SessionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
+use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_plan_backend::arrow::require_symbol;
 use sail_plan_backend::datafusion::{
     build_explain_target_execution_plan, finalize_execution_plan_output,
 };
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::graph::{
-    CommandId, CommandKind, Deferred, DisplayCommand, ExplainMode, PlanGraph, PlanRoot, RelationId,
-    RelationKind, WriteCommand,
+    Command, CommandId, CommandKind, Deferred, DisplayCommand, Explain, ExplainMode, Origin,
+    PlanGraph, PlanRoot, RelationId, RelationKind, WriteCommand,
 };
 
 use crate::compile::{
@@ -28,21 +31,155 @@ use crate::error::PlanServiceResult;
 use crate::execute::{BuiltExecutionPlan, optimize_physical_plan};
 use crate::operation::PlanningOperation;
 
+/// Renders human-readable `EXPLAIN` output for a `PlanGraph` within `op`.
+pub async fn explain_graph_with_operation(
+    op: PlanningOperation,
+    origins: OriginMap,
+    graph: PlanGraph,
+    mode: ExplainMode,
+) -> PlanServiceResult<String> {
+    Ok(
+        explain_graph_with_operation_and_metrics(op, origins, graph, mode)
+            .await?
+            .0,
+    )
+}
+
+/// Renders human-readable `EXPLAIN` output and returns external request metrics from a single
+/// `PlanningOperation` without duplicating analysis or executing the plan.
+pub async fn explain_graph_with_operation_and_metrics(
+    op: PlanningOperation,
+    origins: OriginMap,
+    mut graph: PlanGraph,
+    mode: ExplainMode,
+) -> PlanServiceResult<(String, PlanningMetrics)> {
+    let already_explain = match graph.root() {
+        PlanRoot::Command(command_id) => matches!(
+            graph.command(command_id).map(|c| &c.kind),
+            Some(CommandKind::Explain(_))
+        ),
+        PlanRoot::Relation(_) => false,
+    };
+    if !already_explain {
+        let target = graph.root();
+        let explain_cmd = graph
+            .add_command(Command::new(
+                CommandKind::Explain(Explain { target, mode }),
+                Origin::none(),
+            ))
+            .map_err(PlanBackendError::from)?;
+        graph
+            .set_command_root(explain_cmd)
+            .map_err(PlanBackendError::from)?;
+    }
+    let context = op.context.clone();
+    let options = ExplainObservationOptions::for_mode(mode);
+    let observed =
+        compile_observed_with_operation(op, origins, graph, options, format_explain_target_tree)
+            .await?;
+    let compiled = observed.compiled;
+    let target_root = match compiled.graph().root() {
+        PlanRoot::Command(command_id) => {
+            match compiled.graph().command(command_id).map(|c| &c.kind) {
+                Some(CommandKind::Explain(explain)) => explain.target,
+                _ => compiled.graph().root(),
+            }
+        }
+        other => other,
+    };
+    let state = context.state();
+    let (raw_execution_plan, exit_schema, target_output_schema) =
+        build_explain_target_execution_plan(
+            &compiled.plan,
+            compiled.lease(),
+            compiled.kernels(),
+            &state,
+        )
+        .await?;
+    let obs = ExplainObservations {
+        input_graph: observed.input_graph,
+        analyzed_graph: observed.analyzed_graph,
+        steps: observed.steps,
+    };
+    let output = render_explain_text(
+        &context,
+        &compiled,
+        target_root,
+        raw_execution_plan,
+        exit_schema,
+        target_output_schema.as_ref(),
+        mode,
+        Some(&obs),
+    )?;
+    Ok((output, observed.metrics))
+}
+
+/// Builds a non-executing explain `BuiltExecutionPlan` directly from an already-compiled
+/// `CommandKind::Explain` plan using the same unified renderer as `explain_graph_with_operation`,
+/// without re-running analysis, optimization, or external side effects.
+pub(crate) async fn build_compiled_explain_execution_plan(
+    context: &SessionContext,
+    compiled: &CompiledPlan,
+    mode: ExplainMode,
+    target: PlanRoot,
+) -> PlanServiceResult<BuiltExecutionPlan> {
+    let state = context.state();
+    let (raw_execution_plan, exit_schema, target_output_schema) =
+        build_explain_target_execution_plan(
+            &compiled.plan,
+            compiled.lease(),
+            compiled.kernels(),
+            &state,
+        )
+        .await?;
+    let text = render_explain_text(
+        context,
+        compiled,
+        target,
+        raw_execution_plan,
+        exit_schema,
+        target_output_schema.as_ref(),
+        mode,
+        compiled.observations(),
+    )?;
+    let schema = Arc::new(Schema::new(vec![Field::new("plan", DataType::Utf8, false)]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![text]))])
+        .map_err(PlanBackendError::from)?;
+    let exec = context.read_batch(batch)?.create_physical_plan().await?;
+    Ok(BuiltExecutionPlan {
+        plan: exec,
+        placement: compiled.plan.root_placement(),
+    })
+}
+
+pub(crate) fn format_graph_tree(graph: &PlanGraph) -> String {
+    format_root_tree(graph, graph.root())
+}
+
+pub(crate) fn format_root_tree(graph: &PlanGraph, root: PlanRoot) -> String {
+    let mut output = String::new();
+    match root {
+        PlanRoot::Relation(root) => format_relation(graph, root, 0, &mut output),
+        PlanRoot::Command(command_id) => format_command(graph, command_id, 0, &mut output),
+    }
+    output
+}
+
 /// Shared explain text renderer used by every entry point (`explain_graph_with_operation`,
 /// direct `build_graph_with_operation`, `compile -> build`, and `analyze -> optimize -> build`).
 fn render_explain_text(
     context: &SessionContext,
     compiled: &CompiledPlan,
     target: PlanRoot,
-    raw_execution_plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
-    exit_schema: Option<Arc<arrow_schema::Schema>>,
-    target_output_schema: &arrow_schema::Schema,
+    raw_execution_plan: Arc<dyn ExecutionPlan>,
+    exit_schema: Option<Arc<Schema>>,
+    target_output_schema: &Schema,
     mode: ExplainMode,
     observations: Option<&ExplainObservations>,
 ) -> PlanServiceResult<String> {
     let state = context.state();
     let backend_rule_names: Vec<String> = if matches!(mode, ExplainMode::Verbose) {
-        if raw_execution_plan.is::<sail_physical_plan::lake_procedure::LakeProcedureExec>() {
+        if raw_execution_plan.is::<LakeProcedureExec>() {
             Vec::new()
         } else {
             state
@@ -137,135 +274,6 @@ fn render_explain_text(
     Ok(output)
 }
 
-/// Renders human-readable EXPLAIN output and returns external request metrics from a single
-/// native `PlanningOperation` without duplicating analysis or executing the plan.
-pub async fn explain_graph_with_operation_and_metrics(
-    op: PlanningOperation,
-    origins: OriginMap,
-    mut graph: PlanGraph,
-    mode: ExplainMode,
-) -> PlanServiceResult<(String, PlanningMetrics)> {
-    let already_explain = match graph.root() {
-        PlanRoot::Command(command_id) => matches!(
-            graph.command(command_id).map(|c| &c.kind),
-            Some(CommandKind::Explain(_))
-        ),
-        PlanRoot::Relation(_) => false,
-    };
-    if !already_explain {
-        let target = graph.root();
-        let explain_cmd = graph
-            .add_command(sail_plan_core::graph::Command::new(
-                CommandKind::Explain(sail_plan_core::graph::Explain { target, mode }),
-                sail_plan_core::graph::Origin::none(),
-            ))
-            .map_err(PlanBackendError::from)?;
-        graph
-            .set_command_root(explain_cmd)
-            .map_err(PlanBackendError::from)?;
-    }
-    let context = op.context.clone();
-    let options = ExplainObservationOptions::for_mode(mode);
-    let observed =
-        compile_observed_with_operation(op, origins, graph, options, format_explain_target_tree)
-            .await?;
-    let compiled = observed.compiled;
-    let target_root = match compiled.graph().root() {
-        PlanRoot::Command(command_id) => {
-            match compiled.graph().command(command_id).map(|c| &c.kind) {
-                Some(CommandKind::Explain(explain)) => explain.target,
-                _ => compiled.graph().root(),
-            }
-        }
-        other => other,
-    };
-    let state = context.state();
-    let (raw_execution_plan, exit_schema, target_output_schema) =
-        build_explain_target_execution_plan(
-            &compiled.plan,
-            compiled.lease(),
-            compiled.kernels(),
-            &state,
-        )
-        .await?;
-    let obs = ExplainObservations {
-        input_graph: observed.input_graph,
-        analyzed_graph: observed.analyzed_graph,
-        steps: observed.steps,
-    };
-    let output = render_explain_text(
-        &context,
-        &compiled,
-        target_root,
-        raw_execution_plan,
-        exit_schema,
-        target_output_schema.as_ref(),
-        mode,
-        Some(&obs),
-    )?;
-    Ok((output, observed.metrics))
-}
-
-/// Renders human-readable EXPLAIN output for a native `PlanGraph` within `op`.
-pub async fn explain_graph_with_operation(
-    op: PlanningOperation,
-    origins: OriginMap,
-    graph: PlanGraph,
-    mode: ExplainMode,
-) -> PlanServiceResult<String> {
-    Ok(
-        explain_graph_with_operation_and_metrics(op, origins, graph, mode)
-            .await?
-            .0,
-    )
-}
-
-/// Builds a non-executing explain `BuiltExecutionPlan` directly from an already-compiled
-/// `CommandKind::Explain` plan using the same unified renderer as `explain_graph_with_operation`,
-/// without re-running analysis, optimization, or external side effects.
-pub(crate) async fn build_compiled_explain_execution_plan(
-    context: &SessionContext,
-    compiled: &CompiledPlan,
-    mode: ExplainMode,
-    target: PlanRoot,
-) -> PlanServiceResult<BuiltExecutionPlan> {
-    let state = context.state();
-    let (raw_execution_plan, exit_schema, target_output_schema) =
-        build_explain_target_execution_plan(
-            &compiled.plan,
-            compiled.lease(),
-            compiled.kernels(),
-            &state,
-        )
-        .await?;
-    let text = render_explain_text(
-        context,
-        compiled,
-        target,
-        raw_execution_plan,
-        exit_schema,
-        target_output_schema.as_ref(),
-        mode,
-        compiled.observations(),
-    )?;
-    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-        "plan",
-        arrow_schema::DataType::Utf8,
-        false,
-    )]));
-    let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![text]))])
-        .map_err(PlanBackendError::from)?;
-    let exec = context.read_batch(batch)?.create_physical_plan().await?;
-    Ok(BuiltExecutionPlan {
-        plan: exec,
-        placement: compiled.plan.root_placement(),
-    })
-}
-
-pub(crate) fn format_graph_tree(graph: &PlanGraph) -> String {
-    format_root_tree(graph, graph.root())
-}
-
 fn format_explain_target_tree(graph: &PlanGraph) -> String {
     let target = match graph.root() {
         PlanRoot::Command(command_id) => match graph.command(command_id).map(|c| &c.kind) {
@@ -275,15 +283,6 @@ fn format_explain_target_tree(graph: &PlanGraph) -> String {
         other => other,
     };
     format_root_tree(graph, target)
-}
-
-pub(crate) fn format_root_tree(graph: &PlanGraph, root: PlanRoot) -> String {
-    let mut output = String::new();
-    match root {
-        PlanRoot::Relation(root) => format_relation(graph, root, 0, &mut output),
-        PlanRoot::Command(command_id) => format_command(graph, command_id, 0, &mut output),
-    }
-    output
 }
 
 fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output: &mut String) {
@@ -299,7 +298,7 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
         CommandKind::Explain(explain) => {
             let _ = writeln!(output, "{indent}Explain[mode={:?}]", explain.mode);
             match explain.target {
-                PlanRoot::Relation(rel) => format_relation(graph, rel, depth + 1, output),
+                PlanRoot::Relation(relation) => format_relation(graph, relation, depth + 1, output),
                 PlanRoot::Command(child_cmd) => format_command(graph, child_cmd, depth + 1, output),
             }
         }
@@ -338,11 +337,7 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
             format_relation(graph, cmd.source, depth + 1, output);
         }
         CommandKind::Write(cmd) => {
-            let _ = writeln!(
-                output,
-                "{indent}WriteCommand[{:?}]",
-                std::mem::discriminant(cmd)
-            );
+            let _ = writeln!(output, "{indent}WriteCommand[{:?}]", discriminant(cmd));
             let mut inputs = Vec::new();
             cmd.push_input_relations(&mut inputs);
             for input in inputs {
@@ -350,11 +345,7 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
             }
         }
         CommandKind::Session(cmd) => {
-            let _ = writeln!(
-                output,
-                "{indent}SessionCommand[{:?}]",
-                std::mem::discriminant(cmd)
-            );
+            let _ = writeln!(output, "{indent}SessionCommand[{:?}]", discriminant(cmd));
             let mut inputs = Vec::new();
             cmd.push_input_relations(&mut inputs);
             for input in inputs {
@@ -362,11 +353,7 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
             }
         }
         CommandKind::Catalog(cmd) => {
-            let _ = writeln!(
-                output,
-                "{indent}CatalogCommand[{:?}]",
-                std::mem::discriminant(cmd)
-            );
+            let _ = writeln!(output, "{indent}CatalogCommand[{:?}]", discriminant(cmd));
             let mut inputs = Vec::new();
             cmd.push_input_relations(&mut inputs);
             for input in inputs {
@@ -374,11 +361,7 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
             }
         }
         CommandKind::Cache(cmd) => {
-            let _ = writeln!(
-                output,
-                "{indent}CacheCommand[{:?}]",
-                std::mem::discriminant(cmd)
-            );
+            let _ = writeln!(output, "{indent}CacheCommand[{:?}]", discriminant(cmd));
             let mut inputs = Vec::new();
             cmd.push_input_relations(&mut inputs);
             for input in inputs {
@@ -386,11 +369,7 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
             }
         }
         CommandKind::Streaming(cmd) => {
-            let _ = writeln!(
-                output,
-                "{indent}StreamingCommand[{:?}]",
-                std::mem::discriminant(cmd)
-            );
+            let _ = writeln!(output, "{indent}StreamingCommand[{:?}]", discriminant(cmd));
             let mut inputs = Vec::new();
             cmd.push_input_relations(&mut inputs);
             for input in inputs {
@@ -398,17 +377,13 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
             }
         }
         CommandKind::Procedure(cmd) => {
-            let _ = writeln!(
-                output,
-                "{indent}ProcedureCommand[{:?}]",
-                std::mem::discriminant(cmd)
-            );
+            let _ = writeln!(output, "{indent}ProcedureCommand[{:?}]", discriminant(cmd));
         }
         CommandKind::Maintenance(cmd) => {
             let _ = writeln!(
                 output,
                 "{indent}MaintenanceCommand[{:?}]",
-                std::mem::discriminant(cmd)
+                discriminant(cmd)
             );
         }
     }
@@ -510,11 +485,7 @@ fn format_relation(graph: &PlanGraph, relation_id: RelationId, depth: usize, out
             );
         }
         other => {
-            let _ = writeln!(
-                output,
-                "{indent}{:?} -> [{columns}]",
-                std::mem::discriminant(other)
-            );
+            let _ = writeln!(output, "{indent}{:?} -> [{columns}]", discriminant(other));
             let mut inputs = Vec::new();
             other.push_inputs(&mut inputs);
             for child in inputs {

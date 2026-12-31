@@ -41,14 +41,14 @@ impl DisplayCommand {
         CommandEffects::read_only()
     }
 
-    pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
+    pub(crate) fn push_input_relations(&self, out: &mut Vec<RelationId>) {
         match self {
             DisplayCommand::ShowString(cmd) => out.push(cmd.input),
             DisplayCommand::HtmlString(cmd) => out.push(cmd.input),
         }
     }
 
-    pub fn remap_relations(
+    pub(crate) fn remap_relations(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         origin: Origin,
@@ -68,7 +68,7 @@ impl DisplayCommand {
         }
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             DisplayCommand::ShowString(cmd) => (cmd.input.0 as usize) < graph.relations().len(),
             DisplayCommand::HtmlString(cmd) => (cmd.input.0 as usize) < graph.relations().len(),

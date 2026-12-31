@@ -17,7 +17,7 @@ use sail_plan_engine::runtime::CommandPrepareResponse;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::execute::optimize_required_physical_plan;
 use crate::operation::{PlanningOperation, WriteTargetHandle};
-use crate::services::command::write::assignment::build_write_graph_expr;
+use crate::services::command::write::assignment::build_write_expression;
 use crate::services::command::write::is_expression_volatile;
 use crate::services::command::write::target::resolve_row_level_target;
 use crate::services::command::write::truncate::wrap_empty_barrier;
@@ -46,71 +46,6 @@ pub(crate) async fn resolve(
     )?;
     desc.executable_inputs = Some(Vec::new());
     Ok(desc)
-}
-
-fn build_physical_delete_request(
-    op: &PlanningOperation,
-    graph: &PlanGraph,
-    site: u32,
-    cmd: &Delete,
-) -> PlanServiceResult<(Arc<dyn LakeSource>, PhysicalDeleteRequest)> {
-    let resolved = op
-        .catalog_state
-        .write_target(WriteTargetHandle(site))
-        .cloned()
-        .ok_or_else(|| {
-            PlanServiceError::InvalidInput(format!("missing pinned write target for site {site}"))
-        })?;
-    let table_parts = name_parts(graph, &cmd.target.name)?;
-    let table_alias_str = optional_symbol_string(graph, cmd.target.alias)?;
-    let cond_source_str = optional_symbol_string(graph, cmd.condition_source)?;
-    let target_rel_schema = graph.relation_schema(cmd.target.relation).ok_or_else(|| {
-        PlanServiceError::InvalidInput("missing target relation schema for DELETE".to_string())
-    })?;
-    let target_arrow_schema = Arc::new(relation_schema_to_arrow(
-        graph.symbols(),
-        graph.data_types(),
-        target_rel_schema,
-    )?);
-    let outer_qual = table_alias_str
-        .as_deref()
-        .or_else(|| table_parts.last().map(String::as_str));
-    let df_condition = match cmd.condition {
-        Some(cond_id) => {
-            if is_expression_volatile(graph, cond_id) {
-                return Err(PlanServiceError::InvalidInput(
-                    "Non-deterministic expressions are not allowed in DELETE conditions"
-                        .to_string(),
-                ));
-            }
-            let expr = build_write_graph_expr(
-                op,
-                graph,
-                cond_id,
-                &target_arrow_schema,
-                target_rel_schema,
-                outer_qual,
-            )?;
-            if expr.is_volatile() {
-                return Err(PlanServiceError::InvalidInput(
-                    "Non-deterministic expressions are not allowed in DELETE conditions"
-                        .to_string(),
-                ));
-            }
-            Some(ExprWithSource::new(expr, cond_source_str))
-        }
-        None => None,
-    };
-    Ok((
-        Arc::clone(&resolved.lake_source),
-        PhysicalDeleteRequest {
-            source_info: resolved.source_info.clone(),
-            target: resolved.target.clone(),
-            table_alias: table_alias_str,
-            condition: df_condition,
-            case_sensitive: op.config.case_sensitive,
-        },
-    ))
 }
 
 pub(crate) async fn analyze(
@@ -164,4 +99,69 @@ impl PinnedPlanBuilder for PhysicalDeleteBuilder {
             Ok(plan)
         }
     }
+}
+
+fn build_physical_delete_request(
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    site: u32,
+    cmd: &Delete,
+) -> PlanServiceResult<(Arc<dyn LakeSource>, PhysicalDeleteRequest)> {
+    let resolved = op
+        .catalog_state
+        .write_target(WriteTargetHandle(site))
+        .cloned()
+        .ok_or_else(|| {
+            PlanServiceError::InvalidInput(format!("missing pinned write target for site {site}"))
+        })?;
+    let table_parts = name_parts(graph, &cmd.target.name)?;
+    let table_alias_str = optional_symbol_string(graph, cmd.target.alias)?;
+    let cond_source_str = optional_symbol_string(graph, cmd.condition_source)?;
+    let target_rel_schema = graph.relation_schema(cmd.target.relation).ok_or_else(|| {
+        PlanServiceError::InvalidInput("missing target relation schema for DELETE".to_string())
+    })?;
+    let target_arrow_schema = Arc::new(relation_schema_to_arrow(
+        graph.symbols(),
+        graph.data_types(),
+        target_rel_schema,
+    )?);
+    let outer_qual = table_alias_str
+        .as_deref()
+        .or_else(|| table_parts.last().map(String::as_str));
+    let df_condition = match cmd.condition {
+        Some(cond_id) => {
+            if is_expression_volatile(graph, cond_id) {
+                return Err(PlanServiceError::InvalidInput(
+                    "Non-deterministic expressions are not allowed in DELETE conditions"
+                        .to_string(),
+                ));
+            }
+            let expr = build_write_expression(
+                op,
+                graph,
+                cond_id,
+                &target_arrow_schema,
+                target_rel_schema,
+                outer_qual,
+            )?;
+            if expr.is_volatile() {
+                return Err(PlanServiceError::InvalidInput(
+                    "Non-deterministic expressions are not allowed in DELETE conditions"
+                        .to_string(),
+                ));
+            }
+            Some(ExprWithSource::new(expr, cond_source_str))
+        }
+        None => None,
+    };
+    Ok((
+        Arc::clone(&resolved.lake_source),
+        PhysicalDeleteRequest {
+            source_info: resolved.source_info.clone(),
+            target: resolved.target.clone(),
+            table_alias: table_alias_str,
+            condition: df_condition,
+            case_sensitive: op.config.case_sensitive,
+        },
+    ))
 }

@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use sail_plan_core::error::PlanResult;
+use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CommandId, ExpressionScope, Origin, PlanGraph, RelationId, RelationSchema, ScopeInput,
 };
@@ -25,37 +25,9 @@ pub fn combine_relation_schemas(left: &RelationSchema, right: &RelationSchema) -
     RelationSchema::new(attributes)
 }
 
-/// Resolves one `ScopeInput` into its visible `RelationSchema`.
-/// For `ScopeInput::Schema`, falls back to the command primary input relation when no schema
-/// binding was populated (for example creating a new path target).
-fn resolve_single_scope_input(
-    graph: &PlanGraph,
-    command_id: CommandId,
-    mapped: Option<&[Option<RelationId>]>,
-    input: ScopeInput,
-    origin: Origin,
-) -> PlanResult<RelationSchema> {
-    match input {
-        ScopeInput::Relation(relation_id) => {
-            let effective = match mapped {
-                Some(map) => require_mapped_relation(map, relation_id, origin)?,
-                None => relation_id,
-            };
-            Ok(graph.require_relation_schema(effective, origin)?.clone())
-        }
-        ScopeInput::Schema { index, .. } => {
-            if let Some(binding) = graph.command_schema_binding(command_id, index) {
-                Ok(binding.schema.clone())
-            } else {
-                Err(sail_plan_core::error::PlanError::InvalidIndex { origin })
-            }
-        }
-    }
-}
-
 /// Materializes the visible `RelationSchema` for any derived `ExpressionScope` owned by
 /// `command_id`, supporting zero, one, or multiple relational and schema-only inputs.
-pub fn resolve_expression_scope_schema(
+pub(crate) fn resolve_expression_scope_schema(
     graph: &PlanGraph,
     command_id: CommandId,
     mapped: Option<&[Option<RelationId>]>,
@@ -85,5 +57,33 @@ pub fn command_primary_input(graph: &PlanGraph, command_id: CommandId) -> Option
         None
     } else {
         Some(inputs[0])
+    }
+}
+
+/// Resolves one `ScopeInput` into its visible `RelationSchema`.
+/// For `ScopeInput::Schema`, falls back to the command primary input relation when no schema
+/// binding was populated (for example creating a new path target).
+fn resolve_single_scope_input(
+    graph: &PlanGraph,
+    command_id: CommandId,
+    mapped: Option<&[Option<RelationId>]>,
+    input: ScopeInput,
+    origin: Origin,
+) -> PlanResult<RelationSchema> {
+    match input {
+        ScopeInput::Relation(relation_id) => {
+            let effective = match mapped {
+                Some(map) => require_mapped_relation(map, relation_id, origin)?,
+                None => relation_id,
+            };
+            Ok(graph.require_relation_schema(effective, origin)?.clone())
+        }
+        ScopeInput::Schema { index, .. } => {
+            if let Some(binding) = graph.command_schema_binding(command_id, index) {
+                Ok(binding.schema.clone())
+            } else {
+                Err(PlanError::InvalidIndex { origin })
+            }
+        }
     }
 }

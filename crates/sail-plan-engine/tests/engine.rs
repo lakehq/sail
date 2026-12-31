@@ -416,8 +416,8 @@ fn test_scan_pushdown_fragment_with_mixed_exact_inexact_unsupported_statuses()
 
     let int64_ty = graph.add_data_type(DataType::Int64)?;
     let utf8_ty = graph.add_data_type(DataType::Utf8)?;
-    let id_ref = graph.build_unresolved_column(vec![], id_column, None, false, Origin::none())?;
-    let val_ref = graph.build_unresolved_column(vec![], val_column, None, false, Origin::none())?;
+    let id_ref = graph.add_unresolved_column(vec![], id_column, None, false, Origin::none())?;
+    let val_ref = graph.add_unresolved_column(vec![], val_column, None, false, Origin::none())?;
     let v1 = graph.add_value(Value::Int64(1))?;
     let v100 = graph.add_value(Value::Int64(100))?;
     let s_abc = graph.intern_symbol("abc")?;
@@ -445,11 +445,11 @@ fn test_scan_pushdown_fragment_with_mixed_exact_inexact_unsupported_statuses()
         Origin::none(),
     ))?;
 
-    let p1 = graph.build_binary(BinaryOperator::GreaterThan, id_ref, lit1, Origin::none())?;
-    let p2 = graph.build_binary(BinaryOperator::LessThan, id_ref, lit100, Origin::none())?;
-    let p3 = graph.build_binary(BinaryOperator::Equal, val_ref, lit_abc, Origin::none())?;
-    let p12 = graph.build_binary(BinaryOperator::And, p1, p2, Origin::none())?;
-    let p123 = graph.build_binary(BinaryOperator::And, p12, p3, Origin::none())?;
+    let p1 = graph.add_binary(BinaryOperator::GreaterThan, id_ref, lit1, Origin::none())?;
+    let p2 = graph.add_binary(BinaryOperator::LessThan, id_ref, lit100, Origin::none())?;
+    let p3 = graph.add_binary(BinaryOperator::Equal, val_ref, lit_abc, Origin::none())?;
+    let p12 = graph.add_binary(BinaryOperator::And, p1, p2, Origin::none())?;
+    let p123 = graph.add_binary(BinaryOperator::And, p12, p3, Origin::none())?;
 
     let filter_id = graph.add_relation_detached(Relation::new(
         RelationKind::Filter(Filter {
@@ -844,8 +844,8 @@ fn test_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<(),
     ))?;
 
     for _ in 0..280 {
-        let col_ref = graph.build_unresolved_column(vec![], id_col, None, false, Origin::none())?;
-        let call = graph.build_named_call(
+        let col_ref = graph.add_unresolved_column(vec![], id_col, None, false, Origin::none())?;
+        let call = graph.add_named_call(
             vec![inc_fn],
             vec![CallArgument {
                 name: None,
@@ -1090,7 +1090,7 @@ fn test_push_down_filter_reports_changes_accurately() -> Result<(), PlanError> {
             origin: Origin::none(),
         })?;
         let v = graph.add_value(Value::Int64(rhs_val))?;
-        let lit = graph.build_literal(
+        let lit = graph.add_literal(
             TypedValue {
                 data_type: int64_ty,
                 value: Some(v),
@@ -1210,7 +1210,7 @@ fn test_push_down_filter_reports_changes_accurately() -> Result<(), PlanError> {
         origin: Origin::none(),
     })?;
     let one = g_inelig.add_value(Value::Int64(1))?;
-    let lit_one = g_inelig.build_literal(
+    let lit_one = g_inelig.add_literal(
         TypedValue {
             data_type: int64_ty,
             value: Some(one),
@@ -2150,7 +2150,7 @@ fn test_incremental_replanning_reuses_independent_bindings_across_resumption()
         })),
         Origin::none(),
     ))?;
-    let fn_call = graph.build_named_call(
+    let fn_call = graph.add_named_call(
         vec![fn_sym],
         vec![CallArgument {
             name: None,

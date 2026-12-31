@@ -41,12 +41,15 @@ use crate::builtin::datetime_utils::{
     is_interval, session_timestamp_interval_arithmetic, session_timestamp_subtraction,
     with_timestamp_ntz_coercion,
 };
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{
     BoundExpr, call_udf, case_expr, cast, lit, private_cast, try_cast, udf_fn, when,
 };
 
-fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanResult<BoundExpr> {
+fn try_interval_arithmetic(
+    input: ScalarFunctionInput,
+    subtract: bool,
+) -> PlanFunctionResult<BoundExpr> {
     let (left, right) = input.arguments.two()?;
     let context = input.function_context;
     let left_type = left.data_type()?;
@@ -84,7 +87,7 @@ fn add_day_time_interval_to_string(
     string_type: DataType,
     session_timezone: Arc<str>,
     ansi_mode: bool,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     let timestamp = call_udf(
         ScalarUDF::from(Timestamp::try_new(
             Some(session_timezone),
@@ -102,13 +105,13 @@ fn add_day_time_interval_to_string(
         DataType::Utf8 => Ok(call_udf(ScalarUDF::from(ToUtf8::new()), vec![shifted])),
         DataType::LargeUtf8 => Ok(call_udf(ScalarUDF::from(ToLargeUtf8::new()), vec![shifted])),
         DataType::Utf8View => Ok(call_udf(ScalarUDF::from(ToUtf8View::new()), vec![shifted])),
-        data_type => Err(PlanError::internal(format!(
+        data_type => Err(PlanFunctionError::internal(format!(
             "expected string type for interval arithmetic, got {data_type}"
         ))),
     }
 }
 
-fn spark_plus(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_plus(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -174,7 +177,7 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     }
 }
 
-fn spark_minus(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_minus(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -228,7 +231,7 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     }
 }
 
-fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_multiply(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -296,7 +299,7 @@ fn make_safe_divisor(
     }
 }
 
-fn spark_divide(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_divide(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -308,7 +311,7 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
 
     if is_zero_literal(&divisor) {
         if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::DivideByZero));
+            return Err(PlanFunctionError::ArrowError(ArrowError::DivideByZero));
         } else {
             return Ok(lit(ScalarValue::Null));
         }
@@ -344,7 +347,7 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(div_expr)
 }
 
-fn spark_div(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_div(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -356,7 +359,7 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
 
     if is_zero_literal(&divisor) {
         if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::DivideByZero));
+            return Err(PlanFunctionError::ArrowError(ArrowError::DivideByZero));
         } else {
             return Ok(lit(ScalarValue::Null));
         }
@@ -410,7 +413,7 @@ fn eulers_constant() -> BoundExpr {
     lit(std::f64::consts::E)
 }
 
-fn ceil_floor(input: ScalarFunctionInput, name: &str) -> PlanResult<BoundExpr> {
+fn ceil_floor(input: ScalarFunctionInput, name: &str) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -492,7 +495,7 @@ fn spark_sqrt(arg: BoundExpr) -> BoundExpr {
     )
 }
 
-fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_modulo(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -504,9 +507,9 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
 
     if is_zero_literal(&divisor) {
         if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::ArithmeticOverflow(
-                "Remainder by zero".to_string(),
-            )));
+            return Err(PlanFunctionError::ArrowError(
+                ArrowError::ArithmeticOverflow("Remainder by zero".to_string()),
+            ));
         } else {
             return Ok(lit(ScalarValue::Null));
         }
@@ -526,7 +529,7 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(dividend % divisor)
 }
 
-fn spark_abs(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_abs(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ansi_mode = input.function_context.plan_config.ansi_mode;
     Ok(call_udf(
         ScalarUDF::from(Abs::new(ansi_mode)),
@@ -534,7 +537,7 @@ fn spark_abs(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn spark_bin(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_bin(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ansi_mode = input.function_context.plan_config.ansi_mode;
     Ok(call_udf(
         ScalarUDF::from(Bin::new(ansi_mode)),
@@ -542,7 +545,7 @@ fn spark_bin(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn spark_pmod(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_pmod(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ansi_mode = input.function_context.plan_config.ansi_mode;
     let arguments = crate::builtin::common::coerce_ansi_integral_float_values(
         input.arguments,
@@ -573,7 +576,7 @@ fn string_to_double(arg: BoundExpr, ansi_mode: bool) -> BoundExpr {
     }
 }
 
-fn spark_round(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_round(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         mut arguments,
         function_context,
@@ -610,7 +613,7 @@ fn spark_unary_negate(arg: BoundExpr, ansi_mode: bool) -> BoundExpr {
     }
 }
 
-fn spark_negative(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn spark_negative(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,

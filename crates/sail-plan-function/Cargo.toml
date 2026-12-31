@@ -25,7 +25,6 @@ sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 
 arrow = { workspace = true }
 arrow-schema = { workspace = true }
-async-trait = { workspace = true }
 chrono = { workspace = true }
 chumsky = { workspace = true }
 datafusion = { workspace = true }
@@ -36,6 +35,7 @@ datafusion-functions = { workspace = true }
 datafusion-functions-nested = { workspace = true }
 datafusion-physical-expr = { workspace = true }
 datafusion-spark = { workspace = true }
+educe = { workspace = true }
 either = { workspace = true }
 half = { workspace = true }
 lazy_static = { workspace = true }

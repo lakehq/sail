@@ -6,9 +6,9 @@ use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::effect::CommandEffects;
 use crate::graph::command::scope::ScopedExpression;
-use crate::graph::command::write::partition::{
-    PartitionItem, are_partition_items_valid, map_partition_items,
-    push_partition_scoped_expressions,
+use crate::graph::command::write::{
+    PartitionItem, apply_partition_scoped_expressions, are_partition_items_valid,
+    map_partition_items, push_partition_scoped_expressions,
 };
 use crate::graph::command::{
     ColumnPath, ObjectName, are_column_paths_valid, is_name_valid, is_optional_name_valid,
@@ -74,23 +74,27 @@ impl MaintenanceCommand {
         }
     }
 
-    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
-        if let MaintenanceCommand::AnalyzeTable(cmd) = self {
-            push_partition_scoped_expressions(cmd.partition.as_slice(), out);
+    pub(crate) fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+        if let MaintenanceCommand::AnalyzeTable(command) = self {
+            push_partition_scoped_expressions(command.partition.as_slice(), out);
         }
     }
 
-    pub fn apply_scoped_expressions(&mut self, replacements: &[ExpressionId], cursor: &mut usize) {
-        if let MaintenanceCommand::AnalyzeTable(cmd) = self {
-            crate::graph::command::write::partition::apply_partition_scoped_expressions(
-                cmd.partition.as_mut_slice(),
+    pub(crate) fn apply_scoped_expressions(
+        &mut self,
+        replacements: &[ExpressionId],
+        cursor: &mut usize,
+    ) {
+        if let MaintenanceCommand::AnalyzeTable(command) = self {
+            apply_partition_scoped_expressions(
+                command.partition.as_mut_slice(),
                 replacements,
                 cursor,
             );
         }
     }
 
-    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
         if let MaintenanceCommand::AnalyzeTable(cmd) = self {
             for item in &cmd.partition {
                 if let Some(expr) = item.value {
@@ -100,7 +104,7 @@ impl MaintenanceCommand {
         }
     }
 
-    pub fn remap_expressions(
+    pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,
         origin: Origin,
@@ -125,7 +129,7 @@ impl MaintenanceCommand {
         }
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             MaintenanceCommand::RecoverPartitions(cmd) => is_name_valid(graph, &cmd.table),
             MaintenanceCommand::RefreshTable(cmd) => is_name_valid(graph, &cmd.table),

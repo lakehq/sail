@@ -22,6 +22,7 @@ use datafusion_common::{
 use datafusion_expr::expr::Sort;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
+use sail_common::table::SaveMode;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
@@ -208,7 +209,7 @@ pub enum SinkMode {
     ReplaceTable {
         replacement: Box<crate::catalog::TableReplacement>,
         /// Preserve the requested write semantics while staging the initial snapshot.
-        mode: sail_common::table::SaveMode,
+        mode: SaveMode,
         /// V1 saveAsTable(overwrite) can stage a missing name without redefining existing storage.
         replace_metadata: bool,
         /// The session resolver governs matching against the prior table definition.
@@ -658,7 +659,7 @@ pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
     })
 }
 
-/// The kind of row-level DML command being executed.
+/// The kind of row-level write command being executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RowLevelCommand {
     Truncate,

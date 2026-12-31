@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Metadata};
+use datafusion::arrow::datatypes::{DataType, Metadata, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::cache::cache_manager::CachedFileMetadata;
@@ -30,7 +30,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
-use datafusion_common::{DFSchema, Statistics, internal_err, plan_err};
+use datafusion_common::{DFSchema, Result, Statistics, internal_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
     FileScanConfig, output_range_partitioning_from_split_points,
@@ -38,6 +38,7 @@ use datafusion_datasource::file_scan_config::{
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
+use log::debug;
 use object_store::ObjectStore;
 use sail_cache::scope::{
     can_cache_after_policy_check, object_meta_matches_cached, read_route_cache_policy_with_version,
@@ -137,12 +138,12 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
 /// without requiring a DataFusion `TableScan` logical node.
 pub(crate) async fn plan_listing_table_scan(
     session: &dyn Session,
-    table_source: &Arc<dyn datafusion::logical_expr::TableSource>,
+    table_source: &Arc<dyn TableSource>,
     projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
-    projected_schema: Option<&datafusion::arrow::datatypes::SchemaRef>,
-) -> datafusion_common::Result<Option<Arc<dyn ExecutionPlan>>> {
+    projected_schema: Option<&SchemaRef>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let filters = unnormalize_cols(filters.to_vec());
     let resolved;
     let source = if let Some(registered) = table_source.downcast_ref::<RegisteredTableSource>() {
@@ -218,13 +219,13 @@ pub(crate) async fn plan_listing_table_scan(
         })
         .flatten()
     {
-        Some(Err(e)) => log::debug!("failed to split file groups by statistics: {e}"),
+        Some(Err(e)) => debug!("failed to split file groups by statistics: {e}"),
         Some(Ok(new_groups)) => {
             if new_groups.len() <= source.config().target_partitions {
                 file_groups = new_groups;
                 partitioning = None;
             } else {
-                log::debug!(
+                debug!(
                     "attempted to split file groups by statistics, but there were more file groups than target_partitions; falling back to unordered"
                 )
             }
@@ -240,9 +241,7 @@ pub(crate) async fn plan_listing_table_scan(
         .first()
         .map(|(root, _)| root.url.object_store())
     else {
-        return Ok(Some(Arc::new(EmptyExec::new(Arc::new(
-            datafusion::arrow::datatypes::Schema::empty(),
-        )))));
+        return Ok(Some(Arc::new(EmptyExec::new(Arc::new(Schema::empty())))));
     };
 
     let config = source

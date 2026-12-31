@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion_physical_expr::expressions::Column;
 use sail_plan_core::graph::{Filter, PlanGraph};
 
 use crate::error::PlanBackendResult;
@@ -38,18 +40,13 @@ pub fn build_filter_execution_plan(
         let proj_exprs: Vec<_> = (0..orig_len)
             .map(|i| {
                 let name = input_schema.field(i).name().clone();
-                datafusion::physical_plan::projection::ProjectionExpr::new(
-                    Arc::new(datafusion_physical_expr::expressions::Column::new(&name, i)),
-                    name,
-                )
+                ProjectionExpr::new(Arc::new(Column::new(&name, i)), name)
             })
             .collect();
-        return Ok(Arc::new(
-            datafusion::physical_plan::projection::ProjectionExec::try_new(
-                proj_exprs,
-                Arc::new(filter_exec),
-            )?,
-        ));
+        return Ok(Arc::new(ProjectionExec::try_new(
+            proj_exprs,
+            Arc::new(filter_exec),
+        )?));
     }
     Ok(Arc::new(filter_exec))
 }

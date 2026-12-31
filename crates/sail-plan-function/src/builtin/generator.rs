@@ -10,16 +10,45 @@ use sail_function::scalar::explode::{Explode, ExplodeKind};
 use sail_function::scalar::variant::variant_explode::VariantExplodeUdf;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::error::{PlanError, PlanResult};
+use crate::builtin::scalar::datetime::window;
+use crate::builtin::scalar::json::json_tuple;
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{BoundExpr, call_udf, lit};
 
-fn stack(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+pub(super) fn list_built_in_generator_functions() -> Vec<(&'static str, ScalarFunction)> {
+    use crate::builtin::common::ScalarFunctionBuilder as F;
+
+    vec![
+        ("explode", F::udf(Explode::new(ExplodeKind::Explode))),
+        (
+            "explode_outer",
+            F::udf(Explode::new(ExplodeKind::ExplodeOuter)),
+        ),
+        ("inline", F::udf(Explode::new(ExplodeKind::Inline))),
+        (
+            "inline_outer",
+            F::udf(Explode::new(ExplodeKind::InlineOuter)),
+        ),
+        ("posexplode", F::udf(Explode::new(ExplodeKind::PosExplode))),
+        (
+            "posexplode_outer",
+            F::udf(Explode::new(ExplodeKind::PosExplodeOuter)),
+        ),
+        ("json_tuple", F::custom(json_tuple)),
+        ("stack", F::custom(stack)),
+        ("variant_explode", F::custom(variant_explode)),
+        ("variant_explode_outer", F::custom(variant_explode)),
+        ("window", F::custom(window)),
+    ]
+}
+
+fn stack(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
 
     let (n_expr, mut args) = arguments.at_least_one()?;
 
     let err_int = || {
-        Err(PlanError::invalid(
+        Err(PlanFunctionError::invalid(
             "stack expects integer literal as first argument",
         ))
     };
@@ -35,7 +64,7 @@ fn stack(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     let n = match n_scalar.cast_to(&DataType::Int32)? {
         ScalarValue::Int32(Some(n)) if n > 0 => n as usize,
         wrong_value => {
-            return Err(PlanError::invalid(format!(
+            return Err(PlanFunctionError::invalid(format!(
                 "stack expects first argument to be between (0, INT32::MAX], got {wrong_value}"
             )));
         }
@@ -59,7 +88,7 @@ fn stack(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn variant_explode(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn variant_explode(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let arg = arguments.one()?;
     let explode_arr = call_udf(ScalarUDF::from(VariantExplodeUdf::new()), vec![arg]);
@@ -67,31 +96,4 @@ fn variant_explode(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         ScalarUDF::from(Explode::new(ExplodeKind::Inline)),
         vec![explode_arr],
     ))
-}
-
-pub(super) fn list_built_in_generator_functions() -> Vec<(&'static str, ScalarFunction)> {
-    use crate::builtin::common::ScalarFunctionBuilder as F;
-
-    vec![
-        ("explode", F::udf(Explode::new(ExplodeKind::Explode))),
-        (
-            "explode_outer",
-            F::udf(Explode::new(ExplodeKind::ExplodeOuter)),
-        ),
-        ("inline", F::udf(Explode::new(ExplodeKind::Inline))),
-        (
-            "inline_outer",
-            F::udf(Explode::new(ExplodeKind::InlineOuter)),
-        ),
-        ("posexplode", F::udf(Explode::new(ExplodeKind::PosExplode))),
-        (
-            "posexplode_outer",
-            F::udf(Explode::new(ExplodeKind::PosExplodeOuter)),
-        ),
-        ("json_tuple", F::custom(super::scalar::json::json_tuple)),
-        ("stack", F::custom(stack)),
-        ("variant_explode", F::custom(variant_explode)),
-        ("variant_explode_outer", F::custom(variant_explode)),
-        ("window", F::custom(super::scalar::datetime::window)),
-    ]
 }

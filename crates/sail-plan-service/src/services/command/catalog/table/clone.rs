@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Field, TimeUnit};
+use chrono::{DateTime, SecondsFormat};
 use datafusion_common::ScalarValue;
 use sail_catalog::command::{self, CloneTarget};
 use sail_catalog::manager::CatalogManager;
@@ -47,7 +50,7 @@ pub(crate) fn resolve(
         ));
     }
     let props = command_options(graph, &def.properties)?;
-    let mut seen_keys = std::collections::HashSet::new();
+    let mut seen_keys = HashSet::new();
     for (key, _) in &props {
         if !seen_keys.insert(key.as_str()) {
             let escaped = key.replace('`', "``").replace('.', "`.`");
@@ -170,11 +173,11 @@ fn resolve_clone_temporal_target(
             Ok((Some(version), None))
         }
         TableTemporal::Timestamp { value } => {
-            // Use Spark LTZ try_cast for DST gaps and overlaps even when the default is NTZ.
+            // Use Spark LTZ `try_cast` for DST gaps and overlaps even when the default is NTZ.
             let tz: Arc<str> = Arc::from(op.config.session_timezone.as_str());
-            let target_field = arrow_schema::Field::new(
+            let target_field = Field::new(
                 "ts",
-                arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(tz)),
+                DataType::Timestamp(TimeUnit::Microsecond, Some(tz)),
                 true,
             );
             let scalar = match evaluate_constant_expression_with_cast(
@@ -208,12 +211,12 @@ fn resolve_clone_temporal_target(
             }
             let ts_str = match scalar {
                 ScalarValue::TimestampMicrosecond(Some(micros), _) => {
-                    let dt = chrono::DateTime::from_timestamp_micros(micros).ok_or_else(|| {
+                    let dt = DateTime::from_timestamp_micros(micros).ok_or_else(|| {
                         PlanServiceError::InvalidInput(
                             "[DELTA_TIMESTAMP_INVALID] Timestamp is out of range.".to_string(),
                         )
                     })?;
-                    dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+                    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
                 }
                 other => {
                     return Err(PlanServiceError::InvalidInput(format!(

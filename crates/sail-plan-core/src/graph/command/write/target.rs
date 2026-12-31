@@ -2,7 +2,7 @@
 
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
-use crate::graph::command::catalog::table::definition::{
+use crate::graph::command::catalog::{
     TableFileFormat, TableRowFormat, is_file_format_valid, is_row_format_valid,
 };
 use crate::graph::command::{
@@ -24,7 +24,7 @@ pub struct PathTarget {
 }
 
 impl PathTarget {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_optional_symbol_valid(graph, self.location)
             && is_optional_symbol_valid(graph, self.provider)
             && is_file_format_valid(graph, &self.file_format)
@@ -40,7 +40,7 @@ pub struct SinkTarget {
 }
 
 impl SinkTarget {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_optional_symbol_valid(graph, self.provider)
     }
 }
@@ -55,7 +55,7 @@ pub enum WriteTarget {
 }
 
 impl WriteTarget {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             WriteTarget::Table(name) => is_name_valid(graph, name),
             WriteTarget::Path(path) => path.is_valid(graph),
@@ -74,7 +74,7 @@ pub struct TargetRelation {
 }
 
 impl TargetRelation {
-    pub fn remap_relations(
+    pub(crate) fn remap_relations(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         origin: Origin,
@@ -86,7 +86,7 @@ impl TargetRelation {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.name)
             && is_optional_symbol_valid(graph, self.alias)
             && is_relation_valid(graph, self.relation)

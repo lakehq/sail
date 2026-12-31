@@ -11,9 +11,9 @@ use sail_plan_core::graph::{
     FunctionDefinition, FunctionKey, FunctionKind, FunctionOptions, FunctionPrimitiveKey,
     InputIndex, InputSlot, Origin, OriginId, PlanContext, PlanGraph, PlanRoot, Project, Relation,
     RelationId, RelationKind, RelationSchema, Scan, ScanRead, Schema, SelectItem, SiteId,
-    SnapshotSelector, SortOrderExpr, SourceCapabilities, SourceDefinition, SourceKey, SourceSyntax,
-    TaskPlacement, TypedValue, UnaryOperator, Value, expr_is_safe_to_share, exprs_equal_bound,
-    exprs_equal_syntax,
+    SnapshotSelector, SortOrderExpression, SourceCapabilities, SourceDefinition, SourceKey,
+    SourceSyntax, TaskPlacement, TypedValue, UnaryOperator, Value, expression_is_safe_to_share,
+    expressions_equal_bound, expressions_equal_syntax,
 };
 
 fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
@@ -274,9 +274,9 @@ fn test_expression_fragment_extract_validate_and_import_with_argument_substituti
     let add_name = src.intern_symbol("add")?;
     let param_field = Field::new(slot_name, int64_ty, false);
 
-    let slot_expr = src.build_argument_slot(0, param_field.clone(), Origin::new(OriginId(10)))?;
+    let slot_expr = src.add_argument_slot(0, param_field.clone(), Origin::new(OriginId(10)))?;
     let val_42 = src.add_value(Value::Int64(42))?;
-    let lit_42 = src.build_literal(
+    let lit_42 = src.add_literal(
         TypedValue {
             data_type: int64_ty,
             value: Some(val_42),
@@ -312,7 +312,7 @@ fn test_expression_fragment_extract_validate_and_import_with_argument_substituti
     let dst_int_ty = dst.add_data_type(DataType::Int64)?;
     let dst_col_name = dst.intern_symbol("col_a")?;
     let dst_attr = dst.allocate_attribute_id()?;
-    let col_expr = dst.build_column(
+    let col_expr = dst.add_column(
         ColumnReference::Resolved(dst_attr),
         Deferred::Ready(Field::new(dst_col_name, dst_int_ty, false)),
         Deferred::Ready(ExpressionProperties::pure_total()),
@@ -411,14 +411,14 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
     let alias_b = graph.intern_symbol("b")?;
     let attr = graph.allocate_attribute_id()?;
 
-    let col = graph.build_column(
+    let col = graph.add_column(
         ColumnReference::Resolved(attr),
         Deferred::Ready(Field::new(col_sym, int64_ty, true)),
         Deferred::Ready(ExpressionProperties::pure_total()),
         Origin::none(),
     )?;
     let true_val = graph.add_value(Value::Boolean(true))?;
-    let filter_expr = graph.build_literal(
+    let filter_expr = graph.add_literal(
         TypedValue {
             data_type: bool_ty,
             value: Some(true_val),
@@ -440,7 +440,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         options: FunctionOptions::pure_total(),
     })?;
 
-    let base_call = graph.build_bound_call(
+    let base_call = graph.add_bound_call(
         fn_id,
         vec![CallArgument {
             name: Some(alias_a),
@@ -454,7 +454,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         ExpressionProperties::pure_total(),
         Origin::none(),
     )?;
-    let same_call = graph.build_bound_call(
+    let same_call = graph.add_bound_call(
         fn_id,
         vec![CallArgument {
             name: Some(alias_a),
@@ -468,7 +468,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         ExpressionProperties::pure_total(),
         Origin::none(),
     )?;
-    let distinct_call = graph.build_bound_call(
+    let distinct_call = graph.add_bound_call(
         fn_id,
         vec![CallArgument {
             name: Some(alias_a),
@@ -482,7 +482,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         ExpressionProperties::pure_total(),
         Origin::none(),
     )?;
-    let ignore_nulls_call = graph.build_bound_call(
+    let ignore_nulls_call = graph.add_bound_call(
         fn_id,
         vec![CallArgument {
             name: Some(alias_a),
@@ -496,7 +496,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         ExpressionProperties::pure_total(),
         Origin::none(),
     )?;
-    let filtered_call = graph.build_bound_call(
+    let filtered_call = graph.add_bound_call(
         fn_id,
         vec![CallArgument {
             name: Some(alias_a),
@@ -510,7 +510,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         ExpressionProperties::pure_total(),
         Origin::none(),
     )?;
-    let ordered_call = graph.build_bound_call(
+    let ordered_call = graph.add_bound_call(
         fn_id,
         vec![CallArgument {
             name: Some(alias_a),
@@ -519,7 +519,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         false,
         None,
         None,
-        vec![SortOrderExpr {
+        vec![SortOrderExpression {
             expression: col,
             ascending: true,
             nulls_first: true,
@@ -530,7 +530,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         ExpressionProperties::pure_total(),
         Origin::none(),
     )?;
-    let diff_alias_call = graph.build_bound_call(
+    let diff_alias_call = graph.add_bound_call(
         fn_id,
         vec![CallArgument {
             name: Some(alias_b),
@@ -545,15 +545,19 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         Origin::none(),
     )?;
 
-    assert!(exprs_equal_bound(&graph, base_call, same_call));
-    assert!(!exprs_equal_bound(&graph, base_call, distinct_call));
-    assert!(!exprs_equal_bound(&graph, base_call, ignore_nulls_call));
-    assert!(!exprs_equal_bound(&graph, base_call, filtered_call));
-    assert!(!exprs_equal_bound(&graph, base_call, ordered_call));
-    assert!(!exprs_equal_bound(&graph, base_call, diff_alias_call));
+    assert!(expressions_equal_bound(&graph, base_call, same_call));
+    assert!(!expressions_equal_bound(&graph, base_call, distinct_call));
+    assert!(!expressions_equal_bound(
+        &graph,
+        base_call,
+        ignore_nulls_call
+    ));
+    assert!(!expressions_equal_bound(&graph, base_call, filtered_call));
+    assert!(!expressions_equal_bound(&graph, base_call, ordered_call));
+    assert!(!expressions_equal_bound(&graph, base_call, diff_alias_call));
 
     // Inline UDF calls with identical display name but distinct inline_id must NOT compare equal.
-    let inline_1 = graph.build_inline_call(
+    let inline_1 = graph.add_inline_call(
         fn_sym,
         1,
         false,
@@ -564,7 +568,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         false,
         Origin::none(),
     )?;
-    let inline_2 = graph.build_inline_call(
+    let inline_2 = graph.add_inline_call(
         fn_sym,
         2,
         false,
@@ -575,11 +579,11 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         false,
         Origin::none(),
     )?;
-    assert!(!exprs_equal_syntax(&graph, inline_1, inline_2, false));
+    assert!(!expressions_equal_syntax(&graph, inline_1, inline_2, false));
 
     // Evaluation sharing must reject volatile or fallible calls.
-    assert!(expr_is_safe_to_share(&graph, base_call));
-    let volatile_call = graph.build_bound_call(
+    assert!(expression_is_safe_to_share(&graph, base_call));
+    let volatile_call = graph.add_bound_call(
         fn_id,
         vec![CallArgument {
             name: None,
@@ -597,7 +601,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         },
         Origin::none(),
     )?;
-    assert!(!expr_is_safe_to_share(&graph, volatile_call));
+    assert!(!expression_is_safe_to_share(&graph, volatile_call));
     let _ = FunctionCall {
         site: SiteId(0),
         function: Deferred::Ready(fn_id),
@@ -646,7 +650,7 @@ fn test_dictionary_data_type_compact_table_and_fragment_roundtrip() -> Result<()
     assert_eq!(types[value.0 as usize], DataType::Utf8);
 
     // Also verify ExpressionFragment extract + validate + import round-trip for Dictionary.
-    let slot = graph.build_argument_slot(0, field.clone(), Origin::none())?;
+    let slot = graph.add_argument_slot(0, field.clone(), Origin::none())?;
     let frag = graph.extract_expression_fragment(&[slot], None, vec![field])?;
     frag.validate()?;
 
@@ -659,7 +663,7 @@ fn test_dictionary_data_type_compact_table_and_fragment_roundtrip() -> Result<()
     })?;
     let dst_sym = dst.intern_symbol("k")?;
     let dst_attr = dst.allocate_attribute_id()?;
-    let col = dst.build_column(
+    let col = dst.add_column(
         ColumnReference::Resolved(dst_attr),
         Deferred::Ready(Field::new(dst_sym, dst_dict, true)),
         Deferred::Ready(ExpressionProperties::pure_total()),
@@ -693,7 +697,7 @@ fn test_shared_expression_walker_diamond_dag_linear_visits_and_early_stop() -> R
         let attr_a = graph.allocate_attribute_id()?;
         let attr_b = graph.allocate_attribute_id()?;
 
-        let mut node = graph.build_column(
+        let mut node = graph.add_column(
             ColumnReference::Resolved(attr_a),
             Deferred::Ready(Field::new(sym_a, int64_ty, false)),
             Deferred::Ready(ExpressionProperties::pure_total()),
@@ -713,7 +717,7 @@ fn test_shared_expression_walker_diamond_dag_linear_visits_and_early_stop() -> R
             })?;
         }
         // Attach a trailing branch after the diamond referencing `attr_b`.
-        let trailing = graph.build_column(
+        let trailing = graph.add_column(
             ColumnReference::Resolved(attr_b),
             Deferred::Ready(Field::new(sym_b, int64_ty, false)),
             Deferred::Ready(ExpressionProperties::pure_total()),
@@ -824,7 +828,7 @@ fn test_command_effects_merge_predicate_scope_and_physical_requirements() -> Res
     ))?;
     let val_true = graph.add_value(Value::Boolean(true))?;
     let bool_ty = graph.add_data_type(DataType::Boolean)?;
-    let on_expr = graph.build_literal(
+    let on_expr = graph.add_literal(
         TypedValue {
             data_type: bool_ty,
             value: Some(val_true),
@@ -832,7 +836,7 @@ fn test_command_effects_merge_predicate_scope_and_physical_requirements() -> Res
         col_sym,
         Origin::none(),
     )?;
-    let matched_cond = graph.build_literal(
+    let matched_cond = graph.add_literal(
         TypedValue {
             data_type: bool_ty,
             value: Some(val_true),
@@ -840,7 +844,7 @@ fn test_command_effects_merge_predicate_scope_and_physical_requirements() -> Res
         col_sym,
         Origin::none(),
     )?;
-    let set_val = graph.build_literal(
+    let set_val = graph.add_literal(
         TypedValue {
             data_type: int_ty,
             value: None,
@@ -848,7 +852,7 @@ fn test_command_effects_merge_predicate_scope_and_physical_requirements() -> Res
         col_sym,
         Origin::none(),
     )?;
-    let nmbs_cond = graph.build_literal(
+    let nmbs_cond = graph.add_literal(
         TypedValue {
             data_type: bool_ty,
             value: Some(val_true),

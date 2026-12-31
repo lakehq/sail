@@ -5,10 +5,10 @@ use datafusion_expr::Operator;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{BoundExpr, cast, lit, udf_fn, when};
 
-fn shiftrightunsigned(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn shiftrightunsigned(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
 
     let (value, shift) = arguments.two()?;
@@ -17,7 +17,7 @@ fn shiftrightunsigned(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     let (unsigned_type, max_const) = match input_type.clone() {
         DataType::Int32 => Ok((DataType::UInt32, u32::MAX as u64)),
         DataType::Int64 => Ok((DataType::UInt64, u64::MAX)),
-        wrong_type => Err(PlanError::InvalidArgument(format!(
+        wrong_type => Err(PlanFunctionError::InvalidArgument(format!(
             "`shiftrightunsigned`: unsupported input type {wrong_type:?}"
         ))),
     }?;

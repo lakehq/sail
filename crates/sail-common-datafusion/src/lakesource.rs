@@ -4,14 +4,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::{TableType, provider_as_source};
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SubqueryAlias, TableSource};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_common::{DFSchema, Result, TableReference, not_impl_err, plan_err};
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion_common::{
+    DFSchema, Result, TableReference, not_impl_err, plan_datafusion_err, plan_err,
+};
+use sail_common::table::{ColumnChange, CreateTableMode, SnapshotReferenceOperation};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 
 use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
 use crate::catalog::{
@@ -20,10 +26,11 @@ use crate::catalog::{
 };
 use crate::column_features::{ColumnFeatureKey, ColumnFeatures};
 use crate::datasource::{
-    DataSource, DeleteInfo, DeltaCheckConstraintExpr, MergeAssignment, MergeInfo, MergeIntoOptions,
-    MergeMatchedAction, MergeMatchedClause, MergeNotMatchedBySourceAction,
-    MergeNotMatchedBySourceClause, MergeNotMatchedByTargetAction, MergeNotMatchedByTargetClause,
-    OptionLayer, RowLevelTarget, SourceInfo, UpdateAssignment, UpdateInfo,
+    DataSource, DeleteInfo, DeltaCheckConstraintExpr, DeltaConstraintViolation, MergeAssignment,
+    MergeInfo, MergeIntoOptions, MergeMatchedAction, MergeMatchedClause,
+    MergeNotMatchedBySourceAction, MergeNotMatchedBySourceClause, MergeNotMatchedByTargetAction,
+    MergeNotMatchedByTargetClause, OptionLayer, RowLevelTarget, SourceInfo, UpdateAssignment,
+    UpdateInfo,
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
@@ -117,8 +124,8 @@ pub struct PhysicalUpdateRequest {
     pub assignments: Vec<UpdateAssignment>,
     pub condition: Option<ExprWithSource>,
     pub case_sensitive: bool,
-    pub generated_column_exprs: Vec<(String, Expr)>,
-    pub check_constraint_exprs: Vec<DeltaCheckConstraintExpr>,
+    pub generated_column_expressions: Vec<(String, Expr)>,
+    pub check_constraint_expressions: Vec<DeltaCheckConstraintExpr>,
 }
 
 /// Physical request for a lakehouse `TRUNCATE TABLE` operation.
@@ -141,7 +148,7 @@ pub struct PhysicalMergeRequest {
     pub merge_nested_type_coercion: bool,
     pub case_sensitive: bool,
     pub session_timezone: Arc<str>,
-    pub write_fields: Option<arrow::datatypes::Fields>,
+    pub write_fields: Option<Fields>,
     pub source_column_aliases: Vec<(String, String)>,
     pub on_condition: ExprWithSource,
     pub matched_clauses: Vec<MergeMatchedClause>,
@@ -150,9 +157,9 @@ pub struct PhysicalMergeRequest {
     pub join_key_pairs: Vec<(Expr, Expr)>,
     pub residual_predicates: Vec<Expr>,
     pub target_only_predicates: Vec<Expr>,
-    pub generated_column_exprs: Vec<(String, Expr)>,
-    pub default_column_exprs: Vec<(String, Expr)>,
-    pub check_constraint_exprs: Vec<DeltaCheckConstraintExpr>,
+    pub generated_column_expressions: Vec<(String, Expr)>,
+    pub default_column_expressions: Vec<(String, Expr)>,
+    pub check_constraint_expressions: Vec<DeltaCheckConstraintExpr>,
 }
 
 #[derive(Debug)]
@@ -183,20 +190,13 @@ impl TableProvider for StreamingExecTableProvider {
                 .iter()
                 .map(|&idx| {
                     let name = schema.field(idx).name().clone();
-                    datafusion::physical_plan::projection::ProjectionExpr::new(
-                        Arc::new(datafusion::physical_expr::expressions::Column::new(
-                            &name, idx,
-                        )),
-                        name,
-                    )
+                    ProjectionExpr::new(Arc::new(Column::new(&name, idx)), name)
                 })
                 .collect();
-            Ok(Arc::new(
-                datafusion::physical_plan::projection::ProjectionExec::try_new(
-                    exprs,
-                    Arc::clone(&self.plan),
-                )?,
-            ))
+            Ok(Arc::new(ProjectionExec::try_new(
+                exprs,
+                Arc::clone(&self.plan),
+            )?))
         } else {
             Ok(Arc::clone(&self.plan))
         }
@@ -491,7 +491,7 @@ pub enum RowLevelOperation {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LakeSourceAlterTableOperation {
     AlterSnapshotReference {
-        operation: sail_common::table::SnapshotReferenceOperation,
+        operation: SnapshotReferenceOperation,
     },
     AlterIdentifierFields {
         names: Vec<Vec<String>>,
@@ -517,7 +517,7 @@ pub enum LakeSourceAlterTableOperation {
         case_sensitive: bool,
     },
     AlterColumns {
-        changes: Vec<sail_common::table::ColumnChange<DataType>>,
+        changes: Vec<ColumnChange<DataType>>,
         case_sensitive: bool,
     },
     /// Alters table properties (SET/UNSET TBLPROPERTIES).
@@ -613,7 +613,7 @@ pub struct LakeWriteCapabilities {
 pub struct LakeWriteRequirementsRequest {
     pub table_properties: Vec<(String, String)>,
     pub write_options: Vec<(String, String)>,
-    pub schema: datafusion::arrow::datatypes::SchemaRef,
+    pub schema: SchemaRef,
     pub kind: WriteOutputKind,
     pub is_replace: bool,
 }
@@ -623,7 +623,7 @@ pub struct LakeWriteRequirementsRequest {
 pub struct LakeCheckConstraint {
     pub name: String,
     pub expression: String,
-    pub violation: crate::datasource::DeltaConstraintViolation,
+    pub violation: DeltaConstraintViolation,
 }
 
 /// One required input sort key returned by a storage provider for a write operation.
@@ -769,11 +769,8 @@ pub trait LakeSource: DataSource {
     }
 
     /// Returns the user-facing Arrow output schema for the given write operation kind.
-    fn write_output_schema(
-        &self,
-        _kind: WriteOutputKind,
-    ) -> datafusion::arrow::datatypes::SchemaRef {
-        Arc::new(datafusion::arrow::datatypes::Schema::empty())
+    fn write_output_schema(&self, _kind: WriteOutputKind) -> SchemaRef {
+        Arc::new(Schema::empty())
     }
 
     /// Returns whether merge planning should pre-compute an evolved target schema from source
@@ -894,7 +891,7 @@ pub trait LakeSource: DataSource {
         ctx: &TaskContext,
         source: futures::future::BoxFuture<'_, Result<String>>,
         destination: &str,
-        mode: sail_common::table::CreateTableMode,
+        mode: CreateTableMode,
         options: LakeSourceCloneOptions,
     ) -> Result<LakeSourceClone> {
         let _ = (ctx, source, destination, mode, options);
@@ -1029,8 +1026,8 @@ pub trait LakeSource: DataSource {
             input_schema,
             resolved_target_field_names,
             case_sensitive: request.case_sensitive,
-            generated_column_exprs: request.generated_column_exprs,
-            check_constraint_exprs: request.check_constraint_exprs,
+            generated_column_exprs: request.generated_column_expressions,
+            check_constraint_exprs: request.check_constraint_expressions,
         };
         let plan = self
             .plan_row_level_operation(ctx, RowLevelOperation::Update(Box::new(update_info)))
@@ -1116,7 +1113,7 @@ pub trait LakeSource: DataSource {
                 .map(|(original, _)| original.clone())
                 .collect()
         };
-        let write_fields: arrow::datatypes::Fields = if let Some(explicit) = request.write_fields {
+        let write_fields: Fields = if let Some(explicit) = request.write_fields {
             explicit
         } else if request.with_schema_evolution {
             use datafusion_expr::ExprSchemable;
@@ -1160,11 +1157,7 @@ pub trait LakeSource: DataSource {
                         if !fields.iter().any(|f| names_match(f.name(), &asgn.column))
                             && let Ok(dt) = asgn.value.get_type(&resolved_source_schema)
                         {
-                            fields.push(Arc::new(arrow::datatypes::Field::new(
-                                asgn.column.clone(),
-                                dt,
-                                true,
-                            )));
+                            fields.push(Arc::new(Field::new(asgn.column.clone(), dt, true)));
                         }
                     }
                 }
@@ -1177,11 +1170,7 @@ pub trait LakeSource: DataSource {
                         if !fields.iter().any(|f| names_match(f.name(), col))
                             && let Ok(dt) = val.get_type(&resolved_source_schema)
                         {
-                            fields.push(Arc::new(arrow::datatypes::Field::new(
-                                col.clone(),
-                                dt,
-                                true,
-                            )));
+                            fields.push(Arc::new(Field::new(col.clone(), dt, true)));
                         }
                     }
                 }
@@ -1192,9 +1181,7 @@ pub trait LakeSource: DataSource {
         };
         let mut combined_fields = resolved_target_schema.inner().fields().to_vec();
         combined_fields.extend(resolved_source_schema.inner().fields().iter().cloned());
-        let input_schema = Arc::new(DFSchema::try_from(arrow_schema::Schema::new(
-            combined_fields,
-        ))?);
+        let input_schema = Arc::new(DFSchema::try_from(Schema::new(combined_fields))?);
         let original_source_names: Vec<String> = request
             .source_column_aliases
             .iter()
@@ -1231,10 +1218,10 @@ pub trait LakeSource: DataSource {
             join_key_pairs: request.join_key_pairs,
             residual_predicates: request.residual_predicates,
             target_only_predicates: request.target_only_predicates,
-            generated_column_exprs: request.generated_column_exprs,
+            generated_column_exprs: request.generated_column_expressions,
             identity_columns,
-            default_column_exprs: request.default_column_exprs,
-            check_constraint_exprs: request.check_constraint_exprs,
+            default_column_exprs: request.default_column_expressions,
+            check_constraint_exprs: request.check_constraint_expressions,
         };
         let info = MergeInfo {
             target: Arc::new(target_plan),
@@ -1379,7 +1366,7 @@ fn extract_and_validate_merge_identity_columns(
         if case_sensitive {
             left == right
         } else {
-            sail_common::utils::string::spark_case_insensitive_name_eq(left, right)
+            spark_case_insensitive_name_eq(left, right)
         }
     };
     let mut identities = Vec::new();
@@ -1396,9 +1383,9 @@ fn extract_and_validate_merge_identity_columns(
         if !has_identity {
             continue;
         }
-        let identity = features.identity().ok_or_else(|| {
-            datafusion_common::plan_datafusion_err!("Invalid identity metadata for `{name}`")
-        })?;
+        let identity = features
+            .identity()
+            .ok_or_else(|| plan_datafusion_err!("Invalid identity metadata for `{name}`"))?;
         if field.data_type() != &DataType::Int64 || identity.step == 0 {
             return plan_err!("Identity column `{name}` requires BIGINT and a nonzero step");
         }

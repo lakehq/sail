@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Field, Schema};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::{SendableRecordBatchStream, SessionState};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
@@ -9,6 +10,7 @@ use datafusion::prelude::SessionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
 use sail_physical_optimizer::get_required_physical_optimizers;
+use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_to_arrow};
 use sail_plan_backend::datafusion::{
     build_execution_plan_for_optimization, finalize_execution_plan_output,
@@ -16,6 +18,7 @@ use sail_plan_backend::datafusion::{
 use sail_plan_core::graph::{
     CommandKind, Deferred, DisplayCommand, PlanGraph, PlanRoot, TaskPlacement,
 };
+use sail_plan_engine::runtime::ScopeId;
 use sail_plan_engine::schedule::AnalyzedPlan;
 
 use crate::compile::{
@@ -24,6 +27,7 @@ use crate::compile::{
 };
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
+use crate::explain::build_compiled_explain_execution_plan;
 use crate::operation::PlanningOperation;
 
 /// Executable DataFusion physical plan paired with its authoritative portable `TaskPlacement`
@@ -40,98 +44,81 @@ impl BuiltExecutionPlan {
     }
 }
 
-/// Computes the Arrow output schema of an already-analyzed `AnalyzedPlan`.
-pub fn analyzed_plan_output_schema(
-    analyzed: &AnalyzedPlan,
-) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
-    let graph = analyzed.graph();
-    match graph.root() {
-        PlanRoot::Relation(relation_id) => {
-            let relation = graph.relation(relation_id).ok_or_else(|| {
-                PlanServiceError::InvalidInput(format!(
-                    "invalid analyzed root relation {}",
-                    relation_id.0
-                ))
-            })?;
-            let Deferred::Ready(relation_schema) = &relation.schema else {
-                return Err(PlanServiceError::InvalidInput(
-                    "analyzed root relation schema is not ready".to_string(),
-                ));
-            };
-            Ok(Arc::new(relation_schema_to_arrow(
-                graph.symbols(),
-                graph.data_types(),
-                relation_schema,
-            )?))
-        }
-        PlanRoot::Command(command_id) => {
-            let command = graph.command(command_id).ok_or_else(|| {
-                PlanServiceError::InvalidInput(format!(
-                    "invalid analyzed root command {}",
-                    command_id.0
-                ))
-            })?;
-            match &command.kind {
-                CommandKind::Display(DisplayCommand::ShowString(_)) => {
-                    Ok(Arc::new(arrow_schema::Schema::new(vec![
-                        arrow_schema::Field::new(
-                            "show_string",
-                            arrow_schema::DataType::Utf8,
-                            false,
-                        ),
-                    ])))
-                }
-                CommandKind::Display(DisplayCommand::HtmlString(_)) => {
-                    Ok(Arc::new(arrow_schema::Schema::new(vec![
-                        arrow_schema::Field::new(
-                            "html_string",
-                            arrow_schema::DataType::Utf8,
-                            false,
-                        ),
-                    ])))
-                }
-                CommandKind::Explain(_) => Ok(Arc::new(arrow_schema::Schema::new(vec![
-                    arrow_schema::Field::new("plan", arrow_schema::DataType::Utf8, false),
-                ]))),
-                CommandKind::Noop
-                | CommandKind::Catalog(_)
-                | CommandKind::Write(_)
-                | CommandKind::Maintenance(_)
-                | CommandKind::Cache(_)
-                | CommandKind::Session(_)
-                | CommandKind::Procedure(_)
-                | CommandKind::Streaming(_) => match &command.schema {
-                    Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
-                        graph.symbols(),
-                        graph.data_types(),
-                        schema,
-                    )?)),
-                    Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
-                },
+/// Compiles, builds, and executes a portable `PlanGraph` inside `op`.
+pub async fn execute_graph_with_operation(
+    op: PlanningOperation,
+    origins: OriginMap,
+    graph: PlanGraph,
+) -> PlanServiceResult<SendableRecordBatchStream> {
+    let context = op.context.clone();
+    let built = build_graph_with_operation(op, origins, graph).await?;
+    execute_built_plan(&context, built).await
+}
+
+/// Compiles and executes an already-constructed portable `PlanGraph` inside `op`, accumulating
+/// external request metrics into `metrics`.
+pub async fn execute_graph_with_operation_metrics(
+    op: PlanningOperation,
+    graph: PlanGraph,
+    metrics: &mut PlanningMetrics,
+) -> PlanServiceResult<SendableRecordBatchStream> {
+    execute_graph_with_operation_observed(op, graph, metrics, None, None).await
+}
+
+/// Compiles and executes an already-constructed portable `PlanGraph` inside `op`, accumulating
+/// external request metrics into `metrics` and optionally forwarding observed child steps tagged
+/// with `scope_override`.
+pub(crate) async fn execute_graph_with_operation_observed(
+    op: PlanningOperation,
+    graph: PlanGraph,
+    metrics: &mut PlanningMetrics,
+    scope_override: Option<ScopeId>,
+    observer: Option<StepObserver<'_, '_>>,
+) -> PlanServiceResult<SendableRecordBatchStream> {
+    let context = op.context.clone();
+    let compiled = compile_graph_with_operation_observed(
+        op,
+        OriginMap::new(),
+        graph,
+        metrics,
+        scope_override,
+        observer,
+    )
+    .await?;
+    let built = build(&context, &compiled).await?;
+    execute_built_plan(&context, built).await
+}
+
+/// Centralized execution router honoring the authoritative `TaskPlacement` selected during
+/// physical planning. Driver-placed plans execute directly on the driver. Worker-placed
+/// plans dispatch through `JobService` when installed on the session.
+pub async fn execute_built_plan(
+    context: &SessionContext,
+    built: BuiltExecutionPlan,
+) -> PlanServiceResult<SendableRecordBatchStream> {
+    match built.placement {
+        TaskPlacement::Driver => Ok(execute_stream(built.plan, context.task_ctx())?),
+        TaskPlacement::Worker => {
+            if let Ok(job_service) = context.extension::<JobService>() {
+                Ok(job_service.runner().execute(context, built.plan).await?)
+            } else {
+                Ok(execute_stream(built.plan, context.task_ctx())?)
             }
         }
     }
 }
 
-/// Runs analysis on a portable `PlanGraph` inside `op` and returns its Arrow output schema
-/// without executing or pinning leases.
-pub async fn analyze_graph_schema_with_origins(
-    op: &mut PlanningOperation,
-    origins: &mut OriginMap,
+/// Compiles a `PlanGraph` inside `op` (handling `CommandKind::Explain` through
+/// the unified compile and build path without executing side effects) and builds a
+/// `BuiltExecutionPlan`.
+pub async fn build_graph_with_operation(
+    op: PlanningOperation,
+    origins: OriginMap,
     graph: PlanGraph,
-) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
-    let mut metrics = PlanningMetrics::default();
-    let analyzed = analyze_with_origins_and_metrics(op, origins, graph, &mut metrics).await?;
-    analyzed_plan_output_schema(&analyzed)
-}
-
-/// Runs analysis on a portable `PlanGraph` inside `op` and returns its Arrow output schema.
-pub async fn analyze_graph_schema(
-    op: &mut PlanningOperation,
-    graph: PlanGraph,
-) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
-    let mut origins = OriginMap::new();
-    analyze_graph_schema_with_origins(op, &mut origins, graph).await
+) -> PlanServiceResult<BuiltExecutionPlan> {
+    let context = op.context.clone();
+    let compiled = compile_graph_with_operation(op, origins, graph).await?;
+    build(&context, &compiled).await
 }
 
 /// Builds an executable DataFusion `BuiltExecutionPlan` from an already-compiled `CompiledPlan`,
@@ -145,7 +132,7 @@ pub async fn build(
         && let Some(cmd) = compiled.graph().command(cmd_id)
         && let CommandKind::Explain(explain) = cmd.kind
     {
-        return crate::explain::build_compiled_explain_execution_plan(
+        return build_compiled_explain_execution_plan(
             context,
             compiled,
             explain.mode,
@@ -175,17 +162,86 @@ pub async fn build(
     })
 }
 
-/// Compiles a native `PlanGraph` inside `op` (handling native `CommandKind::Explain` through
-/// the unified compile and build path without executing side effects) and builds a
-/// `BuiltExecutionPlan`.
-pub async fn build_graph_with_operation(
-    op: PlanningOperation,
-    origins: OriginMap,
+/// Runs analysis on a portable `PlanGraph` inside `op` and returns its Arrow output schema.
+pub async fn analyze_graph_schema(
+    op: &mut PlanningOperation,
     graph: PlanGraph,
-) -> PlanServiceResult<BuiltExecutionPlan> {
-    let context = op.context.clone();
-    let compiled = compile_graph_with_operation(op, origins, graph).await?;
-    build(&context, &compiled).await
+) -> PlanServiceResult<Arc<Schema>> {
+    let mut origins = OriginMap::new();
+    analyze_graph_schema_with_origins(op, &mut origins, graph).await
+}
+
+/// Runs analysis on a portable `PlanGraph` inside `op` and returns its Arrow output schema
+/// without executing or pinning leases.
+pub async fn analyze_graph_schema_with_origins(
+    op: &mut PlanningOperation,
+    origins: &mut OriginMap,
+    graph: PlanGraph,
+) -> PlanServiceResult<Arc<Schema>> {
+    let mut metrics = PlanningMetrics::default();
+    let analyzed = analyze_with_origins_and_metrics(op, origins, graph, &mut metrics).await?;
+    analyzed_plan_output_schema(&analyzed)
+}
+
+/// Computes the Arrow output schema of an already-analyzed `AnalyzedPlan`.
+pub fn analyzed_plan_output_schema(analyzed: &AnalyzedPlan) -> PlanServiceResult<Arc<Schema>> {
+    let graph = analyzed.graph();
+    match graph.root() {
+        PlanRoot::Relation(relation_id) => {
+            let relation = graph.relation(relation_id).ok_or_else(|| {
+                PlanServiceError::InvalidInput(format!(
+                    "invalid analyzed root relation {}",
+                    relation_id.0
+                ))
+            })?;
+            let Deferred::Ready(relation_schema) = &relation.schema else {
+                return Err(PlanServiceError::InvalidInput(
+                    "analyzed root relation schema is not ready".to_string(),
+                ));
+            };
+            Ok(Arc::new(relation_schema_to_arrow(
+                graph.symbols(),
+                graph.data_types(),
+                relation_schema,
+            )?))
+        }
+        PlanRoot::Command(command_id) => {
+            let command = graph.command(command_id).ok_or_else(|| {
+                PlanServiceError::InvalidInput(format!(
+                    "invalid analyzed root command {}",
+                    command_id.0
+                ))
+            })?;
+            match &command.kind {
+                CommandKind::Display(DisplayCommand::ShowString(_)) => Ok(Arc::new(Schema::new(
+                    vec![Field::new("show_string", DataType::Utf8, false)],
+                ))),
+                CommandKind::Display(DisplayCommand::HtmlString(_)) => Ok(Arc::new(Schema::new(
+                    vec![Field::new("html_string", DataType::Utf8, false)],
+                ))),
+                CommandKind::Explain(_) => Ok(Arc::new(Schema::new(vec![Field::new(
+                    "plan",
+                    DataType::Utf8,
+                    false,
+                )]))),
+                CommandKind::Noop
+                | CommandKind::Catalog(_)
+                | CommandKind::Write(_)
+                | CommandKind::Maintenance(_)
+                | CommandKind::Cache(_)
+                | CommandKind::Session(_)
+                | CommandKind::Procedure(_)
+                | CommandKind::Streaming(_) => match &command.schema {
+                    Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
+                        graph.symbols(),
+                        graph.data_types(),
+                        schema,
+                    )?)),
+                    Deferred::Pending(_) => Ok(Arc::new(Schema::empty())),
+                },
+            }
+        }
+    }
 }
 
 /// Applies the full session physical optimizer pipeline while preserving the `LakeProcedureExec`
@@ -194,7 +250,7 @@ pub(crate) fn optimize_physical_plan(
     mut plan: Arc<dyn ExecutionPlan>,
     state: &SessionState,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    if plan.is::<sail_physical_plan::lake_procedure::LakeProcedureExec>() {
+    if plan.is::<LakeProcedureExec>() {
         return Ok(plan);
     }
     let config = state.config_options().as_ref();
@@ -213,68 +269,4 @@ pub(crate) fn optimize_required_physical_plan(
         plan = rule.optimize(plan, config)?;
     }
     Ok(plan)
-}
-
-/// Centralized execution router honoring the authoritative `TaskPlacement` selected during
-/// physical planning. Driver-placed plans execute directly on the driver. Worker-placed
-/// plans dispatch through `JobService` when installed on the session.
-pub async fn execute_built_plan(
-    context: &SessionContext,
-    built: BuiltExecutionPlan,
-) -> PlanServiceResult<SendableRecordBatchStream> {
-    match built.placement {
-        TaskPlacement::Driver => Ok(execute_stream(built.plan, context.task_ctx())?),
-        TaskPlacement::Worker => {
-            if let Ok(job_service) = context.extension::<JobService>() {
-                Ok(job_service.runner().execute(context, built.plan).await?)
-            } else {
-                Ok(execute_stream(built.plan, context.task_ctx())?)
-            }
-        }
-    }
-}
-
-/// Compiles, builds, and executes a portable `PlanGraph` inside `op`.
-pub async fn execute_graph_with_operation(
-    op: PlanningOperation,
-    origins: OriginMap,
-    graph: PlanGraph,
-) -> PlanServiceResult<SendableRecordBatchStream> {
-    let context = op.context.clone();
-    let built = build_graph_with_operation(op, origins, graph).await?;
-    execute_built_plan(&context, built).await
-}
-
-/// Compiles and executes an already-constructed portable `PlanGraph` inside `op`, accumulating
-/// external request metrics into `metrics` and optionally forwarding observed child steps tagged
-/// with `scope_override`.
-pub(crate) async fn execute_graph_with_operation_observed(
-    op: PlanningOperation,
-    graph: PlanGraph,
-    metrics: &mut PlanningMetrics,
-    scope_override: Option<sail_plan_engine::runtime::ScopeId>,
-    observer: Option<StepObserver<'_, '_>>,
-) -> PlanServiceResult<SendableRecordBatchStream> {
-    let context = op.context.clone();
-    let compiled = compile_graph_with_operation_observed(
-        op,
-        OriginMap::new(),
-        graph,
-        metrics,
-        scope_override,
-        observer,
-    )
-    .await?;
-    let built = build(&context, &compiled).await?;
-    execute_built_plan(&context, built).await
-}
-
-/// Compiles and executes an already-constructed portable `PlanGraph` inside `op`, accumulating
-/// external request metrics into `metrics`.
-pub async fn execute_graph_with_operation_metrics(
-    op: PlanningOperation,
-    graph: PlanGraph,
-    metrics: &mut PlanningMetrics,
-) -> PlanServiceResult<SendableRecordBatchStream> {
-    execute_graph_with_operation_observed(op, graph, metrics, None, None).await
 }

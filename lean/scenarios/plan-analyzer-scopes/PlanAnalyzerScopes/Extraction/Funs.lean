@@ -31,35 +31,9 @@ noncomputable section
 
 namespace sail_plan_analyzer
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2
-    Visibility: public -/
-def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.requires
-  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
-    graph
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2
-    Visibility: public -/
-def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.preserves
-  (before : sail_plan_core.graph.PlanGraph)
-  (after : sail_plan_core.graph.PlanGraph) :
-  RustM Bool
-  := do
-  ok true
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2
-    Visibility: public -/
-def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.ensures
-  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
-    graph
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::clone_relation_with_fresh_sites]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1875:0-1884:1 -/
-def analysis.bind_scopes.clone_relation_with_fresh_sites
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::clone_relation_with_fresh_sites]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 13:0-22:1 -/
+def analysis.bind_scopes.helpers.clone_relation_with_fresh_sites
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -77,8 +51,8 @@ def analysis.bind_scopes.clone_relation_with_fresh_sites
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      sail_plan_analyzer.analysis.source.import_plan_graph_fragment graph val
-        origin
+      sail_plan_analyzer.analysis.source.fragment.import_plan_graph_fragment
+        graph val origin
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r2 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -92,59 +66,10 @@ def analysis.bind_scopes.clone_relation_with_fresh_sites
         sail_plan_core.error.PlanError) residual
     ok (r1, graph)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::wrap_unnamed_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1864:4-1869:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::find_mapped_relation]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 28:4-34:1 -/
 @[rust_loop_body]
-def analysis.bind_scopes.wrap_unnamed_args_loop.body
-  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
-  (args : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument)) (alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done args)
-  | core.option.Option.Some expression =>
-    let args1 ←
-      alloc.vec.Vec.push args
-        ({ «name» := core.option.Option.None, expression } :
-        sail_plan_core.graph.expression.CallArgument)
-    ok (cont (iter1, args1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::wrap_unnamed_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1864:4-1869:5 -/
-@[rust_loop]
-def analysis.bind_scopes.wrap_unnamed_args_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
-  (args : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
-  RustM (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
-  := do
-  loop
-    (fun (iter1, args1) => analysis.bind_scopes.wrap_unnamed_args_loop.body
-      iter1 args1)
-    (iter, args)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::wrap_unnamed_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1862:0-1871:1 -/
-def analysis.bind_scopes.wrap_unnamed_args
-  (exprs : Slice sail_plan_core.graph.id.ExpressionId) :
-  RustM (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
-  := do
-  let i ← core.slice.Slice.len exprs
-  let args ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.CallArgument i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      exprs
-  analysis.bind_scopes.wrap_unnamed_args_loop iter args
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_map]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 783:4-789:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.lookup_rel_map_loop.body
+def analysis.bind_scopes.helpers.find_mapped_relation_loop.body
   (target : sail_plan_core.graph.id.RelationId)
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.RelationId ×
   sail_plan_core.graph.id.RelationId)) :
@@ -164,22 +89,23 @@ def analysis.bind_scopes.lookup_rel_map_loop.body
     then ok (done «to»)
     else ok (cont iter1)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_map]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 783:4-789:1 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::find_mapped_relation]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 28:4-34:1 -/
 @[rust_loop]
-def analysis.bind_scopes.lookup_rel_map_loop
+def analysis.bind_scopes.helpers.find_mapped_relation_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.RelationId ×
   sail_plan_core.graph.id.RelationId))
   (target : sail_plan_core.graph.id.RelationId) :
   RustM sail_plan_core.graph.id.RelationId
   := do
   loop
-    (fun iter1 => analysis.bind_scopes.lookup_rel_map_loop.body target iter1)
+    (fun iter1 => analysis.bind_scopes.helpers.find_mapped_relation_loop.body
+      target iter1)
     iter
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_map]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 782:0-789:1 -/
-def analysis.bind_scopes.lookup_rel_map
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::find_mapped_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 24:0-34:1 -/
+def analysis.bind_scopes.helpers.find_mapped_relation
   (map : Slice (sail_plan_core.graph.id.RelationId ×
   sail_plan_core.graph.id.RelationId))
   (target : sail_plan_core.graph.id.RelationId) :
@@ -188,100 +114,240 @@ def analysis.bind_scopes.lookup_rel_map
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       map
-  analysis.bind_scopes.lookup_rel_map_loop iter target
+  analysis.bind_scopes.helpers.find_mapped_relation_loop iter target
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{closure}<'_0, '_1>}::call_once]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 532:47-532:71 -/
-def
-  analysis.bind_scopes.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize.call_once
-  (c : analysis.bind_scopes.parse_positive_index_bytes.closure)
-  (tupled_args : Std.Usize) :
-  RustM (core.option.Option Std.Usize)
-  := do
-  core.num.Usize.checked_add tupled_args c
-
-/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{closure}<'_0, '_1>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 532:47-532:71 -/
-@[reducible]
-def
-  analysis.bind_scopes.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize
-  : core.ops.function.FnOnce
-  analysis.bind_scopes.parse_positive_index_bytes.closure Std.Usize
-  (core.option.Option Std.Usize) := {
-  call_once :=
-    analysis.bind_scopes.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize.call_once
-}
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 526:4-538:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::find_mapped_relations]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 41:4-43:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.parse_positive_index_bytes_loop.body
-  (bytes : Slice Std.U8) (acc : Std.Usize) (valid : Bool) (i : Std.Usize) :
-  RustM (ControlFlow (Std.Usize × Bool × Std.Usize) (Std.Usize × Bool))
+def analysis.bind_scopes.helpers.find_mapped_relations_loop.body
+  (map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
+  (out : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
+  RustM (ControlFlow ((core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
+    × (alloc.vec.Vec sail_plan_core.graph.id.RelationId)) (alloc.vec.Vec
+    sail_plan_core.graph.id.RelationId))
   := do
-  let i1 ← core.slice.Slice.len bytes
-  if i < i1
-  then
-    if valid
-    then
-      let b ← Slice.index_usize bytes i
-      let (acc1, valid1) ←
-        if b < 48#u8
-        then ok (acc, false)
-        else
-          if b > 57#u8
-          then ok (acc, false)
-          else
-            do
-            let i2 ← b - 48#u8
-            let digit ← lift (UScalar.cast .Usize i2)
-            let o ← core.num.Usize.checked_mul acc 10#usize
-            let o1 ←
-              core.option.Option.and_then
-                analysis.bind_scopes.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize
-                o digit
-            match o1 with
-            | core.option.Option.None => ok (acc, false)
-            | core.option.Option.Some next => ok (next, valid)
-      let i2 ← i + 1#usize
-      ok (cont (acc1, valid1, i2))
-    else ok (done (acc, valid))
-  else ok (done (acc, valid))
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done out)
+  | core.option.Option.Some target =>
+    let ri ← analysis.bind_scopes.helpers.find_mapped_relation map target
+    let out1 ← alloc.vec.Vec.push out ri
+    ok (cont (iter1, out1))
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 526:4-538:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::find_mapped_relations]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 41:4-43:5 -/
 @[rust_loop]
-def analysis.bind_scopes.parse_positive_index_bytes_loop
-  (bytes : Slice Std.U8) (acc : Std.Usize) (valid : Bool) (i : Std.Usize) :
-  RustM (Std.Usize × Bool)
+def analysis.bind_scopes.helpers.find_mapped_relations_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
+  (map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   := do
   loop
-    (fun (acc1, valid1, i1) =>
-      analysis.bind_scopes.parse_positive_index_bytes_loop.body bytes acc1
-      valid1 i1)
-    (acc, valid, i)
+    (fun (iter1, out1) =>
+      analysis.bind_scopes.helpers.find_mapped_relations_loop.body map iter1
+      out1)
+    (iter, out)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 519:0-540:1 -/
-def analysis.bind_scopes.parse_positive_index_bytes
-  (bytes : Slice Std.U8) : RustM (core.option.Option Std.Usize) := do
-  let b ← core.slice.Slice.is_empty bytes
-  if b
-  then ok core.option.Option.None
-  else
-    let (acc, valid) ←
-      analysis.bind_scopes.parse_positive_index_bytes_loop bytes 0#usize true
-        0#usize
-    if valid
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::find_mapped_relations]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 36:0-45:1 -/
+def analysis.bind_scopes.helpers.find_mapped_relations
+  (map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (targets : Slice sail_plan_core.graph.id.RelationId) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  := do
+  let i ← core.slice.Slice.len targets
+  let out ← alloc.vec.Vec.with_capacity sail_plan_core.graph.id.RelationId i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      targets
+  analysis.bind_scopes.helpers.find_mapped_relations_loop iter map out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::window_name_repeats_after]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 131:4-139:5 -/
+@[rust_loop_body]
+def analysis.bind_scopes.helpers.window_name_repeats_after_loop.body
+  (graph : sail_plan_core.graph.PlanGraph)
+  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool)
+  (target : sail_plan_core.graph.id.SymbolId) (found : Bool) (j : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i ← core.slice.Slice.len windows
+  if j < i
+  then
+    if found
+    then ok (done found)
+    else
+      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+      let (si, _) ← Slice.index_usize windows j
+      let b ←
+        sail_plan_core.graph.symbol.SymbolTable.matches st target si
+          case_sensitive
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let j1 ← j + 1#usize
+      ok (cont (found1, j1))
+  else ok (done found)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::window_name_repeats_after]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 131:4-139:5 -/
+@[rust_loop]
+def analysis.bind_scopes.helpers.window_name_repeats_after_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool)
+  (target : sail_plan_core.graph.id.SymbolId) (found : Bool) (j : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, j1) =>
+      analysis.bind_scopes.helpers.window_name_repeats_after_loop.body graph
+      windows case_sensitive target found1 j1)
+    (found, j)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::window_name_repeats_after]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 122:0-141:1 -/
+def analysis.bind_scopes.helpers.window_name_repeats_after
+  (graph : sail_plan_core.graph.PlanGraph)
+  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.expression.WindowSpec)) (index : Std.Usize)
+  (case_sensitive : Bool) :
+  RustM Bool
+  := do
+  let (target, _) ← Slice.index_usize windows index
+  let j ← index + 1#usize
+  analysis.bind_scopes.helpers.window_name_repeats_after_loop graph windows
+    case_sensitive target false j
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::has_duplicate_window_name]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 54:4-59:5 -/
+@[rust_loop_body]
+def analysis.bind_scopes.helpers.has_duplicate_window_name_loop.body
+  (graph : sail_plan_core.graph.PlanGraph)
+  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool)
+  (found : Bool) (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 ← core.slice.Slice.len windows
+  if i < i1
+  then
+    if found
+    then ok (done found)
+    else
+      let b ←
+        analysis.bind_scopes.helpers.window_name_repeats_after graph windows i
+          case_sensitive
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+  else ok (done found)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::has_duplicate_window_name]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 54:4-59:5 -/
+@[rust_loop]
+def analysis.bind_scopes.helpers.has_duplicate_window_name_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool)
+  (found : Bool) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) =>
+      analysis.bind_scopes.helpers.has_duplicate_window_name_loop.body graph
+      windows case_sensitive found1 i1)
+    (found, i)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::has_duplicate_window_name]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 47:0-61:1 -/
+@[reducible]
+def analysis.bind_scopes.helpers.has_duplicate_window_name
+  (graph : sail_plan_core.graph.PlanGraph)
+  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool) :
+  RustM Bool
+  := do
+  analysis.bind_scopes.helpers.has_duplicate_window_name_loop graph windows
+    case_sensitive false 0#usize
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::ascii_lower_byte]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 168:0-170:1 -/
+def analysis.bind_scopes.helpers.ascii_lower_byte
+  (b : Std.U8) : RustM Std.U8 := do
+  if b >= 65#u8
+  then if b <= 90#u8
+       then b + 32#u8
+       else ok b
+  else ok b
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::bytes_match]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 109:4-120:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.helpers.bytes_match_loop.body
+  (a : Slice Std.U8) (b : Slice Std.U8) (case_sensitive : Bool) (i : Std.Usize)
+  :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len a
+  if i < i1
+  then
+    if case_sensitive
     then
-      if acc = 0#usize
-      then ok core.option.Option.None
-      else ok (core.option.Option.Some acc)
-    else ok core.option.Option.None
+      let i2 ← Slice.index_usize a i
+      let i3 ← Slice.index_usize b i
+      if i2 != i3
+      then ok (done false)
+      else let i4 ← i + 1#usize
+           ok (cont i4)
+    else
+      let i2 ← Slice.index_usize a i
+      let i3 ← analysis.bind_scopes.helpers.ascii_lower_byte i2
+      let i4 ← Slice.index_usize b i
+      let i5 ← analysis.bind_scopes.helpers.ascii_lower_byte i4
+      if i3 != i5
+      then ok (done false)
+      else let i6 ← i + 1#usize
+           ok (cont i6)
+  else ok (done true)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::strip_param_prefix_bytes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 507:0-516:1 -/
-def analysis.bind_scopes.strip_param_prefix_bytes
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::bytes_match]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 109:4-120:1 -/
+@[rust_loop]
+def analysis.bind_scopes.helpers.bytes_match_loop
+  (a : Slice Std.U8) (b : Slice Std.U8) (case_sensitive : Bool) (i : Std.Usize)
+  :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => analysis.bind_scopes.helpers.bytes_match_loop.body a b
+      case_sensitive i1)
+    i
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::bytes_match]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 104:0-120:1 -/
+def analysis.bind_scopes.helpers.bytes_match
+  (a : Slice Std.U8) (b : Slice Std.U8) (case_sensitive : Bool) :
+  RustM Bool
+  := do
+  let i ← core.slice.Slice.len a
+  let i1 ← core.slice.Slice.len b
+  if i != i1
+  then ok false
+  else analysis.bind_scopes.helpers.bytes_match_loop a b case_sensitive 0#usize
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::strip_param_prefix_bytes]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 93:0-102:1 -/
+def analysis.bind_scopes.helpers.strip_param_prefix_bytes
   (bytes : Slice Std.U8) : RustM (Slice Std.U8) := do
   let b ← core.slice.Slice.is_empty bytes
   if b
@@ -301,74 +367,11 @@ def analysis.bind_scopes.strip_param_prefix_bytes
           Std.U8) bytes { start := 1#usize }
       else ok bytes
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::ascii_lower_byte]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 543:0-545:1 -/
-def analysis.bind_scopes.ascii_lower_byte (b : Std.U8) : RustM Std.U8 := do
-  if b >= 65#u8
-  then if b <= 90#u8
-       then b + 32#u8
-       else ok b
-  else ok b
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bytes_match]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 552:4-563:1 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_named_param_by_bytes]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 71:8-82:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.bytes_match_loop.body
-  (a : Slice Std.U8) (b : Slice Std.U8) (case_sensitive : Bool) (i : Std.Usize)
-  :
-  RustM (ControlFlow Std.Usize Bool)
-  := do
-  let i1 ← core.slice.Slice.len a
-  if i < i1
-  then
-    if case_sensitive
-    then
-      let i2 ← Slice.index_usize a i
-      let i3 ← Slice.index_usize b i
-      if i2 != i3
-      then ok (done false)
-      else let i4 ← i + 1#usize
-           ok (cont i4)
-    else
-      let i2 ← Slice.index_usize a i
-      let i3 ← analysis.bind_scopes.ascii_lower_byte i2
-      let i4 ← Slice.index_usize b i
-      let i5 ← analysis.bind_scopes.ascii_lower_byte i4
-      if i3 != i5
-      then ok (done false)
-      else let i6 ← i + 1#usize
-           ok (cont i6)
-  else ok (done true)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bytes_match]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 552:4-563:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bytes_match_loop
-  (a : Slice Std.U8) (b : Slice Std.U8) (case_sensitive : Bool) (i : Std.Usize)
-  :
-  RustM Bool
-  := do
-  loop
-    (fun i1 => analysis.bind_scopes.bytes_match_loop.body a b case_sensitive
-      i1)
-    i
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bytes_match]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 547:0-563:1 -/
-def analysis.bind_scopes.bytes_match
-  (a : Slice Std.U8) (b : Slice Std.U8) (case_sensitive : Bool) :
-  RustM Bool
-  := do
-  let i ← core.slice.Slice.len a
-  let i1 ← core.slice.Slice.len b
-  if i != i1
-  then ok false
-  else analysis.bind_scopes.bytes_match_loop a b case_sensitive 0#usize
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_param_by_bytes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 213:8-224:5 -/
-@[rust_loop_body]
-def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop.body
+def
+  analysis.bind_scopes.worklist.LexicalScope.find_named_param_by_bytes_loop.body
   (b : Bool)
   (v : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -391,17 +394,17 @@ def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop.body
     | core.option.Option.None => ok (cont i1)
     | core.option.Option.Some raw =>
       let s ← core.str.Str.as_bytes raw
-      let candidate ← analysis.bind_scopes.strip_param_prefix_bytes s
-      let b1 ← analysis.bind_scopes.bytes_match candidate target b
+      let candidate ← analysis.bind_scopes.helpers.strip_param_prefix_bytes s
+      let b1 ← analysis.bind_scopes.helpers.bytes_match candidate target b
       if b1
       then ok (done (core.option.Option.Some expr))
       else ok (cont i1)
   else ok (done core.option.Option.None)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_param_by_bytes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 213:8-224:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_named_param_by_bytes]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 71:8-82:5 -/
 @[rust_loop]
-def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop
+def analysis.bind_scopes.worklist.LexicalScope.find_named_param_by_bytes_loop
   (b : Bool)
   (v : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -411,27 +414,116 @@ def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop
   := do
   loop
     (fun i1 =>
-      analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop.body b v
-      graph target i1)
+      analysis.bind_scopes.worklist.LexicalScope.find_named_param_by_bytes_loop.body
+      b v graph target i1)
     i
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_param_by_bytes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 211:4-224:5 -/
-def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes
-  (self : analysis.bind_scopes.LexicalScope)
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_named_param_by_bytes]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 65:4-82:5 -/
+def analysis.bind_scopes.worklist.LexicalScope.find_named_param_by_bytes
+  (self : analysis.bind_scopes.worklist.LexicalScope)
   (graph : sail_plan_core.graph.PlanGraph) (target : Slice Std.U8) :
   RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
   := do
   let i ← alloc.vec.Vec.len self.named_params
-  analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop
+  analysis.bind_scopes.worklist.LexicalScope.find_named_param_by_bytes_loop
     self.case_sensitive self.named_params graph target i
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::resolve_placeholder_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 603:0-630:1 -/
-def analysis.bind_scopes.resolve_placeholder_param
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::helpers::parse_positive_index_bytes::{closure}<'_0, '_1>}::call_once]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 157:47-157:71 -/
+def
+  analysis.bind_scopes.helpers.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize.call_once
+  (c : analysis.bind_scopes.helpers.parse_positive_index_bytes.closure)
+  (tupled_args : Std.Usize) :
+  RustM (core.option.Option Std.Usize)
+  := do
+  core.num.Usize.checked_add tupled_args c
+
+/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::helpers::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::helpers::parse_positive_index_bytes::{closure}<'_0, '_1>}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 157:47-157:71 -/
+@[reducible]
+def
+  analysis.bind_scopes.helpers.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize
+  : core.ops.function.FnOnce
+  analysis.bind_scopes.helpers.parse_positive_index_bytes.closure Std.Usize
+  (core.option.Option Std.Usize) := {
+  call_once :=
+    analysis.bind_scopes.helpers.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize.call_once
+}
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::parse_positive_index_bytes]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 151:4-163:5 -/
+@[rust_loop_body]
+def analysis.bind_scopes.helpers.parse_positive_index_bytes_loop.body
+  (bytes : Slice Std.U8) (acc : Std.Usize) (valid : Bool) (i : Std.Usize) :
+  RustM (ControlFlow (Std.Usize × Bool × Std.Usize) (Std.Usize × Bool))
+  := do
+  let i1 ← core.slice.Slice.len bytes
+  if i < i1
+  then
+    if valid
+    then
+      let b ← Slice.index_usize bytes i
+      let (acc1, valid1) ←
+        if b < 48#u8
+        then ok (acc, false)
+        else
+          if b > 57#u8
+          then ok (acc, false)
+          else
+            do
+            let i2 ← b - 48#u8
+            let digit ← lift (UScalar.cast .Usize i2)
+            let o ← core.num.Usize.checked_mul acc 10#usize
+            let o1 ←
+              core.option.Option.and_then
+                analysis.bind_scopes.helpers.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize
+                o digit
+            match o1 with
+            | core.option.Option.None => ok (acc, false)
+            | core.option.Option.Some next => ok (next, valid)
+      let i2 ← i + 1#usize
+      ok (cont (acc1, valid1, i2))
+    else ok (done (acc, valid))
+  else ok (done (acc, valid))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::parse_positive_index_bytes]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 151:4-163:5 -/
+@[rust_loop]
+def analysis.bind_scopes.helpers.parse_positive_index_bytes_loop
+  (bytes : Slice Std.U8) (acc : Std.Usize) (valid : Bool) (i : Std.Usize) :
+  RustM (Std.Usize × Bool)
+  := do
+  loop
+    (fun (acc1, valid1, i1) =>
+      analysis.bind_scopes.helpers.parse_positive_index_bytes_loop.body bytes
+      acc1 valid1 i1)
+    (acc, valid, i)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::parse_positive_index_bytes]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 144:0-165:1 -/
+def analysis.bind_scopes.helpers.parse_positive_index_bytes
+  (bytes : Slice Std.U8) : RustM (core.option.Option Std.Usize) := do
+  let b ← core.slice.Slice.is_empty bytes
+  if b
+  then ok core.option.Option.None
+  else
+    let (acc, valid) ←
+      analysis.bind_scopes.helpers.parse_positive_index_bytes_loop bytes
+        0#usize true 0#usize
+    if valid
+    then
+      if acc = 0#usize
+      then ok core.option.Option.None
+      else ok (core.option.Option.Some acc)
+    else ok core.option.Option.None
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::helpers::resolve_placeholder_param]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/helpers.rs', lines 64:0-91:1 -/
+def analysis.bind_scopes.helpers.resolve_placeholder_param
   (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope) (next_positional : Std.Usize)
-  («name» : sail_plan_core.graph.id.SymbolId)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (next_positional : Std.Usize) («name» : sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × Std.Usize)
@@ -478,13 +570,15 @@ def analysis.bind_scopes.resolve_placeholder_param
               next_positional
           ok (core.result.Result.Ok ei, next_positional1)
       else
-        let stripped ← analysis.bind_scopes.strip_param_prefix_bytes s
-        let o ← analysis.bind_scopes.parse_positive_index_bytes stripped
+        let stripped ←
+          analysis.bind_scopes.helpers.strip_param_prefix_bytes s
+        let o ←
+          analysis.bind_scopes.helpers.parse_positive_index_bytes stripped
         match o with
         | core.option.Option.None =>
           let o1 ←
-            analysis.bind_scopes.LexicalScope.find_named_param_by_bytes scope
-              graph stripped
+            analysis.bind_scopes.worklist.LexicalScope.find_named_param_by_bytes
+              scope graph stripped
           match o1 with
           | core.option.Option.None =>
             ok (core.result.Result.Err
@@ -505,8 +599,8 @@ def analysis.bind_scopes.resolve_placeholder_param
             ok (core.result.Result.Ok ei, next_positional)
           else
             let o1 ←
-              analysis.bind_scopes.LexicalScope.find_named_param_by_bytes scope
-                graph stripped
+              analysis.bind_scopes.worklist.LexicalScope.find_named_param_by_bytes
+                scope graph stripped
             match o1 with
             | core.option.Option.None =>
               ok (core.result.Result.Err
@@ -521,3142 +615,40 @@ def analysis.bind_scopes.resolve_placeholder_param
         sail_plan_core.error.PlanError) residual
     ok (r1, next_positional)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_window]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 228:8-236:5 -/
-@[rust_loop_body]
-def analysis.bind_scopes.LexicalScope.find_named_window_loop.body
-  (b : Bool)
-  (v : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.expression.WindowSpec))
-  (graph : sail_plan_core.graph.PlanGraph)
-  («name» : sail_plan_core.graph.id.SymbolId) (i : Std.Usize) :
-  RustM (ControlFlow Std.Usize (core.option.Option
-    sail_plan_core.graph.expression.WindowSpec))
-  := do
-  if i > 0#usize
-  then
-    let i1 ← i - 1#usize
-    let (win_name, spec) ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        (sail_plan_core.graph.id.SymbolId ×
-        sail_plan_core.graph.expression.WindowSpec)) v i1
-    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-    let b1 ←
-      sail_plan_core.graph.symbol.SymbolTable.matches st win_name «name» b
-    if b1
-    then
-      let ws ←
-        sail_plan_core.graph.expression.WindowSpec.Insts.CoreCloneClone.clone
-          spec
-      ok (done (core.option.Option.Some ws))
-    else ok (cont i1)
-  else ok (done core.option.Option.None)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_window]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 228:8-236:5 -/
-@[rust_loop]
-def analysis.bind_scopes.LexicalScope.find_named_window_loop
-  (b : Bool)
-  (v : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.expression.WindowSpec))
-  (graph : sail_plan_core.graph.PlanGraph)
-  («name» : sail_plan_core.graph.id.SymbolId) (i : Std.Usize) :
-  RustM (core.option.Option sail_plan_core.graph.expression.WindowSpec)
-  := do
-  loop
-    (fun i1 => analysis.bind_scopes.LexicalScope.find_named_window_loop.body b
-      v graph «name» i1)
-    i
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_window]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 226:4-236:5 -/
-def analysis.bind_scopes.LexicalScope.find_named_window
-  (self : analysis.bind_scopes.LexicalScope)
-  (graph : sail_plan_core.graph.PlanGraph)
-  («name» : sail_plan_core.graph.id.SymbolId) :
-  RustM (core.option.Option sail_plan_core.graph.expression.WindowSpec)
-  := do
-  let i ← alloc.vec.Vec.len self.named_windows
-  analysis.bind_scopes.LexicalScope.find_named_window_loop self.case_sensitive
-    self.named_windows graph «name» i
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_plan_relation]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 201:8-209:5 -/
-@[rust_loop_body]
-def analysis.bind_scopes.LexicalScope.find_plan_relation_loop.body
-  (v : alloc.vec.Vec (Std.I64 × sail_plan_core.graph.id.RelationId))
-  (plan_id : Std.I64) (i : Std.Usize) :
-  RustM (ControlFlow Std.Usize (core.option.Option
-    sail_plan_core.graph.id.RelationId))
-  := do
-  if i > 0#usize
-  then
-    let i1 ← i - 1#usize
-    let (id, rel) ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (Std.I64 ×
-        sail_plan_core.graph.id.RelationId)) v i1
-    if id = plan_id
-    then ok (done (core.option.Option.Some rel))
-    else ok (cont i1)
-  else ok (done core.option.Option.None)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_plan_relation]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 201:8-209:5 -/
-@[rust_loop]
-def analysis.bind_scopes.LexicalScope.find_plan_relation_loop
-  (v : alloc.vec.Vec (Std.I64 × sail_plan_core.graph.id.RelationId))
-  (plan_id : Std.I64) (i : Std.Usize) :
-  RustM (core.option.Option sail_plan_core.graph.id.RelationId)
-  := do
-  loop
-    (fun i1 => analysis.bind_scopes.LexicalScope.find_plan_relation_loop.body v
-      plan_id i1)
-    i
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_plan_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 199:4-209:5 -/
-def analysis.bind_scopes.LexicalScope.find_plan_relation
-  (self : analysis.bind_scopes.LexicalScope) (plan_id : Std.I64) :
-  RustM (core.option.Option sail_plan_core.graph.id.RelationId)
-  := do
-  let i ← alloc.vec.Vec.len self.plan_relations
-  analysis.bind_scopes.LexicalScope.find_plan_relation_loop self.plan_relations
-    plan_id i
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::bind_scopes::BindScopesExpressionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1725:4-1859:5
+/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::requires]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 19:0-24:2
     Visibility: public -/
-def
-  analysis.bind_scopes.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
-  (self : analysis.bind_scopes.BindScopesExpressionRewriter)
+def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.requires
+  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
+    graph
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::preserves]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 19:0-24:2
+    Visibility: public -/
+def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.preserves
+  (before : sail_plan_core.graph.PlanGraph)
+  (after : sail_plan_core.graph.PlanGraph) :
+  RustM Bool
+  := do
+  ok true
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::ensures]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 19:0-24:2
+    Visibility: public -/
+def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.ensures
+  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
+    graph
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::extract_relation_alias_symbol]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 373:0-386:1 -/
+def analysis.bind_scopes.worklist.extract_relation_alias_symbol
   (graph : sail_plan_core.graph.PlanGraph)
-  (_id : sail_plan_core.graph.id.ExpressionId)
-  (expression : sail_plan_core.graph.expression.Expression)
-  (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId)) :
-  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
-    sail_plan_core.error.PlanError) ×
-    analysis.bind_scopes.BindScopesExpressionRewriter ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  match expression.kind with
-  | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Window window =>
-    let r ←
-      sail_plan_core.rewrite.expression.require_mapped_expression mapped
-        window.function expression.origin
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      match window.spec with
-      | sail_plan_core.graph.expression.WindowSpec.Named «name» =>
-        let o ←
-          analysis.bind_scopes.LexicalScope.find_named_window self.scope graph
-            «name»
-        match o with
-        | core.option.Option.None =>
-          ok (core.result.Result.Err
-            (sail_plan_core.error.PlanError.UnsupportedSyntax
-            expression.origin), self, graph)
-        | core.option.Option.Some resolved =>
-          let e ←
-            sail_plan_core.graph.expression.Expression.new
-              (sail_plan_core.graph.expression.ExpressionKind.Window
-              { function := val, spec := resolved }) expression.origin
-          let (r1, graph1) ←
-            sail_plan_core.graph.builder.PlanGraph.add_expression graph e
-          ok (r1, self, graph1)
-      | sail_plan_core.graph.expression.WindowSpec.Inline cluster_by
-        partition_by order_by frame =>
-        let s ← alloc.vec.Vec.as_slice cluster_by
-        let r1 ←
-          sail_plan_analyzer.analysis.helpers.remap_mapped_exprs s mapped
-            expression.origin
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let s1 ← alloc.vec.Vec.as_slice partition_by
-          let r2 ←
-            sail_plan_analyzer.analysis.helpers.remap_mapped_exprs s1 mapped
-              expression.origin
-          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let s2 ← alloc.vec.Vec.as_slice order_by
-            let r3 ←
-              sail_plan_analyzer.analysis.helpers.remap_mapped_sort_orders s2
-                mapped expression.origin
-            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-            match cf3 with
-            | core.ops.control_flow.ControlFlow.Continue val3 =>
-              let r4 ←
-                sail_plan_analyzer.analysis.helpers.remap_mapped_window_frame
-                  frame mapped expression.origin
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val4 =>
-                let e ←
-                  sail_plan_core.graph.expression.Expression.new
-                    (sail_plan_core.graph.expression.ExpressionKind.Window
-                    {
-                      function := val,
-                      spec :=
-                        (sail_plan_core.graph.expression.WindowSpec.Inline
-                          val1
-                          val2
-                          val3
-                          val4)
-                    }) expression.origin
-                let (r5, graph1) ←
-                  sail_plan_core.graph.builder.PlanGraph.add_expression graph e
-                ok (r5, self, graph1)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r4 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.id.ExpressionId
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r4, self, graph)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r3 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-                sail_plan_core.error.PlanError) residual
-            ok (r3, self, graph)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-              sail_plan_core.error.PlanError) residual
-          ok (r2, self, graph)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (r1, self, graph)
-  | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery subquery =>
-    let bound ← analysis.bind_scopes.lookup_rel_map self.sub_map subquery
-    let e ←
-      sail_plan_core.graph.expression.Expression.new
-        (sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery bound)
-        expression.origin
-    let (r, graph1) ←
-      sail_plan_core.graph.builder.PlanGraph.add_expression graph e
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Exists subquery negated =>
-    let bound ← analysis.bind_scopes.lookup_rel_map self.sub_map subquery
-    let e ←
-      sail_plan_core.graph.expression.Expression.new
-        (sail_plan_core.graph.expression.ExpressionKind.Exists bound negated)
-        expression.origin
-    let (r, graph1) ←
-      sail_plan_core.graph.builder.PlanGraph.add_expression graph e
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.InSubquery lhs subquery
-    negated =>
-    let r ←
-      sail_plan_core.rewrite.expression.require_mapped_expression mapped lhs
-        expression.origin
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let bound ← analysis.bind_scopes.lookup_rel_map self.sub_map subquery
-      let e ←
-        sail_plan_core.graph.expression.Expression.new
-          (sail_plan_core.graph.expression.ExpressionKind.InSubquery val bound
-          negated) expression.origin
-      let (r1, graph1) ←
-        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
-      ok (r1, self, graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (r1, self, graph)
-  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.TableArgument relation =>
-    let bound ← analysis.bind_scopes.lookup_rel_map self.sub_map relation
-    let e ←
-      sail_plan_core.graph.expression.Expression.new
-        (sail_plan_core.graph.expression.ExpressionKind.TableArgument bound)
-        expression.origin
-    let (r, graph1) ←
-      sail_plan_core.graph.builder.PlanGraph.add_expression graph e
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef plan_id kind
-    in_values negated =>
-    let o ←
-      analysis.bind_scopes.LexicalScope.find_plan_relation self.scope plan_id
-    match o with
-    | core.option.Option.None =>
-      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
-        expression.origin), self, graph)
-    | core.option.Option.Some target =>
-      let (r, graph1) ←
-        analysis.bind_scopes.clone_relation_with_fresh_sites graph target
-          expression.origin
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match kind with
-        | sail_plan_core.graph.expression.SubqueryRefKind.In =>
-          let s ← alloc.vec.Vec.as_slice in_values
-          let r1 ←
-            sail_plan_analyzer.analysis.helpers.remap_mapped_exprs s mapped
-              expression.origin
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            let b ← alloc.vec.Vec.is_empty val1
-            if b
-            then
-              ok (core.result.Result.Err
-                (sail_plan_core.error.PlanError.InvalidArity
-                expression.origin), self, graph1)
-            else
-              let i ← alloc.vec.Vec.len val1
-              if i = 1#usize
-              then
-                let lhs ←
-                  alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                    (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                    sail_plan_core.graph.id.ExpressionId) val1 0#usize
-                let e ←
-                  sail_plan_core.graph.expression.Expression.new
-                    (sail_plan_core.graph.expression.ExpressionKind.InSubquery
-                    lhs val negated) expression.origin
-                let (r2, graph2) ←
-                  sail_plan_core.graph.builder.PlanGraph.add_expression graph1
-                    e
-                ok (r2, self, graph2)
-              else
-                let (r2, graph2) ←
-                  sail_plan_core.graph.builder.PlanGraph.intern_symbol graph1
-                    (toStr "struct")
-                let cf2 ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-                match cf2 with
-                | core.ops.control_flow.ControlFlow.Continue val2 =>
-                  let s1 ← alloc.vec.Vec.as_slice val1
-                  let args ← analysis.bind_scopes.wrap_unnamed_args s1
-                  let v ←
-                    alloc.vec.Vec.new
-                      sail_plan_core.graph.expression.SortOrderExpr
-                  let (r3, graph3) ←
-                    sail_plan_core.graph.builder.PlanGraph.build_system_call
-                      graph2 val2 args false core.option.Option.None
-                      core.option.Option.None v expression.origin
-                  let cf3 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-                  match cf3 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let e ←
-                      sail_plan_core.graph.expression.Expression.new
-                        (sail_plan_core.graph.expression.ExpressionKind.InSubquery
-                        val3 val negated) expression.origin
-                    let (r4, graph4) ←
-                      sail_plan_core.graph.builder.PlanGraph.add_expression
-                        graph3 e
-                    ok (r4, self, graph4)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r4 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r4, self, graph3)
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r3 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      sail_plan_core.graph.id.ExpressionId
-                      (core.convert.From.Blanket
-                      sail_plan_core.error.PlanError) residual
-                  ok (r3, self, graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-                sail_plan_core.error.PlanError) residual
-            ok (r2, self, graph1)
-        | sail_plan_core.graph.expression.SubqueryRefKind.Scalar =>
-          let e ←
-            sail_plan_core.graph.expression.Expression.new
-              (sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery
-              val) expression.origin
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_expression graph1 e
-          ok (r1, self, graph2)
-        | sail_plan_core.graph.expression.SubqueryRefKind.Exists =>
-          let e ←
-            sail_plan_core.graph.expression.Expression.new
-              (sail_plan_core.graph.expression.ExpressionKind.Exists val
-              negated) expression.origin
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_expression graph1 e
-          ok (r1, self, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r1, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Placeholder «name» =>
-    let (r, i) ←
-      analysis.bind_scopes.resolve_placeholder_param graph self.scope
-        self.next_positional «name» expression.origin
-    ok (r, { self with next_positional := i }, graph)
-  | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-        mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-    let (r, graph1) ←
-      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
-        graph expression.kind mapped expression.origin
-    ok (r, self, graph1)
-
-/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::bind_scopes::BindScopesExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1724:0-1860:1 -/
-@[reducible]
-def
-  analysis.bind_scopes.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
-  : sail_plan_core.rewrite.expression.ExpressionRewriter
-  analysis.bind_scopes.BindScopesExpressionRewriter := {
-  rewrite :=
-    analysis.bind_scopes.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
-}
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1704:0-1716:1 -/
-def analysis.bind_scopes.bind_expression
-  (graph : sail_plan_core.graph.PlanGraph)
-  (root : sail_plan_core.graph.id.ExpressionId)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let (r, graph1, _) ←
-    sail_plan_core.rewrite.expression.rewrite_expression
-      analysis.bind_scopes.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
-      graph root true { scope, sub_map, next_positional := 0#usize }
-  ok (r, graph1)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_boundary]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1454:0-1472:1 -/
-def analysis.bind_scopes.bind_window_boundary
-  (graph : sail_plan_core.graph.PlanGraph)
-  (boundary : sail_plan_core.graph.expression.WindowFrameBoundary)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result
-    sail_plan_core.graph.expression.WindowFrameBoundary
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  match boundary with
-  | sail_plan_core.graph.expression.WindowFrameBoundary.UnboundedPreceding =>
-    ok (core.result.Result.Ok
-      sail_plan_core.graph.expression.WindowFrameBoundary.UnboundedPreceding,
-      graph)
-  | sail_plan_core.graph.expression.WindowFrameBoundary.CurrentRow =>
-    ok (core.result.Result.Ok
-      sail_plan_core.graph.expression.WindowFrameBoundary.CurrentRow, graph)
-  | sail_plan_core.graph.expression.WindowFrameBoundary.UnboundedFollowing =>
-    ok (core.result.Result.Ok
-      sail_plan_core.graph.expression.WindowFrameBoundary.UnboundedFollowing,
-      graph)
-  | sail_plan_core.graph.expression.WindowFrameBoundary.Preceding expr =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph expr scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.expression.WindowFrameBoundary.Preceding val),
-        graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.expression.WindowFrameBoundary
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.expression.WindowFrameBoundary.Following expr =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph expr scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.expression.WindowFrameBoundary.Following val),
-        graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.expression.WindowFrameBoundary
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.expression.WindowFrameBoundary.Value expr =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph expr scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.expression.WindowFrameBoundary.Value val),
-        graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.expression.WindowFrameBoundary
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1398:4-1402:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_expr_list_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.id.ExpressionId) × sail_plan_core.graph.PlanGraph ×
-    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)) ((core.result.Result
-    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some id =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph id scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let out1 ← alloc.vec.Vec.push out val
-      ok (cont (iter1, graph1, out1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1398:4-1402:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_expr_list_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) => analysis.bind_scopes.bind_expr_list_loop.body
-      scope sub_map iter1 graph1 out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1391:0-1402:1 -/
-def analysis.bind_scopes.bind_expr_list
-  (graph : sail_plan_core.graph.PlanGraph)
-  (exprs : Slice sail_plan_core.graph.id.ExpressionId)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len exprs
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.id.ExpressionId i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      exprs
-  analysis.bind_scopes.bind_expr_list_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1350:4-1360:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_sort_orders_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.expression.SortOrderExpr) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.expression.SortOrderExpr)) ((core.result.Result
-    (alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some order =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph order.expression scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let out1 ← alloc.vec.Vec.push out { order with expression := val }
-      ok (cont (iter1, graph1, out1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1350:4-1360:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_sort_orders_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.SortOrderExpr)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) =>
-      analysis.bind_scopes.bind_sort_orders_loop.body scope sub_map iter1
-      graph1 out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_sort_orders]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1343:0-1360:1 -/
-def analysis.bind_scopes.bind_sort_orders
-  (graph : sail_plan_core.graph.PlanGraph)
-  (orders : Slice sail_plan_core.graph.expression.SortOrderExpr)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.SortOrderExpr)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len orders
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.SortOrderExpr i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      orders
-  analysis.bind_scopes.bind_sort_orders_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_spec]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1416:0-1452:1 -/
-def analysis.bind_scopes.bind_window_spec
-  (graph : sail_plan_core.graph.PlanGraph)
-  (spec : sail_plan_core.graph.expression.WindowSpec)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (origin : sail_plan_core.graph.origin.Origin) :
-  RustM ((core.result.Result sail_plan_core.graph.expression.WindowSpec
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  match spec with
-  | sail_plan_core.graph.expression.WindowSpec.Named «name» =>
-    let o ←
-      analysis.bind_scopes.LexicalScope.find_named_window scope graph «name»
-    let r ←
-      core.option.Option.ok_or o
-        (sail_plan_core.error.PlanError.UnsupportedSyntax origin)
-    ok (r, graph)
-  | sail_plan_core.graph.expression.WindowSpec.Inline cluster_by partition_by
-    order_by frame =>
-    let s ← alloc.vec.Vec.as_slice cluster_by
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expr_list graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let s1 ← alloc.vec.Vec.as_slice partition_by
-      let (r1, graph2) ←
-        analysis.bind_scopes.bind_expr_list graph1 s1 scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let s2 ← alloc.vec.Vec.as_slice order_by
-        let (r2, graph3) ←
-          analysis.bind_scopes.bind_sort_orders graph2 s2 scope sub_map
-        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-        match cf2 with
-        | core.ops.control_flow.ControlFlow.Continue val2 =>
-          match frame with
-          | core.option.Option.None =>
-            ok (core.result.Result.Ok
-              (sail_plan_core.graph.expression.WindowSpec.Inline val val1 val2
-              core.option.Option.None), graph3)
-          | core.option.Option.Some f =>
-            let (r3, graph4) ←
-              analysis.bind_scopes.bind_window_boundary graph3 f.lower scope
-                sub_map
-            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-            match cf3 with
-            | core.ops.control_flow.ControlFlow.Continue val3 =>
-              let (r4, graph5) ←
-                analysis.bind_scopes.bind_window_boundary graph4 f.upper scope
-                  sub_map
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val4 =>
-                ok (core.result.Result.Ok
-                  (sail_plan_core.graph.expression.WindowSpec.Inline val val1
-                  val2 (core.option.Option.Some
-                  { f with lower := val3, upper := val4 })), graph5)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.expression.WindowSpec
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, graph5)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r4 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.expression.WindowSpec
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r4, graph4)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r3 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.expression.WindowSpec
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (r3, graph3)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.expression.WindowSpec
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r2, graph2)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.expression.WindowSpec (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::RelationId,), sail_plan_core::graph::id::RelationId> for sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}<'_0, '_1, '_2, '_3, '_4>}::call_once]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1606:29-1606:64 -/
-def
-  analysis.bind_scopes.bind_surface_op.closure.Insts.CoreOpsFunctionFnOnceTupleRelationIdRelationId.call_once
-  (c : analysis.bind_scopes.bind_surface_op.closure)
-  (tupled_args : sail_plan_core.graph.id.RelationId) :
-  RustM sail_plan_core.graph.id.RelationId
-  := do
-  analysis.bind_scopes.lookup_rel_map c tupled_args
-
-/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::RelationId,), sail_plan_core::graph::id::RelationId> for sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}<'_0, '_1, '_2, '_3, '_4>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1606:29-1606:64 -/
-@[reducible]
-def
-  analysis.bind_scopes.bind_surface_op.closure.Insts.CoreOpsFunctionFnOnceTupleRelationIdRelationId
-  : core.ops.function.FnOnce analysis.bind_scopes.bind_surface_op.closure
-  sail_plan_core.graph.id.RelationId sail_plan_core.graph.id.RelationId := {
-  call_once :=
-    analysis.bind_scopes.bind_surface_op.closure.Insts.CoreOpsFunctionFnOnceTupleRelationIdRelationId.call_once
-}
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_unpivot_values]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1497:4-1504:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_unpivot_values_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter
-  sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec
-  sail_plan_core.graph.relation.surface.UnpivotValueSyntax) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.relation.surface.UnpivotValueSyntax) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.relation.surface.UnpivotValueSyntax))
-    ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some v =>
-    let s ← alloc.vec.Vec.as_slice v.columns
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expr_list graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let out1 ← alloc.vec.Vec.push out { v with columns := val }
-      ok (cont (iter1, graph1, out1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec
-          sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_unpivot_values]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1497:4-1504:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_unpivot_values_loop
-  (iter : core.slice.iter.Iter
-  sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec
-  sail_plan_core.graph.relation.surface.UnpivotValueSyntax) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) =>
-      analysis.bind_scopes.bind_unpivot_values_loop.body scope sub_map iter1
-      graph1 out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_unpivot_values]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1490:0-1504:1 -/
-def analysis.bind_scopes.bind_unpivot_values
-  (graph : sail_plan_core.graph.PlanGraph)
-  (values : Slice sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len values
-  let out ←
-    alloc.vec.Vec.with_capacity
-      sail_plan_core.graph.relation.surface.UnpivotValueSyntax i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      values
-  analysis.bind_scopes.bind_unpivot_values_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_pivot_values]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1481:4-1488:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_pivot_values_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter
-  sail_plan_core.graph.relation.surface.PivotValueSyntax)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.relation.surface.PivotValueSyntax)
-  :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.relation.surface.PivotValueSyntax) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.relation.surface.PivotValueSyntax))
-    ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.surface.PivotValueSyntax)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some v =>
-    let s ← alloc.vec.Vec.as_slice v.values
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expr_list graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let out1 ← alloc.vec.Vec.push out { v with values := val }
-      ok (cont (iter1, graph1, out1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec
-          sail_plan_core.graph.relation.surface.PivotValueSyntax)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_pivot_values]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1481:4-1488:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_pivot_values_loop
-  (iter : core.slice.iter.Iter
-  sail_plan_core.graph.relation.surface.PivotValueSyntax)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec sail_plan_core.graph.relation.surface.PivotValueSyntax)
-  :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.surface.PivotValueSyntax)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) =>
-      analysis.bind_scopes.bind_pivot_values_loop.body scope sub_map iter1
-      graph1 out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_pivot_values]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1474:0-1488:1 -/
-def analysis.bind_scopes.bind_pivot_values
-  (graph : sail_plan_core.graph.PlanGraph)
-  (values : Slice sail_plan_core.graph.relation.surface.PivotValueSyntax)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.surface.PivotValueSyntax)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len values
-  let out ←
-    alloc.vec.Vec.with_capacity
-      sail_plan_core.graph.relation.surface.PivotValueSyntax i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      values
-  analysis.bind_scopes.bind_pivot_values_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1382:4-1389:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_call_arguments_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.expression.CallArgument) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument)) ((core.result.Result
-    (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some arg =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph arg.expression scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let out1 ← alloc.vec.Vec.push out { arg with expression := val }
-      ok (cont (iter1, graph1, out1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1382:4-1389:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_call_arguments_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) =>
-      analysis.bind_scopes.bind_call_arguments_loop.body scope sub_map iter1
-      graph1 out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_call_arguments]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1375:0-1389:1 -/
-def analysis.bind_scopes.bind_call_arguments
-  (graph : sail_plan_core.graph.PlanGraph)
-  (args : Slice sail_plan_core.graph.expression.CallArgument)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len args
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.CallArgument i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      args
-  analysis.bind_scopes.bind_call_arguments_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1506:0-1702:1 -/
-def analysis.bind_scopes.bind_surface_op
-  (graph : sail_plan_core.graph.PlanGraph)
-  (op : sail_plan_core.graph.relation.surface.SurfaceRelationOp)
-  (direct_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (scope : analysis.bind_scopes.LexicalScope) :
-  RustM ((core.result.Result
-    sail_plan_core.graph.relation.surface.SurfaceRelationOp
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  match op with
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToDf input
-    column_names =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToDf ri
-      column_names), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumnsRenamed
-    input renames =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumnsRenamed
-      ri renames), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Drop input columns
-    column_names =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    let s ← alloc.vec.Vec.as_slice columns
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expr_list graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Drop ri val
-        column_names), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.surface.SurfaceRelationOp
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumns input
-    aliases =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    let s ← alloc.vec.Vec.as_slice aliases
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expr_list graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumns ri
-        val), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.surface.SurfaceRelationOp
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToSchema input
-    target_schema =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToSchema ri
-      target_schema), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.FillNa input
-    columns values =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    let s ← alloc.vec.Vec.as_slice values
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expr_list graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.FillNa ri
-        columns val), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.surface.SurfaceRelationOp
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.DropNa input
-    columns min_non_nulls =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.DropNa ri
-      columns min_non_nulls), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Replace input
-    columns replacements =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Replace ri
-      columns replacements), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Pivot pivot =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map pivot.input
-    match pivot.grouping with
-    | core.option.Option.None =>
-      let s ← alloc.vec.Vec.as_slice pivot.aggregate
-      let (r, graph1) ←
-        analysis.bind_scopes.bind_expr_list graph s scope sub_map
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let s1 ← alloc.vec.Vec.as_slice pivot.columns
-        let (r1, graph2) ←
-          analysis.bind_scopes.bind_expr_list graph1 s1 scope sub_map
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let s2 ← alloc.vec.Vec.as_slice pivot.values
-          let (r2, graph3) ←
-            analysis.bind_scopes.bind_pivot_values graph2 s2 scope sub_map
-          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
-            ok (core.result.Result.Ok
-              (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Pivot
-              {
-                pivot
-                  with
-                  input := ri,
-                  aggregate := val,
-                  columns := val1,
-                  values := val2
-              }), graph3)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r3 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.relation.surface.SurfaceRelationOp
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r3, graph3)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.relation.surface.SurfaceRelationOp
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.relation.surface.SurfaceRelationOp
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | core.option.Option.Some g =>
-      let s ← alloc.vec.Vec.as_slice g
-      let (r, graph1) ←
-        analysis.bind_scopes.bind_expr_list graph s scope sub_map
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let s1 ← alloc.vec.Vec.as_slice pivot.aggregate
-        let (r1, graph2) ←
-          analysis.bind_scopes.bind_expr_list graph1 s1 scope sub_map
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let s2 ← alloc.vec.Vec.as_slice pivot.columns
-          let (r2, graph3) ←
-            analysis.bind_scopes.bind_expr_list graph2 s2 scope sub_map
-          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let s3 ← alloc.vec.Vec.as_slice pivot.values
-            let (r3, graph4) ←
-              analysis.bind_scopes.bind_pivot_values graph3 s3 scope sub_map
-            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-            match cf3 with
-            | core.ops.control_flow.ControlFlow.Continue val3 =>
-              ok (core.result.Result.Ok
-                (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Pivot
-                {
-                  pivot
-                    with
-                    input := ri,
-                    grouping := (core.option.Option.Some val),
-                    aggregate := val1,
-                    columns := val2,
-                    values := val3
-                }), graph4)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r4 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.relation.surface.SurfaceRelationOp
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r4, graph4)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r3 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.relation.surface.SurfaceRelationOp
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r3, graph3)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.relation.surface.SurfaceRelationOp
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.relation.surface.SurfaceRelationOp
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot unpivot =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map unpivot.input
-    match unpivot.ids with
-    | core.option.Option.None =>
-      match unpivot.values with
-      | core.option.Option.None =>
-        ok (core.result.Result.Ok
-          (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot
-          { unpivot with input := ri }), graph)
-      | core.option.Option.Some v =>
-        let s ← alloc.vec.Vec.as_slice v
-        let (r, graph1) ←
-          analysis.bind_scopes.bind_unpivot_values graph s scope sub_map
-        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          ok (core.result.Result.Ok
-            (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot
-            { unpivot with input := ri, values := (core.option.Option.Some val)
-            }), graph1)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r1 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.relation.surface.SurfaceRelationOp
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (r1, graph1)
-    | core.option.Option.Some ids =>
-      let s ← alloc.vec.Vec.as_slice ids
-      let (r, graph1) ←
-        analysis.bind_scopes.bind_expr_list graph s scope sub_map
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match unpivot.values with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok
-            (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot
-            { unpivot with input := ri, ids := (core.option.Option.Some val) }),
-            graph1)
-        | core.option.Option.Some v =>
-          let s1 ← alloc.vec.Vec.as_slice v
-          let (r1, graph2) ←
-            analysis.bind_scopes.bind_unpivot_values graph1 s1 scope sub_map
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            ok (core.result.Result.Ok
-              (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot
-              {
-                unpivot
-                  with
-                  input := ri,
-                  ids := (core.option.Option.Some val),
-                  values := (core.option.Option.Some val1)
-              }), graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.relation.surface.SurfaceRelationOp
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.relation.surface.SurfaceRelationOp
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.TableSample input
-    method seed =>
-    let input1 ← analysis.bind_scopes.lookup_rel_map direct_map input
-    match method with
-    | sail_plan_core.graph.relation.surface.TableSampleMethod.Percent expr =>
-      let (r, graph1) ←
-        analysis.bind_scopes.bind_expression graph expr scope sub_map
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        ok (core.result.Result.Ok
-          (sail_plan_core.graph.relation.surface.SurfaceRelationOp.TableSample
-          input1
-          (sail_plan_core.graph.relation.surface.TableSampleMethod.Percent val)
-          seed), graph1)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.relation.surface.SurfaceRelationOp
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.relation.surface.TableSampleMethod.Rows expr =>
-      let (r, graph1) ←
-        analysis.bind_scopes.bind_expression graph expr scope sub_map
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        ok (core.result.Result.Ok
-          (sail_plan_core.graph.relation.surface.SurfaceRelationOp.TableSample
-          input1 (sail_plan_core.graph.relation.surface.TableSampleMethod.Rows
-          val) seed), graph1)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.relation.surface.SurfaceRelationOp
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.relation.surface.TableSampleMethod.Bucket _ _ =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.TableSample
-        input1 method seed), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSummary input
-    statistics =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSummary ri
-      statistics), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatDescribe input
-    columns =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatDescribe ri
-      columns), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCrosstab input
-    left_column right_column =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCrosstab ri
-      left_column right_column), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCov input
-    left_column right_column =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCov ri
-      left_column right_column), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCorr input
-    left_column right_column method =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCorr ri
-      left_column right_column method), graph)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSampleBy input
-    column fractions seed =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph column scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSampleBy
-        ri val fractions seed), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.surface.SurfaceRelationOp
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.LateralView input
-    function arguments table_alias column_aliases outer =>
-    let o ←
-      core.option.Option.map
-        analysis.bind_scopes.bind_surface_op.closure.Insts.CoreOpsFunctionFnOnceTupleRelationIdRelationId
-        input direct_map
-    let s ← alloc.vec.Vec.as_slice arguments
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_call_arguments graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.LateralView o
-        function val table_alias column_aliases outer), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.surface.SurfaceRelationOp
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Deduplicate input
-    column_names all_columns_as_keys within_watermark =>
-    let ri ← analysis.bind_scopes.lookup_rel_map direct_map input
-    ok (core.result.Result.Ok
-      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Deduplicate ri
-      column_names all_columns_as_keys within_watermark), graph)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_opt_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1404:0-1414:1 -/
-def analysis.bind_scopes.bind_opt_expr
-  (graph : sail_plan_core.graph.PlanGraph)
-  (expr : core.option.Option sail_plan_core.graph.id.ExpressionId)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  match expr with
-  | core.option.Option.None =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | core.option.Option.Some id =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph id scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok (core.option.Option.Some val), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (core.option.Option sail_plan_core.graph.id.ExpressionId)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_value_rows]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1369:4-1373:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_value_rows_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter (alloc.vec.Vec
-  sail_plan_core.graph.id.ExpressionId))
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)) :
-  RustM (ControlFlow ((core.slice.iter.Iter (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId)) × sail_plan_core.graph.PlanGraph ×
-    (alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)))
-    ((core.result.Result (alloc.vec.Vec (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some row =>
-    let s ← alloc.vec.Vec.as_slice row
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expr_list graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let out1 ← alloc.vec.Vec.push out val
-      ok (cont (iter1, graph1, out1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_value_rows]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1369:4-1373:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_value_rows_loop
-  (iter : core.slice.iter.Iter (alloc.vec.Vec
-  sail_plan_core.graph.id.ExpressionId))
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)) :
-  RustM ((core.result.Result (alloc.vec.Vec (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) =>
-      analysis.bind_scopes.bind_value_rows_loop.body scope sub_map iter1 graph1
-      out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1362:0-1373:1 -/
-def analysis.bind_scopes.bind_value_rows
-  (graph : sail_plan_core.graph.PlanGraph)
-  (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len rows
-  let out ←
-    alloc.vec.Vec.with_capacity (alloc.vec.Vec
-      sail_plan_core.graph.id.ExpressionId) i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      rows
-  analysis.bind_scopes.bind_value_rows_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1334:4-1341:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_window_items_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.relation.window.WindowItem) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.relation.window.WindowItem)) ((core.result.Result
-    (alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some item =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph item.expression scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let out1 ← alloc.vec.Vec.push out { item with expression := val }
-      ok (cont (iter1, graph1, out1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1334:4-1341:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_window_items_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.window.WindowItem)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) =>
-      analysis.bind_scopes.bind_window_items_loop.body scope sub_map iter1
-      graph1 out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1327:0-1341:1 -/
-def analysis.bind_scopes.bind_window_items
-  (graph : sail_plan_core.graph.PlanGraph)
-  (items : Slice sail_plan_core.graph.relation.window.WindowItem)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.window.WindowItem)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len items
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.relation.window.WindowItem
-      i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      items
-  analysis.bind_scopes.bind_window_items_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1317:4-1325:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_join_keys_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.relation.join.JoinKeyPair) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.relation.join.JoinKeyPair)) ((core.result.Result
-    (alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some pair =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph pair.left scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let (r1, graph2) ←
-        analysis.bind_scopes.bind_expression graph1 pair.right scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let out1 ←
-          alloc.vec.Vec.push out { pair with left := val, right := val1 }
-        ok (cont (iter1, graph2, out1))
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (done (r2, graph2))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_join_keys]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1317:4-1325:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_join_keys_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.join.JoinKeyPair)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) => analysis.bind_scopes.bind_join_keys_loop.body
-      scope sub_map iter1 graph1 out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_join_keys]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1310:0-1325:1 -/
-def analysis.bind_scopes.bind_join_keys
-  (graph : sail_plan_core.graph.PlanGraph)
-  (keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.relation.join.JoinKeyPair)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len keys
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.relation.join.JoinKeyPair
-      i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      keys
-  analysis.bind_scopes.bind_join_keys_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_wildcard_replaces]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1300:4-1308:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_wildcard_replaces_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter
-  sail_plan_core.graph.expression.WildcardReplaceColumn)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.WildcardReplaceColumn) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.expression.WildcardReplaceColumn) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.expression.WildcardReplaceColumn))
-    ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.WildcardReplaceColumn)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some r =>
-    let (r1, graph1) ←
-      analysis.bind_scopes.bind_expression graph r.expression scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let out1 ← alloc.vec.Vec.push out { r with expression := val }
-      ok (cont (iter1, graph1, out1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r2 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec sail_plan_core.graph.expression.WildcardReplaceColumn)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r2, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_wildcard_replaces]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1300:4-1308:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_wildcard_replaces_loop
-  (iter : core.slice.iter.Iter
-  sail_plan_core.graph.expression.WildcardReplaceColumn)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.WildcardReplaceColumn) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.WildcardReplaceColumn)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) =>
-      analysis.bind_scopes.bind_wildcard_replaces_loop.body scope sub_map iter1
-      graph1 out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_wildcard_replaces]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1293:0-1308:1 -/
-def analysis.bind_scopes.bind_wildcard_replaces
-  (graph : sail_plan_core.graph.PlanGraph)
-  (replaces : Slice sail_plan_core.graph.expression.WildcardReplaceColumn)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.WildcardReplaceColumn)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len replaces
-  let out ←
-    alloc.vec.Vec.with_capacity
-      sail_plan_core.graph.expression.WildcardReplaceColumn i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      replaces
-  analysis.bind_scopes.bind_wildcard_replaces_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_select_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1244:0-1291:1 -/
-def analysis.bind_scopes.bind_select_item
-  (graph : sail_plan_core.graph.PlanGraph)
-  (item : sail_plan_core.graph.expression.SelectItem)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result sail_plan_core.graph.expression.SelectItem
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  match item with
-  | sail_plan_core.graph.expression.SelectItem.Expression expression «alias»
-    metadata =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph expression scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let o ←
-        core.option.Option.Insts.CoreCloneClone.clone
-          sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone metadata
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.expression.SelectItem.Expression val «alias»
-        o), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.expression.SelectItem (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.expression.SelectItem.Wildcard qualifier plan_id
-    options =>
-    match options.replace_columns with
-    | core.option.Option.None =>
-      let v ←
-        alloc.vec.Vec.Insts.CoreCloneClone.clone
-          sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone qualifier
-      let o ←
-        core.option.Option.Insts.CoreCloneClone.clone
-          (alloc.vec.Vec.Insts.CoreCloneClone
-          sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone)
-          options.exclude_columns
-      let o1 ←
-        core.option.Option.Insts.CoreCloneClone.clone
-          (alloc.vec.Vec.Insts.CoreCloneClone
-          sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone)
-          options.except_columns
-      let o2 ←
-        core.option.Option.Insts.CoreCloneClone.clone
-          (alloc.vec.Vec.Insts.CoreCloneClone (BuiltinClone
-          (sail_plan_core.graph.id.SymbolId ×
-          sail_plan_core.graph.id.SymbolId))) options.rename_columns
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.expression.SelectItem.Wildcard v plan_id
-        {
-          options
-            with
-            exclude_columns := o, except_columns := o1, rename_columns := o2
-        }), graph)
-    | core.option.Option.Some replaces =>
-      let s ← alloc.vec.Vec.as_slice replaces
-      let (r, graph1) ←
-        analysis.bind_scopes.bind_wildcard_replaces graph s scope sub_map
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let v ←
-          alloc.vec.Vec.Insts.CoreCloneClone.clone
-            sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone qualifier
-        let o ←
-          core.option.Option.Insts.CoreCloneClone.clone
-            (alloc.vec.Vec.Insts.CoreCloneClone
-            sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone)
-            options.exclude_columns
-        let o1 ←
-          core.option.Option.Insts.CoreCloneClone.clone
-            (alloc.vec.Vec.Insts.CoreCloneClone
-            sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone)
-            options.except_columns
-        let o2 ←
-          core.option.Option.Insts.CoreCloneClone.clone
-            (alloc.vec.Vec.Insts.CoreCloneClone (BuiltinClone
-            (sail_plan_core.graph.id.SymbolId ×
-            sail_plan_core.graph.id.SymbolId))) options.rename_columns
-        ok (core.result.Result.Ok
-          (sail_plan_core.graph.expression.SelectItem.Wildcard v plan_id
-          {
-            options
-              with
-              exclude_columns := o,
-              except_columns := o1,
-              replace_columns := (core.option.Option.Some val),
-              rename_columns := o2
-          }), graph1)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.expression.SelectItem
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-  | sail_plan_core.graph.expression.SelectItem.Regex _ _ =>
-    ok (core.result.Result.Ok item, graph)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_select_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1238:4-1242:1 -/
-@[rust_loop_body]
-def analysis.bind_scopes.bind_select_items_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.expression.SelectItem) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.expression.SelectItem)) ((core.result.Result
-    (alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
-  | core.option.Option.Some item =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_select_item graph item scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let out1 ← alloc.vec.Vec.push out val
-      ok (cont (iter1, graph1, out1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_select_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1238:4-1242:1 -/
-@[rust_loop]
-def analysis.bind_scopes.bind_select_items_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.SelectItem) sail_plan_core.error.PlanError)
-    × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, out1) =>
-      analysis.bind_scopes.bind_select_items_loop.body scope sub_map iter1
-      graph1 out1)
-    (iter, graph, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_select_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1231:0-1242:1 -/
-def analysis.bind_scopes.bind_select_items
-  (graph : sail_plan_core.graph.PlanGraph)
-  (items : Slice sail_plan_core.graph.expression.SelectItem)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.SelectItem) sail_plan_core.error.PlanError)
-    × sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len items
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.SelectItem i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      items
-  analysis.bind_scopes.bind_select_items_loop iter graph scope sub_map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_snapshot_selector]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1214:0-1229:1 -/
-def analysis.bind_scopes.bind_snapshot_selector
-  (graph : sail_plan_core.graph.PlanGraph)
-  (selector : sail_plan_core.graph.relation.scan.SnapshotSelector)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result
-    sail_plan_core.graph.relation.scan.SnapshotSelector
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  match selector with
-  | sail_plan_core.graph.relation.scan.SnapshotSelector.Latest =>
-    ok (core.result.Result.Ok
-      sail_plan_core.graph.relation.scan.SnapshotSelector.Latest, graph)
-  | sail_plan_core.graph.relation.scan.SnapshotSelector.Version _ =>
-    ok (core.result.Result.Ok selector, graph)
-  | sail_plan_core.graph.relation.scan.SnapshotSelector.VersionExpression expr
-    =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph expr scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.scan.SnapshotSelector.VersionExpression
-        val), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.scan.SnapshotSelector
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampMicroseconds _
-    =>
-    ok (core.result.Result.Ok selector, graph)
-  | sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampExpression
-    expr =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph expr scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampExpression
-        val), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.scan.SnapshotSelector
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag _ =>
-    ok (core.result.Result.Ok selector, graph)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_source_syntax]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1170:0-1212:1 -/
-def analysis.bind_scopes.bind_source_syntax
-  (graph : sail_plan_core.graph.PlanGraph)
-  («syntax» : sail_plan_core.graph.relation.scan.SourceSyntax)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM ((core.result.Result sail_plan_core.graph.relation.scan.SourceSyntax
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  match «syntax» with
-  | sail_plan_core.graph.relation.scan.SourceSyntax.NamedTable _ _ =>
-    ok (core.result.Result.Ok «syntax», graph)
-  | sail_plan_core.graph.relation.scan.SourceSyntax.DataSource format schema
-    paths options predicates is_streaming =>
-    let s ← alloc.vec.Vec.as_slice predicates
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expr_list graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.scan.SourceSyntax.DataSource format
-        schema paths options val is_streaming), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.scan.SourceSyntax
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.relation.scan.SourceSyntax.TableFunction «name»
-    arguments options =>
-    let s ← alloc.vec.Vec.as_slice arguments
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_call_arguments graph s scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.scan.SourceSyntax.TableFunction «name»
-        val options), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.scan.SourceSyntax
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-  | sail_plan_core.graph.relation.scan.SourceSyntax.DynamicTable
-    name_expression options =>
-    let (r, graph1) ←
-      analysis.bind_scopes.bind_expression graph name_expression scope sub_map
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (core.result.Result.Ok
-        (sail_plan_core.graph.relation.scan.SourceSyntax.DynamicTable val
-        options), graph1)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.relation.scan.SourceSyntax
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 793:4-795:5 -/
-@[rust_loop_body]
-def analysis.bind_scopes.lookup_rel_list_loop.body
-  (map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
-  (out : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
-  RustM (ControlFlow ((core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
-    × (alloc.vec.Vec sail_plan_core.graph.id.RelationId)) (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done out)
-  | core.option.Option.Some t =>
-    let ri ← analysis.bind_scopes.lookup_rel_map map t
-    let out1 ← alloc.vec.Vec.push out ri
-    ok (cont (iter1, out1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 793:4-795:5 -/
-@[rust_loop]
-def analysis.bind_scopes.lookup_rel_list_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
-  (map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (out : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
-  RustM (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  := do
-  loop
-    (fun (iter1, out1) => analysis.bind_scopes.lookup_rel_list_loop.body map
-      iter1 out1)
-    (iter, out)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 791:0-797:1 -/
-def analysis.bind_scopes.lookup_rel_list
-  (map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (targets : Slice sail_plan_core.graph.id.RelationId) :
-  RustM (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  := do
-  let i ← core.slice.Slice.len targets
-  let out ← alloc.vec.Vec.with_capacity sail_plan_core.graph.id.RelationId i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      targets
-  analysis.bind_scopes.lookup_rel_list_loop iter map out
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::rebuild_relation_with_bound_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 799:0-1168:1 -/
-def analysis.bind_scopes.rebuild_relation_with_bound_scope
-  (graph : sail_plan_core.graph.PlanGraph)
-  (id : sail_plan_core.graph.id.RelationId)
-  (direct_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId))
-  (scope : analysis.bind_scopes.LexicalScope) :
-  RustM ((core.result.Result sail_plan_core.graph.id.RelationId
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let o ← sail_plan_core.graph.origin.Origin.none
-  let r ← sail_plan_core.graph.access.PlanGraph.require_relation graph id o
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    let relation ←
-      sail_plan_core.graph.relation.Relation.Insts.CoreCloneClone.clone val
-    match relation.kind with
-    | sail_plan_core.graph.relation.RelationKind.Scan scan =>
-      match scan.source with
-      | sail_plan_core.graph.deferred.Deferred.Pending «syntax» =>
-        let (r1, graph1) ←
-          analysis.bind_scopes.bind_source_syntax graph «syntax» scope
-            sub_map
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          match scan.snapshot with
-          | sail_plan_core.graph.deferred.Deferred.Pending sel =>
-            let (r2, graph2) ←
-              analysis.bind_scopes.bind_snapshot_selector graph1 sel scope
-                sub_map
-            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-            match cf2 with
-            | core.ops.control_flow.ControlFlow.Continue val2 =>
-              sail_plan_core.graph.builder.PlanGraph.add_relation_detached
-                graph2
-                {
-                  relation
-                    with
-                    kind :=
-                      (sail_plan_core.graph.relation.RelationKind.Scan
-                        {
-                          scan
-                            with
-                            source :=
-                              (sail_plan_core.graph.deferred.Deferred.Pending
-                                val1),
-                            snapshot :=
-                              (sail_plan_core.graph.deferred.Deferred.Pending
-                                val2)
-                        })
-                }
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r3 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-                  sail_plan_core.error.PlanError) residual
-              ok (r3, graph2)
-          | sail_plan_core.graph.deferred.Deferred.Ready _ =>
-            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-              {
-                relation
-                  with
-                  kind :=
-                    (sail_plan_core.graph.relation.RelationKind.Scan
-                      {
-                        scan
-                          with
-                          source :=
-                            (sail_plan_core.graph.deferred.Deferred.Pending
-                              val1)
-                      })
-              }
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-              sail_plan_core.error.PlanError) residual
-          ok (r2, graph1)
-      | sail_plan_core.graph.deferred.Deferred.Ready _ =>
-        match scan.snapshot with
-        | sail_plan_core.graph.deferred.Deferred.Pending sel =>
-          let (r1, graph1) ←
-            analysis.bind_scopes.bind_snapshot_selector graph sel scope sub_map
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-              {
-                relation
-                  with
-                  kind :=
-                    (sail_plan_core.graph.relation.RelationKind.Scan
-                      {
-                        scan
-                          with
-                          snapshot :=
-                            (sail_plan_core.graph.deferred.Deferred.Pending
-                              val1)
-                      })
-              }
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-                sail_plan_core.error.PlanError) residual
-            ok (r2, graph1)
-        | sail_plan_core.graph.deferred.Deferred.Ready _ =>
-          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-            relation
-    | sail_plan_core.graph.relation.RelationKind.Project project =>
-      let input ←
-        analysis.bind_scopes.lookup_rel_map direct_map project.input
-      let s ← alloc.vec.Vec.as_slice project.items
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_select_items graph s scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Project
-                  { input, items := val1 })
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Filter filter =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map filter.input
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_expression graph filter.predicate scope
-          sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Filter
-                  { input, predicate := val1 })
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Join join =>
-      let left ← analysis.bind_scopes.lookup_rel_map direct_map join.left
-      let right ← analysis.bind_scopes.lookup_rel_map direct_map join.right
-      match join.condition with
-      | sail_plan_core.graph.deferred.Deferred.Pending jcs =>
-        match jcs with
-        | sail_plan_core.graph.relation.join.JoinCriteriaSyntax.Natural =>
-          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-            {
-              relation
-                with
-                kind :=
-                  (sail_plan_core.graph.relation.RelationKind.Join
-                    { join with left, right })
-            }
-        | sail_plan_core.graph.relation.join.JoinCriteriaSyntax.On expr =>
-          let (r1, graph1) ←
-            analysis.bind_scopes.bind_expression graph expr scope sub_map
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-              {
-                relation
-                  with
-                  kind :=
-                    (sail_plan_core.graph.relation.RelationKind.Join
-                      {
-                        join
-                          with
-                          left,
-                          right,
-                          condition :=
-                            (sail_plan_core.graph.deferred.Deferred.Pending
-                              (sail_plan_core.graph.relation.join.JoinCriteriaSyntax.On
-                              val1))
-                      })
-              }
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-                sail_plan_core.error.PlanError) residual
-            ok (r2, graph1)
-        | sail_plan_core.graph.relation.join.JoinCriteriaSyntax.Using _ =>
-          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-            {
-              relation
-                with
-                kind :=
-                  (sail_plan_core.graph.relation.RelationKind.Join
-                    { join with left, right })
-            }
-        | sail_plan_core.graph.relation.join.JoinCriteriaSyntax.None =>
-          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-            {
-              relation
-                with
-                kind :=
-                  (sail_plan_core.graph.relation.RelationKind.Join
-                    { join with left, right })
-            }
-      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
-        let s ← alloc.vec.Vec.as_slice cond.equi_keys
-        let (r1, graph1) ←
-          analysis.bind_scopes.bind_join_keys graph s scope sub_map
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let (r2, graph2) ←
-            analysis.bind_scopes.bind_opt_expr graph1 cond.filter scope sub_map
-          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
-            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph2
-              {
-                relation
-                  with
-                  kind :=
-                    (sail_plan_core.graph.relation.RelationKind.Join
-                      {
-                        join
-                          with
-                          left,
-                          right,
-                          condition :=
-                            (sail_plan_core.graph.deferred.Deferred.Ready
-                              { cond with equi_keys := val1, filter := val2 })
-                      })
-              }
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r3 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-                sail_plan_core.error.PlanError) residual
-            ok (r3, graph2)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-              sail_plan_core.error.PlanError) residual
-          ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Aggregate agg =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map agg.input
-      let s ← alloc.vec.Vec.as_slice agg.grouping
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_expr_list graph s scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let s1 ← alloc.vec.Vec.as_slice agg.aggregates
-        let (r2, graph2) ←
-          analysis.bind_scopes.bind_expr_list graph1 s1 scope sub_map
-        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-        match cf2 with
-        | core.ops.control_flow.ControlFlow.Continue val2 =>
-          let (r3, graph3) ←
-            analysis.bind_scopes.bind_opt_expr graph2 agg.having scope sub_map
-          let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-          match cf3 with
-          | core.ops.control_flow.ControlFlow.Continue val3 =>
-            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph3
-              {
-                relation
-                  with
-                  kind :=
-                    (sail_plan_core.graph.relation.RelationKind.Aggregate
-                      {
-                        agg
-                          with
-                          input,
-                          grouping := val1,
-                          aggregates := val2,
-                          having := val3,
-                          slot_mapping := core.option.Option.None
-                      })
-              }
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r4 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-                sail_plan_core.error.PlanError) residual
-            ok (r4, graph3)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r3 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-              sail_plan_core.error.PlanError) residual
-          ok (r3, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Window window =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map window.input
-      let s ← alloc.vec.Vec.as_slice window.items
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_window_items graph s scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Window
-                  { input, items := val1 })
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Sort sort =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map sort.input
-      let s ← alloc.vec.Vec.as_slice sort.order
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_sort_orders graph s scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Sort
-                  { sort with input, order := val1 })
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Limit limit =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map limit.input
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_opt_expr graph limit.skip scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let (r2, graph2) ←
-          analysis.bind_scopes.bind_opt_expr graph1 limit.fetch scope sub_map
-        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-        match cf2 with
-        | core.ops.control_flow.ControlFlow.Continue val2 =>
-          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph2
-            {
-              relation
-                with
-                kind :=
-                  (sail_plan_core.graph.relation.RelationKind.Limit
-                    { limit with input, skip := val1, fetch := val2 })
-            }
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r3 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-              sail_plan_core.error.PlanError) residual
-          ok (r3, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Distinct distinct =>
-      let input ←
-        analysis.bind_scopes.lookup_rel_map direct_map distinct.input
-      match distinct.on_exprs with
-      | core.option.Option.None =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Distinct
-                  { input, on_exprs := core.option.Option.None })
-          }
-      | core.option.Option.Some exprs =>
-        let s ← alloc.vec.Vec.as_slice exprs
-        let (r1, graph1) ←
-          analysis.bind_scopes.bind_expr_list graph s scope sub_map
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-            {
-              relation
-                with
-                kind :=
-                  (sail_plan_core.graph.relation.RelationKind.Distinct
-                    { input, on_exprs := (core.option.Option.Some val1) })
-            }
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-              sail_plan_core.error.PlanError) residual
-          ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.SetOperation op =>
-      let left ← analysis.bind_scopes.lookup_rel_map direct_map op.left
-      let right ← analysis.bind_scopes.lookup_rel_map direct_map op.right
-      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-        {
-          relation
-            with
-            kind :=
-              (sail_plan_core.graph.relation.RelationKind.SetOperation
-                { op with left, right })
-        }
-    | sail_plan_core.graph.relation.RelationKind.Values values =>
-      let s ← alloc.vec.Vec.as_slice values.rows
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_value_rows graph s scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Values
-                  { rows := val1 })
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Range _ =>
-      ok (core.result.Result.Ok id, graph)
-    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
-      ok (core.result.Result.Ok id, graph)
-    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
-      ok (core.result.Result.Ok id, graph)
-    | sail_plan_core.graph.relation.RelationKind.Generate gen_node =>
-      let input ←
-        analysis.bind_scopes.lookup_rel_map direct_map gen_node.input
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_expression graph gen_node.generator scope
-          sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Generate
-                  { gen_node with input, generator := val1 })
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.LateralJoin join =>
-      let left ← analysis.bind_scopes.lookup_rel_map direct_map join.left
-      let right ← analysis.bind_scopes.lookup_rel_map direct_map join.right
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_opt_expr graph join.condition scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.LateralJoin
-                  { join with left, right, condition := val1 })
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Repartition rep =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map rep.input
-      match rep.kind with
-      | sail_plan_core.graph.relation.misc.RepartitionKind.RoundRobin =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Repartition
-                  { rep with input })
-          }
-      | sail_plan_core.graph.relation.misc.RepartitionKind.Coalesce =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Repartition
-                  { rep with input })
-          }
-      | sail_plan_core.graph.relation.misc.RepartitionKind.Hash exprs =>
-        let s ← alloc.vec.Vec.as_slice exprs
-        let (r1, graph1) ←
-          analysis.bind_scopes.bind_expr_list graph s scope sub_map
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-            {
-              relation
-                with
-                kind :=
-                  (sail_plan_core.graph.relation.RelationKind.Repartition
-                    {
-                      rep
-                        with
-                        input,
-                        kind :=
-                          (sail_plan_core.graph.relation.misc.RepartitionKind.Hash
-                            val1)
-                    })
-            }
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-              sail_plan_core.error.PlanError) residual
-          ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.Sample sample =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map sample.input
-      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-        {
-          relation
-            with
-            kind :=
-              (sail_plan_core.graph.relation.RelationKind.Sample
-                { sample with input })
-        }
-    | sail_plan_core.graph.relation.RelationKind.Tail tail =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map tail.input
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_expression graph tail.limit scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Tail
-                  { tail with input, limit := val1 })
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.MonotonicId node =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map node.input
-      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-        {
-          relation
-            with
-            kind :=
-              (sail_plan_core.graph.relation.RelationKind.MonotonicId
-                { node with input })
-        }
-    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId node =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map node.input
-      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-        {
-          relation
-            with
-            kind :=
-              (sail_plan_core.graph.relation.RelationKind.SparkPartitionId
-                { node with input })
-        }
-    | sail_plan_core.graph.relation.RelationKind.SeededRandom node =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map node.input
-      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-        {
-          relation
-            with
-            kind :=
-              (sail_plan_core.graph.relation.RelationKind.SeededRandom
-                { node with input })
-        }
-    | sail_plan_core.graph.relation.RelationKind.SchemaPivot node =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map node.input
-      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-        {
-          relation
-            with
-            kind :=
-              (sail_plan_core.graph.relation.RelationKind.SchemaPivot
-                { node with input })
-        }
-    | sail_plan_core.graph.relation.RelationKind.Extension ext =>
-      let s ← alloc.vec.Vec.as_slice ext.inputs
-      let inputs ← analysis.bind_scopes.lookup_rel_list direct_map s
-      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-        {
-          relation
-            with
-            kind :=
-              (sail_plan_core.graph.relation.RelationKind.Extension
-                { ext with inputs })
-        }
-    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
-      ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
-        graph)
-    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
-      ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
-        graph)
-    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
-      ok (core.result.Result.Ok id, graph)
-    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias «alias» =>
-      let input ←
-        analysis.bind_scopes.lookup_rel_map direct_map «alias».input
-      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-        {
-          relation
-            with
-            kind :=
-              (sail_plan_core.graph.relation.RelationKind.SubqueryAlias
-                { «alias» with input })
-        }
-    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
-      ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
-        graph)
-    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
-      ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
-        graph)
-    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
-      ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
-        graph)
-    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
-      ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
-        graph)
-    | sail_plan_core.graph.relation.RelationKind.PlanIdScope plan_scope =>
-      let input ←
-        analysis.bind_scopes.lookup_rel_map direct_map plan_scope.input
-      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
-        {
-          relation
-            with
-            kind :=
-              (sail_plan_core.graph.relation.RelationKind.PlanIdScope
-                { plan_scope with input })
-        }
-    | sail_plan_core.graph.relation.RelationKind.Hint hint =>
-      let input ← analysis.bind_scopes.lookup_rel_map direct_map hint.input
-      let s ← alloc.vec.Vec.as_slice hint.parameters
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_expr_list graph s scope sub_map
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.Hint
-                  { hint with input, parameters := val1 })
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-    | sail_plan_core.graph.relation.RelationKind.SurfaceOp op =>
-      let (r1, graph1) ←
-        analysis.bind_scopes.bind_surface_op graph op direct_map sub_map scope
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
-          {
-            relation
-              with
-              kind :=
-                (sail_plan_core.graph.relation.RelationKind.SurfaceOp val1)
-          }
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, graph1)
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let r1 ←
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-        sail_plan_core.error.PlanError) residual
-    ok (r1, graph)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 764:4-766:5 -/
-@[rust_loop_body]
-def analysis.bind_scopes.finish_relation_item_loop0.body
-  (direct_children : Slice sail_plan_core.graph.id.RelationId)
-  (popped : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (iter : core.ops.range.Range Std.Usize)
-  (direct_map : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM (ControlFlow ((core.ops.range.Range Std.Usize) × (alloc.vec.Vec
-    (sail_plan_core.graph.id.RelationId ×
-    sail_plan_core.graph.id.RelationId))) (alloc.vec.Vec
-    (sail_plan_core.graph.id.RelationId ×
-    sail_plan_core.graph.id.RelationId)))
-  := do
-  let (o, iter1) ←
-    core.ops.range.Range.Insts.CoreIterTraitsIteratorIterator.next
-      core.Usize.Insts.CoreIterRangeStep iter
-  match o with
-  | core.option.Option.None => ok (done direct_map)
-  | core.option.Option.Some i =>
-    let ri ← Slice.index_usize direct_children i
-    let ri1 ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        sail_plan_core.graph.id.RelationId) popped i
-    let direct_map1 ← alloc.vec.Vec.push direct_map (ri, ri1)
-    ok (cont (iter1, direct_map1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 764:4-766:5 -/
-@[rust_loop]
-def analysis.bind_scopes.finish_relation_item_loop0
-  (iter : core.ops.range.Range Std.Usize)
-  (direct_children : Slice sail_plan_core.graph.id.RelationId)
-  (popped : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (direct_map : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
-    sail_plan_core.graph.id.RelationId))
-  := do
-  loop
-    (fun (iter1, direct_map1) =>
-      analysis.bind_scopes.finish_relation_item_loop0.body direct_children
-      popped iter1 direct_map1)
-    (iter, direct_map)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 768:4-770:5 -/
-@[rust_loop_body]
-def analysis.bind_scopes.finish_relation_item_loop1.body
-  (direct_children : Slice sail_plan_core.graph.id.RelationId)
-  (subquery_children : Slice sail_plan_core.graph.id.RelationId)
-  (popped : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (iter : core.ops.range.Range Std.Usize)
-  (sub_map : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM (ControlFlow ((core.ops.range.Range Std.Usize) × (alloc.vec.Vec
-    (sail_plan_core.graph.id.RelationId ×
-    sail_plan_core.graph.id.RelationId))) (alloc.vec.Vec
-    (sail_plan_core.graph.id.RelationId ×
-    sail_plan_core.graph.id.RelationId)))
-  := do
-  let (o, iter1) ←
-    core.ops.range.Range.Insts.CoreIterTraitsIteratorIterator.next
-      core.Usize.Insts.CoreIterRangeStep iter
-  match o with
-  | core.option.Option.None => ok (done sub_map)
-  | core.option.Option.Some j =>
-    let ri ← Slice.index_usize subquery_children j
-    let i ← core.slice.Slice.len direct_children
-    let i1 ← i + j
-    let ri1 ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        sail_plan_core.graph.id.RelationId) popped i1
-    let sub_map1 ← alloc.vec.Vec.push sub_map (ri, ri1)
-    ok (cont (iter1, sub_map1))
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 768:4-770:5 -/
-@[rust_loop]
-def analysis.bind_scopes.finish_relation_item_loop1
-  (iter : core.ops.range.Range Std.Usize)
-  (direct_children : Slice sail_plan_core.graph.id.RelationId)
-  (subquery_children : Slice sail_plan_core.graph.id.RelationId)
-  (popped : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (sub_map : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
-  sail_plan_core.graph.id.RelationId)) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
-    sail_plan_core.graph.id.RelationId))
-  := do
-  loop
-    (fun (iter1, sub_map1) =>
-      analysis.bind_scopes.finish_relation_item_loop1.body direct_children
-      subquery_children popped iter1 sub_map1)
-    (iter, sub_map)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 747:0-780:1 -/
-def analysis.bind_scopes.finish_relation_item
-  (graph : sail_plan_core.graph.PlanGraph)
-  (id : sail_plan_core.graph.id.RelationId)
-  (direct_children : Slice sail_plan_core.graph.id.RelationId)
-  (subquery_children : Slice sail_plan_core.graph.id.RelationId)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
-  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId))
-  := do
-  let i ← core.slice.Slice.len direct_children
-  let i1 ← core.slice.Slice.len subquery_children
-  let total ← i + i1
-  let i2 ← alloc.vec.Vec.len value_stack
-  if i2 < total
-  then
-    let o ← sail_plan_core.graph.origin.Origin.none
-    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph o),
-      graph, value_stack)
-  else
-    let start ← i2 - total
-    let (popped, value_stack1) ← alloc.vec.Vec.split_off value_stack start
-    let direct_map ←
-      alloc.vec.Vec.with_capacity (sail_plan_core.graph.id.RelationId ×
-        sail_plan_core.graph.id.RelationId) i
-    let direct_map1 ←
-      analysis.bind_scopes.finish_relation_item_loop0
-        { start := 0#usize, «end» := i } direct_children popped direct_map
-    let i3 ← core.slice.Slice.len subquery_children
-    let sub_map ←
-      alloc.vec.Vec.with_capacity (sail_plan_core.graph.id.RelationId ×
-        sail_plan_core.graph.id.RelationId) i3
-    let sub_map1 ←
-      analysis.bind_scopes.finish_relation_item_loop1
-        { start := 0#usize, «end» := i3 } direct_children subquery_children
-        popped sub_map
-    let s ← alloc.vec.Vec.as_slice direct_map1
-    let s1 ← alloc.vec.Vec.as_slice sub_map1
-    let (r, graph1) ←
-      analysis.bind_scopes.rebuild_relation_with_bound_scope graph id s s1
-        scope
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let value_stack2 ← alloc.vec.Vec.push value_stack1 val
-      ok (core.result.Result.Ok (), graph1, value_stack2)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-          residual
-      ok (r1, graph1, value_stack1)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::extract_relation_alias_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 479:0-492:1 -/
-def analysis.bind_scopes.extract_relation_alias_symbol
-  (graph : sail_plan_core.graph.PlanGraph)
-  (rel_id : sail_plan_core.graph.id.RelationId) :
+  (relation_id : sail_plan_core.graph.id.RelationId) :
   RustM (core.option.Option sail_plan_core.graph.id.SymbolId)
   := do
-  let o ← sail_plan_core.graph.access.PlanGraph.relation graph rel_id
+  let o ← sail_plan_core.graph.access.PlanGraph.relation graph relation_id
   let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -3813,10 +805,3043 @@ def analysis.bind_scopes.extract_relation_alias_symbol
     core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
       sail_plan_core.graph.id.SymbolId residual
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_unique_rel]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 739:4-745:1 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_named_window]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 90:8-98:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.push_unique_rel_loop.body
+def analysis.bind_scopes.worklist.LexicalScope.find_named_window_loop.body
+  (b : Bool)
+  (v : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.expression.WindowSpec))
+  (graph : sail_plan_core.graph.PlanGraph)
+  («name» : sail_plan_core.graph.id.SymbolId) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.option.Option
+    sail_plan_core.graph.expression.WindowSpec))
+  := do
+  if i > 0#usize
+  then
+    let i1 ← i - 1#usize
+    let (win_name, spec) ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        (sail_plan_core.graph.id.SymbolId ×
+        sail_plan_core.graph.expression.WindowSpec)) v i1
+    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+    let b1 ←
+      sail_plan_core.graph.symbol.SymbolTable.matches st win_name «name» b
+    if b1
+    then
+      let ws ←
+        sail_plan_core.graph.expression.WindowSpec.Insts.CoreCloneClone.clone
+          spec
+      ok (done (core.option.Option.Some ws))
+    else ok (cont i1)
+  else ok (done core.option.Option.None)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_named_window]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 90:8-98:5 -/
+@[rust_loop]
+def analysis.bind_scopes.worklist.LexicalScope.find_named_window_loop
+  (b : Bool)
+  (v : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.expression.WindowSpec))
+  (graph : sail_plan_core.graph.PlanGraph)
+  («name» : sail_plan_core.graph.id.SymbolId) (i : Std.Usize) :
+  RustM (core.option.Option sail_plan_core.graph.expression.WindowSpec)
+  := do
+  loop
+    (fun i1 =>
+      analysis.bind_scopes.worklist.LexicalScope.find_named_window_loop.body b
+      v graph «name» i1)
+    i
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_named_window]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 84:4-98:5 -/
+def analysis.bind_scopes.worklist.LexicalScope.find_named_window
+  (self : analysis.bind_scopes.worklist.LexicalScope)
+  (graph : sail_plan_core.graph.PlanGraph)
+  («name» : sail_plan_core.graph.id.SymbolId) :
+  RustM (core.option.Option sail_plan_core.graph.expression.WindowSpec)
+  := do
+  let i ← alloc.vec.Vec.len self.named_windows
+  analysis.bind_scopes.worklist.LexicalScope.find_named_window_loop
+    self.case_sensitive self.named_windows graph «name» i
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_plan_relation]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 55:8-63:5 -/
+@[rust_loop_body]
+def analysis.bind_scopes.worklist.LexicalScope.find_plan_relation_loop.body
+  (v : alloc.vec.Vec (Std.I64 × sail_plan_core.graph.id.RelationId))
+  (plan_id : Std.I64) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.option.Option
+    sail_plan_core.graph.id.RelationId))
+  := do
+  if i > 0#usize
+  then
+    let i1 ← i - 1#usize
+    let (id, relation) ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (Std.I64 ×
+        sail_plan_core.graph.id.RelationId)) v i1
+    if id = plan_id
+    then ok (done (core.option.Option.Some relation))
+    else ok (cont i1)
+  else ok (done core.option.Option.None)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_plan_relation]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 55:8-63:5 -/
+@[rust_loop]
+def analysis.bind_scopes.worklist.LexicalScope.find_plan_relation_loop
+  (v : alloc.vec.Vec (Std.I64 × sail_plan_core.graph.id.RelationId))
+  (plan_id : Std.I64) (i : Std.Usize) :
+  RustM (core.option.Option sail_plan_core.graph.id.RelationId)
+  := do
+  loop
+    (fun i1 =>
+      analysis.bind_scopes.worklist.LexicalScope.find_plan_relation_loop.body v
+      plan_id i1)
+    i
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_plan_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 53:4-63:5 -/
+def analysis.bind_scopes.worklist.LexicalScope.find_plan_relation
+  (self : analysis.bind_scopes.worklist.LexicalScope) (plan_id : Std.I64) :
+  RustM (core.option.Option sail_plan_core.graph.id.RelationId)
+  := do
+  let i ← alloc.vec.Vec.len self.plan_relations
+  analysis.bind_scopes.worklist.LexicalScope.find_plan_relation_loop
+    self.plan_relations plan_id i
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::wrap_unnamed_args]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1103:4-1108:5 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.wrap_unnamed_args_loop.body
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
+  (args : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
+    sail_plan_core.graph.expression.CallArgument)) (alloc.vec.Vec
+    sail_plan_core.graph.expression.CallArgument))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done args)
+  | core.option.Option.Some expression =>
+    let args1 ←
+      alloc.vec.Vec.push args
+        ({ «name» := core.option.Option.None, expression } :
+        sail_plan_core.graph.expression.CallArgument)
+    ok (cont (iter1, args1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::wrap_unnamed_args]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1103:4-1108:5 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.wrap_unnamed_args_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
+  (args : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+  := do
+  loop
+    (fun (iter1, args1) =>
+      analysis.bind_scopes.rewrite.wrap_unnamed_args_loop.body iter1 args1)
+    (iter, args)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::wrap_unnamed_args]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1101:0-1110:1 -/
+def analysis.bind_scopes.rewrite.wrap_unnamed_args
+  (exprs : Slice sail_plan_core.graph.id.ExpressionId) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+  := do
+  let i ← core.slice.Slice.len exprs
+  let args ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.CallArgument i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      exprs
+  analysis.bind_scopes.rewrite.wrap_unnamed_args_loop iter args
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::bind_scopes::rewrite::BindScopesExpressionRewriter<'_0>}::rewrite]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 666:4-800:5
+    Visibility: public -/
+def
+  analysis.bind_scopes.rewrite.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+  (self : analysis.bind_scopes.rewrite.BindScopesExpressionRewriter)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (_id : sail_plan_core.graph.id.ExpressionId)
+  (expression : sail_plan_core.graph.expression.Expression)
+  (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId)) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) ×
+    analysis.bind_scopes.rewrite.BindScopesExpressionRewriter ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  match expression.kind with
+  | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Window window =>
+    let r ←
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped
+        window.function expression.origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      match window.spec with
+      | sail_plan_core.graph.expression.WindowSpec.Named «name» =>
+        let o ←
+          analysis.bind_scopes.worklist.LexicalScope.find_named_window
+            self.scope graph «name»
+        match o with
+        | core.option.Option.None =>
+          ok (core.result.Result.Err
+            (sail_plan_core.error.PlanError.UnsupportedSyntax
+            expression.origin), self, graph)
+        | core.option.Option.Some resolved =>
+          let e ←
+            sail_plan_core.graph.expression.Expression.new
+              (sail_plan_core.graph.expression.ExpressionKind.Window
+              { function := val, spec := resolved }) expression.origin
+          let (r1, graph1) ←
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph e
+          ok (r1, self, graph1)
+      | sail_plan_core.graph.expression.WindowSpec.Inline cluster_by
+        partition_by order_by frame =>
+        let s ← alloc.vec.Vec.as_slice cluster_by
+        let r1 ←
+          sail_plan_analyzer.analysis.helpers.remap_mapped_exprs s mapped
+            expression.origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let s1 ← alloc.vec.Vec.as_slice partition_by
+          let r2 ←
+            sail_plan_analyzer.analysis.helpers.remap_mapped_exprs s1 mapped
+              expression.origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let s2 ← alloc.vec.Vec.as_slice order_by
+            let r3 ←
+              sail_plan_analyzer.analysis.helpers.remap_mapped_sort_orders s2
+                mapped expression.origin
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let r4 ←
+                sail_plan_analyzer.analysis.helpers.remap_mapped_window_frame
+                  frame mapped expression.origin
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                let e ←
+                  sail_plan_core.graph.expression.Expression.new
+                    (sail_plan_core.graph.expression.ExpressionKind.Window
+                    {
+                      function := val,
+                      spec :=
+                        (sail_plan_core.graph.expression.WindowSpec.Inline
+                          val1
+                          val2
+                          val3
+                          val4)
+                    }) expression.origin
+                let (r5, graph1) ←
+                  sail_plan_core.graph.builder.PlanGraph.add_expression graph e
+                ok (r5, self, graph1)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    sail_plan_core.graph.id.ExpressionId
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r5, self, graph)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r4, self, graph)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r3, self, graph)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r2, self, graph)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (r1, self, graph)
+  | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery subquery =>
+    let bound ←
+      analysis.bind_scopes.helpers.find_mapped_relation self.sub_map subquery
+    let e ←
+      sail_plan_core.graph.expression.Expression.new
+        (sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery bound)
+        expression.origin
+    let (r, graph1) ←
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph e
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Exists subquery negated =>
+    let bound ←
+      analysis.bind_scopes.helpers.find_mapped_relation self.sub_map subquery
+    let e ←
+      sail_plan_core.graph.expression.Expression.new
+        (sail_plan_core.graph.expression.ExpressionKind.Exists bound negated)
+        expression.origin
+    let (r, graph1) ←
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph e
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.InSubquery left_expression
+    subquery negated =>
+    let r ←
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped
+        left_expression expression.origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let bound ←
+        analysis.bind_scopes.helpers.find_mapped_relation self.sub_map subquery
+      let e ←
+        sail_plan_core.graph.expression.Expression.new
+          (sail_plan_core.graph.expression.ExpressionKind.InSubquery val bound
+          negated) expression.origin
+      let (r1, graph1) ←
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
+      ok (r1, self, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (r1, self, graph)
+  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.TableArgument relation =>
+    let bound ←
+      analysis.bind_scopes.helpers.find_mapped_relation self.sub_map relation
+    let e ←
+      sail_plan_core.graph.expression.Expression.new
+        (sail_plan_core.graph.expression.ExpressionKind.TableArgument bound)
+        expression.origin
+    let (r, graph1) ←
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph e
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef plan_id kind
+    in_values negated =>
+    let o ←
+      analysis.bind_scopes.worklist.LexicalScope.find_plan_relation self.scope
+        plan_id
+    match o with
+    | core.option.Option.None =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
+        expression.origin), self, graph)
+    | core.option.Option.Some target =>
+      let (r, graph1) ←
+        analysis.bind_scopes.helpers.clone_relation_with_fresh_sites graph
+          target expression.origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match kind with
+        | sail_plan_core.graph.expression.SubqueryRefKind.In =>
+          let s ← alloc.vec.Vec.as_slice in_values
+          let r1 ←
+            sail_plan_analyzer.analysis.helpers.remap_mapped_exprs s mapped
+              expression.origin
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let b ← alloc.vec.Vec.is_empty val1
+            if b
+            then
+              ok (core.result.Result.Err
+                (sail_plan_core.error.PlanError.InvalidArity
+                expression.origin), self, graph1)
+            else
+              let i ← alloc.vec.Vec.len val1
+              if i = 1#usize
+              then
+                let left_expression ←
+                  alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                    (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                    sail_plan_core.graph.id.ExpressionId) val1 0#usize
+                let e ←
+                  sail_plan_core.graph.expression.Expression.new
+                    (sail_plan_core.graph.expression.ExpressionKind.InSubquery
+                    left_expression val negated) expression.origin
+                let (r2, graph2) ←
+                  sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+                    e
+                ok (r2, self, graph2)
+              else
+                let (r2, graph2) ←
+                  sail_plan_core.graph.builder.PlanGraph.intern_symbol graph1
+                    (toStr "struct")
+                let cf2 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+                match cf2 with
+                | core.ops.control_flow.ControlFlow.Continue val2 =>
+                  let s1 ← alloc.vec.Vec.as_slice val1
+                  let args ←
+                    analysis.bind_scopes.rewrite.wrap_unnamed_args s1
+                  let v ←
+                    alloc.vec.Vec.new
+                      sail_plan_core.graph.expression.SortOrderExpression
+                  let (r3, graph3) ←
+                    sail_plan_core.graph.builder.PlanGraph.add_system_call
+                      graph2 val2 args false core.option.Option.None
+                      core.option.Option.None v expression.origin
+                  let cf3 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                  match cf3 with
+                  | core.ops.control_flow.ControlFlow.Continue val3 =>
+                    let e ←
+                      sail_plan_core.graph.expression.Expression.new
+                        (sail_plan_core.graph.expression.ExpressionKind.InSubquery
+                        val3 val negated) expression.origin
+                    let (r4, graph4) ←
+                      sail_plan_core.graph.builder.PlanGraph.add_expression
+                        graph3 e
+                    ok (r4, self, graph4)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r4, self, graph3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r3 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r3, self, graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r2, self, graph1)
+        | sail_plan_core.graph.expression.SubqueryRefKind.Scalar =>
+          let e ←
+            sail_plan_core.graph.expression.Expression.new
+              (sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery
+              val) expression.origin
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph1 e
+          ok (r1, self, graph2)
+        | sail_plan_core.graph.expression.SubqueryRefKind.Exists =>
+          let e ←
+            sail_plan_core.graph.expression.Expression.new
+              (sail_plan_core.graph.expression.ExpressionKind.Exists val
+              negated) expression.origin
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph1 e
+          ok (r1, self, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r1, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Placeholder «name» =>
+    let (r, i) ←
+      analysis.bind_scopes.helpers.resolve_placeholder_param graph self.scope
+        self.next_positional «name» expression.origin
+    ok (r, { self with next_positional := i }, graph)
+  | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
+        mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+
+/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::rewrite::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::bind_scopes::rewrite::BindScopesExpressionRewriter<'_0>}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 665:0-801:1 -/
+@[reducible]
+def
+  analysis.bind_scopes.rewrite.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+  : sail_plan_core.rewrite.expression.ExpressionRewriter
+  analysis.bind_scopes.rewrite.BindScopesExpressionRewriter := {
+  rewrite :=
+    analysis.bind_scopes.rewrite.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+}
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_expression]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 645:0-657:1 -/
+def analysis.bind_scopes.rewrite.bind_expression
+  (graph : sail_plan_core.graph.PlanGraph)
+  (root : sail_plan_core.graph.id.ExpressionId)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let (r, graph1, _) ←
+    sail_plan_core.rewrite.expression.rewrite_expression
+      analysis.bind_scopes.rewrite.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+      graph root true { scope, sub_map, next_positional := 0#usize }
+  ok (r, graph1)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_opt_expr]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1037:0-1047:1 -/
+def analysis.bind_scopes.rewrite.bind_opt_expr
+  (graph : sail_plan_core.graph.PlanGraph)
+  (expr : core.option.Option sail_plan_core.graph.id.ExpressionId)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  match expr with
+  | core.option.Option.None =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | core.option.Option.Some id =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph id scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (core.option.Option.Some val), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (core.option.Option sail_plan_core.graph.id.ExpressionId)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_expr_list]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1031:4-1035:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_expr_list_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.id.ExpressionId) × sail_plan_core.graph.PlanGraph ×
+    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)) ((core.result.Result
+    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some id =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph id scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      ok (cont (iter1, graph1, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_expr_list]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1031:4-1035:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_expr_list_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_expr_list_loop.body scope sub_map iter1
+      graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_expr_list]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1024:0-1035:1 -/
+def analysis.bind_scopes.rewrite.bind_expr_list
+  (graph : sail_plan_core.graph.PlanGraph)
+  (exprs : Slice sail_plan_core.graph.id.ExpressionId)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len exprs
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.id.ExpressionId i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      exprs
+  analysis.bind_scopes.rewrite.bind_expr_list_loop iter graph scope sub_map out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_value_rows]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1002:4-1006:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_value_rows_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter (alloc.vec.Vec
+  sail_plan_core.graph.id.ExpressionId))
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)) :
+  RustM (ControlFlow ((core.slice.iter.Iter (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId)) × sail_plan_core.graph.PlanGraph ×
+    (alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)))
+    ((core.result.Result (alloc.vec.Vec (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some row =>
+    let s ← alloc.vec.Vec.as_slice row
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      ok (cont (iter1, graph1, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_value_rows]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1002:4-1006:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_value_rows_loop
+  (iter : core.slice.iter.Iter (alloc.vec.Vec
+  sail_plan_core.graph.id.ExpressionId))
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)) :
+  RustM ((core.result.Result (alloc.vec.Vec (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_value_rows_loop.body scope sub_map
+      iter1 graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_value_rows]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 995:0-1006:1 -/
+def analysis.bind_scopes.rewrite.bind_value_rows
+  (graph : sail_plan_core.graph.PlanGraph)
+  (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len rows
+  let out ←
+    alloc.vec.Vec.with_capacity (alloc.vec.Vec
+      sail_plan_core.graph.id.ExpressionId) i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      rows
+  analysis.bind_scopes.rewrite.bind_value_rows_loop iter graph scope sub_map
+    out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_sort_orders]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 983:4-993:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_sort_orders_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.expression.SortOrderExpression)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.expression.SortOrderExpression) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SortOrderExpression)) ((core.result.Result
+    (alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some order =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph order.expression scope
+        sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { order with expression := val }
+      ok (cont (iter1, graph1, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_sort_orders]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 983:4-993:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_sort_orders_loop
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.expression.SortOrderExpression)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.SortOrderExpression)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_sort_orders_loop.body scope sub_map
+      iter1 graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_sort_orders]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 976:0-993:1 -/
+def analysis.bind_scopes.rewrite.bind_sort_orders
+  (graph : sail_plan_core.graph.PlanGraph)
+  (orders : Slice sail_plan_core.graph.expression.SortOrderExpression)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.SortOrderExpression)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len orders
+  let out ←
+    alloc.vec.Vec.with_capacity
+      sail_plan_core.graph.expression.SortOrderExpression i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      orders
+  analysis.bind_scopes.rewrite.bind_sort_orders_loop iter graph scope sub_map
+    out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_window_items]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 967:4-974:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_window_items_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.relation.window.WindowItem) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.relation.window.WindowItem)) ((core.result.Result
+    (alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some item =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph item.expression scope
+        sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { item with expression := val }
+      ok (cont (iter1, graph1, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_window_items]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 967:4-974:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_window_items_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.window.WindowItem)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_window_items_loop.body scope sub_map
+      iter1 graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_window_items]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 960:0-974:1 -/
+def analysis.bind_scopes.rewrite.bind_window_items
+  (graph : sail_plan_core.graph.PlanGraph)
+  (items : Slice sail_plan_core.graph.relation.window.WindowItem)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.window.WindowItem)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len items
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.relation.window.WindowItem
+      i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      items
+  analysis.bind_scopes.rewrite.bind_window_items_loop iter graph scope sub_map
+    out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_join_keys]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 950:4-958:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_join_keys_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.relation.join.JoinKeyPair) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.relation.join.JoinKeyPair)) ((core.result.Result
+    (alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some pair =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph pair.left scope
+        sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, graph2) ←
+        analysis.bind_scopes.rewrite.bind_expression graph1 pair.right scope
+          sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let out1 ←
+          alloc.vec.Vec.push out { pair with left := val, right := val1 }
+        ok (cont (iter1, graph2, out1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (done (r2, graph2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_join_keys]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 950:4-958:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_join_keys_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.join.JoinKeyPair)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_join_keys_loop.body scope sub_map iter1
+      graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_join_keys]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 943:0-958:1 -/
+def analysis.bind_scopes.rewrite.bind_join_keys
+  (graph : sail_plan_core.graph.PlanGraph)
+  (keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.join.JoinKeyPair)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len keys
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.relation.join.JoinKeyPair
+      i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      keys
+  analysis.bind_scopes.rewrite.bind_join_keys_loop iter graph scope sub_map out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_wildcard_replaces]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 933:4-941:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_wildcard_replaces_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.expression.WildcardReplaceColumn)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.WildcardReplaceColumn) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.expression.WildcardReplaceColumn) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.WildcardReplaceColumn))
+    ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.WildcardReplaceColumn)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some replace =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph replace.expression
+        scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { replace with expression := val }
+      ok (cont (iter1, graph1, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec sail_plan_core.graph.expression.WildcardReplaceColumn)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_wildcard_replaces]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 933:4-941:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_wildcard_replaces_loop
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.expression.WildcardReplaceColumn)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.WildcardReplaceColumn) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.WildcardReplaceColumn)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_wildcard_replaces_loop.body scope
+      sub_map iter1 graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_wildcard_replaces]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 926:0-941:1 -/
+def analysis.bind_scopes.rewrite.bind_wildcard_replaces
+  (graph : sail_plan_core.graph.PlanGraph)
+  (replaces : Slice sail_plan_core.graph.expression.WildcardReplaceColumn)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.WildcardReplaceColumn)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len replaces
+  let out ←
+    alloc.vec.Vec.with_capacity
+      sail_plan_core.graph.expression.WildcardReplaceColumn i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      replaces
+  analysis.bind_scopes.rewrite.bind_wildcard_replaces_loop iter graph scope
+    sub_map out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_select_item]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 877:0-924:1 -/
+def analysis.bind_scopes.rewrite.bind_select_item
+  (graph : sail_plan_core.graph.PlanGraph)
+  (item : sail_plan_core.graph.expression.SelectItem)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result sail_plan_core.graph.expression.SelectItem
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  match item with
+  | sail_plan_core.graph.expression.SelectItem.Expression expression «alias»
+    metadata =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph expression scope
+        sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let o ←
+        core.option.Option.Insts.CoreCloneClone.clone
+          sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone metadata
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.expression.SelectItem.Expression val «alias»
+        o), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.expression.SelectItem (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.expression.SelectItem.Wildcard qualifier plan_id
+    options =>
+    match options.replace_columns with
+    | core.option.Option.None =>
+      let v ←
+        alloc.vec.Vec.Insts.CoreCloneClone.clone
+          sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone qualifier
+      let o ←
+        core.option.Option.Insts.CoreCloneClone.clone
+          (alloc.vec.Vec.Insts.CoreCloneClone
+          sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone)
+          options.exclude_columns
+      let o1 ←
+        core.option.Option.Insts.CoreCloneClone.clone
+          (alloc.vec.Vec.Insts.CoreCloneClone
+          sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone)
+          options.except_columns
+      let o2 ←
+        core.option.Option.Insts.CoreCloneClone.clone
+          (alloc.vec.Vec.Insts.CoreCloneClone (BuiltinClone
+          (sail_plan_core.graph.id.SymbolId ×
+          sail_plan_core.graph.id.SymbolId))) options.rename_columns
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.expression.SelectItem.Wildcard v plan_id
+        {
+          options
+            with
+            exclude_columns := o, except_columns := o1, rename_columns := o2
+        }), graph)
+    | core.option.Option.Some replaces =>
+      let s ← alloc.vec.Vec.as_slice replaces
+      let (r, graph1) ←
+        analysis.bind_scopes.rewrite.bind_wildcard_replaces graph s scope
+          sub_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let v ←
+          alloc.vec.Vec.Insts.CoreCloneClone.clone
+            sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone qualifier
+        let o ←
+          core.option.Option.Insts.CoreCloneClone.clone
+            (alloc.vec.Vec.Insts.CoreCloneClone
+            sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone)
+            options.exclude_columns
+        let o1 ←
+          core.option.Option.Insts.CoreCloneClone.clone
+            (alloc.vec.Vec.Insts.CoreCloneClone
+            sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone)
+            options.except_columns
+        let o2 ←
+          core.option.Option.Insts.CoreCloneClone.clone
+            (alloc.vec.Vec.Insts.CoreCloneClone (BuiltinClone
+            (sail_plan_core.graph.id.SymbolId ×
+            sail_plan_core.graph.id.SymbolId))) options.rename_columns
+        ok (core.result.Result.Ok
+          (sail_plan_core.graph.expression.SelectItem.Wildcard v plan_id
+          {
+            options
+              with
+              exclude_columns := o,
+              except_columns := o1,
+              replace_columns := (core.option.Option.Some val),
+              rename_columns := o2
+          }), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.expression.SelectItem
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+  | sail_plan_core.graph.expression.SelectItem.Regex _ _ =>
+    ok (core.result.Result.Ok item, graph)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_select_items]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 871:4-875:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_select_items_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.expression.SelectItem) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem)) ((core.result.Result
+    (alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some item =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_select_item graph item scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      ok (cont (iter1, graph1, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_select_items]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 871:4-875:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_select_items_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem) sail_plan_core.error.PlanError)
+    × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_select_items_loop.body scope sub_map
+      iter1 graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_select_items]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 864:0-875:1 -/
+def analysis.bind_scopes.rewrite.bind_select_items
+  (graph : sail_plan_core.graph.PlanGraph)
+  (items : Slice sail_plan_core.graph.expression.SelectItem)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem) sail_plan_core.error.PlanError)
+    × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len items
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.SelectItem i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      items
+  analysis.bind_scopes.rewrite.bind_select_items_loop iter graph scope sub_map
+    out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_snapshot_selector]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 847:0-862:1 -/
+def analysis.bind_scopes.rewrite.bind_snapshot_selector
+  (graph : sail_plan_core.graph.PlanGraph)
+  (selector : sail_plan_core.graph.relation.scan.SnapshotSelector)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result
+    sail_plan_core.graph.relation.scan.SnapshotSelector
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  match selector with
+  | sail_plan_core.graph.relation.scan.SnapshotSelector.Latest =>
+    ok (core.result.Result.Ok
+      sail_plan_core.graph.relation.scan.SnapshotSelector.Latest, graph)
+  | sail_plan_core.graph.relation.scan.SnapshotSelector.Version _ =>
+    ok (core.result.Result.Ok selector, graph)
+  | sail_plan_core.graph.relation.scan.SnapshotSelector.VersionExpression expr
+    =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph expr scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.scan.SnapshotSelector.VersionExpression
+        val), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.scan.SnapshotSelector
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampMicroseconds _
+    =>
+    ok (core.result.Result.Ok selector, graph)
+  | sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampExpression
+    expr =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph expr scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampExpression
+        val), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.scan.SnapshotSelector
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag _ =>
+    ok (core.result.Result.Ok selector, graph)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_call_arguments]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1015:4-1022:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_call_arguments_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.expression.CallArgument) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.CallArgument)) ((core.result.Result
+    (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some arg =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph arg.expression scope
+        sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { arg with expression := val }
+      ok (cont (iter1, graph1, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_call_arguments]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1015:4-1022:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_call_arguments_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.CallArgument)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_call_arguments_loop.body scope sub_map
+      iter1 graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_call_arguments]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1008:0-1022:1 -/
+def analysis.bind_scopes.rewrite.bind_call_arguments
+  (graph : sail_plan_core.graph.PlanGraph)
+  (args : Slice sail_plan_core.graph.expression.CallArgument)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.CallArgument)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len args
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.CallArgument i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      args
+  analysis.bind_scopes.rewrite.bind_call_arguments_loop iter graph scope
+    sub_map out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_source_syntax]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 803:0-845:1 -/
+def analysis.bind_scopes.rewrite.bind_source_syntax
+  (graph : sail_plan_core.graph.PlanGraph)
+  («syntax» : sail_plan_core.graph.relation.scan.SourceSyntax)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result sail_plan_core.graph.relation.scan.SourceSyntax
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  match «syntax» with
+  | sail_plan_core.graph.relation.scan.SourceSyntax.NamedTable _ _ =>
+    ok (core.result.Result.Ok «syntax», graph)
+  | sail_plan_core.graph.relation.scan.SourceSyntax.DataSource format schema
+    paths options predicates is_streaming =>
+    let s ← alloc.vec.Vec.as_slice predicates
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.scan.SourceSyntax.DataSource format
+        schema paths options val is_streaming), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.scan.SourceSyntax
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.relation.scan.SourceSyntax.TableFunction «name»
+    arguments options =>
+    let s ← alloc.vec.Vec.as_slice arguments
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_call_arguments graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.scan.SourceSyntax.TableFunction «name»
+        val options), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.scan.SourceSyntax
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.relation.scan.SourceSyntax.DynamicTable
+    name_expression options =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph name_expression scope
+        sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.scan.SourceSyntax.DynamicTable val
+        options), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.scan.SourceSyntax
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_unpivot_values]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1092:4-1099:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_unpivot_values_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec
+  sail_plan_core.graph.relation.surface.UnpivotValueSyntax) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.relation.surface.UnpivotValueSyntax) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.relation.surface.UnpivotValueSyntax))
+    ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some value =>
+    let s ← alloc.vec.Vec.as_slice value.columns
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { value with columns := val }
+      ok (cont (iter1, graph1, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec
+          sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_unpivot_values]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1092:4-1099:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_unpivot_values_loop
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec
+  sail_plan_core.graph.relation.surface.UnpivotValueSyntax) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_unpivot_values_loop.body scope sub_map
+      iter1 graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_unpivot_values]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1085:0-1099:1 -/
+def analysis.bind_scopes.rewrite.bind_unpivot_values
+  (graph : sail_plan_core.graph.PlanGraph)
+  (values : Slice sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len values
+  let out ←
+    alloc.vec.Vec.with_capacity
+      sail_plan_core.graph.relation.surface.UnpivotValueSyntax i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      values
+  analysis.bind_scopes.rewrite.bind_unpivot_values_loop iter graph scope
+    sub_map out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_pivot_values]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1076:4-1083:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.rewrite.bind_pivot_values_loop.body
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.relation.surface.PivotValueSyntax)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.relation.surface.PivotValueSyntax)
+  :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.relation.surface.PivotValueSyntax) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.relation.surface.PivotValueSyntax))
+    ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.surface.PivotValueSyntax)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
+  | core.option.Option.Some value =>
+    let s ← alloc.vec.Vec.as_slice value.values
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { value with values := val }
+      ok (cont (iter1, graph1, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec
+          sail_plan_core.graph.relation.surface.PivotValueSyntax)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_pivot_values]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1076:4-1083:1 -/
+@[rust_loop]
+def analysis.bind_scopes.rewrite.bind_pivot_values_loop
+  (iter : core.slice.iter.Iter
+  sail_plan_core.graph.relation.surface.PivotValueSyntax)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (out : alloc.vec.Vec sail_plan_core.graph.relation.surface.PivotValueSyntax)
+  :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.surface.PivotValueSyntax)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, out1) =>
+      analysis.bind_scopes.rewrite.bind_pivot_values_loop.body scope sub_map
+      iter1 graph1 out1)
+    (iter, graph, out)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_pivot_values]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1069:0-1083:1 -/
+def analysis.bind_scopes.rewrite.bind_pivot_values
+  (graph : sail_plan_core.graph.PlanGraph)
+  (values : Slice sail_plan_core.graph.relation.surface.PivotValueSyntax)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.surface.PivotValueSyntax)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len values
+  let out ←
+    alloc.vec.Vec.with_capacity
+      sail_plan_core.graph.relation.surface.PivotValueSyntax i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      values
+  analysis.bind_scopes.rewrite.bind_pivot_values_loop iter graph scope sub_map
+    out
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_surface_op]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 441:0-643:1 -/
+def analysis.bind_scopes.rewrite.bind_surface_op
+  (graph : sail_plan_core.graph.PlanGraph)
+  (op : sail_plan_core.graph.relation.surface.SurfaceRelationOp)
+  (direct_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (scope : analysis.bind_scopes.worklist.LexicalScope) :
+  RustM ((core.result.Result
+    sail_plan_core.graph.relation.surface.SurfaceRelationOp
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  match op with
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToDf input
+    column_names =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToDf ri
+      column_names), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumnsRenamed
+    input renames =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumnsRenamed
+      ri renames), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Drop input columns
+    column_names =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    let s ← alloc.vec.Vec.as_slice columns
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Drop ri val
+        column_names), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.surface.SurfaceRelationOp
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumns input
+    aliases =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    let s ← alloc.vec.Vec.as_slice aliases
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.WithColumns ri
+        val), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.surface.SurfaceRelationOp
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToSchema input
+    target_schema =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.ToSchema ri
+      target_schema), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.FillNa input
+    columns values =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    let s ← alloc.vec.Vec.as_slice values
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.FillNa ri
+        columns val), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.surface.SurfaceRelationOp
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.DropNa input
+    columns min_non_nulls =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.DropNa ri
+      columns min_non_nulls), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Replace input
+    columns replacements =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Replace ri
+      columns replacements), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Pivot pivot =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map pivot.input
+    match pivot.grouping with
+    | core.option.Option.None =>
+      let s ← alloc.vec.Vec.as_slice pivot.aggregate
+      let (r, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let s1 ← alloc.vec.Vec.as_slice pivot.columns
+        let (r1, graph2) ←
+          analysis.bind_scopes.rewrite.bind_expr_list graph1 s1 scope sub_map
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let s2 ← alloc.vec.Vec.as_slice pivot.values
+          let (r2, graph3) ←
+            analysis.bind_scopes.rewrite.bind_pivot_values graph2 s2 scope
+              sub_map
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            ok (core.result.Result.Ok
+              (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Pivot
+              {
+                pivot
+                  with
+                  input := ri,
+                  aggregate := val,
+                  columns := val1,
+                  values := val2
+              }), graph3)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.relation.surface.SurfaceRelationOp
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r3, graph3)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.relation.surface.SurfaceRelationOp
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.relation.surface.SurfaceRelationOp
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | core.option.Option.Some g =>
+      let s ← alloc.vec.Vec.as_slice g
+      let (r, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let s1 ← alloc.vec.Vec.as_slice pivot.aggregate
+        let (r1, graph2) ←
+          analysis.bind_scopes.rewrite.bind_expr_list graph1 s1 scope sub_map
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let s2 ← alloc.vec.Vec.as_slice pivot.columns
+          let (r2, graph3) ←
+            analysis.bind_scopes.rewrite.bind_expr_list graph2 s2 scope sub_map
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let s3 ← alloc.vec.Vec.as_slice pivot.values
+            let (r3, graph4) ←
+              analysis.bind_scopes.rewrite.bind_pivot_values graph3 s3 scope
+                sub_map
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              ok (core.result.Result.Ok
+                (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Pivot
+                {
+                  pivot
+                    with
+                    input := ri,
+                    grouping := (core.option.Option.Some val),
+                    aggregate := val1,
+                    columns := val2,
+                    values := val3
+                }), graph4)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.relation.surface.SurfaceRelationOp
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r4, graph4)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.relation.surface.SurfaceRelationOp
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r3, graph3)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.relation.surface.SurfaceRelationOp
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.relation.surface.SurfaceRelationOp
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot unpivot =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map
+        unpivot.input
+    match unpivot.ids with
+    | core.option.Option.None =>
+      match unpivot.values with
+      | core.option.Option.None =>
+        ok (core.result.Result.Ok
+          (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot
+          { unpivot with input := ri }), graph)
+      | core.option.Option.Some v =>
+        let s ← alloc.vec.Vec.as_slice v
+        let (r, graph1) ←
+          analysis.bind_scopes.rewrite.bind_unpivot_values graph s scope
+            sub_map
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          ok (core.result.Result.Ok
+            (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot
+            { unpivot with input := ri, values := (core.option.Option.Some val)
+            }), graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.relation.surface.SurfaceRelationOp
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r1, graph1)
+    | core.option.Option.Some ids =>
+      let s ← alloc.vec.Vec.as_slice ids
+      let (r, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match unpivot.values with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot
+            { unpivot with input := ri, ids := (core.option.Option.Some val) }),
+            graph1)
+        | core.option.Option.Some v =>
+          let s1 ← alloc.vec.Vec.as_slice v
+          let (r1, graph2) ←
+            analysis.bind_scopes.rewrite.bind_unpivot_values graph1 s1 scope
+              sub_map
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok
+              (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Unpivot
+              {
+                unpivot
+                  with
+                  input := ri,
+                  ids := (core.option.Option.Some val),
+                  values := (core.option.Option.Some val1)
+              }), graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.relation.surface.SurfaceRelationOp
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.relation.surface.SurfaceRelationOp
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.TableSample input
+    method seed =>
+    let input1 ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    match method with
+    | sail_plan_core.graph.relation.surface.TableSampleMethod.Percent expr =>
+      let (r, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expression graph expr scope sub_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok
+          (sail_plan_core.graph.relation.surface.SurfaceRelationOp.TableSample
+          input1
+          (sail_plan_core.graph.relation.surface.TableSampleMethod.Percent val)
+          seed), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.relation.surface.SurfaceRelationOp
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.relation.surface.TableSampleMethod.Rows expr =>
+      let (r, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expression graph expr scope sub_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok
+          (sail_plan_core.graph.relation.surface.SurfaceRelationOp.TableSample
+          input1 (sail_plan_core.graph.relation.surface.TableSampleMethod.Rows
+          val) seed), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.relation.surface.SurfaceRelationOp
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.relation.surface.TableSampleMethod.Bucket _ _ =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.TableSample
+        input1 method seed), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSummary input
+    statistics =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSummary ri
+      statistics), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatDescribe input
+    columns =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatDescribe ri
+      columns), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCrosstab input
+    left_column right_column =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCrosstab ri
+      left_column right_column), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCov input
+    left_column right_column =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCov ri
+      left_column right_column), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCorr input
+    left_column right_column method =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatCorr ri
+      left_column right_column method), graph)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSampleBy input
+    column fractions seed =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph column scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.StatSampleBy
+        ri val fractions seed), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.surface.SurfaceRelationOp
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.LateralView input
+    function arguments table_alias column_aliases outer =>
+    let input1 ←
+      match input with
+      | core.option.Option.None => ok core.option.Option.None
+      | core.option.Option.Some id =>
+        do
+        let ri ←
+          analysis.bind_scopes.helpers.find_mapped_relation direct_map id
+        ok (core.option.Option.Some ri)
+    let s ← alloc.vec.Vec.as_slice arguments
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_call_arguments graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.relation.surface.SurfaceRelationOp.LateralView
+        input1 function val table_alias column_aliases outer), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.relation.surface.SurfaceRelationOp
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.relation.surface.SurfaceRelationOp.Deduplicate input
+    column_names all_columns_as_keys within_watermark =>
+    let ri ←
+      analysis.bind_scopes.helpers.find_mapped_relation direct_map input
+    ok (core.result.Result.Ok
+      (sail_plan_core.graph.relation.surface.SurfaceRelationOp.Deduplicate ri
+      column_names all_columns_as_keys within_watermark), graph)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::rebuild_relation_with_bound_scope]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 29:0-401:1 -/
+def analysis.bind_scopes.rewrite.rebuild_relation_with_bound_scope
+  (graph : sail_plan_core.graph.PlanGraph)
+  (id : sail_plan_core.graph.id.RelationId)
+  (direct_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (scope : analysis.bind_scopes.worklist.LexicalScope) :
+  RustM ((core.result.Result sail_plan_core.graph.id.RelationId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let o ← sail_plan_core.graph.origin.Origin.none
+  let r ← sail_plan_core.graph.access.PlanGraph.require_relation graph id o
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let relation ←
+      sail_plan_core.graph.relation.Relation.Insts.CoreCloneClone.clone val
+    match relation.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan scan =>
+      match scan.source with
+      | sail_plan_core.graph.deferred.Deferred.Pending «syntax» =>
+        let (r1, graph1) ←
+          analysis.bind_scopes.rewrite.bind_source_syntax graph «syntax»
+            scope sub_map
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          match scan.snapshot with
+          | sail_plan_core.graph.deferred.Deferred.Pending sel =>
+            let (r2, graph2) ←
+              analysis.bind_scopes.rewrite.bind_snapshot_selector graph1 sel
+                scope sub_map
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                graph2
+                {
+                  relation
+                    with
+                    kind :=
+                      (sail_plan_core.graph.relation.RelationKind.Scan
+                        {
+                          scan
+                            with
+                            source :=
+                              (sail_plan_core.graph.deferred.Deferred.Pending
+                                val1),
+                            snapshot :=
+                              (sail_plan_core.graph.deferred.Deferred.Pending
+                                val2)
+                        })
+                }
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r3 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+                  sail_plan_core.error.PlanError) residual
+              ok (r3, graph2)
+          | sail_plan_core.graph.deferred.Deferred.Ready _ =>
+            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+              {
+                relation
+                  with
+                  kind :=
+                    (sail_plan_core.graph.relation.RelationKind.Scan
+                      {
+                        scan
+                          with
+                          source :=
+                            (sail_plan_core.graph.deferred.Deferred.Pending
+                              val1)
+                      })
+              }
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r2, graph1)
+      | sail_plan_core.graph.deferred.Deferred.Ready _ =>
+        match scan.snapshot with
+        | sail_plan_core.graph.deferred.Deferred.Pending sel =>
+          let (r1, graph1) ←
+            analysis.bind_scopes.rewrite.bind_snapshot_selector graph sel scope
+              sub_map
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+              {
+                relation
+                  with
+                  kind :=
+                    (sail_plan_core.graph.relation.RelationKind.Scan
+                      {
+                        scan
+                          with
+                          snapshot :=
+                            (sail_plan_core.graph.deferred.Deferred.Pending
+                              val1)
+                      })
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r2, graph1)
+        | sail_plan_core.graph.deferred.Deferred.Ready _ =>
+          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+            relation
+    | sail_plan_core.graph.relation.RelationKind.Project project =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map
+          project.input
+      let s ← alloc.vec.Vec.as_slice project.items
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_select_items graph s scope sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Project
+                  { input, items := val1 })
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Filter filter =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map
+          filter.input
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expression graph filter.predicate
+          scope sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Filter
+                  { input, predicate := val1 })
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      let left ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map join.left
+      let right ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map join.right
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending jcs =>
+        match jcs with
+        | sail_plan_core.graph.relation.join.JoinCriteriaSyntax.Natural =>
+          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+            {
+              relation
+                with
+                kind :=
+                  (sail_plan_core.graph.relation.RelationKind.Join
+                    { join with left, right })
+            }
+        | sail_plan_core.graph.relation.join.JoinCriteriaSyntax.On expr =>
+          let (r1, graph1) ←
+            analysis.bind_scopes.rewrite.bind_expression graph expr scope
+              sub_map
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+              {
+                relation
+                  with
+                  kind :=
+                    (sail_plan_core.graph.relation.RelationKind.Join
+                      {
+                        join
+                          with
+                          left,
+                          right,
+                          condition :=
+                            (sail_plan_core.graph.deferred.Deferred.Pending
+                              (sail_plan_core.graph.relation.join.JoinCriteriaSyntax.On
+                              val1))
+                      })
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r2, graph1)
+        | sail_plan_core.graph.relation.join.JoinCriteriaSyntax.Using _ =>
+          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+            {
+              relation
+                with
+                kind :=
+                  (sail_plan_core.graph.relation.RelationKind.Join
+                    { join with left, right })
+            }
+        | sail_plan_core.graph.relation.join.JoinCriteriaSyntax.None =>
+          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+            {
+              relation
+                with
+                kind :=
+                  (sail_plan_core.graph.relation.RelationKind.Join
+                    { join with left, right })
+            }
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        let s ← alloc.vec.Vec.as_slice cond.equi_keys
+        let (r1, graph1) ←
+          analysis.bind_scopes.rewrite.bind_join_keys graph s scope sub_map
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let (r2, graph2) ←
+            analysis.bind_scopes.rewrite.bind_opt_expr graph1 cond.filter scope
+              sub_map
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph2
+              {
+                relation
+                  with
+                  kind :=
+                    (sail_plan_core.graph.relation.RelationKind.Join
+                      {
+                        join
+                          with
+                          left,
+                          right,
+                          condition :=
+                            (sail_plan_core.graph.deferred.Deferred.Ready
+                              { cond with equi_keys := val1, filter := val2 })
+                      })
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r3, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate agg =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map agg.input
+      let s ← alloc.vec.Vec.as_slice agg.grouping
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let s1 ← alloc.vec.Vec.as_slice agg.aggregates
+        let (r2, graph2) ←
+          analysis.bind_scopes.rewrite.bind_expr_list graph1 s1 scope sub_map
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          let (r3, graph3) ←
+            analysis.bind_scopes.rewrite.bind_opt_expr graph2 agg.having scope
+              sub_map
+          let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val3 =>
+            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph3
+              {
+                relation
+                  with
+                  kind :=
+                    (sail_plan_core.graph.relation.RelationKind.Aggregate
+                      {
+                        agg
+                          with
+                          input,
+                          grouping := val1,
+                          aggregates := val2,
+                          having := val3,
+                          slot_mapping := core.option.Option.None
+                      })
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r4 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r4, graph3)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r3, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Window window =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map
+          window.input
+      let s ← alloc.vec.Vec.as_slice window.items
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_window_items graph s scope sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Window
+                  { input, items := val1 })
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Sort sort =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map sort.input
+      let s ← alloc.vec.Vec.as_slice sort.order
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_sort_orders graph s scope sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Sort
+                  { sort with input, order := val1 })
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Limit limit =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map
+          limit.input
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_opt_expr graph limit.skip scope
+          sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let (r2, graph2) ←
+          analysis.bind_scopes.rewrite.bind_opt_expr graph1 limit.fetch scope
+            sub_map
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph2
+            {
+              relation
+                with
+                kind :=
+                  (sail_plan_core.graph.relation.RelationKind.Limit
+                    { limit with input, skip := val1, fetch := val2 })
+            }
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r3, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Distinct distinct =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map
+          distinct.input
+      match distinct.on_expressions with
+      | core.option.Option.None =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Distinct
+                  { input, on_expressions := core.option.Option.None })
+          }
+      | core.option.Option.Some exprs =>
+        let s ← alloc.vec.Vec.as_slice exprs
+        let (r1, graph1) ←
+          analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+            {
+              relation
+                with
+                kind :=
+                  (sail_plan_core.graph.relation.RelationKind.Distinct
+                    { input, on_expressions := (core.option.Option.Some val1) })
+            }
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation op =>
+      let left ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map op.left
+      let right ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map op.right
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+        {
+          relation
+            with
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.SetOperation
+                { op with left, right })
+        }
+    | sail_plan_core.graph.relation.RelationKind.Values values =>
+      let s ← alloc.vec.Vec.as_slice values.rows
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_value_rows graph s scope sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Values
+                  { rows := val1 })
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok id, graph)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok id, graph)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok id, graph)
+    | sail_plan_core.graph.relation.RelationKind.Generate generate =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map
+          generate.input
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expression graph generate.generator
+          scope sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Generate
+                  { generate with input, generator := val1 })
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin join =>
+      let left ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map join.left
+      let right ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map join.right
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_opt_expr graph join.condition scope
+          sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.LateralJoin
+                  { join with left, right, condition := val1 })
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Repartition rep =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map rep.input
+      match rep.kind with
+      | sail_plan_core.graph.relation.misc.RepartitionKind.RoundRobin =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Repartition
+                  { rep with input })
+          }
+      | sail_plan_core.graph.relation.misc.RepartitionKind.Coalesce =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Repartition
+                  { rep with input })
+          }
+      | sail_plan_core.graph.relation.misc.RepartitionKind.Hash exprs =>
+        let s ← alloc.vec.Vec.as_slice exprs
+        let (r1, graph1) ←
+          analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+            {
+              relation
+                with
+                kind :=
+                  (sail_plan_core.graph.relation.RelationKind.Repartition
+                    {
+                      rep
+                        with
+                        input,
+                        kind :=
+                          (sail_plan_core.graph.relation.misc.RepartitionKind.Hash
+                            val1)
+                    })
+            }
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.Sample sample =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map
+          sample.input
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+        {
+          relation
+            with
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.Sample
+                { sample with input })
+        }
+    | sail_plan_core.graph.relation.RelationKind.Tail tail =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map tail.input
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expression graph tail.limit scope
+          sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Tail
+                  { tail with input, limit := val1 })
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId node =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map node.input
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+        {
+          relation
+            with
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.MonotonicId
+                { node with input })
+        }
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId node =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map node.input
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+        {
+          relation
+            with
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.SparkPartitionId
+                { node with input })
+        }
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom node =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map node.input
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+        {
+          relation
+            with
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.SeededRandom
+                { node with input })
+        }
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot node =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map node.input
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+        {
+          relation
+            with
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.SchemaPivot
+                { node with input })
+        }
+    | sail_plan_core.graph.relation.RelationKind.Extension ext =>
+      let s ← alloc.vec.Vec.as_slice ext.inputs
+      let inputs ←
+        analysis.bind_scopes.helpers.find_mapped_relations direct_map s
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+        {
+          relation
+            with
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.Extension
+                { ext with inputs })
+        }
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
+        graph)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
+        graph)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok id, graph)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias «alias» =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map
+          «alias».input
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+        {
+          relation
+            with
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.SubqueryAlias
+                { «alias» with input })
+        }
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
+        graph)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
+        graph)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
+        graph)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
+        graph)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope plan_scope =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map
+          plan_scope.input
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+        {
+          relation
+            with
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.PlanIdScope
+                { plan_scope with input })
+        }
+    | sail_plan_core.graph.relation.RelationKind.Hint hint =>
+      let input ←
+        analysis.bind_scopes.helpers.find_mapped_relation direct_map hint.input
+      let s ← alloc.vec.Vec.as_slice hint.parameters
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Hint
+                  { hint with input, parameters := val1 })
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp op =>
+      let (r1, graph1) ←
+        analysis.bind_scopes.rewrite.bind_surface_op graph op direct_map
+          sub_map scope
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.SurfaceOp val1)
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r2, graph1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+    ok (r1, graph)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::finish_relation]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 354:8-356:9 -/
+@[rust_loop_body]
+def analysis.bind_scopes.worklist.BindScopeState.finish_relation_loop0.body
+  (direct_children : Slice sail_plan_core.graph.id.RelationId)
+  (popped : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (iter : core.ops.range.Range Std.Usize)
+  (direct_map : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM (ControlFlow ((core.ops.range.Range Std.Usize) × (alloc.vec.Vec
+    (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.id.RelationId))) (alloc.vec.Vec
+    (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.id.RelationId)))
+  := do
+  let (o, iter1) ←
+    core.ops.range.Range.Insts.CoreIterTraitsIteratorIterator.next
+      core.Usize.Insts.CoreIterRangeStep iter
+  match o with
+  | core.option.Option.None => ok (done direct_map)
+  | core.option.Option.Some i =>
+    let ri ← Slice.index_usize direct_children i
+    let ri1 ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.RelationId) popped i
+    let direct_map1 ← alloc.vec.Vec.push direct_map (ri, ri1)
+    ok (cont (iter1, direct_map1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::finish_relation]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 354:8-356:9 -/
+@[rust_loop]
+def analysis.bind_scopes.worklist.BindScopeState.finish_relation_loop0
+  (iter : core.ops.range.Range Std.Usize)
+  (direct_children : Slice sail_plan_core.graph.id.RelationId)
+  (popped : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (direct_map : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.id.RelationId))
+  := do
+  loop
+    (fun (iter1, direct_map1) =>
+      analysis.bind_scopes.worklist.BindScopeState.finish_relation_loop0.body
+      direct_children popped iter1 direct_map1)
+    (iter, direct_map)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::finish_relation]: loop body 1:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 358:8-360:9 -/
+@[rust_loop_body]
+def analysis.bind_scopes.worklist.BindScopeState.finish_relation_loop1.body
+  (direct_children : Slice sail_plan_core.graph.id.RelationId)
+  (subquery_children : Slice sail_plan_core.graph.id.RelationId)
+  (popped : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (iter : core.ops.range.Range Std.Usize)
+  (sub_map : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM (ControlFlow ((core.ops.range.Range Std.Usize) × (alloc.vec.Vec
+    (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.id.RelationId))) (alloc.vec.Vec
+    (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.id.RelationId)))
+  := do
+  let (o, iter1) ←
+    core.ops.range.Range.Insts.CoreIterTraitsIteratorIterator.next
+      core.Usize.Insts.CoreIterRangeStep iter
+  match o with
+  | core.option.Option.None => ok (done sub_map)
+  | core.option.Option.Some j =>
+    let ri ← Slice.index_usize subquery_children j
+    let i ← core.slice.Slice.len direct_children
+    let i1 ← i + j
+    let ri1 ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.RelationId) popped i1
+    let sub_map1 ← alloc.vec.Vec.push sub_map (ri, ri1)
+    ok (cont (iter1, sub_map1))
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::finish_relation]: loop 1:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 358:8-360:9 -/
+@[rust_loop]
+def analysis.bind_scopes.worklist.BindScopeState.finish_relation_loop1
+  (iter : core.ops.range.Range Std.Usize)
+  (direct_children : Slice sail_plan_core.graph.id.RelationId)
+  (subquery_children : Slice sail_plan_core.graph.id.RelationId)
+  (popped : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (sub_map : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.id.RelationId))
+  := do
+  loop
+    (fun (iter1, sub_map1) =>
+      analysis.bind_scopes.worklist.BindScopeState.finish_relation_loop1.body
+      direct_children subquery_children popped iter1 sub_map1)
+    (iter, sub_map)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::finish_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 337:4-370:5 -/
+def analysis.bind_scopes.worklist.BindScopeState.finish_relation
+  (self : analysis.bind_scopes.worklist.BindScopeState)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (id : sail_plan_core.graph.id.RelationId)
+  (direct_children : Slice sail_plan_core.graph.id.RelationId)
+  (subquery_children : Slice sail_plan_core.graph.id.RelationId)
+  (scope : analysis.bind_scopes.worklist.LexicalScope) :
+  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
+    analysis.bind_scopes.worklist.BindScopeState ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len direct_children
+  let i1 ← core.slice.Slice.len subquery_children
+  let total ← i + i1
+  let i2 ← alloc.vec.Vec.len self.value_stack
+  if i2 < total
+  then
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph o),
+      self, graph)
+  else
+    let start ← i2 - total
+    let (popped, v) ← alloc.vec.Vec.split_off self.value_stack start
+    let direct_map ←
+      alloc.vec.Vec.with_capacity (sail_plan_core.graph.id.RelationId ×
+        sail_plan_core.graph.id.RelationId) i
+    let direct_map1 ←
+      analysis.bind_scopes.worklist.BindScopeState.finish_relation_loop0
+        { start := 0#usize, «end» := i } direct_children popped direct_map
+    let i3 ← core.slice.Slice.len subquery_children
+    let sub_map ←
+      alloc.vec.Vec.with_capacity (sail_plan_core.graph.id.RelationId ×
+        sail_plan_core.graph.id.RelationId) i3
+    let sub_map1 ←
+      analysis.bind_scopes.worklist.BindScopeState.finish_relation_loop1
+        { start := 0#usize, «end» := i3 } direct_children subquery_children
+        popped sub_map
+    let s ← alloc.vec.Vec.as_slice direct_map1
+    let s1 ← alloc.vec.Vec.as_slice sub_map1
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.rebuild_relation_with_bound_scope graph id s
+        s1 scope
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let v1 ← alloc.vec.Vec.push v val
+      ok (core.result.Result.Ok (), { self with value_stack := v1 }, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
+          residual
+      ok (r1, { self with value_stack := v }, graph1)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_unique_relation]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 508:4-514:1 -/
+@[rust_loop_body]
+def analysis.bind_scopes.worklist.push_unique_relation_loop.body
   (list : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (id : sail_plan_core.graph.id.RelationId)
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId) :
@@ -3837,42 +3862,43 @@ def analysis.bind_scopes.push_unique_rel_loop.body
     then ok (done list)
     else ok (cont iter1)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_unique_rel]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 739:4-745:1 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_unique_relation]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 508:4-514:1 -/
 @[rust_loop]
-def analysis.bind_scopes.push_unique_rel_loop
+def analysis.bind_scopes.worklist.push_unique_relation_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
   (list : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (id : sail_plan_core.graph.id.RelationId) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   := do
   loop
-    (fun iter1 => analysis.bind_scopes.push_unique_rel_loop.body list id iter1)
+    (fun iter1 => analysis.bind_scopes.worklist.push_unique_relation_loop.body
+      list id iter1)
     iter
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_unique_rel]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 738:0-745:1 -/
-def analysis.bind_scopes.push_unique_rel
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_unique_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 507:0-514:1 -/
+def analysis.bind_scopes.worklist.push_unique_relation
   (list : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (id : sail_plan_core.graph.id.RelationId) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   := do
   let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref list
   let iter ← core.slice.Slice.iter s
-  analysis.bind_scopes.push_unique_rel_loop iter list id
+  analysis.bind_scopes.worklist.push_unique_relation_loop iter list id
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::bind_scopes::CollectSubqueryRelationsVisitor}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 704:4-722:5
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::bind_scopes::worklist::CollectSubqueryRelationsVisitor}::visit]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 486:4-504:5
     Visibility: public -/
 def
-  analysis.bind_scopes.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
-  (self : analysis.bind_scopes.CollectSubqueryRelationsVisitor)
+  analysis.bind_scopes.worklist.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+  (self : analysis.bind_scopes.worklist.CollectSubqueryRelationsVisitor)
   (_graph : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
   (expr : sail_plan_core.graph.expression.Expression) :
   RustM ((core.result.Result sail_plan_core.rewrite.expression.WalkControl
     sail_plan_core.error.PlanError) ×
-    analysis.bind_scopes.CollectSubqueryRelationsVisitor)
+    analysis.bind_scopes.worklist.CollectSubqueryRelationsVisitor)
   := do
   match expr.kind with
   | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
@@ -3927,17 +3953,23 @@ def
     ok (core.result.Result.Ok
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
   | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery subquery =>
-    let v ← analysis.bind_scopes.push_unique_rel self.subqueries subquery
+    let v ←
+      analysis.bind_scopes.worklist.push_unique_relation self.subqueries
+        subquery
     ok (core.result.Result.Ok
       sail_plan_core.rewrite.expression.WalkControl.Continue,
       { subqueries := v })
   | sail_plan_core.graph.expression.ExpressionKind.Exists subquery _ =>
-    let v ← analysis.bind_scopes.push_unique_rel self.subqueries subquery
+    let v ←
+      analysis.bind_scopes.worklist.push_unique_relation self.subqueries
+        subquery
     ok (core.result.Result.Ok
       sail_plan_core.rewrite.expression.WalkControl.Continue,
       { subqueries := v })
   | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ subquery _ =>
-    let v ← analysis.bind_scopes.push_unique_rel self.subqueries subquery
+    let v ←
+      analysis.bind_scopes.worklist.push_unique_relation self.subqueries
+        subquery
     ok (core.result.Result.Ok
       sail_plan_core.rewrite.expression.WalkControl.Continue,
       { subqueries := v })
@@ -3945,7 +3977,8 @@ def
     ok (core.result.Result.Ok
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
   | sail_plan_core.graph.expression.ExpressionKind.TableArgument sub =>
-    let v ← analysis.bind_scopes.push_unique_rel self.subqueries sub
+    let v ←
+      analysis.bind_scopes.worklist.push_unique_relation self.subqueries sub
     ok (core.result.Result.Ok
       sail_plan_core.rewrite.expression.WalkControl.Continue,
       { subqueries := v })
@@ -3983,44 +4016,45 @@ def
     ok (core.result.Result.Ok
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::bind_scopes::CollectSubqueryRelationsVisitor}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 703:0-723:1 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::worklist::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::bind_scopes::worklist::CollectSubqueryRelationsVisitor}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 485:0-505:1 -/
 @[reducible]
 def
-  analysis.bind_scopes.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+  analysis.bind_scopes.worklist.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
   : sail_plan_core.rewrite.expression.ExpressionVisitor
-  analysis.bind_scopes.CollectSubqueryRelationsVisitor := {
+  analysis.bind_scopes.worklist.CollectSubqueryRelationsVisitor := {
   visit :=
-    analysis.bind_scopes.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+    analysis.bind_scopes.worklist.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
 }
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::collect_subquery_relations_for_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 725:0-736:1 -/
-def analysis.bind_scopes.collect_subquery_relations_for_relation
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::collect_subquery_relations_for_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 468:0-479:1 -/
+def analysis.bind_scopes.worklist.collect_subquery_relations_for_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.relation.Relation) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   := do
   let exprs ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
   let exprs1 ←
-    sail_plan_core.graph.relation.RelationKind.push_root_expressions
+    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
       relation.kind exprs
   let v ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
   let s ← alloc.vec.Vec.as_slice exprs1
   let (_, visitor) ←
     sail_plan_core.rewrite.expression.walk_expressions_unique
-      analysis.bind_scopes.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+      analysis.bind_scopes.worklist.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
       graph s { subqueries := v }
   ok visitor.subqueries
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 688:4-691:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::schedule_general_relation]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 457:4-460:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.schedule_general_relation_loop0.body
+def analysis.bind_scopes.worklist.schedule_general_relation_loop0.body
   (subquery_children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) (j : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.WorkItem) ×
-    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.WorkItem))
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
+  (j : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem) ×
+    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem))
   := do
   if j > 0#usize
   then
@@ -4030,34 +4064,35 @@ def analysis.bind_scopes.schedule_general_relation_loop0.body
         (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
         sail_plan_core.graph.id.RelationId) subquery_children j1
     let work_stack1 ←
-      alloc.vec.Vec.push work_stack (analysis.bind_scopes.WorkItem.EvalRelation
-        ri)
+      alloc.vec.Vec.push work_stack
+        (analysis.bind_scopes.worklist.WorkItem.EvalRelation ri)
     ok (cont (work_stack1, j1))
   else ok (done work_stack)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 688:4-691:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::schedule_general_relation]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 457:4-460:5 -/
 @[rust_loop]
-def analysis.bind_scopes.schedule_general_relation_loop0
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
+def analysis.bind_scopes.worklist.schedule_general_relation_loop0
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   (subquery_children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (j : Std.Usize) :
-  RustM (alloc.vec.Vec analysis.bind_scopes.WorkItem)
+  RustM (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   := do
   loop
     (fun (work_stack1, j1) =>
-      analysis.bind_scopes.schedule_general_relation_loop0.body
+      analysis.bind_scopes.worklist.schedule_general_relation_loop0.body
       subquery_children work_stack1 j1)
     (work_stack, j)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 693:4-696:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::schedule_general_relation]: loop body 1:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 462:4-465:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.schedule_general_relation_loop1.body
+def analysis.bind_scopes.worklist.schedule_general_relation_loop1.body
   (direct_children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) (i : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.WorkItem) ×
-    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.WorkItem))
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem) ×
+    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem))
   := do
   if i > 0#usize
   then
@@ -4067,41 +4102,42 @@ def analysis.bind_scopes.schedule_general_relation_loop1.body
         (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
         sail_plan_core.graph.id.RelationId) direct_children i1
     let work_stack1 ←
-      alloc.vec.Vec.push work_stack (analysis.bind_scopes.WorkItem.EvalRelation
-        ri)
+      alloc.vec.Vec.push work_stack
+        (analysis.bind_scopes.worklist.WorkItem.EvalRelation ri)
     ok (cont (work_stack1, i1))
   else ok (done work_stack)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 693:4-696:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::schedule_general_relation]: loop 1:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 462:4-465:5 -/
 @[rust_loop]
-def analysis.bind_scopes.schedule_general_relation_loop1
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
+def analysis.bind_scopes.worklist.schedule_general_relation_loop1
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   (direct_children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (i : Std.Usize) :
-  RustM (alloc.vec.Vec analysis.bind_scopes.WorkItem)
+  RustM (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   := do
   loop
     (fun (work_stack1, i1) =>
-      analysis.bind_scopes.schedule_general_relation_loop1.body direct_children
-      work_stack1 i1)
+      analysis.bind_scopes.worklist.schedule_general_relation_loop1.body
+      direct_children work_stack1 i1)
     (work_stack, i)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 671:0-697:1 -/
-def analysis.bind_scopes.schedule_general_relation
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::schedule_general_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 440:0-466:1 -/
+def analysis.bind_scopes.worklist.schedule_general_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
   (relation : sail_plan_core.graph.relation.Relation)
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) :
-  RustM (alloc.vec.Vec analysis.bind_scopes.WorkItem)
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem) :
+  RustM (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   := do
   let direct_children ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
   let direct_children1 ←
-    sail_plan_core.graph.relation.RelationKind.push_inputs relation.kind
+    sail_plan_core.graph.relation.ops.RelationKind.push_inputs relation.kind
       direct_children
   let subquery_children ←
-    analysis.bind_scopes.collect_subquery_relations_for_relation graph relation
+    analysis.bind_scopes.worklist.collect_subquery_relations_for_relation graph
+      relation
   let v ←
     alloc.vec.Vec.Insts.CoreCloneClone.clone
       sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone direct_children1
@@ -4109,20 +4145,20 @@ def analysis.bind_scopes.schedule_general_relation
     alloc.vec.Vec.Insts.CoreCloneClone.clone
       sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone subquery_children
   let work_stack1 ←
-    alloc.vec.Vec.push work_stack (analysis.bind_scopes.WorkItem.FinishRelation
-      id v v1)
+    alloc.vec.Vec.push work_stack
+      (analysis.bind_scopes.worklist.WorkItem.FinishRelation id v v1)
   let j ← alloc.vec.Vec.len subquery_children
   let work_stack2 ←
-    analysis.bind_scopes.schedule_general_relation_loop0 work_stack1
+    analysis.bind_scopes.worklist.schedule_general_relation_loop0 work_stack1
       subquery_children j
   let i ← alloc.vec.Vec.len direct_children1
-  analysis.bind_scopes.schedule_general_relation_loop1 work_stack2
+  analysis.bind_scopes.worklist.schedule_general_relation_loop1 work_stack2
     direct_children1 i
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_cte]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 189:8-197:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_cte]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 43:8-51:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.LexicalScope.find_cte_loop.body
+def analysis.bind_scopes.worklist.LexicalScope.find_cte_loop.body
   (b : Bool)
   (v : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.RelationId)) (graph : sail_plan_core.graph.PlanGraph)
@@ -4133,7 +4169,7 @@ def analysis.bind_scopes.LexicalScope.find_cte_loop.body
   if i > 0#usize
   then
     let i1 ← i - 1#usize
-    let (cte_name, cte_rel) ←
+    let (cte_name, cte_relation) ←
       alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
         (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
         (sail_plan_core.graph.id.SymbolId ×
@@ -4142,14 +4178,14 @@ def analysis.bind_scopes.LexicalScope.find_cte_loop.body
     let b1 ←
       sail_plan_core.graph.symbol.SymbolTable.matches st cte_name «name» b
     if b1
-    then ok (done (core.option.Option.Some cte_rel))
+    then ok (done (core.option.Option.Some cte_relation))
     else ok (cont i1)
   else ok (done core.option.Option.None)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_cte]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 189:8-197:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_cte]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 43:8-51:5 -/
 @[rust_loop]
-def analysis.bind_scopes.LexicalScope.find_cte_loop
+def analysis.bind_scopes.worklist.LexicalScope.find_cte_loop
   (b : Bool)
   (v : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.RelationId)) (graph : sail_plan_core.graph.PlanGraph)
@@ -4157,28 +4193,28 @@ def analysis.bind_scopes.LexicalScope.find_cte_loop
   RustM (core.option.Option sail_plan_core.graph.id.RelationId)
   := do
   loop
-    (fun i1 => analysis.bind_scopes.LexicalScope.find_cte_loop.body b v graph
-      «name» i1)
+    (fun i1 => analysis.bind_scopes.worklist.LexicalScope.find_cte_loop.body b
+      v graph «name» i1)
     i
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_cte]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 187:4-197:5 -/
-def analysis.bind_scopes.LexicalScope.find_cte
-  (self : analysis.bind_scopes.LexicalScope)
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::find_cte]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 41:4-51:5 -/
+def analysis.bind_scopes.worklist.LexicalScope.find_cte
+  (self : analysis.bind_scopes.worklist.LexicalScope)
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId) :
   RustM (core.option.Option sail_plan_core.graph.id.RelationId)
   := do
   let i ← alloc.vec.Vec.len self.ctes
-  analysis.bind_scopes.LexicalScope.find_cte_loop self.case_sensitive 
+  analysis.bind_scopes.worklist.LexicalScope.find_cte_loop self.case_sensitive
     self.ctes graph «name» i
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::lookup_scan_cte]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 655:0-669:1 -/
-def analysis.bind_scopes.lookup_scan_cte
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::find_scan_cte]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 424:0-438:1 -/
+def analysis.bind_scopes.worklist.find_scan_cte
   (graph : sail_plan_core.graph.PlanGraph)
   (scan : sail_plan_core.graph.relation.scan.Scan)
-  (scope : analysis.bind_scopes.LexicalScope) :
+  (scope : analysis.bind_scopes.worklist.LexicalScope) :
   RustM (core.option.Option (sail_plan_core.graph.id.SymbolId ×
     sail_plan_core.graph.id.RelationId))
   := do
@@ -4198,7 +4234,8 @@ def analysis.bind_scopes.lookup_scan_cte
             alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
               (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
               sail_plan_core.graph.id.SymbolId) «name» 0#usize
-          let o ← analysis.bind_scopes.LexicalScope.find_cte scope graph sym
+          let o ←
+            analysis.bind_scopes.worklist.LexicalScope.find_cte scope graph sym
           let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
@@ -4217,66 +4254,70 @@ def analysis.bind_scopes.lookup_scan_cte
   | sail_plan_core.graph.deferred.Deferred.Ready _ =>
     ok core.option.Option.None
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_cte_work_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 647:4-652:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_cte_work_items]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 416:4-421:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.push_cte_work_items_loop.body
+def analysis.bind_scopes.worklist.push_cte_work_items_loop.body
   (ctes : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.RelationId))
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) (i : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.WorkItem) ×
-    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.WorkItem))
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem) ×
+    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem))
   := do
   if i > 0#usize
   then
     let i1 ← i - 1#usize
     let p ← Slice.index_usize ctes i1
     let («name», _) := p
-    let (_, cte_rel) := p
+    let (_, cte_relation) := p
     let work_stack1 ←
       alloc.vec.Vec.push work_stack
-        (analysis.bind_scopes.WorkItem.BindCteResult «name»)
+        (analysis.bind_scopes.worklist.WorkItem.BindCteResult «name»)
     let work_stack2 ←
       alloc.vec.Vec.push work_stack1
-        (analysis.bind_scopes.WorkItem.EvalRelation cte_rel)
+        (analysis.bind_scopes.worklist.WorkItem.EvalRelation cte_relation)
     ok (cont (work_stack2, i1))
   else ok (done work_stack)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_cte_work_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 647:4-652:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_cte_work_items]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 416:4-421:5 -/
 @[rust_loop]
-def analysis.bind_scopes.push_cte_work_items_loop
+def analysis.bind_scopes.worklist.push_cte_work_items_loop
   (ctes : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.RelationId))
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) (i : Std.Usize) :
-  RustM (alloc.vec.Vec analysis.bind_scopes.WorkItem)
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   := do
   loop
     (fun (work_stack1, i1) =>
-      analysis.bind_scopes.push_cte_work_items_loop.body ctes work_stack1 i1)
+      analysis.bind_scopes.worklist.push_cte_work_items_loop.body ctes
+      work_stack1 i1)
     (work_stack, i)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_cte_work_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 645:0-653:1 -/
-def analysis.bind_scopes.push_cte_work_items
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_cte_work_items]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 414:0-422:1 -/
+def analysis.bind_scopes.worklist.push_cte_work_items
   (ctes : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.RelationId))
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) :
-  RustM (alloc.vec.Vec analysis.bind_scopes.WorkItem)
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem) :
+  RustM (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   := do
   let i ← core.slice.Slice.len ctes
-  analysis.bind_scopes.push_cte_work_items_loop ctes work_stack i
+  analysis.bind_scopes.worklist.push_cte_work_items_loop ctes work_stack i
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_named_window_work_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 638:4-642:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_named_window_work_items]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 407:4-411:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.push_named_window_work_items_loop.body
+def analysis.bind_scopes.worklist.push_named_window_work_items_loop.body
   (windows : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.expression.WindowSpec))
   (origin : sail_plan_core.graph.origin.Origin)
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) (i : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.WorkItem) ×
-    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.WorkItem))
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem) ×
+    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem))
   := do
   if i > 0#usize
   then
@@ -4287,209 +4328,102 @@ def analysis.bind_scopes.push_named_window_work_items_loop.body
         sail_plan_core.graph.expression.WindowSpec)).clone p
     let work_stack1 ←
       alloc.vec.Vec.push work_stack
-        (analysis.bind_scopes.WorkItem.BindNamedWindow «name» spec origin)
+        (analysis.bind_scopes.worklist.WorkItem.BindNamedWindow «name» spec
+        origin)
     ok (cont (work_stack1, i1))
   else ok (done work_stack)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_named_window_work_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 638:4-642:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_named_window_work_items]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 407:4-411:5 -/
 @[rust_loop]
-def analysis.bind_scopes.push_named_window_work_items_loop
+def analysis.bind_scopes.worklist.push_named_window_work_items_loop
   (windows : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.expression.WindowSpec))
   (origin : sail_plan_core.graph.origin.Origin)
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) (i : Std.Usize) :
-  RustM (alloc.vec.Vec analysis.bind_scopes.WorkItem)
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   := do
   loop
     (fun (work_stack1, i1) =>
-      analysis.bind_scopes.push_named_window_work_items_loop.body windows
-      origin work_stack1 i1)
+      analysis.bind_scopes.worklist.push_named_window_work_items_loop.body
+      windows origin work_stack1 i1)
     (work_stack, i)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_named_window_work_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 632:0-643:1 -/
-def analysis.bind_scopes.push_named_window_work_items
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_named_window_work_items]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 401:0-412:1 -/
+def analysis.bind_scopes.worklist.push_named_window_work_items
   (windows : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.expression.WindowSpec))
   (origin : sail_plan_core.graph.origin.Origin)
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) :
-  RustM (alloc.vec.Vec analysis.bind_scopes.WorkItem)
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem) :
+  RustM (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   := do
   let i ← core.slice.Slice.len windows
-  analysis.bind_scopes.push_named_window_work_items_loop windows origin
-    work_stack i
+  analysis.bind_scopes.worklist.push_named_window_work_items_loop windows
+    origin work_stack i
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::window_name_repeats_after]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 590:4-598:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_plan_relation_work_items]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 393:4-398:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.window_name_repeats_after_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
-  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool)
-  (target : sail_plan_core.graph.id.SymbolId) (found : Bool) (j : Std.Usize) :
-  RustM (ControlFlow (Bool × Std.Usize) Bool)
-  := do
-  let i ← core.slice.Slice.len windows
-  if j < i
-  then
-    if found
-    then ok (done found)
-    else
-      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-      let (si, _) ← Slice.index_usize windows j
-      let b ←
-        sail_plan_core.graph.symbol.SymbolTable.matches st target si
-          case_sensitive
-      let found1 ← if b
-                     then ok true
-                     else ok found
-      let j1 ← j + 1#usize
-      ok (cont (found1, j1))
-  else ok (done found)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::window_name_repeats_after]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 590:4-598:5 -/
-@[rust_loop]
-def analysis.bind_scopes.window_name_repeats_after_loop
-  (graph : sail_plan_core.graph.PlanGraph)
-  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool)
-  (target : sail_plan_core.graph.id.SymbolId) (found : Bool) (j : Std.Usize) :
-  RustM Bool
-  := do
-  loop
-    (fun (found1, j1) =>
-      analysis.bind_scopes.window_name_repeats_after_loop.body graph windows
-      case_sensitive target found1 j1)
-    (found, j)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::window_name_repeats_after]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 581:0-600:1 -/
-def analysis.bind_scopes.window_name_repeats_after
-  (graph : sail_plan_core.graph.PlanGraph)
-  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.expression.WindowSpec)) (index : Std.Usize)
-  (case_sensitive : Bool) :
-  RustM Bool
-  := do
-  let (target, _) ← Slice.index_usize windows index
-  let j ← index + 1#usize
-  analysis.bind_scopes.window_name_repeats_after_loop graph windows
-    case_sensitive target false j
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::has_duplicate_window_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 572:4-577:5 -/
-@[rust_loop_body]
-def analysis.bind_scopes.has_duplicate_window_name_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
-  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool)
-  (found : Bool) (i : Std.Usize) :
-  RustM (ControlFlow (Bool × Std.Usize) Bool)
-  := do
-  let i1 ← core.slice.Slice.len windows
-  if i < i1
-  then
-    if found
-    then ok (done found)
-    else
-      let b ←
-        analysis.bind_scopes.window_name_repeats_after graph windows i
-          case_sensitive
-      let found1 ← if b
-                     then ok true
-                     else ok found
-      let i2 ← i + 1#usize
-      ok (cont (found1, i2))
-  else ok (done found)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::has_duplicate_window_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 572:4-577:5 -/
-@[rust_loop]
-def analysis.bind_scopes.has_duplicate_window_name_loop
-  (graph : sail_plan_core.graph.PlanGraph)
-  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool)
-  (found : Bool) (i : Std.Usize) :
-  RustM Bool
-  := do
-  loop
-    (fun (found1, i1) =>
-      analysis.bind_scopes.has_duplicate_window_name_loop.body graph windows
-      case_sensitive found1 i1)
-    (found, i)
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::has_duplicate_window_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 565:0-579:1 -/
-@[reducible]
-def analysis.bind_scopes.has_duplicate_window_name
-  (graph : sail_plan_core.graph.PlanGraph)
-  (windows : Slice (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.expression.WindowSpec)) (case_sensitive : Bool) :
-  RustM Bool
-  := do
-  analysis.bind_scopes.has_duplicate_window_name_loop graph windows
-    case_sensitive false 0#usize
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_plan_relation_work_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 499:4-504:5 -/
-@[rust_loop_body]
-def analysis.bind_scopes.push_plan_relation_work_items_loop.body
+def analysis.bind_scopes.worklist.push_plan_relation_work_items_loop.body
   (references : Slice ((core.option.Option Std.I64) ×
   sail_plan_core.graph.id.RelationId))
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) (i : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.WorkItem) ×
-    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.WorkItem))
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem) ×
+    Std.Usize) (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem))
   := do
   if i > 0#usize
   then
     let i1 ← i - 1#usize
     let p ← Slice.index_usize references i1
     let (plan_id, _) := p
-    let (_, ref_rel) := p
+    let (_, referenced_relation) := p
     let work_stack1 ←
       alloc.vec.Vec.push work_stack
-        (analysis.bind_scopes.WorkItem.BindPlanRelationResult plan_id)
+        (analysis.bind_scopes.worklist.WorkItem.BindPlanRelationResult plan_id)
     let work_stack2 ←
       alloc.vec.Vec.push work_stack1
-        (analysis.bind_scopes.WorkItem.EvalRelation ref_rel)
+        (analysis.bind_scopes.worklist.WorkItem.EvalRelation
+        referenced_relation)
     ok (cont (work_stack2, i1))
   else ok (done work_stack)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_plan_relation_work_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 499:4-504:5 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_plan_relation_work_items]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 393:4-398:5 -/
 @[rust_loop]
-def analysis.bind_scopes.push_plan_relation_work_items_loop
+def analysis.bind_scopes.worklist.push_plan_relation_work_items_loop
   (references : Slice ((core.option.Option Std.I64) ×
   sail_plan_core.graph.id.RelationId))
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) (i : Std.Usize) :
-  RustM (alloc.vec.Vec analysis.bind_scopes.WorkItem)
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   := do
   loop
     (fun (work_stack1, i1) =>
-      analysis.bind_scopes.push_plan_relation_work_items_loop.body references
-      work_stack1 i1)
+      analysis.bind_scopes.worklist.push_plan_relation_work_items_loop.body
+      references work_stack1 i1)
     (work_stack, i)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::push_plan_relation_work_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 494:0-505:1 -/
-def analysis.bind_scopes.push_plan_relation_work_items
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::push_plan_relation_work_items]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 388:0-399:1 -/
+def analysis.bind_scopes.worklist.push_plan_relation_work_items
   (references : Slice ((core.option.Option Std.I64) ×
   sail_plan_core.graph.id.RelationId))
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem) :
-  RustM (alloc.vec.Vec analysis.bind_scopes.WorkItem)
+  (work_stack : alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem) :
+  RustM (alloc.vec.Vec analysis.bind_scopes.worklist.WorkItem)
   := do
   let i ← core.slice.Slice.len references
-  analysis.bind_scopes.push_plan_relation_work_items_loop references work_stack
-    i
+  analysis.bind_scopes.worklist.push_plan_relation_work_items_loop references
+    work_stack i
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{impl core::clone::Clone for sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 165:9-165:14
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{impl core::clone::Clone for sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::clone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 19:9-19:14
     Visibility: public -/
-def analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone
-  (self : analysis.bind_scopes.LexicalScope) :
-  RustM analysis.bind_scopes.LexicalScope
+def analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone.clone
+  (self : analysis.bind_scopes.worklist.LexicalScope) :
+  RustM analysis.bind_scopes.worklist.LexicalScope
   := do
   let b ← core.Bool.Insts.CoreCloneClone.clone self.case_sensitive
   let v ←
@@ -4521,18 +4455,16 @@ def analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone
       named_windows := v4
     }
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::eval_relation_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 405:0-477:1 -/
-def analysis.bind_scopes.eval_relation_item
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::eval_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 254:4-335:5 -/
+def analysis.bind_scopes.worklist.BindScopeState.eval_relation
+  (self : analysis.bind_scopes.worklist.BindScopeState)
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
-  (scope : analysis.bind_scopes.LexicalScope)
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
-  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
+  (scope : analysis.bind_scopes.worklist.LexicalScope) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    analysis.bind_scopes.WorkItem) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId))
+    analysis.bind_scopes.worklist.BindScopeState ×
+    sail_plan_core.graph.PlanGraph)
   := do
   let o ← sail_plan_core.graph.origin.Origin.none
   let r ← sail_plan_core.graph.access.PlanGraph.require_relation graph id o
@@ -4543,18 +4475,18 @@ def analysis.bind_scopes.eval_relation_item
       sail_plan_core.graph.relation.Relation.Insts.CoreCloneClone.clone val
     match relation.kind with
     | sail_plan_core.graph.relation.RelationKind.Scan scan =>
-      let o1 ← analysis.bind_scopes.lookup_scan_cte graph scan scope
+      let o1 ← analysis.bind_scopes.worklist.find_scan_cte graph scan scope
       match o1 with
       | core.option.Option.None =>
-        let work_stack1 ←
-          analysis.bind_scopes.schedule_general_relation graph id relation
-            work_stack
-        ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+        let v ←
+          analysis.bind_scopes.worklist.schedule_general_relation graph id
+            relation self.work_stack
+        ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
       | core.option.Option.Some p =>
-        let («alias», cte_rel) := p
+        let («alias», cte_relation) := p
         let (r1, graph1) ←
-          analysis.bind_scopes.clone_relation_with_fresh_sites graph cte_rel
-            relation.origin
+          analysis.bind_scopes.helpers.clone_relation_with_fresh_sites graph
+            cte_relation relation.origin
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -4570,445 +4502,608 @@ def analysis.bind_scopes.eval_relation_item
           let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let value_stack1 ← alloc.vec.Vec.push value_stack val2
-            ok (core.result.Result.Ok (), graph2, work_stack, value_stack1)
+            let v1 ← alloc.vec.Vec.push self.value_stack val2
+            ok (core.result.Result.Ok (), { self with value_stack := v1 },
+              graph2)
           | core.ops.control_flow.ControlFlow.Break residual =>
             let r4 ←
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                 Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
                 residual
-            ok (r4, graph2, work_stack, value_stack)
+            ok (r4, self, graph2)
         | core.ops.control_flow.ControlFlow.Break residual =>
           let r2 ←
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
               Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
               residual
-          ok (r2, graph1, work_stack, value_stack)
+          ok (r2, self, graph1)
     | sail_plan_core.graph.relation.RelationKind.Project _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Filter _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Join _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Window _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Sort _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Limit _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Values _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Range _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Empty _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Generate _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Sample _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Tail _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Extension _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.WithCtes with_ctes =>
       if with_ctes.recursive
       then
         ok (core.result.Result.Err
           (sail_plan_core.error.PlanError.NotImplemented relation.origin),
-          graph, work_stack, value_stack)
+          self, graph)
       else
         let next_scope ←
-          analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone scope
-        let work_stack1 ←
-          alloc.vec.Vec.push work_stack analysis.bind_scopes.WorkItem.PopScope
-        let work_stack2 ←
-          alloc.vec.Vec.push work_stack1
-            (analysis.bind_scopes.WorkItem.EvalRelation with_ctes.input)
+          analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone.clone
+            scope
+        let v ←
+          alloc.vec.Vec.push self.work_stack
+            analysis.bind_scopes.worklist.WorkItem.PopScope
+        let v1 ←
+          alloc.vec.Vec.push v
+            (analysis.bind_scopes.worklist.WorkItem.EvalRelation
+            with_ctes.input)
         let s ← alloc.vec.Vec.as_slice with_ctes.ctes
-        let work_stack3 ←
-          analysis.bind_scopes.push_cte_work_items s work_stack2
-        let work_stack4 ←
-          alloc.vec.Vec.push work_stack3
-            (analysis.bind_scopes.WorkItem.PushScope next_scope)
-        ok (core.result.Result.Ok (), graph, work_stack4, value_stack)
-    | sail_plan_core.graph.relation.RelationKind.WithRelations with_rel =>
+        let v2 ← analysis.bind_scopes.worklist.push_cte_work_items s v1
+        let v3 ←
+          alloc.vec.Vec.push v2
+            (analysis.bind_scopes.worklist.WorkItem.PushScope next_scope)
+        ok (core.result.Result.Ok (), { self with work_stack := v3 }, graph)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations with_relations
+      =>
       let next_scope ←
-        analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone scope
-      let work_stack1 ←
-        alloc.vec.Vec.push work_stack analysis.bind_scopes.WorkItem.PopScope
-      let work_stack2 ←
-        alloc.vec.Vec.push work_stack1
-          (analysis.bind_scopes.WorkItem.EvalRelation with_rel.root)
-      let s ← alloc.vec.Vec.as_slice with_rel.references
-      let work_stack3 ←
-        analysis.bind_scopes.push_plan_relation_work_items s work_stack2
-      let work_stack4 ←
-        alloc.vec.Vec.push work_stack3 (analysis.bind_scopes.WorkItem.PushScope
+        analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone.clone
+          scope
+      let v ←
+        alloc.vec.Vec.push self.work_stack
+          analysis.bind_scopes.worklist.WorkItem.PopScope
+      let v1 ←
+        alloc.vec.Vec.push v
+          (analysis.bind_scopes.worklist.WorkItem.EvalRelation
+          with_relations.root)
+      let s ← alloc.vec.Vec.as_slice with_relations.references
+      let v2 ←
+        analysis.bind_scopes.worklist.push_plan_relation_work_items s v1
+      let v3 ←
+        alloc.vec.Vec.push v2 (analysis.bind_scopes.worklist.WorkItem.PushScope
           next_scope)
-      ok (core.result.Result.Ok (), graph, work_stack4, value_stack)
+      ok (core.result.Result.Ok (), { self with work_stack := v3 }, graph)
     | sail_plan_core.graph.relation.RelationKind.WithParameters params =>
       let next_scope ←
-        analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone scope
-      let work_stack1 ←
-        alloc.vec.Vec.push work_stack analysis.bind_scopes.WorkItem.PopScope
-      let work_stack2 ←
-        alloc.vec.Vec.push work_stack1
-          (analysis.bind_scopes.WorkItem.EvalRelation params.input)
-      let work_stack3 ←
-        alloc.vec.Vec.push work_stack2 (analysis.bind_scopes.WorkItem.PushScope
+        analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone.clone
+          scope
+      let v ←
+        alloc.vec.Vec.push self.work_stack
+          analysis.bind_scopes.worklist.WorkItem.PopScope
+      let v1 ←
+        alloc.vec.Vec.push v
+          (analysis.bind_scopes.worklist.WorkItem.EvalRelation params.input)
+      let v2 ←
+        alloc.vec.Vec.push v1 (analysis.bind_scopes.worklist.WorkItem.PushScope
           {
             next_scope
               with
               positional_params := params.positional,
               named_params := params.named
           })
-      ok (core.result.Result.Ok (), graph, work_stack3, value_stack)
+      ok (core.result.Result.Ok (), { self with work_stack := v2 }, graph)
     | sail_plan_core.graph.relation.RelationKind.NamedWindows named =>
       let s ← alloc.vec.Vec.as_slice named.windows
       let b ←
-        analysis.bind_scopes.has_duplicate_window_name graph s
+        analysis.bind_scopes.helpers.has_duplicate_window_name graph s
           scope.case_sensitive
       if b
       then
         ok (core.result.Result.Err
           (sail_plan_core.error.PlanError.AmbiguousColumn relation.origin),
-          graph, work_stack, value_stack)
+          self, graph)
       else
         let next_scope ←
-          analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone scope
-        let work_stack1 ←
-          alloc.vec.Vec.push work_stack analysis.bind_scopes.WorkItem.PopScope
-        let work_stack2 ←
-          alloc.vec.Vec.push work_stack1
-            (analysis.bind_scopes.WorkItem.EvalRelation named.input)
-        let work_stack3 ←
-          analysis.bind_scopes.push_named_window_work_items s relation.origin
-            work_stack2
-        let work_stack4 ←
-          alloc.vec.Vec.push work_stack3
-            (analysis.bind_scopes.WorkItem.PushScope next_scope)
-        ok (core.result.Result.Ok (), graph, work_stack4, value_stack)
+          analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone.clone
+            scope
+        let v ←
+          alloc.vec.Vec.push self.work_stack
+            analysis.bind_scopes.worklist.WorkItem.PopScope
+        let v1 ←
+          alloc.vec.Vec.push v
+            (analysis.bind_scopes.worklist.WorkItem.EvalRelation named.input)
+        let v2 ←
+          analysis.bind_scopes.worklist.push_named_window_work_items s
+            relation.origin v1
+        let v3 ←
+          alloc.vec.Vec.push v2
+            (analysis.bind_scopes.worklist.WorkItem.PushScope next_scope)
+        ok (core.result.Result.Ok (), { self with work_stack := v3 }, graph)
     | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.Hint _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
-      let work_stack1 ←
-        analysis.bind_scopes.schedule_general_relation graph id relation
-          work_stack
-      ok (core.result.Result.Ok (), graph, work_stack1, value_stack)
+      let v ←
+        analysis.bind_scopes.worklist.schedule_general_relation graph id
+          relation self.work_stack
+      ok (core.result.Result.Ok (), { self with work_stack := v }, graph)
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
         residual
-    ok (r1, graph, work_stack, value_stack)
+    ok (r1, self, graph)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl core::clone::Clone for sail_plan_analyzer::analysis::bind_scopes::LexicalScope}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 165:9-165:14 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::worklist::{impl core::clone::Clone for sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 19:9-19:14 -/
 @[reducible]
-impl_def analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone :
-  core.clone.Clone analysis.bind_scopes.LexicalScope := {
-  clone := analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone
+impl_def analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone :
+  core.clone.Clone analysis.bind_scopes.worklist.LexicalScope := {
+  clone :=
+    analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
-    analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone
+    analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::step_bind_work_item]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 371:12-373:13 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_window_boundary]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 1049:0-1067:1 -/
+def analysis.bind_scopes.rewrite.bind_window_boundary
+  (graph : sail_plan_core.graph.PlanGraph)
+  (boundary : sail_plan_core.graph.expression.WindowFrameBoundary)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)) :
+  RustM ((core.result.Result
+    sail_plan_core.graph.expression.WindowFrameBoundary
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  match boundary with
+  | sail_plan_core.graph.expression.WindowFrameBoundary.UnboundedPreceding =>
+    ok (core.result.Result.Ok
+      sail_plan_core.graph.expression.WindowFrameBoundary.UnboundedPreceding,
+      graph)
+  | sail_plan_core.graph.expression.WindowFrameBoundary.CurrentRow =>
+    ok (core.result.Result.Ok
+      sail_plan_core.graph.expression.WindowFrameBoundary.CurrentRow, graph)
+  | sail_plan_core.graph.expression.WindowFrameBoundary.UnboundedFollowing =>
+    ok (core.result.Result.Ok
+      sail_plan_core.graph.expression.WindowFrameBoundary.UnboundedFollowing,
+      graph)
+  | sail_plan_core.graph.expression.WindowFrameBoundary.Preceding expr =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph expr scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.expression.WindowFrameBoundary.Preceding val),
+        graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.expression.WindowFrameBoundary
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.expression.WindowFrameBoundary.Following expr =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph expr scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.expression.WindowFrameBoundary.Following val),
+        graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.expression.WindowFrameBoundary
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+  | sail_plan_core.graph.expression.WindowFrameBoundary.Value expr =>
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expression graph expr scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (sail_plan_core.graph.expression.WindowFrameBoundary.Value val),
+        graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.expression.WindowFrameBoundary
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::rewrite::bind_window_spec]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/rewrite.rs', lines 403:0-439:1 -/
+def analysis.bind_scopes.rewrite.bind_window_spec
+  (graph : sail_plan_core.graph.PlanGraph)
+  (spec : sail_plan_core.graph.expression.WindowSpec)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId))
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.expression.WindowSpec
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  match spec with
+  | sail_plan_core.graph.expression.WindowSpec.Named «name» =>
+    let o ←
+      analysis.bind_scopes.worklist.LexicalScope.find_named_window scope graph
+        «name»
+    let r ←
+      core.option.Option.ok_or o
+        (sail_plan_core.error.PlanError.UnsupportedSyntax origin)
+    ok (r, graph)
+  | sail_plan_core.graph.expression.WindowSpec.Inline cluster_by partition_by
+    order_by frame =>
+    let s ← alloc.vec.Vec.as_slice cluster_by
+    let (r, graph1) ←
+      analysis.bind_scopes.rewrite.bind_expr_list graph s scope sub_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s1 ← alloc.vec.Vec.as_slice partition_by
+      let (r1, graph2) ←
+        analysis.bind_scopes.rewrite.bind_expr_list graph1 s1 scope sub_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let s2 ← alloc.vec.Vec.as_slice order_by
+        let (r2, graph3) ←
+          analysis.bind_scopes.rewrite.bind_sort_orders graph2 s2 scope sub_map
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          match frame with
+          | core.option.Option.None =>
+            ok (core.result.Result.Ok
+              (sail_plan_core.graph.expression.WindowSpec.Inline val val1 val2
+              core.option.Option.None), graph3)
+          | core.option.Option.Some f =>
+            let (r3, graph4) ←
+              analysis.bind_scopes.rewrite.bind_window_boundary graph3 
+                f.lower scope sub_map
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let (r4, graph5) ←
+                analysis.bind_scopes.rewrite.bind_window_boundary graph4
+                  f.upper scope sub_map
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                ok (core.result.Result.Ok
+                  (sail_plan_core.graph.expression.WindowSpec.Inline val val1
+                  val2 (core.option.Option.Some
+                  { f with lower := val3, upper := val4 })), graph5)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    sail_plan_core.graph.expression.WindowSpec
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r5, graph5)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.expression.WindowSpec
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r4, graph4)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.expression.WindowSpec
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r3, graph3)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.expression.WindowSpec
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r2, graph2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.expression.WindowSpec (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (r1, graph1)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::step]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 221:16-223:17 -/
 @[rust_loop_body]
-def analysis.bind_scopes.step_bind_work_item_loop.body
-  (idx : Std.Usize) (active_relations : alloc.vec.Vec Bool) :
+def analysis.bind_scopes.worklist.BindScopeState.step_loop.body
+  (idx : Std.Usize) (v : alloc.vec.Vec Bool) :
   RustM (ControlFlow (alloc.vec.Vec Bool) (alloc.vec.Vec Bool))
   := do
-  let i ← alloc.vec.Vec.len active_relations
+  let i ← alloc.vec.Vec.len v
   if i <= idx
-  then
-    let active_relations1 ← alloc.vec.Vec.push active_relations false
-    ok (cont active_relations1)
-  else ok (done active_relations)
+  then let v1 ← alloc.vec.Vec.push v false
+       ok (cont v1)
+  else ok (done v)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::step_bind_work_item]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 371:12-373:13 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::step]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 221:16-223:17 -/
 @[rust_loop]
-def analysis.bind_scopes.step_bind_work_item_loop
-  (active_relations : alloc.vec.Vec Bool) (idx : Std.Usize) :
-  RustM (alloc.vec.Vec Bool)
-  := do
+def analysis.bind_scopes.worklist.BindScopeState.step_loop
+  (v : alloc.vec.Vec Bool) (idx : Std.Usize) : RustM (alloc.vec.Vec Bool) := do
   loop
-    (fun active_relations1 =>
-      analysis.bind_scopes.step_bind_work_item_loop.body idx active_relations1)
-    active_relations
+    (fun v1 => analysis.bind_scopes.worklist.BindScopeState.step_loop.body idx
+      v1)
+    v
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::step_bind_work_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 299:0-403:1 -/
-def analysis.bind_scopes.step_bind_work_item
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::step]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 152:4-252:5 -/
+def analysis.bind_scopes.worklist.BindScopeState.step
+  (self : analysis.bind_scopes.worklist.BindScopeState)
   (graph : sail_plan_core.graph.PlanGraph)
-  (item : analysis.bind_scopes.WorkItem)
-  (scope_stack : alloc.vec.Vec analysis.bind_scopes.LexicalScope)
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
-  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (active_relations : alloc.vec.Vec Bool) :
+  (item : analysis.bind_scopes.worklist.WorkItem) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
-    analysis.bind_scopes.WorkItem) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool))
+    analysis.bind_scopes.worklist.BindScopeState ×
+    sail_plan_core.graph.PlanGraph)
   := do
   match item with
-  | analysis.bind_scopes.WorkItem.EvalRelation id =>
-    let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref scope_stack
+  | analysis.bind_scopes.worklist.WorkItem.EvalRelation id =>
+    let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.scope_stack
     let o ← core.slice.Slice.last s
     let o1 ←
       core.option.OptionShared0T.cloned
-        analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone o
+        analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone o
     match o1 with
     | core.option.Option.None =>
       let o2 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        o2), graph, scope_stack, work_stack, value_stack, active_relations)
+        o2), self, graph)
     | core.option.Option.Some scope =>
       let idx ← lift (UScalar.cast .Usize id)
-      let active_relations1 ←
-        analysis.bind_scopes.step_bind_work_item_loop active_relations idx
+      let v ←
+        analysis.bind_scopes.worklist.BindScopeState.step_loop
+          self.active_relations idx
       let b ←
         alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool)
-          active_relations1 idx
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) v idx
       if b
       then
         let o2 ← sail_plan_core.graph.origin.Origin.none
         ok (core.result.Result.Err
-          (sail_plan_core.error.PlanError.CycleDetected o2), graph,
-          scope_stack, work_stack, value_stack, active_relations1)
+          (sail_plan_core.error.PlanError.CycleDetected o2),
+          { self with active_relations := v }, graph)
       else
         let (_, index_mut_back) ←
           alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
-            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool)
-            active_relations1 idx
-        let work_stack1 ←
-          alloc.vec.Vec.push work_stack
-            (analysis.bind_scopes.WorkItem.ExitRelation id)
-        let (r, graph1, work_stack2, value_stack1) ←
-          analysis.bind_scopes.eval_relation_item graph id scope work_stack1
-            value_stack
-        let active_relations2 := index_mut_back true
-        ok (r, graph1, scope_stack, work_stack2, value_stack1,
-          active_relations2)
-  | analysis.bind_scopes.WorkItem.ExitRelation id =>
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) v idx
+        let v1 ←
+          alloc.vec.Vec.push self.work_stack
+            (analysis.bind_scopes.worklist.WorkItem.ExitRelation id)
+        let v2 := index_mut_back true
+        analysis.bind_scopes.worklist.BindScopeState.eval_relation
+          { self with work_stack := v1, active_relations := v2 } graph id scope
+  | analysis.bind_scopes.worklist.WorkItem.ExitRelation id =>
     let idx ← lift (UScalar.cast .Usize id)
-    let i ← alloc.vec.Vec.len active_relations
+    let i ← alloc.vec.Vec.len self.active_relations
     if idx < i
     then
       let (_, index_mut_back) ←
         alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
           (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool)
-          active_relations idx
-      let active_relations1 := index_mut_back false
-      ok (core.result.Result.Ok (), graph, scope_stack, work_stack,
-        value_stack, active_relations1)
-    else
-      ok (core.result.Result.Ok (), graph, scope_stack, work_stack,
-        value_stack, active_relations)
-  | analysis.bind_scopes.WorkItem.PushScope scope =>
-    let scope_stack1 ← alloc.vec.Vec.push scope_stack scope
-    ok (core.result.Result.Ok (), graph, scope_stack1, work_stack, value_stack,
-      active_relations)
-  | analysis.bind_scopes.WorkItem.PopScope =>
-    let (_, scope_stack1) ← alloc.vec.Vec.pop scope_stack
-    ok (core.result.Result.Ok (), graph, scope_stack1, work_stack, value_stack,
-      active_relations)
-  | analysis.bind_scopes.WorkItem.BindCteResult «name» =>
-    let (o, value_stack1) ← alloc.vec.Vec.pop value_stack
+          self.active_relations idx
+      let v := index_mut_back false
+      ok (core.result.Result.Ok (), { self with active_relations := v }, graph)
+    else ok (core.result.Result.Ok (), self, graph)
+  | analysis.bind_scopes.worklist.WorkItem.PushScope scope =>
+    let v ← alloc.vec.Vec.push self.scope_stack scope
+    ok (core.result.Result.Ok (), { self with scope_stack := v }, graph)
+  | analysis.bind_scopes.worklist.WorkItem.PopScope =>
+    let (_, v) ← alloc.vec.Vec.pop self.scope_stack
+    ok (core.result.Result.Ok (), { self with scope_stack := v }, graph)
+  | analysis.bind_scopes.worklist.WorkItem.BindCteResult «name» =>
+    let (o, v) ← alloc.vec.Vec.pop self.value_stack
     match o with
     | core.option.Option.None =>
       let o1 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        o1), graph, scope_stack, work_stack, value_stack1, active_relations)
-    | core.option.Option.Some rel =>
-      let b ← alloc.vec.Vec.is_empty scope_stack
+        o1), { self with value_stack := v }, graph)
+    | core.option.Option.Some relation =>
+      let b ← alloc.vec.Vec.is_empty self.scope_stack
       if b
-      then
-        ok (core.result.Result.Ok (), graph, scope_stack, work_stack,
-          value_stack1, active_relations)
+      then ok (core.result.Result.Ok (), { self with value_stack := v }, graph)
       else
-        let i ← alloc.vec.Vec.len scope_stack
+        let i ← alloc.vec.Vec.len self.scope_stack
         let top_idx ← i - 1#usize
         let (ls, index_mut_back) ←
           alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
             (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-            analysis.bind_scopes.LexicalScope) scope_stack top_idx
-        let v ← alloc.vec.Vec.push ls.ctes («name», rel)
-        let scope_stack1 := index_mut_back { ls with ctes := v }
-        ok (core.result.Result.Ok (), graph, scope_stack1, work_stack,
-          value_stack1, active_relations)
-  | analysis.bind_scopes.WorkItem.BindPlanRelationResult plan_id =>
-    let (o, value_stack1) ← alloc.vec.Vec.pop value_stack
+            analysis.bind_scopes.worklist.LexicalScope) self.scope_stack
+            top_idx
+        let v1 ← alloc.vec.Vec.push ls.ctes («name», relation)
+        let v2 := index_mut_back { ls with ctes := v1 }
+        ok (core.result.Result.Ok (),
+          { self with scope_stack := v2, value_stack := v }, graph)
+  | analysis.bind_scopes.worklist.WorkItem.BindPlanRelationResult plan_id =>
+    let (o, v) ← alloc.vec.Vec.pop self.value_stack
     match o with
     | core.option.Option.None =>
       let o1 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        o1), graph, scope_stack, work_stack, value_stack1, active_relations)
-    | core.option.Option.Some rel =>
+        o1), { self with value_stack := v }, graph)
+    | core.option.Option.Some relation =>
       let alias_sym ←
-        analysis.bind_scopes.extract_relation_alias_symbol graph rel
-      let b ← alloc.vec.Vec.is_empty scope_stack
+        analysis.bind_scopes.worklist.extract_relation_alias_symbol graph
+          relation
+      let b ← alloc.vec.Vec.is_empty self.scope_stack
       if b
-      then
-        ok (core.result.Result.Ok (), graph, scope_stack, work_stack,
-          value_stack1, active_relations)
+      then ok (core.result.Result.Ok (), { self with value_stack := v }, graph)
       else
-        let i ← alloc.vec.Vec.len scope_stack
+        let i ← alloc.vec.Vec.len self.scope_stack
         let top_idx ← i - 1#usize
-        let scope_stack1 ←
+        let v1 ←
           match plan_id with
-          | core.option.Option.None => ok scope_stack
+          | core.option.Option.None => ok self.scope_stack
           | core.option.Option.Some id =>
             do
             let (ls, index_mut_back) ←
               alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
                 (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                analysis.bind_scopes.LexicalScope) scope_stack top_idx
-            let v ← alloc.vec.Vec.push ls.plan_relations (id, rel)
-            ok (index_mut_back { ls with plan_relations := v })
+                analysis.bind_scopes.worklist.LexicalScope) self.scope_stack
+                top_idx
+            let v2 ← alloc.vec.Vec.push ls.plan_relations (id, relation)
+            ok (index_mut_back { ls with plan_relations := v2 })
         match alias_sym with
         | core.option.Option.None =>
-          ok (core.result.Result.Ok (), graph, scope_stack1, work_stack,
-            value_stack1, active_relations)
+          ok (core.result.Result.Ok (),
+            { self with scope_stack := v1, value_stack := v }, graph)
         | core.option.Option.Some «alias» =>
           let (ls, index_mut_back) ←
             alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
               (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-              analysis.bind_scopes.LexicalScope) scope_stack1 top_idx
-          let v ← alloc.vec.Vec.push ls.ctes («alias», rel)
-          let scope_stack2 := index_mut_back { ls with ctes := v }
-          ok (core.result.Result.Ok (), graph, scope_stack2, work_stack,
-            value_stack1, active_relations)
-  | analysis.bind_scopes.WorkItem.BindNamedWindow «name» spec origin =>
-    let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref scope_stack
+              analysis.bind_scopes.worklist.LexicalScope) v1 top_idx
+          let v2 ← alloc.vec.Vec.push ls.ctes («alias», relation)
+          let v3 := index_mut_back { ls with ctes := v2 }
+          ok (core.result.Result.Ok (),
+            { self with scope_stack := v3, value_stack := v }, graph)
+  | analysis.bind_scopes.worklist.WorkItem.BindNamedWindow «name» spec origin
+    =>
+    let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.scope_stack
     let o ← core.slice.Slice.last s
     let o1 ←
       core.option.OptionShared0T.cloned
-        analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone o
+        analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone o
     match o1 with
     | core.option.Option.None =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        origin), graph, scope_stack, work_stack, value_stack, active_relations)
+        origin), self, graph)
     | core.option.Option.Some scope =>
       let s1 ←
         core.array.Array.as_slice
@@ -5017,163 +5112,142 @@ def analysis.bind_scopes.step_bind_work_item
             ×
             sail_plan_core.graph.id.RelationId))
       let (r, graph1) ←
-        analysis.bind_scopes.bind_window_spec graph spec scope s1 origin
+        analysis.bind_scopes.rewrite.bind_window_spec graph spec scope s1
+          origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        let b ← alloc.vec.Vec.is_empty scope_stack
+        let b ← alloc.vec.Vec.is_empty self.scope_stack
         if b
-        then
-          ok (core.result.Result.Ok (), graph1, scope_stack, work_stack,
-            value_stack, active_relations)
+        then ok (core.result.Result.Ok (), self, graph1)
         else
-          let i ← alloc.vec.Vec.len scope_stack
+          let i ← alloc.vec.Vec.len self.scope_stack
           let top_idx ← i - 1#usize
           let (ls, index_mut_back) ←
             alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
               (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-              analysis.bind_scopes.LexicalScope) scope_stack top_idx
+              analysis.bind_scopes.worklist.LexicalScope) self.scope_stack
+              top_idx
           let v ← alloc.vec.Vec.push ls.named_windows («name», val)
-          let scope_stack1 := index_mut_back { ls with named_windows := v }
-          ok (core.result.Result.Ok (), graph1, scope_stack1, work_stack,
-            value_stack, active_relations)
+          let v1 := index_mut_back { ls with named_windows := v }
+          ok (core.result.Result.Ok (), { self with scope_stack := v1 },
+            graph1)
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r1 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
             Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
             residual
-        ok (r1, graph1, scope_stack, work_stack, value_stack, active_relations)
-  | analysis.bind_scopes.WorkItem.FinishRelation id direct_children
+        ok (r1, self, graph1)
+  | analysis.bind_scopes.worklist.WorkItem.FinishRelation id direct_children
     subquery_children =>
-    let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref scope_stack
+    let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.scope_stack
     let o ← core.slice.Slice.last s
     let o1 ←
       core.option.OptionShared0T.cloned
-        analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone o
+        analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone o
     match o1 with
     | core.option.Option.None =>
       let o2 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        o2), graph, scope_stack, work_stack, value_stack, active_relations)
+        o2), self, graph)
     | core.option.Option.Some scope =>
       let s1 ← alloc.vec.Vec.as_slice direct_children
       let s2 ← alloc.vec.Vec.as_slice subquery_children
-      let (r, graph1, value_stack1) ←
-        analysis.bind_scopes.finish_relation_item graph id s1 s2 scope
-          value_stack
-      ok (r, graph1, scope_stack, work_stack, value_stack1, active_relations)
+      analysis.bind_scopes.worklist.BindScopeState.finish_relation self graph
+        id s1 s2 scope
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::run_bind_work_loop]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 286:4-297:1 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::run]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 146:8-150:5 -/
 @[rust_loop_body]
-def analysis.bind_scopes.run_bind_work_loop_loop.body
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope_stack : alloc.vec.Vec analysis.bind_scopes.LexicalScope)
-  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (active_relations : alloc.vec.Vec Bool) :
-  RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.WorkItem) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool))
-    ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
-    analysis.bind_scopes.WorkItem) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool)))
+def analysis.bind_scopes.worklist.BindScopeState.run_loop.body
+  (self : analysis.bind_scopes.worklist.BindScopeState)
+  (graph : sail_plan_core.graph.PlanGraph) :
+  RustM (ControlFlow (analysis.bind_scopes.worklist.BindScopeState ×
+    sail_plan_core.graph.PlanGraph) ((core.result.Result Unit
+    sail_plan_core.error.PlanError) ×
+    analysis.bind_scopes.worklist.BindScopeState ×
+    sail_plan_core.graph.PlanGraph))
   := do
-  let (o, work_stack1) ← alloc.vec.Vec.pop work_stack
+  let (o, v) ← alloc.vec.Vec.pop self.work_stack
   match o with
   | core.option.Option.None =>
-    ok (done (core.result.Result.Ok (), graph, scope_stack, work_stack1,
-      value_stack, active_relations))
+    ok (done (core.result.Result.Ok (), { self with work_stack := v }, graph))
   | core.option.Option.Some item =>
-    let (r, graph1, scope_stack1, work_stack2, value_stack1, active_relations1)
-      ←
-      analysis.bind_scopes.step_bind_work_item graph item scope_stack
-        work_stack1 value_stack active_relations
+    let (r, self1, graph1) ←
+      analysis.bind_scopes.worklist.BindScopeState.step
+        { self with work_stack := v } graph item
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
-    | core.ops.control_flow.ControlFlow.Continue _ =>
-      ok (cont (work_stack2, graph1, scope_stack1, value_stack1,
-        active_relations1))
+    | core.ops.control_flow.ControlFlow.Continue _ => ok (cont (self1, graph1))
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
           residual
-      ok (done (r1, graph1, scope_stack1, work_stack2, value_stack1,
-        active_relations1))
+      ok (done (r1, self1, graph1))
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::run_bind_work_loop]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 286:4-297:1 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::run]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 146:8-150:5 -/
 @[rust_loop]
-def analysis.bind_scopes.run_bind_work_loop_loop
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope_stack : alloc.vec.Vec analysis.bind_scopes.LexicalScope)
-  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (active_relations : alloc.vec.Vec Bool) :
+def analysis.bind_scopes.worklist.BindScopeState.run_loop
+  (self : analysis.bind_scopes.worklist.BindScopeState)
+  (graph : sail_plan_core.graph.PlanGraph) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
-    analysis.bind_scopes.WorkItem) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool))
+    analysis.bind_scopes.worklist.BindScopeState ×
+    sail_plan_core.graph.PlanGraph)
   := do
   loop
-    (fun (work_stack1, graph1, scope_stack1, value_stack1, active_relations1)
-      => analysis.bind_scopes.run_bind_work_loop_loop.body work_stack1 graph1
-      scope_stack1 value_stack1 active_relations1)
-    (work_stack, graph, scope_stack, value_stack, active_relations)
+    (fun (self1, graph1) =>
+      analysis.bind_scopes.worklist.BindScopeState.run_loop.body self1 graph1)
+    (self, graph)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::run_bind_work_loop]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 279:0-297:1 -/
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::BindScopeState}::run]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 145:4-150:5 -/
 @[reducible]
-def analysis.bind_scopes.run_bind_work_loop
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope_stack : alloc.vec.Vec analysis.bind_scopes.LexicalScope)
-  (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
-  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (active_relations : alloc.vec.Vec Bool) :
+def analysis.bind_scopes.worklist.BindScopeState.run
+  (self : analysis.bind_scopes.worklist.BindScopeState)
+  (graph : sail_plan_core.graph.PlanGraph) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
-    analysis.bind_scopes.WorkItem) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool))
+    analysis.bind_scopes.worklist.BindScopeState ×
+    sail_plan_core.graph.PlanGraph)
   := do
-  analysis.bind_scopes.run_bind_work_loop_loop work_stack graph scope_stack
-    value_stack active_relations
+  analysis.bind_scopes.worklist.BindScopeState.run_loop self graph
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_relation_iterative]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 258:0-277:1 -/
-def analysis.bind_scopes.bind_relation_iterative
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::bind_relation_iterative]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 101:0-116:1 -/
+def analysis.bind_scopes.worklist.bind_relation_iterative
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId)
-  (initial_scope : analysis.bind_scopes.LexicalScope) :
+  (initial_scope : analysis.bind_scopes.worklist.LexicalScope) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let y ←
     lift (Std.Array.to_slice (Array.make 1#usize [ initial_scope ] : Array
-      analysis.bind_scopes.LexicalScope 1#usize))
+      analysis.bind_scopes.worklist.LexicalScope 1#usize))
   let ret ← alloc.slice.Slice.into_vec y
   let y1 ←
     lift (Std.Array.to_slice
-      (Array.make 1#usize [ analysis.bind_scopes.WorkItem.EvalRelation root ] :
-      Array analysis.bind_scopes.WorkItem 1#usize))
+      (Array.make 1#usize [
+         analysis.bind_scopes.worklist.WorkItem.EvalRelation root
+         ] : Array analysis.bind_scopes.worklist.WorkItem 1#usize))
   let ret1 ← alloc.slice.Slice.into_vec y1
-  let value_stack ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
+  let v ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph
   let i ← core.slice.Slice.len s
-  let active_relations ←
-    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
-  let (r, graph1, _, _, value_stack1, _) ←
-    analysis.bind_scopes.run_bind_work_loop graph ret ret1 value_stack
-      active_relations
+  let v1 ← alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
+  let (r, state, graph1) ←
+    analysis.bind_scopes.worklist.BindScopeState.run
+      {
+        scope_stack := ret,
+        work_stack := ret1,
+        value_stack := v,
+        active_relations := v1
+      } graph
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
-    let (o, _) ← alloc.vec.Vec.pop value_stack1
+    let (o, _) ← alloc.vec.Vec.pop state.value_stack
     let o1 ← sail_plan_core.graph.origin.Origin.none
     let r1 ←
       core.option.Option.ok_or o (sail_plan_core.error.PlanError.InvalidGraph
@@ -5186,10 +5260,12 @@ def analysis.bind_scopes.bind_relation_iterative
         sail_plan_core.error.PlanError) residual
     ok (r1, graph1)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::empty]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 176:4-185:5 -/
-def analysis.bind_scopes.LexicalScope.empty
-  (case_sensitive : Bool) : RustM analysis.bind_scopes.LexicalScope := do
+/-- [sail_plan_analyzer::analysis::bind_scopes::worklist::{sail_plan_analyzer::analysis::bind_scopes::worklist::LexicalScope}::empty]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/worklist.rs', lines 30:4-39:5 -/
+def analysis.bind_scopes.worklist.LexicalScope.empty
+  (case_sensitive : Bool) :
+  RustM analysis.bind_scopes.worklist.LexicalScope
+  := do
   let v ←
     alloc.vec.Vec.new (sail_plan_core.graph.id.SymbolId ×
       sail_plan_core.graph.id.RelationId)
@@ -5212,7 +5288,7 @@ def analysis.bind_scopes.LexicalScope.empty
     }
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::is_scope_relation_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 100:0-108:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 147:0-155:1 -/
 def analysis.bind_scopes.is_scope_relation_kind
   (kind : sail_plan_core.graph.relation.RelationKind) : RustM Bool := do
   match kind with
@@ -5253,7 +5329,7 @@ def analysis.bind_scopes.is_scope_relation_kind
   | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::is_reachable_scope_node]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 110:0-116:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 139:0-145:1 -/
 def analysis.bind_scopes.is_reachable_scope_node
   (relations : Slice sail_plan_core.graph.relation.Relation)
   (reachable : Slice Bool) (i : Std.Usize) :
@@ -5271,7 +5347,7 @@ def analysis.bind_scopes.is_reachable_scope_node
   else ok false
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::has_any_scope_node]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 123:4-128:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 130:4-135:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.has_any_scope_node_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -5292,7 +5368,7 @@ def analysis.bind_scopes.has_any_scope_node_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::has_any_scope_node]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 123:4-128:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 130:4-135:5 -/
 @[rust_loop]
 def analysis.bind_scopes.has_any_scope_node_loop
   (reachable : alloc.vec.Vec Bool)
@@ -5306,56 +5382,58 @@ def analysis.bind_scopes.has_any_scope_node_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::has_any_scope_node]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 118:0-130:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 125:0-137:1 -/
 def analysis.bind_scopes.has_any_scope_node
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable ←
-    sail_plan_core.graph.compact.PlanGraph.reachable_relations graph
+    sail_plan_core.graph.compact.reachability.PlanGraph.reachable_relations
+      graph
   let relations ← sail_plan_core.graph.access.PlanGraph.relations graph
   analysis.bind_scopes.has_any_scope_node_loop reachable relations false
     0#usize
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::apply_bound_command_inputs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 146:4-149:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 106:4-109:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.apply_bound_command_inputs_loop0.body
-  (rel_count : Std.Usize)
-  (rel_map : alloc.vec.Vec (core.option.Option
+  (relation_count : Std.Usize)
+  (relation_map : alloc.vec.Vec (core.option.Option
   sail_plan_core.graph.id.RelationId)) (i : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec (core.option.Option
     sail_plan_core.graph.id.RelationId)) × Std.Usize) (alloc.vec.Vec
     (core.option.Option sail_plan_core.graph.id.RelationId)))
   := do
-  if i < rel_count
+  if i < relation_count
   then
     let i1 ← lift (UScalar.cast .U32 i)
-    let rel_map1 ← alloc.vec.Vec.push rel_map (core.option.Option.Some i1)
+    let relation_map1 ←
+      alloc.vec.Vec.push relation_map (core.option.Option.Some i1)
     let i2 ← i + 1#usize
-    ok (cont (rel_map1, i2))
-  else ok (done rel_map)
+    ok (cont (relation_map1, i2))
+  else ok (done relation_map)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::apply_bound_command_inputs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 146:4-149:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 106:4-109:5 -/
 @[rust_loop]
 def analysis.bind_scopes.apply_bound_command_inputs_loop0
-  (rel_count : Std.Usize)
-  (rel_map : alloc.vec.Vec (core.option.Option
+  (relation_count : Std.Usize)
+  (relation_map : alloc.vec.Vec (core.option.Option
   sail_plan_core.graph.id.RelationId)) (i : Std.Usize) :
   RustM (alloc.vec.Vec (core.option.Option sail_plan_core.graph.id.RelationId))
   := do
   loop
-    (fun (rel_map1, i1) =>
-      analysis.bind_scopes.apply_bound_command_inputs_loop0.body rel_count
-      rel_map1 i1)
-    (rel_map, i)
+    (fun (relation_map1, i1) =>
+      analysis.bind_scopes.apply_bound_command_inputs_loop0.body relation_count
+      relation_map1 i1)
+    (relation_map, i)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::apply_bound_command_inputs]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 151:4-157:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 111:4-117:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.apply_bound_command_inputs_loop1.body
   (original : Slice sail_plan_core.graph.id.RelationId)
   (bound : Slice sail_plan_core.graph.id.RelationId)
-  (rel_map : alloc.vec.Vec (core.option.Option
+  (relation_map : alloc.vec.Vec (core.option.Option
   sail_plan_core.graph.id.RelationId)) (k : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec (core.option.Option
     sail_plan_core.graph.id.RelationId)) × Std.Usize) (alloc.vec.Vec
@@ -5369,8 +5447,8 @@ def analysis.bind_scopes.apply_bound_command_inputs_loop1.body
     then
       let ri ← Slice.index_usize original k
       let idx ← lift (UScalar.cast .Usize ri)
-      let i2 ← alloc.vec.Vec.len rel_map
-      let rel_map1 ←
+      let i2 ← alloc.vec.Vec.len relation_map
+      let relation_map1 ←
         if idx < i2
         then
           do
@@ -5378,33 +5456,33 @@ def analysis.bind_scopes.apply_bound_command_inputs_loop1.body
           let (_, index_mut_back) ←
             alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
               (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-              (core.option.Option sail_plan_core.graph.id.RelationId)) rel_map
-              idx
+              (core.option.Option sail_plan_core.graph.id.RelationId))
+              relation_map idx
           ok (index_mut_back (core.option.Option.Some ri1))
-        else ok rel_map
+        else ok relation_map
       let k1 ← k + 1#usize
-      ok (cont (rel_map1, k1))
-    else ok (done rel_map)
-  else ok (done rel_map)
+      ok (cont (relation_map1, k1))
+    else ok (done relation_map)
+  else ok (done relation_map)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::apply_bound_command_inputs]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 151:4-157:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 111:4-117:5 -/
 @[rust_loop]
 def analysis.bind_scopes.apply_bound_command_inputs_loop1
   (original : Slice sail_plan_core.graph.id.RelationId)
   (bound : Slice sail_plan_core.graph.id.RelationId)
-  (rel_map : alloc.vec.Vec (core.option.Option
+  (relation_map : alloc.vec.Vec (core.option.Option
   sail_plan_core.graph.id.RelationId)) (k : Std.Usize) :
   RustM (alloc.vec.Vec (core.option.Option sail_plan_core.graph.id.RelationId))
   := do
   loop
-    (fun (rel_map1, k1) =>
+    (fun (relation_map1, k1) =>
       analysis.bind_scopes.apply_bound_command_inputs_loop1.body original bound
-      rel_map1 k1)
-    (rel_map, k)
+      relation_map1 k1)
+    (relation_map, k)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::apply_bound_command_inputs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 132:0-163:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 92:0-123:1 -/
 def analysis.bind_scopes.apply_bound_command_inputs
   (graph : sail_plan_core.graph.PlanGraph)
   (command_id : sail_plan_core.graph.id.CommandId)
@@ -5424,18 +5502,19 @@ def analysis.bind_scopes.apply_bound_command_inputs
       o2), graph)
   | core.option.Option.Some command =>
     let s ← sail_plan_core.graph.access.PlanGraph.relations graph
-    let rel_count ← core.slice.Slice.len s
-    let rel_map ←
+    let relation_count ← core.slice.Slice.len s
+    let relation_map ←
       alloc.vec.Vec.with_capacity (core.option.Option
-        sail_plan_core.graph.id.RelationId) rel_count
-    let rel_map1 ←
-      analysis.bind_scopes.apply_bound_command_inputs_loop0 rel_count rel_map
-        0#usize
-    let rel_map2 ←
+        sail_plan_core.graph.id.RelationId) relation_count
+    let relation_map1 ←
+      analysis.bind_scopes.apply_bound_command_inputs_loop0 relation_count
+        relation_map 0#usize
+    let relation_map2 ←
       analysis.bind_scopes.apply_bound_command_inputs_loop1 original bound
-        rel_map1 0#usize
-    let s1 ← alloc.vec.Vec.as_slice rel_map2
-    let r ← sail_plan_core.graph.command.Command.remap_relations command s1
+        relation_map1 0#usize
+    let s1 ← alloc.vec.Vec.as_slice relation_map2
+    let r ←
+      sail_plan_core.graph.command.ops.Command.remap_relations command s1
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -5456,10 +5535,10 @@ def analysis.bind_scopes.apply_bound_command_inputs
       ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_command_inputs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 94:4-98:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 86:4-90:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_command_inputs_loop.body
-  (scope : analysis.bind_scopes.LexicalScope)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
   (graph : sail_plan_core.graph.PlanGraph)
   (out : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
@@ -5475,9 +5554,10 @@ def analysis.bind_scopes.bind_command_inputs_loop.body
   | core.option.Option.None => ok (done (core.result.Result.Ok out, graph))
   | core.option.Option.Some input =>
     let ls ←
-      analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone scope
+      analysis.bind_scopes.worklist.LexicalScope.Insts.CoreCloneClone.clone
+        scope
     let (r, graph1) ←
-      analysis.bind_scopes.bind_relation_iterative graph input ls
+      analysis.bind_scopes.worklist.bind_relation_iterative graph input ls
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -5491,12 +5571,12 @@ def analysis.bind_scopes.bind_command_inputs_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_command_inputs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 94:4-98:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 86:4-90:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_command_inputs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
   (graph : sail_plan_core.graph.PlanGraph)
-  (scope : analysis.bind_scopes.LexicalScope)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
   (out : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
   RustM ((core.result.Result (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
@@ -5508,11 +5588,11 @@ def analysis.bind_scopes.bind_command_inputs_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_command_inputs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 88:0-98:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 80:0-90:1 -/
 def analysis.bind_scopes.bind_command_inputs
   (graph : sail_plan_core.graph.PlanGraph)
   (inputs : Slice sail_plan_core.graph.id.RelationId)
-  (scope : analysis.bind_scopes.LexicalScope) :
+  (scope : analysis.bind_scopes.worklist.LexicalScope) :
   RustM ((core.result.Result (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
@@ -5524,25 +5604,26 @@ def analysis.bind_scopes.bind_command_inputs
   analysis.bind_scopes.bind_command_inputs_loop iter graph scope out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_reachable_command_inputs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 63:4-86:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 55:4-78:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_reachable_command_inputs_loop.body
-  (reachable_commands : Slice Bool) (scope : analysis.bind_scopes.LexicalScope)
+  (reachable_commands : Slice Bool)
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
   (command_count : Std.Usize) (graph : sail_plan_core.graph.PlanGraph)
-  (cmd_i : Std.Usize) :
+  (command_index : Std.Usize) :
   RustM (ControlFlow (sail_plan_core.graph.PlanGraph × Std.Usize)
     ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph))
   := do
-  if cmd_i < command_count
+  if command_index < command_count
   then
     let i ← core.slice.Slice.len reachable_commands
-    if cmd_i < i
+    if command_index < i
     then
-      let b ← Slice.index_usize reachable_commands cmd_i
+      let b ← Slice.index_usize reachable_commands command_index
       if b
       then
-        let i1 ← lift (UScalar.cast .U32 cmd_i)
+        let i1 ← lift (UScalar.cast .U32 command_index)
         let o ← sail_plan_core.graph.access.PlanGraph.command graph i1
         let o1 ←
           core.option.OptionShared0T.cloned
@@ -5555,12 +5636,13 @@ def analysis.bind_scopes.bind_reachable_command_inputs_loop.body
         | core.option.Option.Some command =>
           let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
           let inputs1 ←
-            sail_plan_core.graph.command.Command.push_input_relations command
-              inputs
+            sail_plan_core.graph.command.ops.Command.push_input_relations
+              command inputs
           let b1 ← alloc.vec.Vec.is_empty inputs1
           if b1
-          then let cmd_i1 ← cmd_i + 1#usize
-               ok (cont (graph, cmd_i1))
+          then
+            let command_index1 ← command_index + 1#usize
+            ok (cont (graph, command_index1))
           else
             let s ← alloc.vec.Vec.as_slice inputs1
             let (r, graph1) ←
@@ -5575,8 +5657,8 @@ def analysis.bind_scopes.bind_reachable_command_inputs_loop.body
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
               | core.ops.control_flow.ControlFlow.Continue _ =>
-                let cmd_i1 ← cmd_i + 1#usize
-                ok (cont (graph2, cmd_i1))
+                let command_index1 ← command_index + 1#usize
+                ok (cont (graph2, command_index1))
               | core.ops.control_flow.ControlFlow.Break residual =>
                 let r2 ←
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -5589,33 +5671,35 @@ def analysis.bind_scopes.bind_reachable_command_inputs_loop.body
                   Unit (core.convert.From.Blanket
                   sail_plan_core.error.PlanError) residual
               ok (done (r1, graph1))
-      else let cmd_i1 ← cmd_i + 1#usize
-           ok (cont (graph, cmd_i1))
-    else let cmd_i1 ← cmd_i + 1#usize
-         ok (cont (graph, cmd_i1))
+      else
+        let command_index1 ← command_index + 1#usize
+        ok (cont (graph, command_index1))
+    else
+      let command_index1 ← command_index + 1#usize
+      ok (cont (graph, command_index1))
   else ok (done (core.result.Result.Ok (), graph))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_reachable_command_inputs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 63:4-86:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 55:4-78:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_reachable_command_inputs_loop
   (graph : sail_plan_core.graph.PlanGraph) (reachable_commands : Slice Bool)
-  (scope : analysis.bind_scopes.LexicalScope) (command_count : Std.Usize)
-  (cmd_i : Std.Usize) :
+  (scope : analysis.bind_scopes.worklist.LexicalScope)
+  (command_count : Std.Usize) (command_index : Std.Usize) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph)
   := do
   loop
-    (fun (graph1, cmd_i1) =>
+    (fun (graph1, command_index1) =>
       analysis.bind_scopes.bind_reachable_command_inputs_loop.body
-      reachable_commands scope command_count graph1 cmd_i1)
-    (graph, cmd_i)
+      reachable_commands scope command_count graph1 command_index1)
+    (graph, command_index)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_reachable_command_inputs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 56:0-86:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 48:0-78:1 -/
 def analysis.bind_scopes.bind_reachable_command_inputs
   (graph : sail_plan_core.graph.PlanGraph) (reachable_commands : Slice Bool)
-  (scope : analysis.bind_scopes.LexicalScope) :
+  (scope : analysis.bind_scopes.worklist.LexicalScope) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph)
   := do
@@ -5625,7 +5709,7 @@ def analysis.bind_scopes.bind_reachable_command_inputs
     reachable_commands scope command_count 0#usize
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::BindScopes}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 36:4-53:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 28:4-45:5 -/
 def analysis.bind_scopes.BindScopes.run
   (self : analysis.bind_scopes.BindScopes)
   (graph : sail_plan_core.graph.PlanGraph) :
@@ -5637,12 +5721,13 @@ def analysis.bind_scopes.BindScopes.run
   if b
   then
     let scope ←
-      analysis.bind_scopes.LexicalScope.empty pc.semantic.case_sensitive
+      analysis.bind_scopes.worklist.LexicalScope.empty
+        pc.semantic.case_sensitive
     let pr ← sail_plan_core.graph.access.PlanGraph.root graph
     match pr with
     | sail_plan_core.graph.PlanRoot.Relation root =>
       let (r, graph1) ←
-        analysis.bind_scopes.bind_relation_iterative graph root scope
+        analysis.bind_scopes.worklist.bind_relation_iterative graph root scope
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -5662,7 +5747,8 @@ def analysis.bind_scopes.BindScopes.run
           sail_plan_core.error.PlanError) residual
     | sail_plan_core.graph.PlanRoot.Command _ =>
       let reachable_commands ←
-        sail_plan_core.graph.compact.PlanGraph.reachable_commands graph
+        sail_plan_core.graph.compact.reachability.PlanGraph.reachable_commands
+          graph
       let s ← alloc.vec.Vec.as_slice reachable_commands
       let (r, graph1) ←
         analysis.bind_scopes.bind_reachable_command_inputs graph s scope
@@ -5677,7 +5763,7 @@ def analysis.bind_scopes.BindScopes.run
   else ok (core.result.Result.Ok graph)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 19:0-24:2
     Visibility: public -/
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.apply
   (self : analysis.bind_scopes.BindScopes)
@@ -5688,7 +5774,7 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.apply
   analysis.bind_scopes.BindScopes.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 19:0-24:2 -/
 @[reducible]
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.bind_scopes.BindScopes := {
@@ -5702,7 +5788,7 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::bind_scopes::BindScopes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 19:0-24:2 -/
 @[reducible]
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleApplicable {M :
   Type _} (sail_plan_coreruleSatisfiesMInputSyntaxValidInst :
@@ -5713,7 +5799,7 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleApplicable {M :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::InputSyntaxValid> for sail_plan_analyzer::analysis::bind_scopes::BindScopes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes/mod.rs', lines 19:0-24:2 -/
 @[reducible]
 def
   analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleProvidesMInputSyntaxValid

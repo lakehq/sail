@@ -46,7 +46,7 @@ pub enum ProcedureCommand {
 }
 
 impl ProcedureCommand {
-    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+    pub(crate) fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
         match self {
             ProcedureCommand::CallProcedure(cmd) => {
                 let mut i = 0usize;
@@ -88,7 +88,11 @@ impl ProcedureCommand {
         }
     }
 
-    pub fn apply_scoped_expressions(&mut self, replacements: &[ExpressionId], cursor: &mut usize) {
+    pub(crate) fn apply_scoped_expressions(
+        &mut self,
+        replacements: &[ExpressionId],
+        cursor: &mut usize,
+    ) {
         match self {
             ProcedureCommand::CallProcedure(cmd) => {
                 let mut i = 0usize;
@@ -121,7 +125,7 @@ impl ProcedureCommand {
         }
     }
 
-    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
         match self {
             ProcedureCommand::CallProcedure(cmd) => {
                 for &expr in &cmd.arguments {
@@ -139,7 +143,7 @@ impl ProcedureCommand {
         }
     }
 
-    pub fn remap_expressions(
+    pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,
         origin: Origin,
@@ -172,7 +176,7 @@ impl ProcedureCommand {
         }
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             ProcedureCommand::CallProcedure(cmd) => {
                 is_name_valid(graph, &cmd.procedure)

@@ -7,60 +7,27 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::prelude::SessionContext;
+use datafusion_common::Result as DataFusionResult;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::TableColumnStatus;
 use sail_common_datafusion::datasource::SinkMode;
+use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
+use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
 
 use crate::config::ServicePlanConfig;
-use crate::services::command::write::constraint::enforce_delta_write_constraints;
+use crate::services::command::write::constraint::{
+    DeltaConstraintEnforcementContext, enforce_delta_write_constraints,
+};
 use crate::services::command::write::input::{
-    align_delta_save_as_table_input, prepare_delta_selective_overwrite_input,
+    DeltaSelectiveOverwriteContext, align_delta_save_as_table_input,
+    prepare_delta_selective_overwrite_input,
 };
 use crate::services::command::write::insert::normalize::resolve_dataframe_sink_mode;
 use crate::services::command::write::insert::sink::{
-    PreparedPathWrite, build_streaming_writer, build_streaming_writer_with_cluster,
-    parse_cluster_by_identifiers,
+    PreparedPathWrite, StreamingWriterRequest, build_streaming_writer, parse_cluster_by_identifiers,
 };
 use crate::services::command::write::target::infer_lake_path_metadata;
 use crate::services::command::write::{PreAnalyzedWriteMetadata, lake_write_capabilities};
-
-pub(crate) fn align_delta_path_input_case_insensitive(
-    input: Arc<dyn ExecutionPlan>,
-    target_columns: &[TableColumnStatus],
-    extra_tail_columns: &[(usize, String)],
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    if target_columns.is_empty() && extra_tail_columns.is_empty() {
-        return Ok(input);
-    }
-    let input_schema = input.schema();
-    let mut changed = !extra_tail_columns.is_empty();
-    let mut exprs = Vec::with_capacity(input_schema.fields().len() + extra_tail_columns.len());
-    for (idx, field) in input_schema.fields().iter().enumerate() {
-        let target_name = target_columns
-            .iter()
-            .find(|tc| spark_case_insensitive_name_eq(&tc.name, field.name()))
-            .map(|tc| tc.name.clone())
-            .unwrap_or_else(|| field.name().clone());
-        if target_name != *field.name() {
-            changed = true;
-        }
-        exprs.push(ProjectionExpr::new(
-            Arc::new(Column::new(field.name(), idx)),
-            target_name,
-        ));
-    }
-    for (raw_idx, orig_name) in extra_tail_columns {
-        let f = input_schema.field(*raw_idx);
-        exprs.push(ProjectionExpr::new(
-            Arc::new(Column::new(f.name(), *raw_idx)),
-            orig_name.clone(),
-        ));
-    }
-    if !changed {
-        return Ok(input);
-    }
-    Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
-}
 
 /// Executes a path or sink write using pre-analyzed write metadata and streaming physical
 /// alignment without option re-parsing or nested expression compilation.
@@ -71,21 +38,27 @@ pub(crate) async fn execute_path_write(
     input: Arc<dyn ExecutionPlan>,
     plan: PreparedPathWrite,
     pre_analyzed: &PreAnalyzedWriteMetadata,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     if plan.is_directory_insert {
         return build_streaming_writer(
             context,
             state,
             config,
-            input,
-            plan.format,
-            plan.path,
-            plan.base_sink_mode,
-            Vec::new(),
-            plan.options,
-            plan.partition_by,
-            None,
-            plan.sql_insert,
+            StreamingWriterRequest {
+                input,
+                format: plan.format,
+                path: plan.path,
+                mode: plan.base_sink_mode,
+                table_properties: Vec::new(),
+                options: plan.options,
+                partition_by: plan.partition_by,
+                lakehouse_table: None,
+                sql_insert: plan.sql_insert,
+                identity_columns_to_track: Vec::new(),
+                overwrite_static_partition: Vec::new(),
+                cluster_by: None,
+                metadata_only: false,
+            },
         )
         .await;
     }
@@ -136,21 +109,20 @@ pub(crate) async fn execute_path_write(
         )
         && !overwrite_schema
     {
-        prepare_delta_selective_overwrite_input(
+        let selective_ctx = DeltaSelectiveOverwriteContext {
             context,
             config,
             state,
-            &plan.format,
-            input,
+            format: &plan.format,
             target_columns,
-            &inferred_props,
-            &inferred_parts,
-            &raw_input_schema,
-            &mut sink_mode,
+            table_properties: &inferred_props,
+            partition_by: &inferred_parts,
+            raw_input_schema: &raw_input_schema,
             merge_schema,
-            &replace_on_originals,
+            replace_on_originals: &replace_on_originals,
             pre_analyzed,
-        )?
+        };
+        prepare_delta_selective_overwrite_input(&selective_ctx, input, &mut sink_mode)?
     } else if !plan.is_sink
         && let Some(target_columns) = inferred_cols.as_deref()
         && !overwrite_schema
@@ -179,16 +151,17 @@ pub(crate) async fn execute_path_write(
 
     let input = if !plan.is_sink || !plan.path.is_empty() {
         enforce_delta_write_constraints(
-            context,
-            config,
-            state,
+            DeltaConstraintEnforcementContext {
+                context,
+                config,
+                state,
+                format: &plan.format,
+                path: &plan.path,
+                sink_mode: &sink_mode,
+                table_props: &[],
+                lakehouse_table: None,
+            },
             input,
-            &plan.format,
-            &plan.path,
-            &sink_mode,
-            &[],
-            &plan.options,
-            None,
             pre_analyzed,
         )
         .await?
@@ -197,30 +170,71 @@ pub(crate) async fn execute_path_write(
     };
 
     let input = if plan.format.eq_ignore_ascii_case("console")
-        && !sail_common_datafusion::streaming::event::schema::is_flow_event_schema(
-            input.schema().as_ref(),
-        ) {
-        Arc::new(sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec::new(input))
-            as Arc<dyn ExecutionPlan>
+        && !is_flow_event_schema(input.schema().as_ref())
+    {
+        Arc::new(StreamSourceAdapterExec::new(input)) as Arc<dyn ExecutionPlan>
     } else {
         input
     };
 
     let write_cluster_by = parse_cluster_by_identifiers(&plan.clustering_columns)?;
-    build_streaming_writer_with_cluster(
+    build_streaming_writer(
         context,
         state,
         config,
-        input,
-        plan.format,
-        plan.path,
-        sink_mode,
-        Vec::new(),
-        plan.options,
-        plan.partition_by,
-        None,
-        true,
-        write_cluster_by,
+        StreamingWriterRequest {
+            input,
+            format: plan.format,
+            path: plan.path,
+            mode: sink_mode,
+            table_properties: Vec::new(),
+            options: plan.options,
+            partition_by: plan.partition_by,
+            lakehouse_table: None,
+            sql_insert: true,
+            identity_columns_to_track: Vec::new(),
+            overwrite_static_partition: Vec::new(),
+            cluster_by: write_cluster_by,
+            metadata_only: false,
+        },
     )
     .await
+}
+
+pub(crate) fn align_delta_path_input_case_insensitive(
+    input: Arc<dyn ExecutionPlan>,
+    target_columns: &[TableColumnStatus],
+    extra_tail_columns: &[(usize, String)],
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    if target_columns.is_empty() && extra_tail_columns.is_empty() {
+        return Ok(input);
+    }
+    let input_schema = input.schema();
+    let mut changed = !extra_tail_columns.is_empty();
+    let mut exprs = Vec::with_capacity(input_schema.fields().len() + extra_tail_columns.len());
+    for (idx, field) in input_schema.fields().iter().enumerate() {
+        let target_name = target_columns
+            .iter()
+            .find(|tc| spark_case_insensitive_name_eq(&tc.name, field.name()))
+            .map(|tc| tc.name.clone())
+            .unwrap_or_else(|| field.name().clone());
+        if target_name != *field.name() {
+            changed = true;
+        }
+        exprs.push(ProjectionExpr::new(
+            Arc::new(Column::new(field.name(), idx)),
+            target_name,
+        ));
+    }
+    for (raw_idx, orig_name) in extra_tail_columns {
+        let f = input_schema.field(*raw_idx);
+        exprs.push(ProjectionExpr::new(
+            Arc::new(Column::new(f.name(), *raw_idx)),
+            orig_name.clone(),
+        ));
+    }
+    if !changed {
+        return Ok(input);
+    }
+    Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
 }

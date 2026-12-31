@@ -4,32 +4,32 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use sail_catalog::error::CatalogError;
 use sail_common::error::CommonError;
-pub use sail_plan_backend::error::PlanBackendError;
+use sail_plan_backend::error::PlanBackendError;
 use thiserror::Error;
 
-pub type PlanResult<T> = Result<T, PlanError>;
+pub(crate) type PlanFunctionResult<T> = Result<T, PlanFunctionError>;
 
-pub trait IntoPlanResult<T> {
-    fn into_plan_result(self) -> PlanResult<T>;
+pub(crate) trait IntoPlanFunctionResult<T> {
+    fn into_plan_function_result(self) -> PlanFunctionResult<T>;
 }
 
-impl<T> IntoPlanResult<T> for T {
-    fn into_plan_result(self) -> PlanResult<T> {
+impl<T> IntoPlanFunctionResult<T> for T {
+    fn into_plan_function_result(self) -> PlanFunctionResult<T> {
         Ok(self)
     }
 }
 
-impl<T> IntoPlanResult<T> for PlanResult<T> {
-    fn into_plan_result(self) -> PlanResult<T> {
+impl<T> IntoPlanFunctionResult<T> for PlanFunctionResult<T> {
+    fn into_plan_function_result(self) -> PlanFunctionResult<T> {
         self
     }
 }
 
 #[derive(Debug, Error)]
-pub enum PlanError {
-    #[error("error in DataFusion: {0}")]
+pub(crate) enum PlanFunctionError {
+    #[error("datafusion error: {0}")]
     DataFusionError(#[from] DataFusionError),
-    #[error("error in Arrow: {0}")]
+    #[error("arrow error: {0}")]
     ArrowError(#[from] ArrowError),
     #[error("missing argument: {0}")]
     MissingArgument(String),
@@ -45,61 +45,57 @@ pub enum PlanError {
     AnalysisError(String),
 }
 
-impl PlanError {
-    pub fn todo(message: impl Into<String>) -> Self {
-        PlanError::NotImplemented(message.into())
+impl PlanFunctionError {
+    pub(crate) fn todo(message: impl Into<String>) -> Self {
+        PlanFunctionError::NotImplemented(message.into())
     }
 
-    pub fn unsupported(message: impl Into<String>) -> Self {
-        PlanError::NotSupported(message.into())
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        PlanFunctionError::NotSupported(message.into())
     }
 
-    pub fn missing(message: impl Into<String>) -> Self {
-        PlanError::MissingArgument(message.into())
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        PlanFunctionError::InvalidArgument(message.into())
     }
 
-    pub fn invalid(message: impl Into<String>) -> Self {
-        PlanError::InvalidArgument(message.into())
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
+        PlanFunctionError::InternalError(message.into())
     }
 
-    pub fn internal(message: impl Into<String>) -> Self {
-        PlanError::InternalError(message.into())
-    }
-
-    pub fn analysis(message: impl Into<String>) -> Self {
-        PlanError::AnalysisError(message.into())
+    pub(crate) fn analysis(message: impl Into<String>) -> Self {
+        PlanFunctionError::AnalysisError(message.into())
     }
 }
 
-impl From<CommonError> for PlanError {
+impl From<CommonError> for PlanFunctionError {
     fn from(error: CommonError) -> Self {
         match error {
-            CommonError::MissingArgument(message) => PlanError::MissingArgument(message),
-            CommonError::InvalidArgument(message) => PlanError::InvalidArgument(message),
-            CommonError::NotSupported(message) => PlanError::NotSupported(message),
-            CommonError::InternalError(message) => PlanError::InternalError(message),
+            CommonError::MissingArgument(message) => PlanFunctionError::MissingArgument(message),
+            CommonError::InvalidArgument(message) => PlanFunctionError::InvalidArgument(message),
+            CommonError::NotSupported(message) => PlanFunctionError::NotSupported(message),
+            CommonError::InternalError(message) => PlanFunctionError::InternalError(message),
         }
     }
 }
 
-impl From<CatalogError> for PlanError {
+impl From<CatalogError> for PlanFunctionError {
     fn from(error: CatalogError) -> Self {
-        PlanError::AnalysisError(error.to_string())
+        PlanFunctionError::AnalysisError(error.to_string())
     }
 }
 
-impl From<PlanError> for PlanBackendError {
-    fn from(error: PlanError) -> Self {
+impl From<PlanFunctionError> for PlanBackendError {
+    fn from(error: PlanFunctionError) -> Self {
         match error {
-            PlanError::DataFusionError(e) => PlanBackendError::DataFusion(e),
-            PlanError::ArrowError(e) => PlanBackendError::Arrow(e),
-            PlanError::AnalysisError(m) => PlanBackendError::Analysis(m),
-            PlanError::InvalidArgument(m) => PlanBackendError::InvalidArgument(m),
-            PlanError::MissingArgument(m) => PlanBackendError::MissingArgument(m),
-            PlanError::NotSupported(m) | PlanError::NotImplemented(m) => {
+            PlanFunctionError::DataFusionError(e) => PlanBackendError::DataFusion(e),
+            PlanFunctionError::ArrowError(e) => PlanBackendError::Arrow(e),
+            PlanFunctionError::AnalysisError(m) => PlanBackendError::Analysis(m),
+            PlanFunctionError::InvalidArgument(m) => PlanBackendError::InvalidArgument(m),
+            PlanFunctionError::MissingArgument(m) => PlanBackendError::MissingArgument(m),
+            PlanFunctionError::NotSupported(m) | PlanFunctionError::NotImplemented(m) => {
                 PlanBackendError::Unsupported(m)
             }
-            PlanError::InternalError(m) => PlanBackendError::Admission(m),
+            PlanFunctionError::InternalError(message) => PlanBackendError::Internal(message),
         }
     }
 }

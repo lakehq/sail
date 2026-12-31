@@ -7,7 +7,7 @@ use sail_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
 use sail_function::scalar::geo::st_geomfromwkb::StGeomFromWKB;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
-use crate::error::PlanResult;
+use crate::error::PlanFunctionResult;
 use crate::kernel::{BoundExpr, call_udf};
 
 pub(super) fn list_built_in_geo_functions() -> Vec<(&'static str, ScalarFunction)> {
@@ -20,17 +20,17 @@ pub(super) fn list_built_in_geo_functions() -> Vec<(&'static str, ScalarFunction
     ]
 }
 
-fn st_geomfromwkb(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn st_geomfromwkb(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arg = input.arguments.one()?;
     Ok(call_udf(ScalarUDF::from(StGeomFromWKB::new()), vec![arg]))
 }
 
-fn st_geogfromwkb(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn st_geogfromwkb(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arg = input.arguments.one()?;
     Ok(call_udf(ScalarUDF::from(StGeogFromWKB::new()), vec![arg]))
 }
 
-fn st_asbinary(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn st_asbinary(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arg = input.arguments.one()?;
     Ok(call_udf(ScalarUDF::from(StAsBinary::new()), vec![arg]))
 }

@@ -15,14 +15,14 @@ use crate::builtin::datetime_utils::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
 };
 use crate::context::MapKeyDedupPolicy;
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{BoundExpr, call_udf, cast, lit, udf_fn, when};
 
-fn map(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn map(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     use crate::builtin::common::ScalarFunctionBuilder as F;
 
     if !input.arguments.len().is_multiple_of(2) {
-        return Err(PlanError::InvalidArgument(format!(
+        return Err(PlanFunctionError::InvalidArgument(format!(
             "map(k1, v1, k2, v2, ...): expect number of args to be multiple of 2, got {}",
             input.arguments.len()
         )));
@@ -56,11 +56,11 @@ fn map(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     })
 }
 
-fn coerce_ansi_map_strings(arguments: Vec<BoundExpr>) -> PlanResult<Vec<BoundExpr>> {
+fn coerce_ansi_map_strings(arguments: Vec<BoundExpr>) -> PlanFunctionResult<Vec<BoundExpr>> {
     let types = arguments
         .iter()
         .map(|argument| argument.data_type())
-        .collect::<PlanResult<Vec<_>>>()?;
+        .collect::<PlanFunctionResult<Vec<_>>>()?;
     if !types.iter().any(DataType::is_string) {
         return Ok(arguments);
     }
@@ -69,7 +69,7 @@ fn coerce_ansi_map_strings(arguments: Vec<BoundExpr>) -> PlanResult<Vec<BoundExp
         .try_fold(DataType::Null, |previous, data_type| {
             ansi_map_common_type(&previous, data_type)
         })
-        .ok_or_else(|| PlanError::analysis("map arguments have incompatible types"))?;
+        .ok_or_else(|| PlanFunctionError::analysis("map arguments have incompatible types"))?;
     arguments
         .into_iter()
         .zip(types)
@@ -114,7 +114,7 @@ fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
     comparison_coercion(left, right)
 }
 
-fn map_from_arrays(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn map_from_arrays(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     use crate::builtin::common::ScalarFunctionBuilder as F;
 
     let (keys, values) = input.arguments.two()?;
@@ -126,7 +126,7 @@ fn map_from_arrays(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     })
 }
 
-fn map_from_entries(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn map_from_entries(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     use crate::builtin::common::ScalarFunctionBuilder as F;
 
     let entries = input.arguments.one()?;
@@ -138,12 +138,12 @@ fn map_from_entries(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     })
 }
 
-fn map_entries(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn map_entries(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let map = input.arguments.one()?;
     Ok(call_udf(ScalarUDF::from(MapEntries::new()), vec![map]))
 }
 
-fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn map_concat(mut input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     use crate::builtin::common::ScalarFunctionBuilder as F;
 
     if input.arguments.is_empty() {
@@ -185,7 +185,7 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     }
 }
 
-fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn map_contains_key(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (map, key) = input.arguments.two()?;
     let (keys, key) = coerce_timestamp_ntz_array_element(
         udf_fn::map_keys(map),
@@ -195,7 +195,7 @@ fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(udf_fn::array_has(keys, key))
 }
 
-fn str_to_map(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn str_to_map(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     use crate::builtin::common::ScalarFunctionBuilder as F;
 
     let (strs, delims) = input.arguments.at_least_one()?;

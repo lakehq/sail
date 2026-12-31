@@ -182,7 +182,7 @@ pub struct AlterTable {
 }
 
 impl AlterTable {
-    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+    pub(crate) fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
         if let AlterTableOperation::AddCheckConstraint { expression, .. } = &self.operation {
             let slot = out.len() as u32;
             out.push(ScopedExpression {
@@ -194,13 +194,13 @@ impl AlterTable {
         }
     }
 
-    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
         if let AlterTableOperation::AddCheckConstraint { expression, .. } = &self.operation {
             out.push(*expression);
         }
     }
 
-    pub fn remap_expressions(
+    pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,
         origin: Origin,
@@ -239,7 +239,7 @@ impl AlterTable {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.table) && is_alter_table_operation_valid(graph, &self.operation)
     }
 }

@@ -10,7 +10,7 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{Result, internal_datafusion_err};
 use futures::{StreamExt, TryStreamExt, stream};
 use url::Url;
 
@@ -77,7 +77,7 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
             }
             let store = ctx.runtime_env().object_store(table_path)?;
             let base = Url::parse(table_path.object_store().as_str())
-                .map_err(|e| DataFusionError::Internal(format!("invalid object store URL: {e}")))?;
+                .map_err(|e| internal_datafusion_err!("invalid object store URL: {e}"))?;
             tasks.push((
                 root.clone(),
                 values.is_some(),
@@ -111,15 +111,13 @@ pub fn input_files_from_physical_plan(plan: &Arc<dyn ExecutionPlan>) -> Result<V
             && let Some(config) = ds.data_source().downcast_ref::<FileScanConfig>()
         {
             let base = Url::parse(config.object_store_url.as_str())
-                .map_err(|e| DataFusionError::Internal(format!("invalid object store URL: {e}")))?;
+                .map_err(|e| internal_datafusion_err!("invalid object store URL: {e}"))?;
             for group in &config.file_groups {
                 for file in group.files() {
                     let mut uri = base.clone();
                     uri.path_segments_mut()
                         .map_err(|()| {
-                            DataFusionError::Internal(
-                                "object store URL cannot be a base".to_string(),
-                            )
+                            internal_datafusion_err!("object store URL cannot be a base")
                         })?
                         .clear()
                         .extend(
@@ -195,9 +193,7 @@ async fn list_input_tasks(
                         let mut uri = base.clone();
                         uri.path_segments_mut()
                             .map_err(|()| {
-                                DataFusionError::Internal(
-                                    "object store URL cannot be a base".to_string(),
-                                )
+                                internal_datafusion_err!("object store URL cannot be a base")
                             })?
                             .clear()
                             .extend(meta.location.parts().map(|part| part.as_ref().to_string()));

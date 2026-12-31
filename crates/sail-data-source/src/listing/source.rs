@@ -15,12 +15,15 @@ use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{DFSchema, Result, Statistics, not_impl_err, plan_err};
+use datafusion_common::{
+    DFSchema, Result, Statistics, not_impl_err, plan_datafusion_err, plan_err,
+};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use datafusion_expr::Expr;
 use futures::TryStreamExt;
+use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
@@ -31,6 +34,7 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
+use sail_common_datafusion::utils::datetime::SparkZone;
 use url::Url;
 use uuid::Uuid;
 
@@ -40,6 +44,7 @@ use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
 };
 use crate::listing::partition_write::append_partition_directory;
+use crate::listing::planner::{plan_file_write_options, plan_listing_table_scan};
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
@@ -745,16 +750,9 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        crate::listing::planner::plan_listing_table_scan(
-            ctx, &source, projection, filters, limit, None,
-        )
-        .await?
-        .ok_or_else(|| {
-            datafusion_common::plan_datafusion_err!(
-                "expected ListingTableSource for {}",
-                self.name()
-            )
-        })
+        plan_listing_table_scan(ctx, &source, projection, filters, limit, None)
+            .await?
+            .ok_or_else(|| plan_datafusion_err!("expected ListingTableSource for {}", self.name()))
     }
 
     async fn create_physical_writer(
@@ -830,7 +828,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         if !partition_by.is_empty()
             && let Some(zone) = &partition_time_zone
         {
-            sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
+            SparkZone::parse(zone)?;
         }
         let write_format = T::write(ctx, options)?;
         let overwrite = match mode {
@@ -842,7 +840,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     FileWriteOverwriteMode::Full
                 } else {
                     let prefix = overwrite_static_partition.into_iter().try_fold(
-                        object_store::path::Path::default(),
+                        Path::default(),
                         |acc, (col, val)| {
                             let escaped = escape_path_name(&val);
                             append_partition_directory(acc, &col, &escaped)
@@ -912,13 +910,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             sort_by: sort_order,
         };
         let input_df_schema = DFSchema::try_from(input.schema())?;
-        crate::listing::planner::plan_file_write_options(
-            ctx,
-            &input_df_schema,
-            input,
-            &file_write_options,
-        )
-        .await
+        plan_file_write_options(ctx, &input_df_schema, input, &file_write_options).await
     }
 }
 

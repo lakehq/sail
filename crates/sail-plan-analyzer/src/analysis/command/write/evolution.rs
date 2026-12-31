@@ -3,7 +3,9 @@
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::{DataType, DataTypeId, Field, Origin, PlanGraph, SymbolTable};
+use sail_plan_core::graph::{
+    DataType, DataTypeId, Field, Origin, PlanGraph, SymbolId, SymbolTable,
+};
 
 /// Portable schema evolution output produced by merging proposed fields into a target schema.
 #[derive(Clone)]
@@ -18,73 +20,124 @@ pub struct EvolvedSchemaPlan {
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum SchemaEvolutionError {
     IncompatibleType {
-        field_name: sail_plan_core::graph::SymbolId,
+        field_name: SymbolId,
         target: DataTypeId,
         proposed: DataTypeId,
     },
     NestingDepthExceeded,
 }
 
-fn find_field_index_by_name(
-    symbols: &SymbolTable,
-    fields: &[Field],
-    name: sail_plan_core::graph::SymbolId,
+/// Computes an evolved portable target field list by applying `proposed_fields` onto
+/// `target_fields`, preserving existing field order and marking appended fields nullable.
+pub fn evolve_target_schema(
+    graph: &mut PlanGraph,
+    target_fields: &[Field],
+    proposed_fields: &[Field],
     case_sensitive: bool,
-) -> Option<usize> {
-    let mut found = None;
-    let mut i = 0usize;
-    while i < fields.len() && found.is_none() {
-        if symbols.matches(fields[i].name, name, case_sensitive) {
-            found = Some(i);
-        }
-        i += 1;
-    }
-    found
+    allow_type_widening: bool,
+) -> PlanResult<Result<EvolvedSchemaPlan, SchemaEvolutionError>> {
+    evolve_field_list(
+        graph,
+        target_fields,
+        proposed_fields,
+        case_sensitive,
+        allow_type_widening,
+        32,
+    )
 }
 
-fn widen_primitive_type(target: &DataType, proposed: &DataType) -> Option<DataType> {
-    match (target, proposed) {
-        (DataType::Int8, DataType::Int16) => Some(DataType::Int16),
-        (DataType::Int8 | DataType::Int16, DataType::Int32) => Some(DataType::Int32),
-        (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Int64) => {
-            Some(DataType::Int64)
-        }
-        (DataType::Float32, DataType::Float64) => Some(DataType::Float64),
-        (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Float64) => {
-            Some(DataType::Float64)
-        }
-        (
-            DataType::Decimal128 {
-                precision: p1,
-                scale: s1,
-            },
-            DataType::Decimal128 {
-                precision: p2,
-                scale: s2,
-            },
-        ) => {
-            let max_scale = if *s1 >= *s2 { *s1 } else { *s2 };
-            let int1 = (*p1 as i16) - (*s1 as i16);
-            let int2 = (*p2 as i16) - (*s2 as i16);
-            let max_int = if int1 >= int2 { int1 } else { int2 };
-            let needed_precision = max_int + (max_scale as i16);
-            #[expect(clippy::manual_range_contains)]
-            if needed_precision <= 38 && needed_precision >= 1 {
-                Some(DataType::Decimal128 {
-                    precision: needed_precision as u8,
-                    scale: max_scale,
-                })
-            } else {
-                None
+fn evolve_field_list(
+    graph: &mut PlanGraph,
+    target_fields: &[Field],
+    proposed_fields: &[Field],
+    case_sensitive: bool,
+    allow_type_widening: bool,
+    remaining_depth: u32,
+) -> PlanResult<Result<EvolvedSchemaPlan, SchemaEvolutionError>> {
+    evolve_field_list_at(
+        graph,
+        target_fields.to_vec(),
+        proposed_fields,
+        0,
+        false,
+        case_sensitive,
+        allow_type_widening,
+        remaining_depth,
+    )
+}
+
+fn evolve_field_list_at(
+    graph: &mut PlanGraph,
+    mut fields: Vec<Field>,
+    proposed_fields: &[Field],
+    proposed_index: usize,
+    mut changed: bool,
+    case_sensitive: bool,
+    allow_type_widening: bool,
+    remaining_depth: u32,
+) -> PlanResult<Result<EvolvedSchemaPlan, SchemaEvolutionError>> {
+    if proposed_index >= proposed_fields.len() {
+        return Ok(Ok(EvolvedSchemaPlan { fields, changed }));
+    }
+    let proposed = &proposed_fields[proposed_index];
+    let existing_index = find_field_index_by_name(
+        graph.symbols(),
+        fields.as_slice(),
+        proposed.name,
+        case_sensitive,
+    );
+    match existing_index {
+        Some(idx) => {
+            let target_field = fields[idx].clone();
+            match evolve_data_type(
+                graph,
+                target_field.name,
+                target_field.data_type,
+                proposed.data_type,
+                case_sensitive,
+                allow_type_widening,
+                remaining_depth,
+            )? {
+                Ok((updated_type, type_changed)) => {
+                    if type_changed {
+                        fields[idx].data_type = updated_type;
+                        changed = true;
+                    }
+                    evolve_field_list_at(
+                        graph,
+                        fields,
+                        proposed_fields,
+                        proposed_index + 1,
+                        changed,
+                        case_sensitive,
+                        allow_type_widening,
+                        remaining_depth,
+                    )
+                }
+                Err(err) => Ok(Err(err)),
             }
         }
-        _ => None,
+        None => {
+            let mut added = proposed.clone();
+            added.nullable = true;
+            fields.push(added);
+            evolve_field_list_at(
+                graph,
+                fields,
+                proposed_fields,
+                proposed_index + 1,
+                true,
+                case_sensitive,
+                allow_type_widening,
+                remaining_depth,
+            )
+        }
     }
 }
 
 fn evolve_data_type(
     graph: &mut PlanGraph,
-    field_name: sail_plan_core::graph::SymbolId,
+    field_name: SymbolId,
     target_id: DataTypeId,
     proposed_id: DataTypeId,
     case_sensitive: bool,
@@ -128,10 +181,10 @@ fn evolve_data_type(
         )? {
             Ok(evolved) => {
                 if evolved.changed {
-                    let new_id = graph.add_data_type(DataType::Struct {
+                    let updated_type_id = graph.add_data_type(DataType::Struct {
                         fields: evolved.fields,
                     })?;
-                    Ok(Ok((new_id, true)))
+                    Ok(Ok((updated_type_id, true)))
                 } else {
                     Ok(Ok((target_id, false)))
                 }
@@ -148,14 +201,15 @@ fn evolve_data_type(
                 allow_type_widening,
                 remaining_depth - 1,
             )? {
-                Ok((new_elem, elem_changed)) => {
-                    let new_null = t_item.nullable || p_item.nullable;
-                    if elem_changed || new_null != t_item.nullable {
+                Ok((updated_item_type, elem_changed)) => {
+                    let nullable = t_item.nullable || p_item.nullable;
+                    if elem_changed || nullable != t_item.nullable {
                         let mut updated = t_item;
-                        updated.data_type = new_elem;
-                        updated.nullable = new_null;
-                        let new_id = graph.add_data_type(DataType::List { item: updated })?;
-                        Ok(Ok((new_id, true)))
+                        updated.data_type = updated_item_type;
+                        updated.nullable = nullable;
+                        let updated_type_id =
+                            graph.add_data_type(DataType::List { item: updated })?;
+                        Ok(Ok((updated_type_id, true)))
                     } else {
                         Ok(Ok((target_id, false)))
                     }
@@ -165,8 +219,8 @@ fn evolve_data_type(
         }
         (t_other, p_other) => {
             if allow_type_widening && let Some(widened) = widen_primitive_type(&t_other, &p_other) {
-                let new_id = graph.add_data_type(widened)?;
-                return Ok(Ok((new_id, new_id != target_id)));
+                let widened_type_id = graph.add_data_type(widened)?;
+                return Ok(Ok((widened_type_id, widened_type_id != target_id)));
             }
             Ok(Err(SchemaEvolutionError::IncompatibleType {
                 field_name,
@@ -177,110 +231,67 @@ fn evolve_data_type(
     }
 }
 
-fn evolve_field_list_at(
-    graph: &mut PlanGraph,
-    mut fields: Vec<Field>,
-    proposed_fields: &[Field],
-    pi: usize,
-    mut changed: bool,
-    case_sensitive: bool,
-    allow_type_widening: bool,
-    remaining_depth: u32,
-) -> PlanResult<Result<EvolvedSchemaPlan, SchemaEvolutionError>> {
-    if pi >= proposed_fields.len() {
-        return Ok(Ok(EvolvedSchemaPlan { fields, changed }));
-    }
-    let proposed = &proposed_fields[pi];
-    let existing_index = find_field_index_by_name(
-        graph.symbols(),
-        fields.as_slice(),
-        proposed.name,
-        case_sensitive,
-    );
-    match existing_index {
-        Some(idx) => {
-            let target_field = fields[idx].clone();
-            match evolve_data_type(
-                graph,
-                target_field.name,
-                target_field.data_type,
-                proposed.data_type,
-                case_sensitive,
-                allow_type_widening,
-                remaining_depth,
-            )? {
-                Ok((new_ty, ty_changed)) => {
-                    if ty_changed {
-                        fields[idx].data_type = new_ty;
-                        changed = true;
-                    }
-                    evolve_field_list_at(
-                        graph,
-                        fields,
-                        proposed_fields,
-                        pi + 1,
-                        changed,
-                        case_sensitive,
-                        allow_type_widening,
-                        remaining_depth,
-                    )
-                }
-                Err(err) => Ok(Err(err)),
+fn widen_primitive_type(target: &DataType, proposed: &DataType) -> Option<DataType> {
+    match (target, proposed) {
+        (DataType::Int8, DataType::Int16) => Some(DataType::Int16),
+        (DataType::Int8 | DataType::Int16, DataType::Int32) => Some(DataType::Int32),
+        (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Int64) => {
+            Some(DataType::Int64)
+        }
+        (DataType::Float32, DataType::Float64) => Some(DataType::Float64),
+        (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Float64) => {
+            Some(DataType::Float64)
+        }
+        (
+            DataType::Decimal128 {
+                precision: target_precision,
+                scale: target_scale,
+            },
+            DataType::Decimal128 {
+                precision: proposed_precision,
+                scale: proposed_scale,
+            },
+        ) => {
+            let max_scale = if *target_scale >= *proposed_scale {
+                *target_scale
+            } else {
+                *proposed_scale
+            };
+            let target_int_digits = (*target_precision as i16) - (*target_scale as i16);
+            let proposed_int_digits = (*proposed_precision as i16) - (*proposed_scale as i16);
+            let max_int_digits = if target_int_digits >= proposed_int_digits {
+                target_int_digits
+            } else {
+                proposed_int_digits
+            };
+            let needed_precision = max_int_digits + (max_scale as i16);
+            #[expect(clippy::manual_range_contains)]
+            if needed_precision <= 38 && needed_precision >= 1 {
+                Some(DataType::Decimal128 {
+                    precision: needed_precision as u8,
+                    scale: max_scale,
+                })
+            } else {
+                None
             }
         }
-        None => {
-            let mut added = proposed.clone();
-            added.nullable = true;
-            fields.push(added);
-            evolve_field_list_at(
-                graph,
-                fields,
-                proposed_fields,
-                pi + 1,
-                true,
-                case_sensitive,
-                allow_type_widening,
-                remaining_depth,
-            )
-        }
+        _ => None,
     }
 }
 
-fn evolve_field_list(
-    graph: &mut PlanGraph,
-    target_fields: &[Field],
-    proposed_fields: &[Field],
+fn find_field_index_by_name(
+    symbols: &SymbolTable,
+    fields: &[Field],
+    name: SymbolId,
     case_sensitive: bool,
-    allow_type_widening: bool,
-    remaining_depth: u32,
-) -> PlanResult<Result<EvolvedSchemaPlan, SchemaEvolutionError>> {
-    evolve_field_list_at(
-        graph,
-        target_fields.to_vec(),
-        proposed_fields,
-        0,
-        false,
-        case_sensitive,
-        allow_type_widening,
-        remaining_depth,
-    )
-}
-
-/// Computes an evolved portable target field list by applying `proposed_fields` onto
-/// `target_fields`, preserving existing field order and marking appended fields nullable.
-pub fn evolve_target_schema(
-    graph: &mut PlanGraph,
-    target_fields: &[Field],
-    proposed_fields: &[Field],
-    case_sensitive: bool,
-    allow_type_widening: bool,
-) -> PlanResult<Result<EvolvedSchemaPlan, SchemaEvolutionError>> {
-    evolve_field_list(
-        graph,
-        target_fields,
-        proposed_fields,
-        case_sensitive,
-        allow_type_widening,
-        32,
-    )
+) -> Option<usize> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < fields.len() && found.is_none() {
+        if symbols.matches(fields[i].name, name, case_sensitive) {
+            found = Some(i);
+        }
+        i += 1;
+    }
+    found
 }

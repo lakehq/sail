@@ -6,7 +6,7 @@ use sail_function::scalar::csv::from_csv::FromCSV;
 use sail_function::scalar::csv::to_csv::ToCsv;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
-use crate::error::PlanResult;
+use crate::error::PlanFunctionResult;
 use crate::kernel::{BoundExpr, call_udf};
 
 fn from_csv(
@@ -14,7 +14,7 @@ fn from_csv(
         arguments,
         function_context,
     }: ScalarFunctionInput,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     let tz = function_context.plan_config.session_timezone.clone();
     Ok(call_udf(ScalarUDF::from(FromCSV::new(tz)), arguments))
 }
@@ -24,7 +24,7 @@ fn to_csv(
         arguments,
         function_context,
     }: ScalarFunctionInput,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     let tz = function_context.plan_config.session_timezone.clone();
     Ok(call_udf(ScalarUDF::from(ToCsv::new(tz)), arguments))
 }

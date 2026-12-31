@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::Field;
+use arrow::datatypes::{Field, Schema};
 use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
-use datafusion_common::DataFusionError;
+use datafusion_common::{Result as DataFusionResult, not_impl_err, plan_err};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
@@ -38,7 +38,7 @@ pub(crate) struct ResolvedWriteTarget {
     pub lake_source: Arc<dyn LakeSource>,
     pub source_info: SourceInfo,
     pub target: RowLevelTarget,
-    pub schema: Arc<arrow_schema::Schema>,
+    pub schema: Arc<Schema>,
     pub live_properties: Vec<(String, String)>,
     pub evolved_merge_fields: Option<Result<Vec<Field>, String>>,
 }
@@ -217,7 +217,7 @@ pub(crate) async fn resolve_row_level_target(
         resolved.initial_credentials,
     )
     .await?;
-    let catalog_schema = Arc::new(arrow_schema::Schema::new(
+    let catalog_schema = Arc::new(Schema::new(
         columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
     ));
     let partition_cols: Vec<String> = partition_by.into_iter().map(|p| p.column).collect();
@@ -372,7 +372,7 @@ pub(crate) async fn resolve_writable_table_or_lake_relation(
     manager: &CatalogManager,
     table_parts: &[String],
     allow_view: bool,
-) -> datafusion_common::Result<(TableStatus, Vec<String>, Vec<(String, String)>)> {
+) -> DataFusionResult<(TableStatus, Vec<String>, Vec<(String, String)>)> {
     match find_writable_table_or_lake_relation(session_ctx, manager, table_parts, allow_view).await
     {
         Ok(WritableTargetLookup::Found {
@@ -380,9 +380,9 @@ pub(crate) async fn resolve_writable_table_or_lake_relation(
             effective_parts,
             options,
         }) => Ok((*status, effective_parts, options)),
-        Ok(WritableTargetLookup::NotFound(error)) => Err(DataFusionError::Plan(error.to_string())),
-        Err(PlanServiceError::Unsupported(reason)) => Err(DataFusionError::NotImplemented(reason)),
-        Err(error) => Err(DataFusionError::Plan(error.to_string())),
+        Ok(WritableTargetLookup::NotFound(error)) => plan_err!("{error}"),
+        Err(PlanServiceError::Unsupported(reason)) => not_impl_err!("{reason}"),
+        Err(error) => plan_err!("{error}"),
     }
 }
 

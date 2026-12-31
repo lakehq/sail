@@ -5,13 +5,14 @@
 
 use std::collections::HashMap;
 
-use arrow_schema::{DataType as ArrowDataType, Field, FieldRef};
+use arrow_schema::FieldRef;
+use sail_common::metadata::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_plan_backend::arrow::data_type_from_arrow;
 use sail_plan_backend::registry::FunctionBindInput;
 use sail_plan_core::graph::{
-    BinaryOperator, CaseExpression, CastExpression, CastNaming, Deferred, Expression,
-    ExpressionFragment, ExpressionId, ExpressionKind, ExpressionProperties, Field as PortableField,
-    Origin, PlanContext, SymbolTable, UnaryOperator, ValueStore,
+    self, BinaryOperator, CaseExpression, CastExpression, CastNaming, Deferred, Expression,
+    ExpressionFragment, ExpressionId, ExpressionKind, ExpressionProperties, Origin, PlanContext,
+    SymbolTable, UnaryOperator, ValueStore,
 };
 
 use crate::kernel::scalar::common_branch_type;
@@ -21,8 +22,8 @@ use crate::kernel::scalar::common_branch_type;
 pub(crate) fn is_type_metadata_key(key: &str) -> bool {
     matches!(
         key,
-        sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY
-            | sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY
+        SAIL_SPARK_INTERVAL_METADATA_KEY
+            | SAIL_SPARK_UDT_METADATA_KEY
             | "ARROW:extension:name"
             | "ARROW:extension:metadata"
     )
@@ -33,16 +34,16 @@ pub(crate) fn is_type_metadata_key(key: &str) -> bool {
 /// non-type metadata for type-changing aggregates.
 pub(crate) fn preserve_aggregate_type_metadata(
     canonical: &str,
-    field: &Field,
+    field: &arrow_schema::Field,
     arg_fields: &[FieldRef],
-) -> Field {
+) -> arrow_schema::Field {
     let mut meta: HashMap<String, String> = field
         .metadata()
         .iter()
         .filter(|(k, _)| is_type_metadata_key(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let preserves_arg0 = matches!(
+    let preserves_first_argument = matches!(
         canonical,
         "min"
             | "max"
@@ -56,11 +57,11 @@ pub(crate) fn preserve_aggregate_type_metadata(
             | "sum"
             | "try_sum"
     );
-    if preserves_arg0
-        && let Some(arg0) = arg_fields.first()
-        && arg0.data_type() == field.data_type()
+    if preserves_first_argument
+        && let Some(first_argument) = arg_fields.first()
+        && first_argument.data_type() == field.data_type()
     {
-        for (k, v) in arg0.metadata() {
+        for (k, v) in first_argument.metadata() {
             if is_type_metadata_key(k) {
                 meta.entry(k.clone()).or_insert_with(|| v.clone());
             }
@@ -74,9 +75,9 @@ pub(crate) fn preserve_aggregate_type_metadata(
 /// logical return type matches the source argument type.
 pub(crate) fn preserve_scalar_type_metadata(
     canonical: &str,
-    field: &Field,
+    field: &arrow_schema::Field,
     arg_fields: &[FieldRef],
-) -> Field {
+) -> arrow_schema::Field {
     let mut meta: HashMap<String, String> = field
         .metadata()
         .iter()
@@ -108,7 +109,7 @@ pub(crate) fn preserve_scalar_type_metadata(
 pub(crate) fn try_build_safe_expansion(
     canonical: &str,
     input: &FunctionBindInput<'_>,
-    return_field: &Field,
+    return_field: &arrow_schema::Field,
 ) -> Option<ExpressionFragment> {
     if input.argument_lambdas.iter().any(Option::is_some) {
         return None;
@@ -120,14 +121,18 @@ pub(crate) fn try_build_safe_expansion(
     for (idx, field) in input.argument_fields.iter().enumerate() {
         let dt = data_type_from_arrow(&mut symbols, &mut data_types, field.data_type()).ok()?;
         let param_name = symbols.intern(&format!("__arg_{idx}")).ok()?;
-        param_fields.push(PortableField::new(param_name, dt, field.is_nullable()));
+        param_fields.push(graph::Field::new(param_name, dt, field.is_nullable()));
     }
     let ret_dt =
         data_type_from_arrow(&mut symbols, &mut data_types, return_field.data_type()).ok()?;
     let ret_name = symbols.intern(return_field.name()).ok()?;
     let cast_name = symbols.intern("cast").ok()?;
-    let bool_dt =
-        data_type_from_arrow(&mut symbols, &mut data_types, &ArrowDataType::Boolean).ok()?;
+    let bool_dt = data_type_from_arrow(
+        &mut symbols,
+        &mut data_types,
+        &arrow_schema::DataType::Boolean,
+    )
+    .ok()?;
     let bool_name = symbols.intern("bool").ok()?;
 
     let make_slot = |slot: u32, idx: usize| -> Expression {
@@ -152,7 +157,7 @@ pub(crate) fn try_build_safe_expansion(
                     operator: UnaryOperator::IsNull,
                     expression: ExpressionId(0),
                 },
-                field: Deferred::Ready(PortableField::new(bool_name, bool_dt, false)),
+                field: Deferred::Ready(graph::Field::new(bool_name, bool_dt, false)),
                 properties: Deferred::Ready(ExpressionProperties::pure_total()),
                 origin: Origin::none(),
             });
@@ -165,7 +170,7 @@ pub(crate) fn try_build_safe_expansion(
                     operator: UnaryOperator::IsNotNull,
                     expression: ExpressionId(0),
                 },
-                field: Deferred::Ready(PortableField::new(bool_name, bool_dt, false)),
+                field: Deferred::Ready(graph::Field::new(bool_name, bool_dt, false)),
                 properties: Deferred::Ready(ExpressionProperties::pure_total()),
                 origin: Origin::none(),
             });
@@ -173,7 +178,7 @@ pub(crate) fn try_build_safe_expansion(
         }
         "not"
             if input.argument_fields.len() == 1
-                && *input.argument_fields[0].data_type() == ArrowDataType::Boolean =>
+                && *input.argument_fields[0].data_type() == arrow_schema::DataType::Boolean =>
         {
             expressions.push(make_slot(0, 0));
             expressions.push(Expression {
@@ -181,7 +186,7 @@ pub(crate) fn try_build_safe_expansion(
                     operator: UnaryOperator::Not,
                     expression: ExpressionId(0),
                 },
-                field: Deferred::Ready(PortableField::new(
+                field: Deferred::Ready(graph::Field::new(
                     bool_name,
                     bool_dt,
                     input.argument_fields[0].is_nullable(),
@@ -205,9 +210,9 @@ pub(crate) fn try_build_safe_expansion(
             if common != *return_field.data_type() {
                 return None;
             }
-            // Avoid expanding when branch types contain Null/Complex/Interval metadata differences
-            // that require DataFusion's kernel cast handling.
-            if matches!(common, ArrowDataType::Null)
+            // Avoid expanding when branch types contain `Null`/Complex/Interval metadata differences
+            // that require DataFusion kernel cast handling.
+            if matches!(common, arrow_schema::DataType::Null)
                 || !input.argument_fields[1].metadata().is_empty()
                 || !input.argument_fields[2].metadata().is_empty()
             {
@@ -219,7 +224,7 @@ pub(crate) fn try_build_safe_expansion(
                     operator: UnaryOperator::IsNotNull,
                     expression: ExpressionId(0),
                 },
-                field: Deferred::Ready(PortableField::new(bool_name, bool_dt, false)),
+                field: Deferred::Ready(graph::Field::new(bool_name, bool_dt, false)),
                 properties: Deferred::Ready(ExpressionProperties::pure_total()),
                 origin: Origin::none(),
             }); // 1: a IS NOT NULL
@@ -236,7 +241,7 @@ pub(crate) fn try_build_safe_expansion(
                         naming: CastNaming::Cast,
                         is_try: false,
                     }),
-                    field: Deferred::Ready(PortableField::new(
+                    field: Deferred::Ready(graph::Field::new(
                         cast_name,
                         ret_dt,
                         input.argument_fields[1].is_nullable(),
@@ -263,7 +268,7 @@ pub(crate) fn try_build_safe_expansion(
                         naming: CastNaming::Cast,
                         is_try: false,
                     }),
-                    field: Deferred::Ready(PortableField::new(
+                    field: Deferred::Ready(graph::Field::new(
                         cast_name,
                         ret_dt,
                         input.argument_fields[2].is_nullable(),
@@ -282,9 +287,9 @@ pub(crate) fn try_build_safe_expansion(
                 kind: ExpressionKind::Case(CaseExpression {
                     operand: None,
                     when_then: vec![(ExpressionId(1), then_id)],
-                    else_expr: Some(else_id),
+                    else_expression: Some(else_id),
                 }),
-                field: Deferred::Ready(PortableField::new(
+                field: Deferred::Ready(graph::Field::new(
                     ret_name,
                     ret_dt,
                     return_field.is_nullable(),
@@ -299,11 +304,11 @@ pub(crate) fn try_build_safe_expansion(
                 && input.argument_fields[0].data_type() == input.argument_fields[1].data_type()
                 && !matches!(
                     input.argument_fields[0].data_type(),
-                    ArrowDataType::Null
-                        | ArrowDataType::Struct(_)
-                        | ArrowDataType::List(_)
-                        | ArrowDataType::LargeList(_)
-                        | ArrowDataType::Map(_, _)
+                    arrow_schema::DataType::Null
+                        | arrow_schema::DataType::Struct(_)
+                        | arrow_schema::DataType::List(_)
+                        | arrow_schema::DataType::LargeList(_)
+                        | arrow_schema::DataType::Map(_, _)
                 ) =>
         {
             expressions.push(make_slot(0, 0));
@@ -314,7 +319,7 @@ pub(crate) fn try_build_safe_expansion(
                     left: ExpressionId(0),
                     right: ExpressionId(1),
                 },
-                field: Deferred::Ready(PortableField::new(bool_name, bool_dt, false)),
+                field: Deferred::Ready(graph::Field::new(bool_name, bool_dt, false)),
                 properties: Deferred::Ready(ExpressionProperties::pure_total()),
                 origin: Origin::none(),
             });
@@ -333,7 +338,7 @@ pub(crate) fn try_build_safe_expansion(
         expressions,
         functions: Vec::new(),
         roots: vec![root],
-        output_field: Some(PortableField::new(
+        output_field: Some(graph::Field::new(
             ret_name,
             ret_dt,
             return_field.is_nullable(),

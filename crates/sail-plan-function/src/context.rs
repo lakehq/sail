@@ -3,59 +3,50 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use educe::Educe;
 use sail_common_datafusion::utils::datetime::{arrow_timezone_label, resolve_spark_timezone};
 use sail_plan_backend::registry::FunctionPolicyOptions;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
-pub enum DefaultTimestampType {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
+pub(crate) enum DefaultTimestampType {
+    #[default]
     TimestampLtz,
     #[expect(dead_code)]
     TimestampNtz,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
-pub enum MapKeyDedupPolicy {
+pub(crate) enum MapKeyDedupPolicy {
     #[default]
     Exception,
     LastWin,
 }
 
 /// Narrow operation-scoped context passed to built-in function binders and kernel factories.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FunctionContext {
-    pub session_timezone: Arc<str>,
-    pub session_timezone_id: Arc<str>,
-    pub default_timestamp_type: DefaultTimestampType,
-    pub session_user_id: String,
-    pub case_sensitive: bool,
-    pub ansi_mode: bool,
-    pub legacy_size_of_null: bool,
-    pub map_key_dedup_policy: MapKeyDedupPolicy,
-    pub legacy_allow_parameterless_count: bool,
-    pub json_generator_ignore_null_fields: bool,
-    pub operation_timestamp_microseconds: i64,
-}
-
-impl Default for FunctionContext {
-    fn default() -> Self {
-        Self {
-            session_timezone: Arc::from("UTC"),
-            session_timezone_id: Arc::from("UTC"),
-            default_timestamp_type: DefaultTimestampType::TimestampLtz,
-            session_user_id: "sail".to_string(),
-            case_sensitive: false,
-            ansi_mode: true,
-            legacy_size_of_null: true,
-            map_key_dedup_policy: MapKeyDedupPolicy::Exception,
-            legacy_allow_parameterless_count: false,
-            json_generator_ignore_null_fields: true,
-            operation_timestamp_microseconds: 0,
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Educe)]
+#[educe(Default)]
+pub(crate) struct FunctionContext {
+    #[educe(Default(expression = Arc::from("UTC")))]
+    pub(crate) session_timezone: Arc<str>,
+    #[educe(Default(expression = Arc::from("UTC")))]
+    pub(crate) session_timezone_id: Arc<str>,
+    pub(crate) default_timestamp_type: DefaultTimestampType,
+    #[educe(Default(expression = "sail".to_string()))]
+    pub(crate) session_user_id: String,
+    pub(crate) case_sensitive: bool,
+    #[educe(Default = true)]
+    pub(crate) ansi_mode: bool,
+    #[educe(Default = true)]
+    pub(crate) legacy_size_of_null: bool,
+    pub(crate) map_key_dedup_policy: MapKeyDedupPolicy,
+    pub(crate) legacy_allow_parameterless_count: bool,
+    #[educe(Default = true)]
+    pub(crate) json_generator_ignore_null_fields: bool,
+    pub(crate) operation_timestamp_microseconds: i64,
 }
 
 impl FunctionContext {
-    pub fn from_operation(
+    pub(crate) fn from_operation(
         ansi_mode: bool,
         session_timezone: &str,
         session_user_id: &str,
@@ -83,13 +74,13 @@ impl FunctionContext {
         ctx
     }
 
-    pub fn with_session_timezone(mut self, id: &str) -> Self {
+    pub(crate) fn with_session_timezone(mut self, id: &str) -> Self {
         self.session_timezone = Arc::from(resolve_spark_timezone(id).as_ref());
         self.session_timezone_id = Arc::from(id);
         self
     }
 
-    pub fn session_timezone_label(&self) -> Arc<str> {
+    pub(crate) fn session_timezone_label(&self) -> Arc<str> {
         match arrow_timezone_label(&self.session_timezone) {
             Cow::Borrowed(label) if label == self.session_timezone.as_ref() => {
                 Arc::clone(&self.session_timezone)

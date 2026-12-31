@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Schema};
+use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -12,7 +14,10 @@ use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
-use sail_plan_core::graph::{Aggregate, Deferred, ExpressionKind, FunctionKind, PlanGraph};
+use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
+use sail_plan_core::graph::{
+    Aggregate, AggregateOutputSlot, Deferred, ExpressionId, ExpressionKind, FunctionKind, PlanGraph,
+};
 
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
@@ -22,28 +27,14 @@ use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::kernel::sort::{build_physical_sort_exprs, pin_input_sort};
 use crate::registry::{
     AggregateFunctionKernelContext, BoundFunctionImplementation, BoundFunctionLookup,
-    FunctionKernels, parse_leased_udaf_id,
+    FunctionKernels, FunctionPolicyOptions, parse_leased_udaf_id,
 };
-
-enum AggOutputSlot {
-    Aggregate {
-        agg_idx: usize,
-        post_expr: Option<Arc<dyn PhysicalExpr>>,
-    },
-    Constant(Arc<dyn PhysicalExpr>),
-    Grouping {
-        arg_positions: Vec<usize>,
-        is_grouping_id: bool,
-        num_groups: usize,
-        duplicate_sets: bool,
-    },
-}
 
 /// Builds an `AggregateExec` (with optional post-projection for naming/post-expr/grouping visibility).
 pub fn build_aggregate_execution_plan(
     graph: &PlanGraph,
     agg: &Aggregate,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
     bound_functions: &dyn BoundFunctionLookup,
@@ -61,7 +52,7 @@ pub fn build_aggregate_execution_plan(
     })?;
     let group_expr = build_named_group_list(
         graph,
-        slot_mapping.flat_group_exprs.as_slice(),
+        slot_mapping.flat_group_expressions.as_slice(),
         expected_schema,
         agg.with_grouping_expressions,
         &input_schema,
@@ -146,7 +137,7 @@ pub fn build_aggregate_execution_plan(
             )));
         }
         let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
-        if definition.primitive.version != sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION {
+        if definition.primitive.version != BUILTIN_PRIMITIVE_VERSION {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name,
                 version: definition.primitive.version,
@@ -174,7 +165,7 @@ pub fn build_aggregate_execution_plan(
                 )));
             }
             let arg_positions: Vec<usize> = slot_mapping
-                .grouping_fn_arg_slots
+                .grouping_function_argument_slots
                 .get(idx)
                 .and_then(|slots| slots.as_ref())
                 .ok_or_else(|| {
@@ -209,8 +200,7 @@ pub fn build_aggregate_execution_plan(
             .position(|slot| {
                 matches!(
                     slot,
-                    sail_plan_core::graph::AggregateOutputSlot::AggregateExpr(a)
-                        if *a as usize == idx
+                    AggregateOutputSlot::AggregateExpression(a) if *a as usize == idx
                 )
             })
             .unwrap_or(idx);
@@ -317,9 +307,7 @@ pub fn build_aggregate_execution_plan(
             order_by,
             ansi_mode: graph.context().semantic.ansi_mode,
             session_timezone: session_timezone.clone(),
-            policy_options: crate::registry::FunctionPolicyOptions::from_semantic(
-                &graph.context().semantic,
-            ),
+            policy_options: FunctionPolicyOptions::from_semantic(&graph.context().semantic),
             bound_function,
         };
         let kernel = kernels.build_aggregate_kernel(
@@ -335,13 +323,13 @@ pub fn build_aggregate_execution_plan(
                 filter_exprs.push(kernel.filter);
                 output_slots.push(AggOutputSlot::Aggregate {
                     agg_idx,
-                    post_expr: kernel.post_expr,
+                    post_expression: kernel.post_expression,
                 });
             }
             None => {
                 output_slots.push(AggOutputSlot::Constant(
                     kernel
-                        .post_expr
+                        .post_expression
                         .unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::Null))),
                 ));
             }
@@ -351,7 +339,7 @@ pub fn build_aggregate_execution_plan(
     // Ensure global aggregates with only constant-folded outputs still emit one row.
     if aggr_exprs.is_empty() && num_groups == 0 {
         let dummy = AggregateExprBuilder::new(
-            datafusion::functions_aggregate::count::count_udaf(),
+            count_udaf(),
             vec![Arc::new(Literal::new(ScalarValue::Int64(Some(1))))],
         )
         .schema(Arc::clone(&input_schema))
@@ -380,7 +368,7 @@ pub fn build_aggregate_execution_plan(
             let mut layer_filter_exprs = filter_exprs.clone();
             if layer_aggr_exprs.is_empty() && active_num_groups == 0 {
                 let dummy = AggregateExprBuilder::new(
-                    datafusion::functions_aggregate::count::count_udaf(),
+                    count_udaf(),
                     vec![Arc::new(Literal::new(ScalarValue::Int64(Some(1))))],
                 )
                 .schema(Arc::clone(&input_schema))
@@ -404,7 +392,7 @@ pub fn build_aggregate_execution_plan(
             for (out_i, out_slot) in slot_mapping.output_slots.iter().enumerate() {
                 let expected_field = expected_schema.field(out_i);
                 let phys: Arc<dyn PhysicalExpr> = match *out_slot {
-                    sail_plan_core::graph::AggregateOutputSlot::GroupingExpr(g) => {
+                    AggregateOutputSlot::GroupingExpression(g) => {
                         let g = g as usize;
                         match active_indices[g] {
                             Some(active_pos) => {
@@ -414,14 +402,17 @@ pub fn build_aggregate_execution_plan(
                             None => Arc::clone(&null_expr[g].0),
                         }
                     }
-                    sail_plan_core::graph::AggregateOutputSlot::AggregateExpr(a) => {
+                    AggregateOutputSlot::AggregateExpression(a) => {
                         match &output_slots[a as usize] {
-                            AggOutputSlot::Aggregate { agg_idx, post_expr } => {
+                            AggOutputSlot::Aggregate {
+                                agg_idx,
+                                post_expression,
+                            } => {
                                 let col_idx = active_num_groups + *agg_idx;
                                 let src_field = agg_schema.field(col_idx);
                                 let col: Arc<dyn PhysicalExpr> =
                                     Arc::new(Column::new(src_field.name(), col_idx));
-                                match post_expr {
+                                match post_expression {
                                     Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
                                     None => col,
                                 }
@@ -482,39 +473,40 @@ pub fn build_aggregate_execution_plan(
         for (out_i, out_slot) in slot_mapping.output_slots.iter().enumerate() {
             let expected_field = expected_schema.field(out_i);
             let phys: Arc<dyn PhysicalExpr> = match *out_slot {
-                sail_plan_core::graph::AggregateOutputSlot::GroupingExpr(g) => {
+                AggregateOutputSlot::GroupingExpression(g) => {
                     let g = g as usize;
                     let src_field = agg_schema.field(g);
                     Arc::new(Column::new(src_field.name(), g))
                 }
-                sail_plan_core::graph::AggregateOutputSlot::AggregateExpr(a) => {
-                    match &output_slots[a as usize] {
-                        AggOutputSlot::Aggregate { agg_idx, post_expr } => {
-                            let agg_col_idx = agg_col_base + *agg_idx;
-                            let src_field = agg_schema.field(agg_col_idx);
-                            let col: Arc<dyn PhysicalExpr> =
-                                Arc::new(Column::new(src_field.name(), agg_col_idx));
-                            match post_expr {
-                                Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
-                                None => col,
-                            }
+                AggregateOutputSlot::AggregateExpression(a) => match &output_slots[a as usize] {
+                    AggOutputSlot::Aggregate {
+                        agg_idx,
+                        post_expression,
+                    } => {
+                        let agg_col_idx = agg_col_base + *agg_idx;
+                        let src_field = agg_schema.field(agg_col_idx);
+                        let col: Arc<dyn PhysicalExpr> =
+                            Arc::new(Column::new(src_field.name(), agg_col_idx));
+                        match post_expression {
+                            Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
+                            None => col,
                         }
-                        AggOutputSlot::Constant(expr) => Arc::clone(expr),
-                        AggOutputSlot::Grouping {
-                            arg_positions,
-                            is_grouping_id,
-                            num_groups,
-                            duplicate_sets,
-                        } => build_grouping_bitmask_expr(
-                            &agg_schema,
-                            *num_groups,
-                            arg_positions,
-                            *is_grouping_id,
-                            *duplicate_sets,
-                            expected_field.data_type(),
-                        )?,
                     }
-                }
+                    AggOutputSlot::Constant(expr) => Arc::clone(expr),
+                    AggOutputSlot::Grouping {
+                        arg_positions,
+                        is_grouping_id,
+                        num_groups,
+                        duplicate_sets,
+                    } => build_grouping_bitmask_expr(
+                        &agg_schema,
+                        *num_groups,
+                        arg_positions,
+                        *is_grouping_id,
+                        *duplicate_sets,
+                        expected_field.data_type(),
+                    )?,
+                },
             };
             proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
         }
@@ -527,6 +519,20 @@ pub fn build_aggregate_execution_plan(
     } else {
         Ok(UnionExec::try_new(layer_plans)?)
     }
+}
+
+enum AggOutputSlot {
+    Aggregate {
+        agg_idx: usize,
+        post_expression: Option<Arc<dyn PhysicalExpr>>,
+    },
+    Constant(Arc<dyn PhysicalExpr>),
+    Grouping {
+        arg_positions: Vec<usize>,
+        is_grouping_id: bool,
+        num_groups: usize,
+        duplicate_sets: bool,
+    },
 }
 
 fn substitute_slot_column(
@@ -583,18 +589,18 @@ fn partition_duplicate_grouping_sets(groups: &[Vec<bool>]) -> Vec<Vec<Vec<bool>>
 }
 
 fn build_grouping_bitmask_expr(
-    agg_schema: &arrow_schema::Schema,
+    agg_schema: &Schema,
     num_groups: usize,
     arg_positions: &[usize],
     is_grouping_id: bool,
     duplicate_sets: bool,
-    target_type: &arrow_schema::DataType,
+    target_type: &DataType,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
     let grouping_id_field = agg_schema.field(num_groups);
     let raw_col: Arc<dyn PhysicalExpr> =
         Arc::new(Column::new(grouping_id_field.name(), num_groups));
     let grouping_u64: Arc<dyn PhysicalExpr> =
-        Arc::new(CastExpr::new(raw_col, arrow_schema::DataType::UInt64, None));
+        Arc::new(CastExpr::new(raw_col, DataType::UInt64, None));
     let expr_u64: Arc<dyn PhysicalExpr> = if !is_grouping_id {
         let pos = arg_positions[0];
         let bitmap_index = num_groups - 1 - pos;
@@ -673,10 +679,10 @@ fn build_grouping_bitmask_expr(
 
 fn build_named_group_list(
     graph: &PlanGraph,
-    ids: &[sail_plan_core::graph::ExpressionId],
-    expected_schema: &arrow_schema::Schema,
+    ids: &[ExpressionId],
+    expected_schema: &Schema,
     with_grouping_expressions: bool,
-    input_schema: &Arc<arrow_schema::Schema>,
+    input_schema: &Arc<Schema>,
     kernels: &dyn FunctionKernels,
     bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Vec<(Arc<dyn PhysicalExpr>, String)>> {

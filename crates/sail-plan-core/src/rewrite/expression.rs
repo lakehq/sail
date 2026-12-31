@@ -174,6 +174,32 @@ pub fn walk_expression_unique<V: ExpressionVisitor>(
     walk_expressions_unique(graph, &[root], visitor)
 }
 
+/// Collects all unique `AttributeId` values referenced by an expression DAG.
+pub fn collect_referenced_attributes(
+    graph: &PlanGraph,
+    root: ExpressionId,
+) -> PlanResult<Vec<AttributeId>> {
+    let mut visitor = CollectReferencedAttributesVisitor {
+        attributes: Vec::new(),
+    };
+    walk_expression_unique(graph, root, &mut visitor)?;
+    Ok(visitor.attributes)
+}
+
+/// Appends `id` to `attributes` if it is not already present.
+pub fn push_unique_attribute(attributes: &mut Vec<AttributeId>, id: AttributeId) {
+    if !attributes.contains(&id) {
+        attributes.push(id);
+    }
+}
+
+/// Appends all unique attribute IDs from `source` into `target`.
+pub fn push_unique_attributes(target: &mut Vec<AttributeId>, source: &[AttributeId]) {
+    for &id in source {
+        push_unique_attribute(target, id);
+    }
+}
+
 struct CollectReferencedAttributesVisitor {
     attributes: Vec<AttributeId>,
 }
@@ -201,31 +227,5 @@ impl ExpressionVisitor for CollectReferencedAttributesVisitor {
             },
             _ => Ok(WalkControl::Continue),
         }
-    }
-}
-
-/// Collects all unique `AttributeId` values referenced by an expression DAG.
-pub fn collect_referenced_attributes(
-    graph: &PlanGraph,
-    root: ExpressionId,
-) -> PlanResult<Vec<AttributeId>> {
-    let mut visitor = CollectReferencedAttributesVisitor {
-        attributes: Vec::new(),
-    };
-    walk_expression_unique(graph, root, &mut visitor)?;
-    Ok(visitor.attributes)
-}
-
-/// Appends `id` to `attributes` if it is not already present.
-pub fn push_unique_attribute(attributes: &mut Vec<AttributeId>, id: AttributeId) {
-    if !attributes.contains(&id) {
-        attributes.push(id);
-    }
-}
-
-/// Appends all unique attribute IDs from `source` into `target`.
-pub fn push_unique_attributes(target: &mut Vec<AttributeId>, source: &[AttributeId]) {
-    for &id in source {
-        push_unique_attribute(target, id);
     }
 }

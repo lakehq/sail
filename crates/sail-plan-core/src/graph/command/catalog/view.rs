@@ -98,14 +98,14 @@ fn are_view_columns_valid(graph: &PlanGraph, cols: &Option<Vec<ViewColumnDefinit
 }
 
 impl ListViews {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_optional_name_valid(graph, &self.database)
             && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl CreateView {
-    pub fn remap_relations(
+    pub(crate) fn remap_relations(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         origin: Origin,
@@ -122,7 +122,7 @@ impl CreateView {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.view)
             && is_symbol_valid(graph, self.definition_sql)
             && is_relation_valid(graph, self.input)
@@ -133,13 +133,13 @@ impl CreateView {
 }
 
 impl DropView {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.view)
     }
 }
 
 impl AlterView {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         if !is_name_valid(graph, &self.view) {
             return false;
         }
@@ -151,7 +151,7 @@ impl AlterView {
 }
 
 impl CreateTemporaryView {
-    pub fn remap_relations(
+    pub(crate) fn remap_relations(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         origin: Origin,
@@ -168,7 +168,7 @@ impl CreateTemporaryView {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_symbol_valid(graph, self.view)
             && is_relation_valid(graph, self.input)
             && are_view_columns_valid(graph, &self.columns)
@@ -178,7 +178,7 @@ impl CreateTemporaryView {
 }
 
 impl DropTemporaryView {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_symbol_valid(graph, self.view)
     }
 }

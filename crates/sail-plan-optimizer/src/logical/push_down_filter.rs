@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     AttributeId, BinaryOperator, ColumnReference, DataType, DataTypeId, Deferred, Expression,
-    ExpressionId, ExpressionKind, Filter, Join, JoinKeyPair, JoinKind, PlanGraph, Project,
-    Relation, RelationId, RelationKind, RelationSchema, SelectItem, SymbolId,
+    ExpressionId, ExpressionKind, Filter, Join, JoinCondition, JoinKeyPair, JoinKind, Origin,
+    PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema, SelectItem, SymbolId,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, collect_referenced_attributes, combine_and,
@@ -323,7 +323,7 @@ impl PushDownFilterRelationRewriter {
         input: RelationId,
         side_only: &[ExpressionId],
         side_schema: RelationSchema,
-        filter_origin: sail_plan_core::graph::Origin,
+        filter_origin: Origin,
     ) -> PlanResult<RelationId> {
         let Some(pred) = combine_conjuncts(
             graph,
@@ -346,15 +346,15 @@ impl PushDownFilterRelationRewriter {
         })
     }
 
-    fn maybe_apply_new_equi_keys(
+    fn maybe_apply_equi_keys(
         &mut self,
-        cond: &mut sail_plan_core::graph::JoinCondition,
+        cond: &mut JoinCondition,
         kind: &mut JoinKind,
-        new_equi: Vec<JoinKeyPair>,
+        extracted_equi_keys: Vec<JoinKeyPair>,
     ) {
-        if !new_equi.is_empty() {
+        if !extracted_equi_keys.is_empty() {
             self.changed = true;
-            for pair in new_equi {
+            for pair in extracted_equi_keys {
                 cond.equi_keys.push(pair);
             }
             if *kind == JoinKind::Cross {
@@ -366,10 +366,10 @@ impl PushDownFilterRelationRewriter {
     fn maybe_merge_join_residuals(
         &mut self,
         graph: &mut PlanGraph,
-        cond: &mut sail_plan_core::graph::JoinCondition,
+        cond: &mut JoinCondition,
         kind: &mut JoinKind,
         join_residuals: &[ExpressionId],
-        filter_origin: sail_plan_core::graph::Origin,
+        filter_origin: Origin,
     ) -> PlanResult<()> {
         let Some(res_pred) = combine_conjuncts(
             graph,
@@ -405,7 +405,7 @@ impl PushDownFilterRelationRewriter {
         join_id: RelationId,
         top_residuals: &[ExpressionId],
         join_schema: Deferred<RelationSchema>,
-        filter_origin: sail_plan_core::graph::Origin,
+        filter_origin: Origin,
     ) -> PlanResult<RelationId> {
         let Some(top_pred) = combine_conjuncts(
             graph,
@@ -432,9 +432,9 @@ impl PushDownFilterRelationRewriter {
         graph: &mut PlanGraph,
         join: Join,
         join_schema: Deferred<RelationSchema>,
-        join_origin: sail_plan_core::graph::Origin,
+        join_origin: Origin,
         predicate: ExpressionId,
-        filter_origin: sail_plan_core::graph::Origin,
+        filter_origin: Origin,
     ) -> PlanResult<RelationId> {
         let Deferred::Ready(mut cond) = join.condition else {
             return Err(PlanError::ConstraintViolation {
@@ -449,50 +449,40 @@ impl PushDownFilterRelationRewriter {
             .clone();
         let conjuncts = split_conjuncts(graph, predicate)?;
         let is_inner_or_cross = is_inner_or_cross_join(join.kind);
-        let mut left_only = Vec::new();
-        let mut right_only = Vec::new();
-        let mut new_equi = Vec::new();
-        let mut join_residuals = Vec::new();
-        let mut top_residuals = Vec::new();
-        classify_join_filter_conjuncts(
+        let classified = classify_join_filter_conjuncts(
             graph,
             conjuncts.as_slice(),
             &left_schema,
             &right_schema,
             is_inner_or_cross,
-            &mut left_only,
-            &mut right_only,
-            &mut new_equi,
-            &mut join_residuals,
-            &mut top_residuals,
         )?;
-        let new_left = self.maybe_wrap_side_filter(
+        let filtered_left = self.maybe_wrap_side_filter(
             graph,
             join.left,
-            left_only.as_slice(),
+            classified.left_only.as_slice(),
             left_schema,
             filter_origin,
         )?;
-        let new_right = self.maybe_wrap_side_filter(
+        let filtered_right = self.maybe_wrap_side_filter(
             graph,
             join.right,
-            right_only.as_slice(),
+            classified.right_only.as_slice(),
             right_schema,
             filter_origin,
         )?;
         let mut kind = join.kind;
-        self.maybe_apply_new_equi_keys(&mut cond, &mut kind, new_equi);
+        self.maybe_apply_equi_keys(&mut cond, &mut kind, classified.equi_keys);
         self.maybe_merge_join_residuals(
             graph,
             &mut cond,
             &mut kind,
-            join_residuals.as_slice(),
+            classified.join_residuals.as_slice(),
             filter_origin,
         )?;
         let join_id = graph.add_relation_detached(Relation {
             kind: RelationKind::Join(Join {
-                left: new_left,
-                right: new_right,
+                left: filtered_left,
+                right: filtered_right,
                 kind,
                 condition: Deferred::Ready(cond),
                 join_data_type: join.join_data_type,
@@ -504,11 +494,19 @@ impl PushDownFilterRelationRewriter {
         self.maybe_wrap_top_filter(
             graph,
             join_id,
-            top_residuals.as_slice(),
+            classified.top_residuals.as_slice(),
             join_schema,
             filter_origin,
         )
     }
+}
+
+struct ClassifiedJoinConjuncts {
+    left_only: Vec<ExpressionId>,
+    right_only: Vec<ExpressionId>,
+    equi_keys: Vec<JoinKeyPair>,
+    join_residuals: Vec<ExpressionId>,
+    top_residuals: Vec<ExpressionId>,
 }
 
 fn is_inner_or_cross_join(kind: JoinKind) -> bool {
@@ -531,7 +529,7 @@ fn try_extract_join_equi_pair(
     right_schema: &RelationSchema,
 ) -> Option<JoinKeyPair> {
     let expr = graph.expression(expr_id)?;
-    let (null_safe, lhs, rhs) = match expr.kind {
+    let (null_safe, left_expr, right_expr) = match expr.kind {
         ExpressionKind::Binary {
             operator: BinaryOperator::Equal,
             left,
@@ -544,75 +542,80 @@ fn try_extract_join_equi_pair(
         } => (true, left, right),
         _ => return None,
     };
-    let lhs_refs = collect_referenced_attributes(graph, lhs).ok()?;
-    let rhs_refs = collect_referenced_attributes(graph, rhs).ok()?;
-    if lhs_refs.is_empty() || rhs_refs.is_empty() {
+    let left_refs = collect_referenced_attributes(graph, left_expr).ok()?;
+    let right_refs = collect_referenced_attributes(graph, right_expr).ok()?;
+    if left_refs.is_empty() || right_refs.is_empty() {
         return None;
     }
-    if all_attrs_in_schema(lhs_refs.as_slice(), left_schema)
-        && all_attrs_in_schema(rhs_refs.as_slice(), right_schema)
+    if all_attrs_in_schema(left_refs.as_slice(), left_schema)
+        && all_attrs_in_schema(right_refs.as_slice(), right_schema)
     {
         return Some(JoinKeyPair {
-            left: lhs,
-            right: rhs,
+            left: left_expr,
+            right: right_expr,
             null_safe,
         });
     }
-    if all_attrs_in_schema(lhs_refs.as_slice(), right_schema)
-        && all_attrs_in_schema(rhs_refs.as_slice(), left_schema)
+    if all_attrs_in_schema(left_refs.as_slice(), right_schema)
+        && all_attrs_in_schema(right_refs.as_slice(), left_schema)
     {
         return Some(JoinKeyPair {
-            left: rhs,
-            right: lhs,
+            left: right_expr,
+            right: left_expr,
             null_safe,
         });
     }
     None
 }
 
-#[expect(clippy::too_many_arguments)]
 fn classify_join_filter_conjuncts(
     graph: &PlanGraph,
     conjuncts: &[ExpressionId],
     left_schema: &RelationSchema,
     right_schema: &RelationSchema,
     is_inner_or_cross: bool,
-    left_only: &mut Vec<ExpressionId>,
-    right_only: &mut Vec<ExpressionId>,
-    new_equi: &mut Vec<JoinKeyPair>,
-    join_residuals: &mut Vec<ExpressionId>,
-    top_residuals: &mut Vec<ExpressionId>,
-) -> PlanResult<()> {
-    for &c in conjuncts {
-        if !is_pure_total_expression(graph, c) {
+) -> PlanResult<ClassifiedJoinConjuncts> {
+    let mut left_only = Vec::new();
+    let mut right_only = Vec::new();
+    let mut equi_keys = Vec::new();
+    let mut join_residuals = Vec::new();
+    let mut top_residuals = Vec::new();
+    for &conjunct in conjuncts {
+        if !is_pure_total_expression(graph, conjunct) {
             if is_inner_or_cross {
-                join_residuals.push(c);
+                join_residuals.push(conjunct);
             } else {
-                top_residuals.push(c);
+                top_residuals.push(conjunct);
             }
         } else {
-            let refs = collect_referenced_attributes(graph, c)?;
+            let refs = collect_referenced_attributes(graph, conjunct)?;
             if refs.is_empty() {
-                left_only.push(c);
+                left_only.push(conjunct);
             } else {
                 let all_left = all_attrs_in_schema(refs.as_slice(), left_schema);
                 let all_right = all_attrs_in_schema(refs.as_slice(), right_schema);
                 if all_left && !all_right {
-                    left_only.push(c);
+                    left_only.push(conjunct);
                 } else if is_inner_or_cross && all_right && !all_left {
-                    right_only.push(c);
+                    right_only.push(conjunct);
                 } else if is_inner_or_cross
                     && let Some(pair) =
-                        try_extract_join_equi_pair(graph, c, left_schema, right_schema)
+                        try_extract_join_equi_pair(graph, conjunct, left_schema, right_schema)
                 {
-                    new_equi.push(pair);
+                    equi_keys.push(pair);
                 } else if is_inner_or_cross {
-                    join_residuals.push(c);
+                    join_residuals.push(conjunct);
                 } else {
-                    top_residuals.push(c);
+                    top_residuals.push(conjunct);
                 }
             }
         }
     }
-    Ok(())
+    Ok(ClassifiedJoinConjuncts {
+        left_only,
+        right_only,
+        equi_keys,
+        join_residuals,
+        top_residuals,
+    })
 }

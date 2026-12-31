@@ -4,69 +4,71 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
+use arrow_schema::Schema;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::{Expr, lit};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::MergeAssignment;
 use sail_logical_plan::row_level::rebuild_row_level_struct;
+use sail_plan_analyzer::analysis::{MergeClauseOrderViolation, check_merge_clause_order};
 use sail_plan_core::graph::{Assignment, MergeClause, PlanGraph, RelationSchema};
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::symbol_strings;
 use crate::services::command::write::assignment::{
-    DefaultColumnContext, build_write_graph_expr, resolve_default_column_from_analyzed,
+    DefaultColumnContext, build_write_expression, resolve_default_column_from_analyzed,
 };
 use crate::services::command::write::merge::preparation::bind_merge_expression;
 use crate::services::command::write::{has_default_expression, is_default_expression};
 
 type GroupedMergeAssignments = Vec<(String, Vec<(Vec<String>, Expr)>)>;
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "merge assignment construction requires operation, graph, schemas, and alignment policies"
-)]
+pub(crate) struct MergeUpdateAssignmentContext<'a> {
+    pub original_target_schema: &'a Arc<Schema>,
+    pub evolved_target_schema: &'a Arc<Schema>,
+    pub write_fields: &'a [Field],
+    pub evolved_target_names: &'a [String],
+    pub target_bindings: &'a HashMap<String, Expr>,
+    pub target_alias: Option<&'a str>,
+    pub target_table_name: &'a [String],
+    pub parsed_target_identifier: &'a [String],
+    pub iceberg_evolution: bool,
+    pub with_schema_evolution: bool,
+    pub analyzed_defaults: &'a HashMap<String, Expr>,
+}
+
 pub(crate) fn build_merge_update_assignments(
     op: &PlanningOperation,
     graph: &PlanGraph,
     assignments: &[Assignment],
-    original_target_schema: &Arc<arrow_schema::Schema>,
-    evolved_target_schema: &Arc<arrow_schema::Schema>,
-    scope_arrow_schema: &Arc<arrow_schema::Schema>,
+    scope_arrow_schema: &Arc<Schema>,
     scope_rel_schema: &RelationSchema,
-    write_fields: &[Field],
-    evolved_target_names: &[String],
-    target_bindings: &HashMap<String, datafusion_expr::Expr>,
-    target_alias: Option<&str>,
-    target_table_name: &[String],
-    parsed_target_identifier: &[String],
-    iceberg_evolution: bool,
-    with_schema_evolution: bool,
-    analyzed_defaults: &HashMap<String, datafusion_expr::Expr>,
+    ctx: &MergeUpdateAssignmentContext<'_>,
 ) -> PlanServiceResult<Vec<MergeAssignment>> {
     let mut groups: GroupedMergeAssignments = Vec::new();
     for assignment in assignments {
         let parts = symbol_strings(graph, assignment.column.parts())?;
         let (target_col, path, found_in_schema) = merge_update_target(
             &parts,
-            target_alias,
-            target_table_name,
-            parsed_target_identifier,
-            evolved_target_names,
-            original_target_schema,
-            Some(write_fields),
+            ctx.target_alias,
+            ctx.target_table_name,
+            ctx.parsed_target_identifier,
+            ctx.evolved_target_names,
+            ctx.original_target_schema,
+            Some(ctx.write_fields),
             op.config.case_sensitive,
         )?;
-        if !found_in_schema && (iceberg_evolution || !with_schema_evolution) {
+        if !found_in_schema && (ctx.iceberg_evolution || !ctx.with_schema_evolution) {
             return Err(PlanServiceError::InvalidInput(format!(
                 "Cannot resolve MERGE target column `{target_col}`"
             )));
         }
         let val = if path.is_empty() && is_default_expression(graph, assignment.value) {
-            if let Ok(field) = evolved_target_schema.field_with_name(&target_col) {
+            if let Ok(field) = ctx.evolved_target_schema.field_with_name(&target_col) {
                 resolve_default_column_from_analyzed(
                     field,
-                    analyzed_defaults,
+                    ctx.analyzed_defaults,
                     DefaultColumnContext::MergeUpdate,
                 )?
             } else {
@@ -78,7 +80,7 @@ pub(crate) fn build_merge_update_assignments(
                     .to_string(),
             ));
         } else {
-            build_write_graph_expr(
+            build_write_expression(
                 op,
                 graph,
                 assignment.value,
@@ -87,7 +89,7 @@ pub(crate) fn build_merge_update_assignments(
                 None,
             )?
         };
-        let val = bind_merge_expression(val, target_bindings)?;
+        let val = bind_merge_expression(val, ctx.target_bindings)?;
 
         if let Some((_, list)) = groups
             .iter_mut()
@@ -116,7 +118,8 @@ pub(crate) fn build_merge_update_assignments(
         {
             val.clone()
         } else {
-            let idx = evolved_target_names
+            let idx = ctx
+                .evolved_target_names
                 .iter()
                 .position(|n| are_merge_names_equal(n, &column, op.config.case_sensitive))
                 .ok_or_else(|| {
@@ -124,15 +127,15 @@ pub(crate) fn build_merge_update_assignments(
                         "Cannot resolve MERGE target column `{column}`"
                     ))
                 })?;
-            let data_type = write_fields.get(idx).map_or_else(
-                || evolved_target_schema.field(idx).data_type(),
+            let data_type = ctx.write_fields.get(idx).map_or_else(
+                || ctx.evolved_target_schema.field(idx).data_type(),
                 Field::data_type,
             );
             let target_col_expr = bind_merge_expression(
-                datafusion_expr::Expr::Column(Column::from_name(
-                    evolved_target_schema.field(idx).name(),
+                Expr::Column(Column::from_name(
+                    ctx.evolved_target_schema.field(idx).name(),
                 )),
-                target_bindings,
+                ctx.target_bindings,
             )?;
             rebuild_row_level_struct(target_col_expr, data_type, &col_assignments)?
         };
@@ -158,34 +161,26 @@ pub(crate) fn merge_name_key(name: &str, case_sensitive: bool) -> String {
 }
 
 pub(crate) fn validate_merge_clause_order(clauses: &[MergeClause]) -> PlanServiceResult<()> {
-    sail_plan_analyzer::analysis::check_merge_clause_order(clauses).map_err(|violation| {
-        match violation {
-            sail_plan_analyzer::analysis::MergeClauseOrderViolation::Matched => {
-                PlanServiceError::InvalidInput(
-                    "[NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION] When there are more than one MATCHED clauses in a MERGE statement, only the last MATCHED clause can omit the condition.".to_string(),
-                )
-            }
-            sail_plan_analyzer::analysis::MergeClauseOrderViolation::NotMatchedBySource => {
-                PlanServiceError::InvalidInput(
-                    "[NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED BY SOURCE clauses in a MERGE statement, only the last NOT MATCHED BY SOURCE clause can omit the condition.".to_string(),
-                )
-            }
-            sail_plan_analyzer::analysis::MergeClauseOrderViolation::NotMatchedByTarget => {
-                PlanServiceError::InvalidInput(
-                    "[NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED [BY TARGET] clauses in a MERGE statement, only the last NOT MATCHED [BY TARGET] clause can omit the condition.".to_string(),
-                )
-            }
-        }
+    check_merge_clause_order(clauses).map_err(|violation| match violation {
+        MergeClauseOrderViolation::Matched => PlanServiceError::InvalidInput(
+            "[NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION] When there are more than one MATCHED clauses in a MERGE statement, only the last MATCHED clause can omit the condition.".to_string(),
+        ),
+        MergeClauseOrderViolation::NotMatchedBySource => PlanServiceError::InvalidInput(
+            "[NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED BY SOURCE clauses in a MERGE statement, only the last NOT MATCHED BY SOURCE clause can omit the condition.".to_string(),
+        ),
+        MergeClauseOrderViolation::NotMatchedByTarget => PlanServiceError::InvalidInput(
+            "[NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED [BY TARGET] clauses in a MERGE statement, only the last NOT MATCHED [BY TARGET] clause can omit the condition.".to_string(),
+        ),
     })
 }
 
 pub(crate) fn merge_catalog_default_metadata(
-    inferred: &Arc<arrow_schema::Schema>,
-    catalog: &Arc<arrow_schema::Schema>,
+    inferred: &Arc<Schema>,
+    catalog: &Arc<Schema>,
     case_sensitive: bool,
-) -> Arc<arrow_schema::Schema> {
+) -> Arc<Schema> {
     let mut changed = false;
-    let fields: Vec<Arc<arrow_schema::Field>> = inferred
+    let fields: Vec<Arc<Field>> = inferred
         .fields()
         .iter()
         .map(|field| {
@@ -220,7 +215,7 @@ pub(crate) fn merge_catalog_default_metadata(
         })
         .collect();
     if changed {
-        Arc::new(arrow_schema::Schema::new_with_metadata(
+        Arc::new(Schema::new_with_metadata(
             fields,
             inferred.metadata().clone(),
         ))
@@ -263,7 +258,7 @@ pub(crate) fn merge_update_target(
     target_table_name: &[String],
     parsed_target_identifier: &[String],
     target_names: &[String],
-    original_schema: &arrow_schema::Schema,
+    original_schema: &Schema,
     evolved: Option<&[Field]>,
     case_sensitive: bool,
 ) -> PlanServiceResult<(String, Vec<String>, bool)> {
@@ -334,7 +329,7 @@ pub(crate) fn merge_update_target(
 
 pub(crate) fn resolve_merge_insert_target_column(
     column: &[String],
-    target_schema: &arrow_schema::Schema,
+    target_schema: &Schema,
     target_alias: Option<&str>,
     target_table_name: &[String],
     parsed_target_identifier: &[String],

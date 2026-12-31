@@ -89,7 +89,7 @@ impl CommandEffects {
         }
     }
 
-    /// Returns true when all four mutation flags are false.
+    /// Returns `true` when all four mutation flags are `false`.
     pub const fn is_read_only(&self) -> bool {
         !self.session && !self.catalog && !self.data && !self.external
     }
@@ -104,7 +104,7 @@ impl CommandEffects {
         }
     }
 
-    /// Returns true when every flag set in `other` is also set in `self`.
+    /// Returns `true` when every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
         (!other.session || self.session)
             && (!other.catalog || self.catalog)

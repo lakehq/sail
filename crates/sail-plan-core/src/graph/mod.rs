@@ -8,8 +8,8 @@ mod compare;
 mod context;
 mod data_type;
 mod deferred;
-mod expr_fragment;
 mod expression;
+mod expression_fragment;
 mod fragment;
 mod id;
 mod metadata;
@@ -52,8 +52,9 @@ pub use crate::graph::command::{
     WriteTarget,
 };
 pub use crate::graph::compare::{
-    ExprComparePolicy, expr_is_deterministic_for_grouping, expr_is_safe_to_share, exprs_equal,
-    exprs_equal_bound, exprs_equal_bound_display_key, exprs_equal_syntax,
+    ExpressionComparePolicy, expression_is_deterministic_for_grouping, expression_is_safe_to_share,
+    expressions_equal, expressions_equal_bound, expressions_equal_bound_display_key,
+    expressions_equal_syntax,
 };
 pub use crate::graph::context::{
     PlanContext, PlanningOptions, SemanticOptions, StoreAssignmentPolicy,
@@ -63,18 +64,18 @@ pub use crate::graph::data_type::{
     UnionField, UnionMode,
 };
 pub use crate::graph::deferred::Deferred;
-pub use crate::graph::expr_fragment::{
-    CompactTableBuilder, ExpressionFragment, ImportedFunctionBinding,
-};
 pub use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CaseExpression,
     CastExpression, CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties,
     FunctionCall, FunctionInvocationCapabilities, FunctionSyntax, GeneratorOutputShape,
-    GetStructField, GroupingSetExpr, HigherOrderSignature, InListExpression, InputSlot,
-    LambdaExpression, LambdaParam, LikeExpression, MultiAliasSyntax, SelectItem, SortOrderExpr,
-    SubqueryRefKind, TemporalLiteralKind, UnaryOperator, UnresolvedColumn, UpdateFields,
-    WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary,
-    WindowFrameKind, WindowSpec,
+    GetStructField, GroupingSetExpression, HigherOrderSignature, InListExpression, InputSlot,
+    LambdaExpression, LambdaParameter, LikeExpression, MultiAliasSyntax, SelectItem,
+    SortOrderExpression, SubqueryRefKind, TemporalLiteralKind, UnaryOperator, UnresolvedColumn,
+    UpdateFields, WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame,
+    WindowFrameBoundary, WindowFrameKind, WindowSpec,
+};
+pub use crate::graph::expression_fragment::{
+    CompactTableBuilder, ExpressionFragment, ImportedFunctionBinding,
 };
 pub use crate::graph::fragment::{
     ExchangeDependency, FragmentInput, FragmentOutputContract, FragmentRoot, PlanFragment,

@@ -1,4 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
 
-pub mod table;
-pub mod view;
+pub(crate) mod table;
+pub(crate) mod view;

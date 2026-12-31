@@ -42,7 +42,7 @@ use sail_function::scalar::string::upper::UpperFunc;
 use crate::builtin::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::builtin::scalar::datetime::date_format;
 use crate::builtin::scalar::lambda::lambda_with_fresh_parameter;
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{BoundExpr, call_higher_order, call_udf, cast, lit, try_cast, udf_fn, when};
 
 fn is_single_capture_extract(pattern: &BoundExpr, replacement: &BoundExpr) -> bool {
@@ -64,7 +64,7 @@ fn is_single_capture_extract(pattern: &BoundExpr, replacement: &BoundExpr) -> bo
     })
 }
 
-fn regexp_replace(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn regexp_replace(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (string, pattern, replacement) = input.arguments.three()?;
     if is_single_capture_extract(&pattern, &replacement) {
         Ok(udf_fn::regexp_replace(vec![string, pattern, lit("${1}")]))
@@ -78,17 +78,17 @@ fn regexp_replace(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     }
 }
 
-fn regexp_substr(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn regexp_substr(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (string, pattern) = input
         .arguments
         .two()
-        .map_err(|_| PlanError::invalid("regexp_substr requires 2 arguments"))?;
+        .map_err(|_| PlanFunctionError::invalid("regexp_substr requires 2 arguments"))?;
     let wrapped_pattern = udf_fn::concat_ws(lit(""), vec![lit("("), pattern, lit(")")]);
     let matches = udf_fn::regexp_match(vec![string, wrapped_pattern]);
     Ok(udf_fn::array_element(matches, lit(1i64)))
 }
 
-fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn regexp_instr(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (string, pattern, index) = match input.arguments.len() {
         2 => {
             let (string, pattern) = input.arguments.two()?;
@@ -96,21 +96,21 @@ fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         }
         3 => input.arguments.three()?,
         _ => {
-            return Err(PlanError::analysis(
+            return Err(PlanFunctionError::analysis(
                 "regexp_instr requires 2 or 3 arguments",
             ));
         }
     };
     for arg in [&string, &pattern] {
         if arg.data_type()?.is_nested() {
-            return Err(PlanError::analysis(
+            return Err(PlanFunctionError::analysis(
                 "regexp_instr requires string arguments",
             ));
         }
     }
     let index_type = index.data_type()?;
     if !(index_type.is_numeric() || index_type.is_string() || index_type.is_null()) {
-        return Err(PlanError::analysis(
+        return Err(PlanFunctionError::analysis(
             "regexp_instr requires an integer index",
         ));
     }
@@ -130,12 +130,12 @@ fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn substr(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn substr(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { mut arguments, .. } = input;
     let length_opt = (arguments.len() == 3).then(|| arguments.pop()).flatten();
     let (string, position) = arguments
         .two()
-        .map_err(|_| PlanError::invalid("substr requires 2 or 3 arguments"))?;
+        .map_err(|_| PlanFunctionError::invalid("substr requires 2 or 3 arguments"))?;
     let string = cast_to_logical_string_or_try(string, false)?;
     let position = match position.as_literal() {
         Some(ScalarValue::Int64(Some(n))) if *n > 0 => position,
@@ -157,7 +157,7 @@ fn substr(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(cast(substr_res, DataType::Utf8))
 }
 
-fn overlay(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn overlay(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let mut args = input.arguments;
     if args.len() == 4
         && matches!(
@@ -170,15 +170,15 @@ fn overlay(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(udf_fn::overlay(args))
 }
 
-fn position(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn position(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { mut arguments, .. } = input;
     let start_opt = (arguments.len() == 3).then(|| arguments.pop()).flatten();
     let (substr, str_val) = arguments
         .into_iter()
         .map(|expr| cast_to_logical_string_or_try(expr, false))
-        .collect::<PlanResult<Vec<_>>>()?
+        .collect::<PlanFunctionResult<Vec<_>>>()?
         .two()
-        .map_err(|_| PlanError::invalid("position requires 2 or 3 arguments"))?;
+        .map_err(|_| PlanFunctionError::invalid("position requires 2 or 3 arguments"))?;
     Ok(match start_opt {
         Some(start) => {
             let str_from_pos = udf_fn::substr(str_val, start.clone());
@@ -196,7 +196,7 @@ fn space(n: BoundExpr) -> BoundExpr {
     udf_fn::repeat(lit(" "), n)
 }
 
-fn replace(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn replace(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         mut arguments,
         function_context,
@@ -207,15 +207,15 @@ fn replace(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         .unwrap_or_else(|| lit(""));
     let (str_val, substr) = arguments
         .two()
-        .map_err(|_| PlanError::invalid("replace requires 2 or 3 arguments"))?;
+        .map_err(|_| PlanFunctionError::invalid("replace requires 2 or 3 arguments"))?;
     let arguments = [str_val, substr, replacement]
         .into_iter()
         .map(|arg| implicit_string_argument(arg, &function_context))
-        .collect::<PlanResult<Vec<_>>>()?;
+        .collect::<PlanFunctionResult<Vec<_>>>()?;
     Ok(call_udf(ScalarUDF::from(ReplaceFunc::new()), arguments))
 }
 
-fn case_conversion_argument(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn case_conversion_argument(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arg = input.arguments.one()?;
     match arg.data_type()? {
         DataType::Binary
@@ -229,33 +229,33 @@ fn case_conversion_argument(input: ScalarFunctionInput) -> PlanResult<BoundExpr>
     }
 }
 
-fn lower(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn lower(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     Ok(call_udf(
         ScalarUDF::from(LowerFunc::new()),
         vec![case_conversion_argument(input)?],
     ))
 }
 
-fn upper(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn upper(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     Ok(call_udf(
         ScalarUDF::from(UpperFunc::new()),
         vec![case_conversion_argument(input)?],
     ))
 }
 
-fn startswith(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn startswith(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     in_str_str_out_bool(udf_fn::starts_with)(input)
 }
 
-fn endswith(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn endswith(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     in_str_str_out_bool(udf_fn::ends_with)(input)
 }
 
-fn contains(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn contains(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     in_str_str_out_bool(udf_fn::contains)(input)
 }
 
-fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<BoundExpr> {
+fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -279,7 +279,7 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<BoundEx
         | DataType::FixedSizeList(_, _)
         | DataType::Struct(_)
         | DataType::Map(_, _)
-        | DataType::Union(_, _) => Err(PlanError::invalid(format!(
+        | DataType::Union(_, _) => Err(PlanFunctionError::invalid(format!(
             "`{name}` does not support {data_type} input"
         ))),
         _ => {
@@ -301,37 +301,37 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<BoundEx
     }
 }
 
-fn length(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn length(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arg = length_argument(input, "length")?;
     Ok(call_udf(ScalarUDF::from(SparkLengthFunc::new()), vec![arg]))
 }
 
-fn bit_length(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn bit_length(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arg = length_argument(input, "bit_length")?;
     Ok(call_udf(ScalarUDF::from(BitLength::new()), vec![arg]))
 }
 
-fn octet_length(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn octet_length(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arg = length_argument(input, "octet_length")?;
     Ok(call_udf(ScalarUDF::from(OctetLength::new()), vec![arg]))
 }
 
-fn ascii(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn ascii(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     in_str_out_i32(udf_fn::ascii)(input)
 }
 
-fn btrim(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn btrim(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let arguments = input
         .arguments
         .into_iter()
         .map(|arg| implicit_string_argument(arg, &input.function_context))
-        .collect::<PlanResult<Vec<_>>>()?;
+        .collect::<PlanFunctionResult<Vec<_>>>()?;
     Ok(call_udf(ScalarUDF::from(BTrimFunc::new()), arguments))
 }
 
 fn trim_function(
     func: impl Fn(Vec<BoundExpr>) -> BoundExpr + Send + Sync + 'static,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<BoundExpr> + Send + Sync + 'static {
+) -> impl Fn(ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> + Send + Sync + 'static {
     move |input: ScalarFunctionInput| {
         let ScalarFunctionInput {
             arguments,
@@ -341,7 +341,7 @@ fn trim_function(
             .into_iter()
             .rev()
             .map(|arg| implicit_string_argument(arg, &function_context))
-            .collect::<PlanResult<Vec<_>>>()?;
+            .collect::<PlanFunctionResult<Vec<_>>>()?;
         Ok(func(arguments))
     }
 }
@@ -349,7 +349,7 @@ fn trim_function(
 fn implicit_string_argument(
     arg: BoundExpr,
     function_context: &FunctionContextInput,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     let field = arg.field_ref()?;
     Ok(match NativeType::from(field.data_type()) {
         NativeType::Null
@@ -380,7 +380,7 @@ fn implicit_string_argument(
     })
 }
 
-fn cast_to_logical_string_or_try(arg: BoundExpr, is_try: bool) -> PlanResult<BoundExpr> {
+fn cast_to_logical_string_or_try(arg: BoundExpr, is_try: bool) -> PlanFunctionResult<BoundExpr> {
     let data_type = match arg.data_type()? {
         DataType::LargeBinary | DataType::LargeUtf8 => DataType::LargeUtf8,
         DataType::Utf8View => DataType::Utf8View,
@@ -393,31 +393,31 @@ fn cast_to_logical_string_or_try(arg: BoundExpr, is_try: bool) -> PlanResult<Bou
     })
 }
 
-fn validate_utf8_or_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<BoundExpr> {
+fn validate_utf8_or_try(input: ScalarFunctionInput, is_try: bool) -> PlanFunctionResult<BoundExpr> {
     cast_to_logical_string_or_try(input.arguments.one()?, is_try)
 }
 
-fn validate_utf8(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn validate_utf8(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     validate_utf8_or_try(input, false)
 }
 
-fn try_validate_utf8(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn try_validate_utf8(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     validate_utf8_or_try(input, true)
 }
 
-fn is_valid_utf8(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn is_valid_utf8(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     Ok(try_validate_utf8(input)?.is_not_null())
 }
 
 fn in_str_str_out_bool(
     func: impl Fn(BoundExpr, BoundExpr) -> BoundExpr,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<BoundExpr> {
+) -> impl Fn(ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     move |input: ScalarFunctionInput| {
         let (arg1, arg2) = input
             .arguments
             .into_iter()
             .map(|expr| cast_to_logical_string_or_try(expr, false))
-            .collect::<PlanResult<Vec<_>>>()?
+            .collect::<PlanFunctionResult<Vec<_>>>()?
             .two()?;
         Ok(func(arg1, arg2))
     }
@@ -425,18 +425,18 @@ fn in_str_str_out_bool(
 
 fn in_str_out_i32(
     func: impl Fn(BoundExpr) -> BoundExpr,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<BoundExpr> {
+) -> impl Fn(ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     move |input: ScalarFunctionInput| Ok(cast(func(validate_utf8(input)?), DataType::Int32))
 }
 
-fn to_char(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn to_char(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
     let (value, format) = arguments
         .two()
-        .map_err(|_| PlanError::invalid("to_char requires 2 arguments"))?;
+        .map_err(|_| PlanFunctionError::invalid("to_char requires 2 arguments"))?;
     match value.data_type()? {
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
             date_format(value, format, &function_context)
@@ -446,7 +446,7 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         | DataType::BinaryView
         | DataType::FixedSizeBinary(_) => {
             let Some(scalar) = format.as_literal() else {
-                return Err(PlanError::invalid(
+                return Err(PlanFunctionError::invalid(
                     "to_char: the `format` parameter must be a string literal for binary input",
                 ));
             };
@@ -458,14 +458,14 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
                         ScalarUDF::from(Decode::new()),
                         vec![value, format],
                     )),
-                    invalid => Err(PlanError::invalid(format!(
+                    invalid => Err(PlanFunctionError::invalid(format!(
                         "to_char: the value of the `format` parameter expects one of binary formats 'base64', 'hex', 'utf-8', but got '{invalid}'"
                     ))),
                 },
-                Some(None) => Err(PlanError::invalid(
+                Some(None) => Err(PlanFunctionError::invalid(
                     "to_char: the `format` parameter expects a non-NULL value for binary input",
                 )),
-                None => Err(PlanError::invalid(
+                None => Err(PlanFunctionError::invalid(
                     "to_char: the `format` parameter must be a string literal for binary input",
                 )),
             }
@@ -512,8 +512,12 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
                     let (string, substring) = input.arguments.two()?;
                     Ok(udf_fn::instr(string, substring))
                 }
-                3 | 4 => Err(PlanError::todo("function: instr with start or occurrence")),
-                _ => Err(PlanError::invalid("instr requires 2, 3, or 4 arguments")),
+                3 | 4 => Err(PlanFunctionError::todo(
+                    "function: instr with start or occurrence",
+                )),
+                _ => Err(PlanFunctionError::invalid(
+                    "instr requires 2, 3, or 4 arguments",
+                )),
             }),
         ),
         ("is_valid_utf8", F::custom(is_valid_utf8)),

@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
-use crate::graph::command::{Command, CommandKind};
+use crate::graph::command::{Command, CommandKind, SchemaBinding};
 use crate::graph::context::PlanContext;
 use crate::graph::data_type::{DataType, Field, RelationSchema};
 use crate::graph::deferred::Deferred;
@@ -246,13 +246,9 @@ impl PlanGraph {
         self.commands.get(id.0 as usize)
     }
 
-    pub fn command_schema_binding(
-        &self,
-        id: CommandId,
-        index: u32,
-    ) -> Option<&crate::graph::SchemaBinding> {
-        let cmd = self.command(id)?;
-        cmd.schema_bindings.get(index as usize)
+    pub fn command_schema_binding(&self, id: CommandId, index: u32) -> Option<&SchemaBinding> {
+        let command = self.command(id)?;
+        command.schema_bindings.get(index as usize)
     }
 
     pub fn command_mut(&mut self, id: CommandId) -> Option<&mut Command> {
@@ -266,31 +262,31 @@ impl PlanGraph {
     /// Returns the resolved root execution placement for this graph.
     /// Relations default to `TaskPlacement::Worker`. Commands use their planned placement.
     pub fn root_placement(&self) -> TaskPlacement {
-        match self.root {
-            PlanRoot::Relation(_) => TaskPlacement::Worker,
-            PlanRoot::Command(command_id) => match self.command(command_id) {
-                Some(command) => match command.placement {
-                    Deferred::Ready(placement) => placement,
-                    Deferred::Pending(_) => match &command.kind {
-                        CommandKind::Explain(_) | CommandKind::Noop => TaskPlacement::Driver,
-                        CommandKind::Display(_) => TaskPlacement::Worker,
-                        CommandKind::Catalog(_)
-                        | CommandKind::Write(_)
-                        | CommandKind::Maintenance(_)
-                        | CommandKind::Cache(_)
-                        | CommandKind::Session(_)
-                        | CommandKind::Procedure(_)
-                        | CommandKind::Streaming(_) => {
-                            if command.requires_driver_handle {
-                                TaskPlacement::Driver
-                            } else {
-                                TaskPlacement::Worker
-                            }
-                        }
-                    },
-                },
-                None => TaskPlacement::Worker,
-            },
+        let PlanRoot::Command(command_id) = self.root else {
+            return TaskPlacement::Worker;
+        };
+        let Some(command) = self.command(command_id) else {
+            return TaskPlacement::Worker;
+        };
+        if let Deferred::Ready(placement) = command.placement {
+            return placement;
+        }
+        match &command.kind {
+            CommandKind::Explain(_) | CommandKind::Noop => TaskPlacement::Driver,
+            CommandKind::Display(_) => TaskPlacement::Worker,
+            CommandKind::Catalog(_)
+            | CommandKind::Write(_)
+            | CommandKind::Maintenance(_)
+            | CommandKind::Cache(_)
+            | CommandKind::Session(_)
+            | CommandKind::Procedure(_)
+            | CommandKind::Streaming(_) => {
+                if command.requires_driver_handle {
+                    TaskPlacement::Driver
+                } else {
+                    TaskPlacement::Worker
+                }
+            }
         }
     }
 }

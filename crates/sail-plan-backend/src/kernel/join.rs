@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use arrow_schema::{Field, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
@@ -10,10 +11,11 @@ use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
 };
-use datafusion_common::{JoinSide, JoinType, NullEquality};
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion_common::{JoinSide, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, IsNullExpr};
+use datafusion_physical_expr::expressions::{BinaryExpr, CaseExpr, Column, IsNullExpr, Literal};
 use sail_plan_core::graph::{Deferred, Join, JoinKind, JoinStrategy, PlanGraph};
 
 use crate::error::{PlanBackendError, PlanBackendResult};
@@ -22,13 +24,14 @@ use crate::kernel::expression::{
     contains_async_udf, contains_scalar_pandas_iter_udf, extract_async_exprs,
 };
 use crate::kernel::project::{project_to_schema, rename_plan_fields};
+use crate::kernel::sort::pin_input_sort;
 use crate::registry::{BoundFunctionLookup, FunctionKernels};
 
 /// Builds a physical join execution plan (`CrossJoinExec`, `HashJoinExec`, or `NestedLoopJoinExec`).
 pub fn build_join_execution_plan(
     graph: &PlanGraph,
     join: &Join,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
     mut left: Arc<dyn ExecutionPlan>,
     mut right: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
@@ -101,7 +104,7 @@ pub fn build_join_execution_plan(
     }
 
     if matches!(join.kind, JoinKind::LeftSemi | JoinKind::LeftAnti) {
-        left = crate::kernel::sort::pin_input_sort(left)?;
+        left = pin_input_sort(left)?;
     }
     let left_schema = left.schema();
     let right_schema = right.schema();
@@ -116,13 +119,13 @@ pub fn build_join_execution_plan(
     }
 
     let join_type = to_datafusion_join_type(join.kind);
-    let combined_fields: Vec<Arc<arrow_schema::Field>> = left_schema
+    let combined_fields: Vec<Arc<Field>> = left_schema
         .fields()
         .iter()
         .chain(right_schema.fields().iter())
         .cloned()
         .collect();
-    let combined_schema = Arc::new(arrow_schema::Schema::new(combined_fields));
+    let combined_schema = Arc::new(Schema::new(combined_fields));
     let column_indices =
         build_combined_column_indices(left_schema.fields().len(), right_schema.fields().len());
     let multi_map = MultiInputColumnMap {
@@ -248,10 +251,6 @@ pub fn build_join_execution_plan(
     let join_filter =
         filter_expr.map(|expr| JoinFilter::new(expr, column_indices, Arc::clone(&combined_schema)));
     if is_null_aware_mark_outer {
-        use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
-        use datafusion_common::ScalarValue;
-        use datafusion_physical_expr::expressions::{CaseExpr, Literal};
-
         let mark_exec: Arc<dyn ExecutionPlan> = Arc::new(NestedLoopJoinExec::try_new(
             left,
             right,
@@ -311,7 +310,7 @@ pub fn build_join_execution_plan(
 fn apply_post_async_filter(
     exec: Arc<dyn ExecutionPlan>,
     post_filter: Option<Arc<dyn PhysicalExpr>>,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let Some(predicate) = post_filter else {
         return Ok(exec);
@@ -321,8 +320,6 @@ fn apply_post_async_filter(
     let pred = rewritten.remove(0);
     let filtered: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(pred, async_input)?);
     if filtered.schema().fields().len() > original_cols {
-        use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
-        use datafusion_physical_expr::expressions::Column;
         let filtered_schema = filtered.schema();
         let proj_exprs: Vec<ProjectionExpr> = (0..original_cols)
             .map(|i| {
@@ -346,7 +343,7 @@ fn apply_post_async_filter(
 
 fn align_join_output(
     exec: Arc<dyn ExecutionPlan>,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     if exec.schema().fields().len() == expected_schema.fields().len() {
         project_to_schema(exec, expected_schema)

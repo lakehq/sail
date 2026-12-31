@@ -10,6 +10,7 @@ pub(crate) mod write;
 
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Field, Schema};
 use sail_plan_analyzer::analysis::{
     CommandResolutionAction, ExternalCommandAnalysis, ExternalSchemaBinding,
     ExternalSchemaDescription,
@@ -212,17 +213,17 @@ pub(crate) fn command_options(
         .collect()
 }
 
-pub(crate) fn bool_result_schema() -> Arc<arrow_schema::Schema> {
-    Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+pub(crate) fn bool_result_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![Field::new(
         "value",
-        arrow_schema::DataType::Boolean,
+        DataType::Boolean,
         false,
     )]))
 }
 
 pub(crate) fn build_schema_description(
-    arrow_schema: &arrow_schema::Schema,
-    expression_target_arrow: Option<&arrow_schema::Schema>,
+    arrow_schema: &Schema,
+    expression_target_arrow: Option<&Schema>,
     effects: CommandEffects,
     requires_driver_handle: bool,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
@@ -236,9 +237,9 @@ pub(crate) fn build_schema_description(
 }
 
 pub(crate) fn build_schema_description_with_contract(
-    arrow_schema: &arrow_schema::Schema,
+    arrow_schema: &Schema,
     result: Option<CommandResultContract>,
-    expression_target_arrow: Option<&arrow_schema::Schema>,
+    expression_target_arrow: Option<&Schema>,
     effects: CommandEffects,
     requires_driver_handle: bool,
 ) -> PlanServiceResult<ExternalSchemaDescription> {

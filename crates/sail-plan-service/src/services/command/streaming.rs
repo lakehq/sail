@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use arrow_schema::Schema;
 use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::catalog::{CatalogPartitionField, TableKind};
 use sail_common_datafusion::datasource::{DataSourceRegistry, SinkMode};
@@ -161,7 +162,7 @@ pub(crate) async fn resolve(
             })
         }
     };
-    let schema = Arc::new(arrow_schema::Schema::empty());
+    let schema = Arc::new(Schema::empty());
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {
         plan,
         pre_analyzed: Arc::new(PreAnalyzedWriteMetadata::default()),

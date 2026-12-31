@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
@@ -7,6 +8,7 @@ use crate::graph::{
     BinaryOperator, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind, Field, Origin,
     PlanGraph, SymbolId,
 };
+use crate::rewrite::expression::{ExpressionVisitor, WalkControl, walk_expression_unique};
 
 /// Combines two typed boolean expressions with `BinaryOperator::And`.
 pub fn combine_and(
@@ -61,22 +63,22 @@ pub fn combine_conjuncts(
 /// preserving duplicate occurrences (for example, volatile conjuncts) while detecting cycles.
 pub fn split_conjuncts(graph: &PlanGraph, root: ExpressionId) -> PlanResult<Vec<ExpressionId>> {
     let mut conjuncts = Vec::new();
-    let mut active = alloc::vec![false; graph.expressions().len()];
+    let mut active = vec![false; graph.expressions().len()];
     let mut stack: Vec<(ExpressionId, bool)> = Vec::new();
     stack.push((root, false));
     while let Some((expression_id, exiting)) = stack.pop() {
-        let idx = expression_id.0 as usize;
-        if idx >= active.len() {
+        let index = expression_id.0 as usize;
+        if index >= active.len() {
             return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
             });
         }
         if exiting {
-            active[idx] = false;
+            active[index] = false;
             continue;
         }
         let expression = graph.require_expression(expression_id, Origin::none())?;
-        if active[idx] {
+        if active[index] {
             return Err(PlanError::InvalidGraph {
                 origin: expression.origin,
             });
@@ -87,7 +89,7 @@ pub fn split_conjuncts(graph: &PlanGraph, root: ExpressionId) -> PlanResult<Vec<
             right,
         } = expression.kind
         {
-            active[idx] = true;
+            active[index] = true;
             stack.push((expression_id, true));
             stack.push((right, false));
             stack.push((left, false));
@@ -98,20 +100,30 @@ pub fn split_conjuncts(graph: &PlanGraph, root: ExpressionId) -> PlanResult<Vec<
     Ok(conjuncts)
 }
 
+/// Checks whether an expression DAG is pure and total (non-volatile, non-fallible, no surface
+/// syntax).
+pub fn is_pure_total_expression(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let mut visitor = PureTotalVisitor { pure_total: true };
+    match walk_expression_unique(graph, root, &mut visitor) {
+        Ok(_) => visitor.pure_total,
+        Err(_) => false,
+    }
+}
+
 struct PureTotalVisitor {
     pure_total: bool,
 }
 
-impl crate::rewrite::expression::ExpressionVisitor for PureTotalVisitor {
+impl ExpressionVisitor for PureTotalVisitor {
     fn visit(
         &mut self,
         _graph: &PlanGraph,
         _id: ExpressionId,
         expression: &Expression,
-    ) -> PlanResult<crate::rewrite::expression::WalkControl> {
+    ) -> PlanResult<WalkControl> {
         let Some(properties) = expression.properties.as_ready() else {
             self.pure_total = false;
-            return Ok(crate::rewrite::expression::WalkControl::Stop);
+            return Ok(WalkControl::Stop);
         };
         if properties.volatile
             || properties.fallible
@@ -119,18 +131,8 @@ impl crate::rewrite::expression::ExpressionVisitor for PureTotalVisitor {
             || expression.kind.is_correlated_or_subquery()
         {
             self.pure_total = false;
-            return Ok(crate::rewrite::expression::WalkControl::Stop);
+            return Ok(WalkControl::Stop);
         }
-        Ok(crate::rewrite::expression::WalkControl::Continue)
-    }
-}
-
-/// Checks whether an expression DAG is pure and total (non-volatile, non-fallible, no surface
-/// syntax).
-pub fn is_pure_total_expression(graph: &PlanGraph, root: ExpressionId) -> bool {
-    let mut visitor = PureTotalVisitor { pure_total: true };
-    match crate::rewrite::expression::walk_expression_unique(graph, root, &mut visitor) {
-        Ok(_) => visitor.pure_total,
-        Err(_) => false,
+        Ok(WalkControl::Continue)
     }
 }

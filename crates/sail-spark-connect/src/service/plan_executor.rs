@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use datafusion::arrow::compute::concat_batches;
+use datafusion::logical_expr::{PlanType, StringifiedPlan};
+use datafusion::physical_plan::displayable;
 use datafusion::prelude::SessionContext;
 use fastrace::Span;
 use fastrace::collector::SpanContext;
@@ -16,6 +18,7 @@ use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{JobService, QueryCancellation};
 use sail_plan::resolve_and_execute_plan;
+use sail_plan_service::migration::build_physical_plan_with_placement;
 use sail_session::shutdown;
 use sail_session::unified_planner::Planner;
 use tonic::Status;
@@ -169,7 +172,7 @@ async fn handle_execute_plan(
                     }
                     Planner::Unified(unified) => {
                         let service_config = spark.service_plan_config(ctx)?;
-                        let built = sail_plan_service::migration::build_physical_plan_with_placement(
+                        let built = build_physical_plan_with_placement(
                             ctx,
                             &service_config,
                             unified.kernels_for_config(&service_config),
@@ -358,18 +361,16 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
         }
         Planner::Unified(unified) => {
             let service_config = spark.service_plan_config(ctx)?;
-            let built = sail_plan_service::migration::build_physical_plan_with_placement(
+            let built = build_physical_plan_with_placement(
                 ctx,
                 &service_config,
                 unified.kernels_for_config(&service_config),
                 &plan,
             )
             .await?;
-            let info = vec![datafusion::logical_expr::StringifiedPlan::new(
-                datafusion::logical_expr::PlanType::FinalPhysicalPlan,
-                datafusion::physical_plan::displayable(built.plan.as_ref())
-                    .indent(true)
-                    .to_string(),
+            let info = vec![StringifiedPlan::new(
+                PlanType::FinalPhysicalPlan,
+                displayable(built.plan.as_ref()).indent(true).to_string(),
             )];
             let stream = unified.execute_built_plan(ctx, built).await?;
             (stream, info)

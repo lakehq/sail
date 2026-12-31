@@ -139,7 +139,7 @@ pub struct TableDefinition {
 }
 
 impl TableDefinition {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         let cluster_ok = match &self.cluster_by {
             Some(cluster_by) => are_column_paths_valid(graph, cluster_by.as_slice()),
             None => true,

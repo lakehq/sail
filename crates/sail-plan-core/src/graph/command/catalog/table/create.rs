@@ -6,7 +6,7 @@ use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::catalog::table::definition::TableDefinition;
 use crate::graph::command::effect::CommandEffects;
-use crate::graph::command::write::input::WriteInput;
+use crate::graph::command::write::WriteInput;
 use crate::graph::command::{ObjectName, is_name_valid};
 use crate::graph::id::RelationId;
 use crate::graph::origin::Origin;
@@ -55,10 +55,10 @@ pub struct CreateTable {
     pub definition: TableDefinition,
     pub mode: CreateTableMode,
     pub contents: TableContents,
-    /// When true, the caller expects an empty result schema (for example DataFrame `writeTo` or
+    /// When `true`, the caller expects an empty result schema (for example DataFrame `writeTo` or
     /// `saveAsTable`) rather than a catalog status or provider count row.
     pub empty_result: bool,
-    /// When true, a two-part `<format>.<path>` name that resolves to a registered data source
+    /// When `true`, a two-part `<format>.<path>` name that resolves to a registered data source
     /// format rewrites to a path-targeted `WriteCommand::Insert`.
     pub allow_format_path_write: bool,
 }
@@ -74,13 +74,13 @@ impl CreateTable {
         }
     }
 
-    pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
+    pub(crate) fn push_input_relations(&self, out: &mut Vec<RelationId>) {
         if let TableContents::Query(input) = &self.contents {
             out.push(input.relation);
         }
     }
 
-    pub fn remap_relations(
+    pub(crate) fn remap_relations(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         origin: Origin,
@@ -102,7 +102,7 @@ impl CreateTable {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         let contents_ok = match &self.contents {
             TableContents::Empty => true,
             TableContents::Like(like) => is_name_valid(graph, &like.source),

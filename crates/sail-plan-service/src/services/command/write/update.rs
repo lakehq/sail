@@ -3,20 +3,27 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+use arrow_schema::TimeUnit;
 use async_trait::async_trait;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::{Column, DFSchema};
-use datafusion_expr::ExprSchemable;
+use datafusion_expr::{Expr, ExprSchemable, cast};
 use sail_common_datafusion::datasource::UpdateAssignment;
 use sail_common_datafusion::lakesource::{LakeSource, PhysicalUpdateRequest, WriteOutputKind};
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_function::scalar::datetime::timestamp_cast::{
+    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+};
 use sail_logical_plan::row_level::rebuild_row_level_struct;
-use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
+use sail_plan_analyzer::analysis::{
+    AssignmentDestinationError, ExternalCommandAnalysis, ExternalSchemaDescription,
+    StoreAssignmentMode, is_store_assignment_compatible, resolve_assignment_destinations,
+};
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::registry::PinnedPlanBuilder;
-use sail_plan_core::graph::{CommandEffects, CommandId, PlanGraph, Update};
+use sail_plan_core::graph::{CommandEffects, CommandId, Deferred, Field, PlanGraph, Update};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::config::StoreAssignmentPolicy;
@@ -24,7 +31,7 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::execute::optimize_required_physical_plan;
 use crate::operation::{PlanningOperation, WriteTargetHandle};
 use crate::services::command::write::assignment::{
-    DefaultColumnContext, build_write_graph_expr, resolve_default_column_from_analyzed,
+    DefaultColumnContext, build_write_expression, resolve_default_column_from_analyzed,
 };
 use crate::services::command::write::constraint::{
     build_analyzed_dynamic_table_exprs, collect_table_dynamic_expressions,
@@ -92,13 +99,13 @@ pub(crate) async fn analyze(
     cmd: &Update,
 ) -> PlanServiceResult<ExternalCommandAnalysis> {
     if let Some(binding) = graph.command_schema_binding(command_id, 0) {
-        let target_fields: Vec<sail_plan_core::graph::Field> = binding
+        let target_fields: Vec<Field> = binding
             .schema
             .attributes
             .iter()
             .map(|attr| attr.field.clone())
             .collect();
-        let resolved_dests = sail_plan_analyzer::analysis::resolve_assignment_destinations(
+        let resolved_dests = resolve_assignment_destinations(
             graph.symbols(),
             graph.data_types(),
             cmd.assignments.as_slice(),
@@ -106,47 +113,32 @@ pub(crate) async fn analyze(
             op.config.case_sensitive,
         )
         .map_err(|err| match err {
-            sail_plan_analyzer::analysis::AssignmentDestinationError::EmptyPath { .. } => {
+            AssignmentDestinationError::EmptyPath { .. } => {
                 PlanServiceError::InvalidInput("Empty assignment column path".to_string())
             }
-            sail_plan_analyzer::analysis::AssignmentDestinationError::DuplicateTarget {
-                name,
-                ..
-            } => {
+            AssignmentDestinationError::DuplicateTarget { name, .. } => {
                 let col = graph.symbols().get(name).unwrap_or("");
                 PlanServiceError::InvalidInput(format!("Multiple assignments to column `{col}`"))
             }
-            sail_plan_analyzer::analysis::AssignmentDestinationError::UnknownColumn {
-                name,
-                ..
-            } => {
+            AssignmentDestinationError::UnknownColumn { name, .. } => {
                 let col = graph.symbols().get(name).unwrap_or("");
                 PlanServiceError::InvalidInput(format!("Column `{col}` not found in target table"))
             }
-            sail_plan_analyzer::analysis::AssignmentDestinationError::NonStructNestedParent {
-                name,
-                ..
-            } => {
+            AssignmentDestinationError::NonStructNestedParent { name, .. } => {
                 let col = graph.symbols().get(name).unwrap_or("");
                 PlanServiceError::InvalidInput(format!("Column `{col}` is not a struct"))
             }
         })?;
         let store_mode = match op.config.store_assignment_policy {
-            crate::config::StoreAssignmentPolicy::Strict => {
-                sail_plan_analyzer::analysis::StoreAssignmentMode::Strict
-            }
-            crate::config::StoreAssignmentPolicy::Ansi => {
-                sail_plan_analyzer::analysis::StoreAssignmentMode::Ansi
-            }
-            crate::config::StoreAssignmentPolicy::Legacy => {
-                sail_plan_analyzer::analysis::StoreAssignmentMode::Legacy
-            }
+            StoreAssignmentPolicy::Strict => StoreAssignmentMode::Strict,
+            StoreAssignmentPolicy::Ansi => StoreAssignmentMode::Ansi,
+            StoreAssignmentPolicy::Legacy => StoreAssignmentMode::Legacy,
         };
         for dest in &resolved_dests {
             if let Some(expr) = graph.expression(cmd.assignments[dest.assignment_index].value)
-                && let sail_plan_core::graph::Deferred::Ready(field) = &expr.field
+                && let Deferred::Ready(field) = &expr.field
             {
-                let _compatible = sail_plan_analyzer::analysis::is_store_assignment_compatible(
+                let _compatible = is_store_assignment_compatible(
                     graph.data_types(),
                     field.data_type,
                     dest.target_type,
@@ -212,7 +204,7 @@ fn build_physical_update_request(
                         .to_string(),
                 ));
             }
-            let expr = build_write_graph_expr(
+            let expr = build_write_expression(
                 op,
                 graph,
                 cond_id,
@@ -244,7 +236,7 @@ fn build_physical_update_request(
         .iter()
         .map(|f| f.name().as_str())
         .collect();
-    let (generated_column_exprs, check_constraint_exprs, pre_analyzed_defaults) =
+    let (generated_column_expressions, check_constraint_expressions, pre_analyzed_defaults) =
         build_analyzed_dynamic_table_exprs(
             op,
             graph,
@@ -253,7 +245,7 @@ fn build_physical_update_request(
             &resolved.target.partition_by,
         )?;
     let mut paths: Vec<Vec<String>> = Vec::new();
-    type GroupedExprUpdate = (String, usize, Vec<(Vec<String>, datafusion_expr::Expr)>);
+    type GroupedExprUpdate = (String, usize, Vec<(Vec<String>, Expr)>);
     let mut grouped: Vec<GroupedExprUpdate> = Vec::new();
 
     for assignment in &cmd.assignments {
@@ -344,7 +336,7 @@ fn build_physical_update_request(
                     .to_string(),
             ));
         } else {
-            build_write_graph_expr(
+            build_write_expression(
                 op,
                 graph,
                 assignment.value,
@@ -371,8 +363,7 @@ fn build_physical_update_request(
         let mut val = if col_assignments.len() == 1 && col_assignments[0].0.is_empty() {
             col_assignments[0].1.clone()
         } else {
-            let target_col_expr =
-                datafusion_expr::Expr::Column(Column::from_name(target_col.clone()));
+            let target_col_expr = Expr::Column(Column::from_name(target_col.clone()));
             rebuild_row_level_struct(
                 target_col_expr,
                 resolved.schema.field(root_index).data_type(),
@@ -384,27 +375,19 @@ fn build_physical_update_request(
         {
             match (val_type, target_field.data_type()) {
                 (DataType::Timestamp(_, Some(_)), DataType::Timestamp(unit, None)) => {
-                    let local =
-                        sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_ntz(
-                            val,
-                            &op.config.session_timezone,
-                            false,
-                        );
-                    val = if *unit == arrow_schema::TimeUnit::Microsecond {
+                    let local = cast_timestamp_ltz_to_ntz(val, &op.config.session_timezone, false);
+                    val = if *unit == TimeUnit::Microsecond {
                         local
                     } else {
-                        datafusion_expr::cast(local, target_field.data_type().clone())
+                        cast(local, target_field.data_type().clone())
                     };
                 }
                 (
                     DataType::Timestamp(_, None),
-                    DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(_)),
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
                 ) => {
                     let tz: Arc<str> = Arc::from(op.config.session_timezone.as_str());
-                    val =
-                        sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz(
-                            val, &tz, false,
-                        );
+                    val = cast_timestamp_ntz_to_ltz(val, &tz, false);
                 }
                 _ => {}
             }
@@ -422,8 +405,8 @@ fn build_physical_update_request(
         condition: df_condition,
         assignments: resolved_assignments,
         case_sensitive: op.config.case_sensitive,
-        generated_column_exprs,
-        check_constraint_exprs,
+        generated_column_expressions,
+        check_constraint_expressions,
     };
     Ok((Arc::clone(&resolved.lake_source), request))
 }

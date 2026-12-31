@@ -72,7 +72,7 @@ impl CacheCommand {
         }
     }
 
-    pub fn remap_relations(
+    pub(crate) fn remap_relations(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         origin: Origin,
@@ -90,7 +90,7 @@ impl CacheCommand {
         }
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             CacheCommand::IsCached(cmd) => is_name_valid(graph, &cmd.table),
             CacheCommand::Cache(cmd) => {

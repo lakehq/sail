@@ -23,18 +23,18 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::string::btrim::BTrimFunc;
 
-use super::lambda::lambda_with_fresh_parameter;
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
 use crate::builtin::datetime_utils::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, with_timestamp_ntz_coercion,
 };
 use crate::builtin::is_spark_compatible_arrow_fixed_offset;
-use crate::error::{PlanError, PlanResult};
+use crate::builtin::scalar::lambda::lambda_with_fresh_parameter;
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{
     BoundExpr, call_higher_order, call_udf, cast, is_null, lit, not, or, private_cast, udf_fn, when,
 };
 
-fn array_repeat(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn array_repeat(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (element, count) = input.arguments.two()?;
     let count = cast(count, DataType::Int64);
     let output_type = make_nullable_array_type(
@@ -47,7 +47,7 @@ fn array_repeat_with_nullable_element(
     element: BoundExpr,
     count: BoundExpr,
     output_type: DataType,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     let element_type = make_nullable_array_type(&element.data_type()?);
     let nullable_element = when(lit(true), cast(element, element_type)).end()?;
     Ok(cast(
@@ -60,7 +60,7 @@ fn array_compact(array: BoundExpr) -> BoundExpr {
     call_udf(ScalarUDF::from(ArrayCompact::new()), vec![array])
 }
 
-fn arrays_zip(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn arrays_zip(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let field_names: Vec<String> = input
         .arguments
         .iter()
@@ -86,12 +86,16 @@ fn arrays_zip(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn slice(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn slice(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (array, start, length) = input.arguments.three()?;
     slice_expr(array, start, length)
 }
 
-fn slice_expr(array: BoundExpr, start: BoundExpr, length: BoundExpr) -> PlanResult<BoundExpr> {
+fn slice_expr(
+    array: BoundExpr,
+    start: BoundExpr,
+    length: BoundExpr,
+) -> PlanFunctionResult<BoundExpr> {
     let output_type = array.data_type()?;
     let array = cast_list_value_nullability(array, true)?;
     let start = cast(start, DataType::Int64);
@@ -103,7 +107,7 @@ fn slice_expr(array: BoundExpr, start: BoundExpr, length: BoundExpr) -> PlanResu
     ))
 }
 
-fn sort_array(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn sort_array(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (array, asc) = match input.arguments.len() {
         1 => (
             input.arguments.one()?,
@@ -111,7 +115,7 @@ fn sort_array(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         ),
         2 => input.arguments.two()?,
         n => {
-            return Err(PlanError::invalid(format!(
+            return Err(PlanFunctionError::invalid(format!(
                 "sort_array requires 1 or 2 arguments, got {n}"
             )));
         }
@@ -126,7 +130,7 @@ fn sort_array(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             lit(ScalarValue::Utf8(Some("NULLS LAST".to_string()))),
         ),
         _ => {
-            return Err(PlanError::invalid(format!(
+            return Err(PlanFunctionError::invalid(format!(
                 "Invalid asc value for sort_array: {asc:?}"
             )));
         }
@@ -134,7 +138,7 @@ fn sort_array(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(udf_fn::array_sort(array, Some(sort), Some(nulls)))
 }
 
-fn array_append(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn array_append(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (array, element) = input.arguments.two()?;
     let (array, element) = coerce_timestamp_ntz_array_element(
         array,
@@ -148,7 +152,7 @@ fn array_append(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     when(array.is_not_null(), appended).end()
 }
 
-fn array_prepend(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn array_prepend(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (array, element) = input.arguments.two()?;
     let (array, element) = coerce_timestamp_ntz_array_element(
         array,
@@ -167,7 +171,7 @@ fn array_element(array: BoundExpr, element: BoundExpr) -> BoundExpr {
     udf_fn::array_element(array, element + lit(1_i64))
 }
 
-fn array_contains(array: BoundExpr, element: BoundExpr) -> PlanResult<BoundExpr> {
+fn array_contains(array: BoundExpr, element: BoundExpr) -> PlanFunctionResult<BoundExpr> {
     Ok(call_udf(
         ScalarUDF::from(CoalesceFunc::new()),
         vec![
@@ -181,7 +185,7 @@ fn array_contains_all(array: BoundExpr, element: BoundExpr) -> BoundExpr {
     udf_fn::nvl(udf_fn::array_has_all(array, element), lit(false))
 }
 
-fn array_insert(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn array_insert(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (array, position, value) = input.arguments.three()?;
     let (array, value) = coerce_timestamp_ntz_array_element(
         array,
@@ -262,7 +266,7 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         .end()
 }
 
-fn arrays_overlap(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn arrays_overlap(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -298,7 +302,7 @@ fn arrays_overlap(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     .end()
 }
 
-fn flatten(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn flatten(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
 
     let array = arguments.one()?;
@@ -342,7 +346,7 @@ fn sequence_cast(
     source_type: &DataType,
     target_type: &DataType,
     ansi_mode: bool,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     if source_type == target_type {
         return Ok(argument);
     }
@@ -378,14 +382,14 @@ fn sequence_cast(
     })
 }
 
-fn sequence(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn sequence(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
 
     if !matches!(arguments.len(), 2 | 3) {
-        return Err(PlanError::invalid(format!(
+        return Err(PlanFunctionError::invalid(format!(
             "sequence requires 2 or 3 arguments, got {}",
             arguments.len()
         )));
@@ -397,7 +401,7 @@ fn sequence(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     let argument_types = arguments
         .iter()
         .map(|argument| argument.data_type())
-        .collect::<PlanResult<Vec<_>>>()?;
+        .collect::<PlanFunctionResult<Vec<_>>>()?;
     let target_types = udf.coerce_types(&argument_types)?;
 
     let arguments = arguments
@@ -407,7 +411,7 @@ fn sequence(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         .map(|((argument, source_type), target_type)| {
             sequence_cast(argument, &source_type, &target_type, config.ansi_mode)
         })
-        .collect::<PlanResult<Vec<_>>>()?;
+        .collect::<PlanFunctionResult<Vec<_>>>()?;
 
     if arguments.iter().any(BoundExpr::contains_python_udf) {
         return Ok(call_udf(ScalarUDF::from(udf), arguments));
@@ -424,12 +428,15 @@ fn sequence(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn array_update_output_type(array: &BoundExpr, element: &BoundExpr) -> PlanResult<DataType> {
+fn array_update_output_type(
+    array: &BoundExpr,
+    element: &BoundExpr,
+) -> PlanFunctionResult<DataType> {
     let updated = udf_fn::array_append(array.clone(), element.clone());
     Ok(with_list_value_nullability(&updated.data_type()?, true))
 }
 
-fn cast_list_value_nullability(expr: BoundExpr, nullable: bool) -> PlanResult<BoundExpr> {
+fn cast_list_value_nullability(expr: BoundExpr, nullable: bool) -> PlanFunctionResult<BoundExpr> {
     let data_type = expr.data_type()?;
     let target_type = with_list_value_nullability(&data_type, nullable);
     if target_type == data_type {
@@ -486,9 +493,9 @@ fn make_nullable_array_type(data_type: &DataType) -> DataType {
 
 fn with_array_element_timestamp_ntz_coercion<F>(
     f: F,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<BoundExpr> + Send + Sync + 'static
+) -> impl Fn(ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> + Send + Sync + 'static
 where
-    F: Fn(BoundExpr, BoundExpr) -> PlanResult<BoundExpr> + Send + Sync + 'static,
+    F: Fn(BoundExpr, BoundExpr) -> PlanFunctionResult<BoundExpr> + Send + Sync + 'static,
 {
     move |input| {
         let (array, element) = input.arguments.two()?;
@@ -503,9 +510,9 @@ where
 
 fn with_arrays_timestamp_ntz_coercion<F>(
     f: F,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<BoundExpr> + Send + Sync + 'static
+) -> impl Fn(ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> + Send + Sync + 'static
 where
-    F: Fn(BoundExpr, BoundExpr) -> PlanResult<BoundExpr> + Send + Sync + 'static,
+    F: Fn(BoundExpr, BoundExpr) -> PlanFunctionResult<BoundExpr> + Send + Sync + 'static,
 {
     move |input| {
         let (left, right) = input.arguments.two()?;

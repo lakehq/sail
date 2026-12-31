@@ -110,50 +110,50 @@ pub struct CommentOnDatabase {
 }
 
 impl ListCatalogs {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl CreateCatalog {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_symbol_valid(graph, self.catalog) && are_options_valid(graph, self.options.as_slice())
     }
 }
 
 impl DescribeCatalog {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.catalog)
     }
 }
 
 impl CommentOnCatalog {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.catalog) && is_optional_symbol_valid(graph, self.value)
     }
 }
 
 impl ListDatabases {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_optional_name_valid(graph, &self.qualifier)
             && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl GetDatabase {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.database)
     }
 }
 
 impl DatabaseExists {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.database)
     }
 }
 
 impl CreateDatabase {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.database)
             && is_optional_symbol_valid(graph, self.comment)
             && is_optional_symbol_valid(graph, self.location)
@@ -162,7 +162,7 @@ impl CreateDatabase {
 }
 
 impl AlterDatabase {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         if !is_name_valid(graph, &self.database) {
             return false;
         }
@@ -187,19 +187,19 @@ impl AlterDatabase {
 }
 
 impl DropDatabase {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.database)
     }
 }
 
 impl DescribeDatabase {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.database)
     }
 }
 
 impl CommentOnDatabase {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.database) && is_optional_symbol_valid(graph, self.value)
     }
 }

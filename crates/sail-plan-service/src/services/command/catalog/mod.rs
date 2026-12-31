@@ -7,6 +7,7 @@ pub(crate) mod view;
 
 use std::sync::Arc;
 
+use arrow_schema::Schema;
 use async_trait::async_trait;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
@@ -221,11 +222,7 @@ pub(crate) fn catalog_builder(
     context: &SessionContext,
     command: command::CatalogCommand,
     effects: CommandEffects,
-) -> PlanServiceResult<(
-    Arc<arrow_schema::Schema>,
-    CommandEffects,
-    Arc<dyn PinnedPlanBuilder>,
-)> {
+) -> PlanServiceResult<(Arc<Schema>, CommandEffects, Arc<dyn PinnedPlanBuilder>)> {
     catalog_builder_with_reservation(context, command, effects, None)
 }
 
@@ -234,11 +231,7 @@ pub(crate) fn catalog_builder_with_reservation(
     command: command::CatalogCommand,
     effects: CommandEffects,
     reservation: Option<ManagedLocationReservation>,
-) -> PlanServiceResult<(
-    Arc<arrow_schema::Schema>,
-    CommandEffects,
-    Arc<dyn PinnedPlanBuilder>,
-)> {
+) -> PlanServiceResult<(Arc<Schema>, CommandEffects, Arc<dyn PinnedPlanBuilder>)> {
     let schema = command.schema(context)?;
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(StaticCatalogCommandBuilder {
         command,
@@ -250,7 +243,7 @@ pub(crate) fn catalog_builder_with_reservation(
 
 struct StaticCatalogCommandBuilder {
     command: command::CatalogCommand,
-    schema: Arc<arrow_schema::Schema>,
+    schema: Arc<Schema>,
     reservation: Option<ManagedLocationReservation>,
 }
 

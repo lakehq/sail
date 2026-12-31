@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Schema};
 use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
@@ -11,7 +12,10 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
 };
-use datafusion_common::{DataFusionError, exec_err, internal_err};
+use datafusion_common::{
+    DataFusionError, Result as DataFusionResult, exec_datafusion_err, exec_err, internal_err,
+};
+use datafusion_expr::ScalarUDF;
 use sail_catalog::command;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
@@ -101,7 +105,7 @@ pub(crate) fn resolve(
                     ))
                 })?;
             let udf = build_python_function_descriptor(&fn_name, c.deterministic, reg)?;
-            let schema = Arc::new(arrow_schema::Schema::empty());
+            let schema = Arc::new(Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(RegisterPythonFunctionBuilder {
                 udf,
                 schema: Arc::clone(&schema),
@@ -120,7 +124,7 @@ pub(crate) fn resolve(
                     ))
                 })?;
             let udf = build_python_function_descriptor(&fn_name, c.deterministic, reg)?;
-            let schema = Arc::new(arrow_schema::Schema::empty());
+            let schema = Arc::new(Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(RegisterPythonFunctionBuilder {
                 udf,
                 schema: Arc::clone(&schema),
@@ -162,7 +166,7 @@ struct PythonFunctionDescriptor {
     python_version: String,
     eval_type: PySparkUdfType,
     command: Vec<u8>,
-    output_type: Option<arrow_schema::DataType>,
+    output_type: Option<DataType>,
     deterministic: bool,
 }
 
@@ -203,7 +207,7 @@ fn build_python_function_descriptor(
 
 struct RegisterPythonFunctionBuilder {
     udf: PythonFunctionDescriptor,
-    schema: Arc<arrow_schema::Schema>,
+    schema: Arc<Schema>,
 }
 
 #[async_trait]
@@ -227,12 +231,12 @@ impl PinnedPlanBuilder for RegisterPythonFunctionBuilder {
 #[derive(Debug, Clone)]
 struct RegisterPythonFunctionExec {
     udf: PythonFunctionDescriptor,
-    schema: Arc<arrow_schema::Schema>,
+    schema: Arc<Schema>,
     properties: Arc<PlanProperties>,
 }
 
 impl RegisterPythonFunctionExec {
-    fn new(udf: PythonFunctionDescriptor, schema: Arc<arrow_schema::Schema>) -> Self {
+    fn new(udf: PythonFunctionDescriptor, schema: Arc<Schema>) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
             Partitioning::UnknownPartitioning(1),
@@ -268,8 +272,8 @@ impl ExecutionPlan for RegisterPythonFunctionExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
-    ) -> datafusion_common::Result<TreeNodeRecursion> {
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
     }
 
@@ -281,14 +285,14 @@ impl ExecutionPlan for RegisterPythonFunctionExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
         _options: ReplaceChildrenOptions,
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         self.with_new_children(children)
     }
 
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         if !children.is_empty() {
             return internal_err!("{} should not have children", self.name());
         }
@@ -299,7 +303,7 @@ impl ExecutionPlan for RegisterPythonFunctionExec {
         &self,
         partition: usize,
         context: Arc<TaskContext>,
-    ) -> datafusion_common::Result<SendableRecordBatchStream> {
+    ) -> DataFusionResult<SendableRecordBatchStream> {
         if partition != 0 {
             return exec_err!(
                 "{} expects only partition 0 but got {}",
@@ -320,19 +324,15 @@ impl ExecutionPlan for RegisterPythonFunctionExec {
                 desc.deterministic,
             );
             let tracked = manager
-                .track_function(datafusion_expr::ScalarUDF::from(udf))
-                .map_err(|e| {
-                    NonRetryableError::wrap(datafusion_common::exec_datafusion_err!("{e}"))
-                })?;
+                .track_function(ScalarUDF::from(udf))
+                .map_err(|e| NonRetryableError::wrap(exec_datafusion_err!("{e}")))?;
             let batch = command::CatalogCommand::RegisterFunction { udf: tracked }
                 .execute(context.as_ref(), manager.as_ref())
                 .await
                 .map_err(|e| match e {
                     CatalogError::CommitStateUnknown(_) => DataFusionError::External(Box::new(e)),
                     CatalogError::DataFusionError(e) => NonRetryableError::wrap(e),
-                    other => {
-                        NonRetryableError::wrap(datafusion_common::exec_datafusion_err!("{other}"))
-                    }
+                    other => NonRetryableError::wrap(exec_datafusion_err!("{other}")),
                 })?;
             Ok(batch)
         });

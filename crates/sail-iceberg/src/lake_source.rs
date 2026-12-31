@@ -7,7 +7,9 @@ use datafusion::arrow::datatypes::{
     DataType, Field as ArrowField, Fields, Schema as ArrowSchema, SchemaRef,
 };
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result, not_impl_err, plan_err};
+use datafusion::common::{
+    DFSchema, DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err,
+};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_expr::expr::Sort;
@@ -23,6 +25,7 @@ use sail_common_datafusion::catalog::{
     CatalogPartitionField, CommitAuthority, LakehouseExecutionContext, MetadataPointerAuthority,
     ScanAuthority, canonical_storage_key,
 };
+use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, DataSource, LakeSnapshotPins, OptionLayer, PhysicalSinkInfo, PhysicalSinkMode,
@@ -36,8 +39,10 @@ use sail_common_datafusion::lakerelation::{
 };
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
-    LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
-    TableMetadataRequest,
+    LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata,
+    LakeWriteCapabilities, LakeWriteDistribution, LakeWriteEffects, LakeWritePublication,
+    LakeWriteRequirements, LakeWriteRequirementsRequest, RowLevelOperation, TableMetadataRequest,
+    WriteOutputKind,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
@@ -60,6 +65,8 @@ use crate::operations::metadata_commit::{
     PreviousMetadataFile, previous_metadata_log_entry, validate_rest_table_uuid,
 };
 use crate::options::r#gen::{IcebergReadOptions, IcebergWriteOptions};
+use crate::options::snapshot_properties_from_options;
+use crate::physical::table_scan_planner::plan_iceberg_table_scan;
 use crate::physical_plan::IcebergWriterExecOptions;
 use crate::physical_plan::action_schema::iceberg_action_schema;
 use crate::physical_plan::plan_builder::{IcebergPlanBuilder, IcebergTableConfig};
@@ -213,11 +220,9 @@ impl DataSource for IcebergLakeSource {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        crate::physical::table_scan_planner::plan_iceberg_table_scan(
-            ctx, &source, projection, filters, limit,
-        )
-        .await?
-        .ok_or_else(|| datafusion_common::plan_datafusion_err!("expected IcebergTableSource"))
+        plan_iceberg_table_scan(ctx, &source, projection, filters, limit)
+            .await?
+            .ok_or_else(|| plan_datafusion_err!("expected IcebergTableSource"))
     }
 
     async fn create_physical_writer(
@@ -225,7 +230,7 @@ impl DataSource for IcebergLakeSource {
         ctx: &dyn Session,
         info: PhysicalSinkInfo,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        crate::options::snapshot_properties_from_options(&info.options)?;
+        snapshot_properties_from_options(&info.options)?;
         let Some(path) = find_path_in_options(&info.options) else {
             return plan_err!("missing path in Iceberg table options");
         };
@@ -274,7 +279,7 @@ impl DataSource for IcebergLakeSource {
             rewrite_lineage: false,
             rewrite_sort: None,
         };
-        let input_df_schema = Arc::new(datafusion_common::DFSchema::try_from(input.schema())?);
+        let input_df_schema = Arc::new(DFSchema::try_from(input.schema())?);
         plan_iceberg_write(ctx, &input_df_schema, input, &node_options).await
     }
 }
@@ -441,8 +446,8 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
-    fn write_capabilities(&self) -> sail_common_datafusion::lakesource::LakeWriteCapabilities {
-        sail_common_datafusion::lakesource::LakeWriteCapabilities {
+    fn write_capabilities(&self) -> LakeWriteCapabilities {
+        LakeWriteCapabilities {
             append: true,
             overwrite: true,
             conditional_overwrite: true,
@@ -473,13 +478,8 @@ impl LakeSource for IcebergLakeSource {
     async fn write_requirements(
         &self,
         _ctx: &dyn Session,
-        request: sail_common_datafusion::lakesource::LakeWriteRequirementsRequest,
-    ) -> Result<sail_common_datafusion::lakesource::LakeWriteRequirements> {
-        use sail_common_datafusion::column_features::ColumnFeatures;
-        use sail_common_datafusion::lakesource::{
-            LakeWriteDistribution, LakeWriteEffects, LakeWritePublication, LakeWriteRequirements,
-        };
-
+        request: LakeWriteRequirementsRequest,
+    ) -> Result<LakeWriteRequirements> {
         let mut default_columns = Vec::new();
         for field in request.schema.fields() {
             let features = ColumnFeatures::from_field(field);
@@ -504,12 +504,7 @@ impl LakeSource for IcebergLakeSource {
         })
     }
 
-    fn write_output_schema(
-        &self,
-        kind: sail_common_datafusion::lakesource::WriteOutputKind,
-    ) -> datafusion::arrow::datatypes::SchemaRef {
-        use sail_common_datafusion::lakesource::WriteOutputKind;
-
+    fn write_output_schema(&self, kind: WriteOutputKind) -> SchemaRef {
         match kind {
             WriteOutputKind::CreateTableAsSelect => CommandOutput::Count.schema(),
             WriteOutputKind::Delete
@@ -1334,7 +1329,7 @@ fn validate_scoped_overwrite_table(mode: &PhysicalSinkMode, table_exists: bool) 
 
 pub(crate) async fn plan_iceberg_write(
     ctx: &dyn Session,
-    input_df_schema: &Arc<datafusion_common::DFSchema>,
+    input_df_schema: &Arc<DFSchema>,
     physical_input: Arc<dyn ExecutionPlan>,
     node_options: &IcebergWriteNodeOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -3539,7 +3534,7 @@ mod tests {
                 assert_eq!(procedure.effects, LakeProcedureEffects::session_only());
             }
             other => {
-                return datafusion_common::plan_err!(
+                return plan_err!(
                     "unexpected procedure resolution for create_changelog_view: {other:?}"
                 );
             }

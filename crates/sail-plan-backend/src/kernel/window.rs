@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
+use arrow_schema::{Field, Schema};
 use datafusion::arrow::compute::SortOptions;
+use datafusion::config::ConfigOptions;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -13,8 +15,10 @@ use datafusion_expr::{ScalarUDF, WindowFrame, WindowFrameBound, WindowFrameUnits
 use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
+use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::graph::{
-    Deferred, ExpressionKind, PlanGraph, WindowFrameBoundary, WindowFrameKind, WindowRelation,
+    Deferred, ExpressionId, ExpressionKind, FunctionKind, PlanGraph,
+    WindowFrame as PlanWindowFrame, WindowFrameBoundary, WindowFrameKind, WindowRelation,
     WindowSpec,
 };
 
@@ -25,15 +29,15 @@ use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::kernel::sort::build_physical_sort_exprs;
 use crate::registry::{
-    BoundFunctionImplementation, BoundFunctionLookup, FunctionKernels, WindowFunctionKernelContext,
-    parse_leased_udaf_id,
+    BoundFunctionImplementation, BoundFunctionLookup, FunctionKernels, FunctionPolicyOptions,
+    WindowFunctionKernelContext, parse_leased_udaf_id,
 };
 
 /// Builds a `WindowAggExec` chain (with prerequisite `SortExec` per window specification).
 pub fn build_window_execution_plan(
     graph: &PlanGraph,
     window_rel: &WindowRelation,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
     bound_functions: &dyn BoundFunctionLookup,
@@ -144,14 +148,14 @@ pub fn build_window_execution_plan(
         let definition = graph.resources().function(function_id).ok_or_else(|| {
             PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
         })?;
-        if definition.kind != sail_plan_core::graph::FunctionKind::Window {
+        if definition.kind != FunctionKind::Window {
             return Err(PlanBackendError::Admission(format!(
                 "expected window function kind, got {:?}",
                 definition.kind
             )));
         }
         let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
-        if definition.primitive.version != sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION {
+        if definition.primitive.version != BUILTIN_PRIMITIVE_VERSION {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name,
                 version: definition.primitive.version,
@@ -231,9 +235,7 @@ pub fn build_window_execution_plan(
             ignore_nulls: call.ignore_nulls,
             ansi_mode: graph.context().semantic.ansi_mode,
             session_timezone: session_timezone.clone(),
-            policy_options: crate::registry::FunctionPolicyOptions::from_semantic(
-                &graph.context().semantic,
-            ),
+            policy_options: FunctionPolicyOptions::from_semantic(&graph.context().semantic),
             bound_function,
         };
         let kernel = kernels.build_window_kernel(
@@ -243,19 +245,19 @@ pub fn build_window_execution_plan(
             &ctx,
         )?;
         let output_name_copy = ctx.output_name.clone();
-        match kernel.window_expr {
-            Some(window_expr) => {
+        match kernel.window_expression {
+            Some(window_expression) => {
                 let prev_cols = current.schema().fields().len();
                 current = Arc::new(WindowAggExec::try_new(
-                    vec![window_expr],
+                    vec![window_expression],
                     current,
                     has_order_by,
                 )?);
-                if let Some(post_expr) = kernel.post_expr {
+                if let Some(post_expression) = kernel.post_expression {
                     let win_schema = current.schema();
                     let win_col: Arc<dyn PhysicalExpr> =
                         Arc::new(Column::new(win_schema.field(prev_cols).name(), prev_cols));
-                    let rewritten = post_expr
+                    let rewritten = post_expression
                         .transform_up(|node| {
                             if let Some(col) = node.downcast_ref::<Column>()
                                 && col.index() == 0
@@ -288,7 +290,7 @@ pub fn build_window_execution_plan(
                     ));
                 }
                 let const_expr = kernel
-                    .post_expr
+                    .post_expression
                     .unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::Null)));
                 proj_exprs.push(ProjectionExpr::new(const_expr, output_name_copy));
                 current = Arc::new(ProjectionExec::try_new(proj_exprs, current)?);
@@ -319,7 +321,7 @@ pub fn build_window_execution_plan(
 
 fn build_window_frame(
     graph: &PlanGraph,
-    frame: Option<&sail_plan_core::graph::WindowFrame>,
+    frame: Option<&PlanWindowFrame>,
     has_order_by: bool,
 ) -> PlanBackendResult<WindowFrame> {
     let Some(frame) = frame else {
@@ -425,7 +427,7 @@ fn build_frame_bound(
 
 fn extract_bound_scalar(
     graph: &PlanGraph,
-    expr_id: sail_plan_core::graph::ExpressionId,
+    expr_id: ExpressionId,
     units: WindowFrameUnits,
 ) -> PlanBackendResult<ScalarValue> {
     let raw = extract_raw_scalar(graph, expr_id)?;
@@ -441,10 +443,7 @@ fn extract_bound_scalar(
     }
 }
 
-fn extract_raw_scalar(
-    graph: &PlanGraph,
-    expr_id: sail_plan_core::graph::ExpressionId,
-) -> PlanBackendResult<ScalarValue> {
+fn extract_raw_scalar(graph: &PlanGraph, expr_id: ExpressionId) -> PlanBackendResult<ScalarValue> {
     let expr = graph.expression(expr_id).ok_or_else(|| {
         PlanBackendError::Admission(format!("invalid window frame bound expr {}", expr_id.0))
     })?;
@@ -459,14 +458,14 @@ fn extract_raw_scalar(
             let def = graph.resources().function(function_id).ok_or_else(|| {
                 PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
             })?;
-            if def.kind != sail_plan_core::graph::FunctionKind::Scalar {
+            if def.kind != FunctionKind::Scalar {
                 return Err(PlanBackendError::Admission(format!(
                     "expected scalar function kind in window frame boundary, got {:?}",
                     def.kind
                 )));
             }
             let primitive_name = require_symbol(graph.symbols(), def.primitive.name)?;
-            if def.primitive.version != sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION {
+            if def.primitive.version != BUILTIN_PRIMITIVE_VERSION {
                 return Err(PlanBackendError::MissingKernel {
                     name: primitive_name,
                     version: def.primitive.version,
@@ -498,24 +497,20 @@ fn extract_raw_scalar(
 
 fn normalize_float_window_key(
     expr: Arc<dyn PhysicalExpr>,
-    schema: &arrow_schema::Schema,
+    schema: &Schema,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
     let data_type = expr.data_type(schema)?;
     if !NormalizeFloatKeys::has_float(&data_type) {
         return Ok(expr);
     }
     let nullable = expr.nullable(schema)?;
-    let return_field = Arc::new(arrow_schema::Field::new(
-        "normalize_float_keys",
-        data_type,
-        nullable,
-    ));
+    let return_field = Arc::new(Field::new("normalize_float_keys", data_type, nullable));
     let udf = Arc::new(ScalarUDF::from(NormalizeFloatKeys::new()));
     Ok(Arc::new(ScalarFunctionExpr::new(
         "normalize_float_keys",
         udf,
         vec![expr],
         return_field,
-        Arc::new(datafusion::config::ConfigOptions::default()),
+        Arc::new(ConfigOptions::default()),
     )))
 }

@@ -80,7 +80,7 @@ pub struct ResolvedPivotValue {
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ResolvedPivotData {
     pub pivot_col_types: Vec<DataTypeId>,
-    pub agg_names: Vec<SymbolId>,
+    pub aggregate_names: Vec<SymbolId>,
     pub uses_pivot_first: bool,
     pub values: Vec<ResolvedPivotValue>,
 }
@@ -234,4 +234,105 @@ pub enum SurfaceRelationOp {
         all_columns_as_keys: bool,
         within_watermark: bool,
     },
+}
+
+impl SurfaceRelationOp {
+    pub fn single_input(&self) -> Option<RelationId> {
+        match self {
+            Self::ToDf { input, .. }
+            | Self::WithColumnsRenamed { input, .. }
+            | Self::Drop { input, .. }
+            | Self::WithColumns { input, .. }
+            | Self::ToSchema { input, .. }
+            | Self::FillNa { input, .. }
+            | Self::DropNa { input, .. }
+            | Self::Replace { input, .. }
+            | Self::TableSample { input, .. }
+            | Self::StatSummary { input, .. }
+            | Self::StatDescribe { input, .. }
+            | Self::StatCrosstab { input, .. }
+            | Self::StatCov { input, .. }
+            | Self::StatCorr { input, .. }
+            | Self::StatSampleBy { input, .. }
+            | Self::Deduplicate { input, .. } => Some(*input),
+            Self::Pivot(pivot) => Some(pivot.input),
+            Self::Unpivot(unpivot) => Some(unpivot.input),
+            Self::LateralView { input, .. } => *input,
+        }
+    }
+
+    pub fn push_root_expressions(&self, stack: &mut Vec<ExpressionId>) {
+        match self {
+            Self::Drop { columns, .. } => {
+                for &column in columns {
+                    stack.push(column);
+                }
+            }
+            Self::WithColumns { aliases, .. } => {
+                for &alias in aliases {
+                    stack.push(alias);
+                }
+            }
+            Self::FillNa { values, .. } => {
+                for &value in values {
+                    stack.push(value);
+                }
+            }
+            Self::Pivot(pivot) => {
+                if let Some(grouping) = &pivot.grouping {
+                    for &expression in grouping {
+                        stack.push(expression);
+                    }
+                }
+                for &expression in &pivot.aggregate {
+                    stack.push(expression);
+                }
+                for &expression in &pivot.columns {
+                    stack.push(expression);
+                }
+                for value in &pivot.values {
+                    for &expression in &value.values {
+                        stack.push(expression);
+                    }
+                }
+            }
+            Self::Unpivot(unpivot) => {
+                if let Some(ids) = &unpivot.ids {
+                    for &expression in ids {
+                        stack.push(expression);
+                    }
+                }
+                if let Some(values) = &unpivot.values {
+                    for value in values {
+                        for &expression in &value.columns {
+                            stack.push(expression);
+                        }
+                    }
+                }
+            }
+            Self::TableSample { method, .. } => match method {
+                TableSampleMethod::Percent(expression) | TableSampleMethod::Rows(expression) => {
+                    stack.push(*expression);
+                }
+                TableSampleMethod::Bucket { .. } => {}
+            },
+            Self::StatSampleBy { column, .. } => stack.push(*column),
+            Self::LateralView { arguments, .. } => {
+                for argument in arguments {
+                    stack.push(argument.expression);
+                }
+            }
+            Self::ToDf { .. }
+            | Self::WithColumnsRenamed { .. }
+            | Self::ToSchema { .. }
+            | Self::DropNa { .. }
+            | Self::Replace { .. }
+            | Self::StatSummary { .. }
+            | Self::StatDescribe { .. }
+            | Self::StatCrosstab { .. }
+            | Self::StatCov { .. }
+            | Self::StatCorr { .. }
+            | Self::Deduplicate { .. } => {}
+        }
+    }
 }

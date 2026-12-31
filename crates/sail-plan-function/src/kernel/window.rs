@@ -5,11 +5,12 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{Field, FieldRef, Schema as ArrowSchema};
+use arrow_schema::{Field, FieldRef, Schema};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion_expr::WindowFunctionDefinition;
+use datafusion_expr::function::WindowUDFFieldArgs;
 
-use crate::error::PlanResult;
+use crate::error::PlanFunctionResult;
 use crate::kernel::scalar::{
     BoundExpr, KernelEnv, coerce_aggregate_udf_fields, coerce_bound_value_expr,
     coerce_window_udf_fields,
@@ -19,22 +20,22 @@ use crate::kernel::scalar::{
 /// projection.
 #[derive(Debug, Clone)]
 pub(crate) struct WindowPlan {
-    pub fun: Option<WindowFunctionDefinition>,
-    pub physical_args: Vec<Arc<dyn PhysicalExpr>>,
-    pub distinct: bool,
-    pub ignore_nulls: bool,
-    pub post_expr: Option<Arc<dyn PhysicalExpr>>,
-    pub return_field: FieldRef,
-    pub env: Option<KernelEnv>,
+    pub(crate) fun: Option<WindowFunctionDefinition>,
+    pub(crate) physical_arguments: Vec<Arc<dyn PhysicalExpr>>,
+    pub(crate) distinct: bool,
+    pub(crate) ignore_nulls: bool,
+    pub(crate) post_expression: Option<Arc<dyn PhysicalExpr>>,
+    pub(crate) return_field: FieldRef,
+    pub(crate) env: Option<KernelEnv>,
 }
 
 impl WindowPlan {
-    pub fn udf(
+    pub(crate) fn udf(
         fun: WindowFunctionDefinition,
         args: Vec<BoundExpr>,
         distinct: bool,
         ignore_nulls: bool,
-    ) -> PlanResult<Self> {
+    ) -> PlanFunctionResult<Self> {
         let mut vals = Vec::with_capacity(args.len());
         let mut env: Option<KernelEnv> = None;
         for arg in args {
@@ -48,10 +49,7 @@ impl WindowPlan {
         let (coerced_fields, return_field) = match &fun {
             WindowFunctionDefinition::WindowUDF(udwf) => {
                 let coerced = coerce_window_udf_fields(udwf, &raw_fields)?;
-                let ret = udwf.field(datafusion_expr::function::WindowUDFFieldArgs::new(
-                    &coerced,
-                    udwf.name(),
-                ))?;
+                let ret = udwf.field(WindowUDFFieldArgs::new(&coerced, udwf.name()))?;
                 (coerced, ret)
             }
             WindowFunctionDefinition::AggregateUDF(udaf) => {
@@ -60,10 +58,10 @@ impl WindowPlan {
                 (coerced, ret)
             }
         };
-        let mut physical_args = Vec::with_capacity(vals.len());
+        let mut physical_arguments = Vec::with_capacity(vals.len());
         let label = fun.name();
         for (idx, val) in vals.into_iter().enumerate() {
-            physical_args.push(coerce_bound_value_expr(
+            physical_arguments.push(coerce_bound_value_expr(
                 &env,
                 &val,
                 coerced_fields[idx].data_type(),
@@ -72,23 +70,23 @@ impl WindowPlan {
         }
         Ok(Self {
             fun: Some(fun),
-            physical_args,
+            physical_arguments,
             distinct,
             ignore_nulls,
-            post_expr: None,
+            post_expression: None,
             return_field,
             env,
         })
     }
 
-    pub fn constant(expr: BoundExpr) -> PlanResult<Self> {
+    pub(crate) fn constant(expr: BoundExpr) -> PlanFunctionResult<Self> {
         let val = expr.into_value()?;
         Ok(Self {
             fun: None,
-            physical_args: Vec::new(),
+            physical_arguments: Vec::new(),
             distinct: false,
             ignore_nulls: false,
-            post_expr: Some(val.expr),
+            post_expression: Some(val.expression),
             return_field: val.field,
             env: val.env,
         })
@@ -96,9 +94,9 @@ impl WindowPlan {
 
     /// Applies an explicit post-window projection directly over the window output column slot
     /// `__win_result` (index 0).
-    pub fn with_post<F>(mut self, f: F) -> PlanResult<Self>
+    pub(crate) fn with_post<F>(mut self, f: F) -> PlanFunctionResult<Self>
     where
-        F: FnOnce(BoundExpr) -> PlanResult<BoundExpr>,
+        F: FnOnce(BoundExpr) -> PlanFunctionResult<BoundExpr>,
     {
         let win_col_field: FieldRef = Arc::new(
             Field::new(
@@ -108,7 +106,7 @@ impl WindowPlan {
             )
             .with_metadata(self.return_field.metadata().clone()),
         );
-        let post_schema = Arc::new(ArrowSchema::new(vec![Arc::clone(&win_col_field)]));
+        let post_schema = Arc::new(Schema::new(vec![Arc::clone(&win_col_field)]));
         let post_env = match &self.env {
             Some(e) => KernelEnv::new(
                 post_schema,
@@ -119,7 +117,7 @@ impl WindowPlan {
         };
         let slot = BoundExpr::column_slot("__win_result", 0, win_col_field, post_env);
         let post_val = f(slot)?.into_value()?;
-        self.post_expr = Some(post_val.expr);
+        self.post_expression = Some(post_val.expression);
         self.return_field = post_val.field;
         Ok(self)
     }

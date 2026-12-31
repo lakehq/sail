@@ -91,7 +91,7 @@ pub struct ExpressionUseContext {
     pub is_predicate: bool,
     /// Whether this expression supplies an assignment or insert value.
     pub is_assignment_value: bool,
-    /// Whether failure on this use must fail the planning operation (false for optional
+    /// Whether failure on this use must fail the planning operation (`false` for optional
     /// schema-evolution inference proposals on existing columns).
     pub required: bool,
 }

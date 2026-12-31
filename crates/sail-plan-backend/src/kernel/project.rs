@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Field, Schema};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
+use sail_common::metadata::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_plan_core::graph::{PlanGraph, Project, SelectItem};
 
 use crate::arrow::is_timestamp_relabel_only;
@@ -18,7 +20,7 @@ use crate::registry::{BoundFunctionLookup, FunctionKernels};
 pub fn build_project_execution_plan(
     graph: &PlanGraph,
     project: &Project,
-    expected_schema: &arrow_schema::Schema,
+    expected_schema: &Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
     bound_functions: &dyn BoundFunctionLookup,
@@ -52,7 +54,7 @@ pub fn build_project_execution_plan(
         .map(|(expr, name)| ProjectionExpr::new(expr, name))
         .collect();
     let final_input_schema = input.schema();
-    let merged_fields: Vec<Arc<arrow_schema::Field>> = expected_schema
+    let merged_fields: Vec<Arc<Field>> = expected_schema
         .fields()
         .iter()
         .enumerate()
@@ -63,8 +65,8 @@ pub fn build_project_execution_plan(
             let mut metadata = field.metadata().clone();
             let mut updated = false;
             for key in [
-                sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY,
-                sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY,
+                SAIL_SPARK_INTERVAL_METADATA_KEY,
+                SAIL_SPARK_UDT_METADATA_KEY,
             ] {
                 if !metadata.contains_key(key)
                     && let Some(val) = expr_field.metadata().get(key)
@@ -81,7 +83,7 @@ pub fn build_project_execution_plan(
         })
         .collect();
     let merged_schema =
-        arrow_schema::Schema::new_with_metadata(merged_fields, expected_schema.metadata().clone());
+        Schema::new_with_metadata(merged_fields, expected_schema.metadata().clone());
     let plan = ProjectionExec::try_new_with_schema_metadata(expressions, input, &merged_schema)?;
     Ok(Arc::new(plan))
 }
@@ -90,7 +92,7 @@ pub fn build_project_execution_plan(
 /// `target_schema`. Returns `plan` unchanged if field names and metadata already match.
 pub(crate) fn project_to_schema(
     plan: Arc<dyn ExecutionPlan>,
-    target_schema: &arrow_schema::Schema,
+    target_schema: &Schema,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let actual = plan.schema();
     if actual.fields().len() != target_schema.fields().len() {
@@ -135,8 +137,7 @@ pub(crate) fn project_to_schema(
     Ok(Arc::new(proj))
 }
 
-fn needs_list_view_cast(actual: &arrow_schema::DataType, target: &arrow_schema::DataType) -> bool {
-    use arrow_schema::DataType;
+fn needs_list_view_cast(actual: &DataType, target: &DataType) -> bool {
     match (actual, target) {
         (DataType::ListView(_), DataType::List(_))
         | (DataType::LargeListView(_), DataType::LargeList(_))
@@ -180,14 +181,13 @@ pub(crate) fn rename_plan_fields(
     if already_matches {
         return Ok(plan);
     }
-    let renamed_fields: Vec<Arc<arrow_schema::Field>> = actual
+    let renamed_fields: Vec<Arc<Field>> = actual
         .fields()
         .iter()
         .zip(new_names.iter())
         .map(|(f, name)| Arc::new(f.as_ref().clone().with_name(name.clone())))
         .collect();
-    let target_schema =
-        arrow_schema::Schema::new_with_metadata(renamed_fields, actual.metadata().clone());
+    let target_schema = Schema::new_with_metadata(renamed_fields, actual.metadata().clone());
     let exprs: Vec<ProjectionExpr> = actual
         .fields()
         .iter()

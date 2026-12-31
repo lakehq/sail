@@ -8616,8 +8616,9 @@ mod tests {
     #[test]
     fn test_round_trip_lake_procedure_preserves_bound_call() -> Result<()> {
         use sail_common_datafusion::lakeprocedure::{
-            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureInvocation,
-            LakeProcedureInvocationId, LakeProcedureRootPlacement, LakeProcedureTarget,
+            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureEffects,
+            LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedureRootPlacement,
+            LakeProcedureTarget,
         };
         use sail_iceberg::physical_plan::IcebergProcedureExec;
 
@@ -8627,8 +8628,7 @@ mod tests {
             output: vec![],
             access: LakeProcedureAccess::MetadataCommit,
             target: LakeProcedureTarget::Catalog,
-            effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(
-            ),
+            effects: LakeProcedureEffects::catalog_and_data(),
         };
         let call = LakeProcedureCall {
             invocation_id: LakeProcedureInvocationId("invocation-1".to_string()),
@@ -8702,8 +8702,9 @@ mod tests {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::physical_plan::empty::EmptyExec;
         use sail_common_datafusion::lakeprocedure::{
-            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureInvocation,
-            LakeProcedureInvocationId, LakeProcedureRootPlacement, LakeProcedureTarget,
+            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureEffects,
+            LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedureRootPlacement,
+            LakeProcedureTarget,
         };
         use sail_iceberg::physical_plan::{
             IcebergProcedureExec, IcebergTableStatsExec, TableStatsColumnSpec, TableStatsPlan,
@@ -8738,8 +8739,7 @@ mod tests {
             output: vec![],
             access: LakeProcedureAccess::MetadataCommit,
             target: LakeProcedureTarget::Catalog,
-            effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(
-            ),
+            effects: LakeProcedureEffects::catalog_and_data(),
         };
         let call = LakeProcedureCall {
             invocation_id: LakeProcedureInvocationId("stats-1".to_string()),
@@ -8796,8 +8796,8 @@ mod tests {
     #[test]
     fn test_round_trip_delta_optimize_preserves_groups_and_snapshot() -> Result<()> {
         use sail_common_datafusion::lakeprocedure::{
-            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureInvocation,
-            LakeProcedureInvocationId, LakeProcedureTarget,
+            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureEffects,
+            LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedureTarget,
         };
         use sail_delta_lake::physical_plan::{
             DeltaMaintenanceExec, DeltaOptimizePlan, DeltaOptimizeRewriteExec, delta_action_schema,
@@ -8843,7 +8843,7 @@ mod tests {
                     output: vec![],
                     access: LakeProcedureAccess::MetadataCommit,
                     target: LakeProcedureTarget::Catalog,
-                    effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(),
+                    effects: LakeProcedureEffects::catalog_and_data(),
                 },
                 arguments: vec![],
             },

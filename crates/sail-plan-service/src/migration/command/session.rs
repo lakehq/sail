@@ -10,7 +10,7 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::translate::SpecTranslator;
 
 impl SpecTranslator<'_> {
-    pub(super) fn translate_session_command(
+    pub(crate) fn translate_session_command(
         &mut self,
         node: &spec::CommandNode,
         plan_id: Option<i64>,
@@ -74,7 +74,7 @@ impl SpecTranslator<'_> {
             }
             spec::CommandNode::ResetVariable { variable } => {
                 let origin = self.origins.record("ResetVariable", plan_id);
-                let variable = self.intern_optional_str(variable.as_deref())?;
+                let variable = self.intern_optional_string(variable.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Session(SessionCommand::ResetVariable(ResetVariable { variable })),
                     origin,

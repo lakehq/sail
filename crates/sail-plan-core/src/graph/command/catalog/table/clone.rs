@@ -30,7 +30,7 @@ pub struct CloneTable {
 }
 
 impl CloneTable {
-    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+    pub(crate) fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
         if let Some(temporal) = self.temporal {
             let expr = match temporal {
                 TableTemporal::Version { value } | TableTemporal::Timestamp { value } => value,
@@ -45,7 +45,7 @@ impl CloneTable {
         }
     }
 
-    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
         if let Some(temporal) = self.temporal {
             let expr = match temporal {
                 TableTemporal::Version { value } | TableTemporal::Timestamp { value } => value,
@@ -54,7 +54,7 @@ impl CloneTable {
         }
     }
 
-    pub fn remap_expressions(
+    pub(crate) fn remap_expressions(
         &self,
         expression_map: Option<&[Option<ExpressionId>]>,
         origin: Origin,
@@ -77,7 +77,7 @@ impl CloneTable {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         let temp_ok = match self.temporal {
             Some(TableTemporal::Version { value }) | Some(TableTemporal::Timestamp { value }) => {
                 is_expression_valid(graph, value)

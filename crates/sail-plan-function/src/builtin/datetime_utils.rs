@@ -10,7 +10,7 @@ use sail_function::scalar::datetime::convert_tz::ConvertTz;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 
 use crate::builtin::common::ScalarFunctionInput;
-use crate::error::PlanResult;
+use crate::error::PlanFunctionResult;
 use crate::kernel::{BoundExpr, call_udf, cast, lit, private_cast};
 
 /// Spark cast of TIMESTAMP_NTZ to TIMESTAMP, which reads the value as a wall-clock time in
@@ -187,11 +187,11 @@ pub(super) fn is_interval(data_type: &DataType) -> bool {
 pub(crate) fn coerce_timestamp_ntz_values(
     values: Vec<BoundExpr>,
     session_timezone: &Arc<str>,
-) -> PlanResult<Vec<BoundExpr>> {
+) -> PlanFunctionResult<Vec<BoundExpr>> {
     let types = values
         .iter()
         .map(BoundExpr::data_type)
-        .collect::<PlanResult<Vec<_>>>()?;
+        .collect::<PlanFunctionResult<Vec<_>>>()?;
     if is_timestamp_ntz_mix(&types) {
         return Ok(values
             .into_iter()
@@ -259,7 +259,7 @@ fn session_timestamp_type(session_timezone: &str) -> DataType {
 /// A variadic function whose TIMESTAMP_NTZ and TIMESTAMP arguments are cast to their common type.
 pub(crate) fn with_timestamp_ntz_coercion<F>(
     f: F,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<BoundExpr> + Send + Sync + 'static
+) -> impl Fn(ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> + Send + Sync + 'static
 where
     F: Fn(Vec<BoundExpr>) -> BoundExpr + Send + Sync + 'static,
 {
@@ -498,7 +498,7 @@ pub(crate) fn coerce_timestamp_ntz_arrays(
     left: BoundExpr,
     right: BoundExpr,
     session_timezone: &Arc<str>,
-) -> PlanResult<(BoundExpr, BoundExpr)> {
+) -> PlanFunctionResult<(BoundExpr, BoundExpr)> {
     let (left_type, right_type) = (left.data_type()?, right.data_type()?);
     let Some((left_target, right_target)) =
         session_timestamp_targets(&left_type, &right_type, session_timezone)
@@ -515,7 +515,7 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
     array: BoundExpr,
     element: BoundExpr,
     session_timezone: &Arc<str>,
-) -> PlanResult<(BoundExpr, BoundExpr)> {
+) -> PlanFunctionResult<(BoundExpr, BoundExpr)> {
     let array_type = array.data_type()?;
     let (DataType::List(field) | DataType::LargeList(field)) = &array_type else {
         return Ok((array, element));
@@ -541,7 +541,7 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
 pub(crate) fn with_session_timezone_label(
     value: BoundExpr,
     session_timezone: &Arc<str>,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     Ok(match value.data_type()? {
         DataType::Timestamp(unit, Some(timezone)) if timezone != *session_timezone => cast(
             value,

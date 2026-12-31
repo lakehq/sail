@@ -5,11 +5,12 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, CaseExpression, CastExpression, Distinct, ExchangeRead, ExchangeWrite, Expression,
-    ExpressionId, ExpressionKind, Filter, FunctionCall, Generate, GetStructField, GroupingSetExpr,
-    InListExpression, Join, LambdaExpression, LateralJoin, LikeExpression, Limit, MonotonicId,
-    Origin, PlanGraph, Project, Relation, RelationExtension, RelationId, RelationKind, Repartition,
-    Sample, SchemaPivot, SeededRandom, SetOperation, Sort, SortOrderExpr, SparkPartitionId, Tail,
-    UpdateFields, WindowExpression, WindowFrame, WindowFrameBoundary, WindowRelation, WindowSpec,
+    ExpressionId, ExpressionKind, Filter, FunctionCall, Generate, GetStructField,
+    GroupingSetExpression, InListExpression, Join, LambdaExpression, LateralJoin, LikeExpression,
+    Limit, MonotonicId, Origin, PlanGraph, Project, Relation, RelationExtension, RelationId,
+    RelationKind, Repartition, Sample, SchemaPivot, SeededRandom, SetOperation, Sort,
+    SortOrderExpression, SparkPartitionId, Tail, UpdateFields, WindowExpression, WindowFrame,
+    WindowFrameBoundary, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     remap_call_arguments, require_mapped_expression, require_mapped_relation,
@@ -76,7 +77,7 @@ pub(crate) fn remap_relation_children(
         }),
         RelationKind::Distinct(distinct) => RelationKind::Distinct(Distinct {
             input: require_mapped_relation(mapped, distinct.input, origin)?,
-            on_exprs: distinct.on_exprs,
+            on_expressions: distinct.on_expressions,
         }),
         RelationKind::SetOperation(op) => RelationKind::SetOperation(SetOperation {
             left: require_mapped_relation(mapped, op.left, origin)?,
@@ -219,7 +220,7 @@ pub(crate) fn rebuild_analyzed_expression_kind(
         ExpressionKind::Case(case) => Ok(ExpressionKind::Case(CaseExpression {
             operand: remap_opt_expr(case.operand, mapped, origin)?,
             when_then: remap_case_branches(case.when_then.as_slice(), mapped, origin)?,
-            else_expr: remap_opt_expr(case.else_expr, mapped, origin)?,
+            else_expression: remap_opt_expr(case.else_expression, mapped, origin)?,
         })),
         ExpressionKind::InList(in_list) => Ok(ExpressionKind::InList(InListExpression {
             expression: require_mapped_expression(mapped, in_list.expression, origin)?,
@@ -244,9 +245,9 @@ pub(crate) fn rebuild_analyzed_expression_kind(
             extraction: require_mapped_expression(mapped, extraction, origin)?,
         }),
         ExpressionKind::UpdateFields(update) => Ok(ExpressionKind::UpdateFields(UpdateFields {
-            struct_expr: require_mapped_expression(mapped, update.struct_expr, origin)?,
+            struct_expression: require_mapped_expression(mapped, update.struct_expression, origin)?,
             field_path: update.field_path,
-            value_expr: remap_opt_expr(update.value_expr, mapped, origin)?,
+            value_expression: remap_opt_expr(update.value_expression, mapped, origin)?,
         })),
         ExpressionKind::FunctionCall(call) => Ok(ExpressionKind::FunctionCall(FunctionCall {
             site: call.site,
@@ -287,13 +288,13 @@ pub(crate) fn rebuild_analyzed_expression_kind(
         }
         ExpressionKind::GroupingSet(grouping) => {
             let g = match grouping {
-                GroupingSetExpr::Rollup(items) => {
-                    GroupingSetExpr::Rollup(remap_expr_list(items.as_slice(), mapped, origin)?)
+                GroupingSetExpression::Rollup(items) => GroupingSetExpression::Rollup(
+                    remap_expr_list(items.as_slice(), mapped, origin)?,
+                ),
+                GroupingSetExpression::Cube(items) => {
+                    GroupingSetExpression::Cube(remap_expr_list(items.as_slice(), mapped, origin)?)
                 }
-                GroupingSetExpr::Cube(items) => {
-                    GroupingSetExpr::Cube(remap_expr_list(items.as_slice(), mapped, origin)?)
-                }
-                GroupingSetExpr::GroupingSets(sets) => GroupingSetExpr::GroupingSets(
+                GroupingSetExpression::GroupingSets(sets) => GroupingSetExpression::GroupingSets(
                     remap_grouping_sets(sets.as_slice(), mapped, origin)?,
                 ),
             };
@@ -386,13 +387,13 @@ pub(crate) fn remap_case_branches(
 }
 
 pub(crate) fn remap_sort_orders(
-    orders: &[SortOrderExpr],
+    orders: &[SortOrderExpression],
     mapped: &[Option<ExpressionId>],
     origin: Origin,
-) -> PlanResult<Vec<SortOrderExpr>> {
+) -> PlanResult<Vec<SortOrderExpression>> {
     let mut out = Vec::with_capacity(orders.len());
     for order in orders {
-        out.push(SortOrderExpr {
+        out.push(SortOrderExpression {
             expression: require_mapped_expression(mapped, order.expression, origin)?,
             ascending: order.ascending,
             nulls_first: order.nulls_first,

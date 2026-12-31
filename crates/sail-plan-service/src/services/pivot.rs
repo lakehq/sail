@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cmp::Ordering;
+
 use datafusion_common::ScalarValue;
 use futures::TryStreamExt;
+use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use sail_plan_analyzer::analysis::ExternalPivotResolution;
 use sail_plan_backend::arrow::{
-    data_type_from_arrow, relation_schema_to_arrow, scalar_to_typed_value,
+    data_type_from_arrow, relation_schema_to_arrow, scalar_to_typed_value, typed_value_to_scalar,
 };
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, ColumnReference, DataType, Deferred, Empty, Expression, ExpressionId,
-    ExpressionKind, Limit, Origin, PlanGraph, PlanRoot, Project, Relation, RelationKind,
-    ResolvedPivotValue, SelectItem, SurfaceRelationOp, SymbolTable, TypedValue, Value, ValueStore,
+    ExpressionKind, FunctionKind, Limit, Origin, PivotValueSyntax, PlanGraph, PlanRoot, Project,
+    Relation, RelationId, RelationKind, ResolvedPivotValue, SelectItem, SurfaceRelationOp,
+    SymbolTable, TypedValue, Value, ValueStore,
 };
 use sail_plan_engine::runtime::{PivotLookupRequest, ScopeId};
 
@@ -29,7 +33,7 @@ use crate::services::function::{
 /// - evaluates explicit pivot values under constant foldability checks, or
 /// - executes a scoped distinct-value read honoring `spark.sql.pivotMaxValues` when values are
 ///   omitted.
-pub async fn resolve_pivot_request(
+pub(crate) async fn resolve_pivot_request(
     op: &PlanningOperation,
     pivot_scope: ScopeId,
     request: &PivotLookupRequest,
@@ -108,7 +112,7 @@ pub async fn resolve_pivot_request(
         .fields()
         .iter()
         .all(|f| spark_pivot_first_supports_data_type(f.data_type()));
-    let agg_names: Vec<String> = agg_schema
+    let aggregate_names: Vec<String> = agg_schema
         .fields()
         .iter()
         .map(|f| f.name().clone())
@@ -117,41 +121,42 @@ pub async fn resolve_pivot_request(
     // 3. Resolve pivot values: either constant evaluation (explicit) or scoped distinct read
     //    with `spark.sql.pivotMaxValues` enforcement (omitted).
     let column_arity = pivot.columns.len();
+    let value_ctx = PivotValueContext {
+        op,
+        pivot_scope,
+        fragment,
+        pivot_col_types: &pivot_col_types,
+    };
     let resolved_pairs: Vec<(Vec<ScalarValue>, String)> = if pivot.values.is_empty() {
         discover_distinct_pivot_values(
-            op,
-            pivot_scope,
-            fragment,
+            &value_ctx,
             pivot.input,
             &pivot.columns,
-            &pivot_col_types,
             &pivot_col_display_name,
             metrics,
             observer,
         )
         .await?
     } else {
-        evaluate_explicit_pivot_values(
-            op,
-            pivot_scope,
-            fragment,
-            &pivot.values,
-            &pivot_col_types,
-            column_arity,
-            metrics,
-            observer,
-        )
-        .await?
+        evaluate_explicit_pivot_values(&value_ctx, &pivot.values, column_arity, metrics, observer)
+            .await?
     };
 
     // 4. Pack resolved types, aggregate names, and typed scalar values into a self-contained
     //    portable `ExternalPivotResolution`.
     pack_pivot_resolution(
         &pivot_col_types,
-        &agg_names,
+        &aggregate_names,
         uses_pivot_first,
         &resolved_pairs,
     )
+}
+
+struct PivotValueContext<'a> {
+    op: &'a PlanningOperation,
+    pivot_scope: ScopeId,
+    fragment: &'a PlanGraph,
+    pivot_col_types: &'a [arrow_schema::DataType],
 }
 
 fn validate_pivot_aggregate_expr(graph: &PlanGraph, root: ExpressionId) -> PlanServiceResult<()> {
@@ -173,11 +178,10 @@ fn validate_pivot_aggregate_expr(graph: &PlanGraph, root: ExpressionId) -> PlanS
                         syntax.capabilities,
                         Deferred::Ready(caps) if caps.is_aggregate
                     ),
-                    Deferred::Ready(fn_id) => {
-                        graph.resources().function(*fn_id).is_some_and(|def| {
-                            def.kind == sail_plan_core::graph::FunctionKind::Aggregate
-                        })
-                    }
+                    Deferred::Ready(fn_id) => graph
+                        .resources()
+                        .function(*fn_id)
+                        .is_some_and(|def| def.kind == FunctionKind::Aggregate),
                 };
                 if is_agg {
                     continue;
@@ -204,7 +208,7 @@ fn validate_pivot_aggregate_expr(graph: &PlanGraph, root: ExpressionId) -> PlanS
 
 fn build_project_subgraph(
     fragment: &PlanGraph,
-    input: sail_plan_core::graph::RelationId,
+    input: RelationId,
     exprs: &[ExpressionId],
 ) -> PlanServiceResult<PlanGraph> {
     let mut graph = fragment.clone();
@@ -230,7 +234,7 @@ fn build_project_subgraph(
 
 fn build_aggregate_subgraph(
     fragment: &PlanGraph,
-    input: sail_plan_core::graph::RelationId,
+    input: RelationId,
     grouping: &[ExpressionId],
     aggregates: &[ExpressionId],
     with_grouping_expressions: bool,
@@ -257,9 +261,118 @@ fn build_aggregate_subgraph(
     Ok(graph.compact().map_err(PlanBackendError::from)?)
 }
 
+fn analyzed_relation_arrow_schema(graph: &PlanGraph) -> PlanServiceResult<arrow_schema::Schema> {
+    let PlanRoot::Relation(root_id) = graph.root() else {
+        return Err(PlanServiceError::InvalidInput(
+            "expected analyzed relation root for pivot".to_string(),
+        ));
+    };
+    let relation = graph.relation(root_id).ok_or_else(|| {
+        PlanServiceError::InvalidInput("invalid analyzed pivot relation root".to_string())
+    })?;
+    let Deferred::Ready(relation_schema) = &relation.schema else {
+        return Err(PlanServiceError::InvalidInput(
+            "analyzed pivot relation schema is not ready".to_string(),
+        ));
+    };
+    Ok(relation_schema_to_arrow(
+        graph.symbols(),
+        graph.data_types(),
+        relation_schema,
+    )?)
+}
+
+fn spark_pivot_first_supports_data_type(data_type: &arrow_schema::DataType) -> bool {
+    matches!(
+        data_type,
+        arrow_schema::DataType::Boolean
+            | arrow_schema::DataType::Int8
+            | arrow_schema::DataType::Int16
+            | arrow_schema::DataType::Int32
+            | arrow_schema::DataType::Int64
+            | arrow_schema::DataType::UInt8
+            | arrow_schema::DataType::UInt16
+            | arrow_schema::DataType::UInt32
+            | arrow_schema::DataType::UInt64
+            | arrow_schema::DataType::Float16
+            | arrow_schema::DataType::Float32
+            | arrow_schema::DataType::Float64
+            | arrow_schema::DataType::Decimal32(_, _)
+            | arrow_schema::DataType::Decimal64(_, _)
+            | arrow_schema::DataType::Decimal128(_, _)
+            | arrow_schema::DataType::Decimal256(_, _)
+    )
+}
+
+async fn discover_distinct_pivot_values(
+    ctx: &PivotValueContext<'_>,
+    input: RelationId,
+    columns: &[ExpressionId],
+    pivot_col_display_name: &str,
+    metrics: &mut PlanningMetrics,
+    observer: Option<StepObserver<'_, '_>>,
+) -> PlanServiceResult<Vec<(Vec<ScalarValue>, String)>> {
+    let max_values = ctx.op.config.pivot_max_values;
+    let column_arity = columns.len();
+    let mut distinct_graph = build_distinct_limit_subgraph(
+        ctx.fragment,
+        input,
+        columns,
+        max_values.saturating_add(1) as i64,
+    )?;
+    let distinct_op = ctx.op.child_with_pinned_resources();
+    distinct_graph.set_operation_id(distinct_op.eval_context.operation_id);
+    let mut stream = execute_graph_with_operation_observed(
+        distinct_op,
+        distinct_graph,
+        metrics,
+        Some(ctx.pivot_scope),
+        observer,
+    )
+    .await?;
+    let mut rows: Vec<Vec<ScalarValue>> = Vec::new();
+    while let Some(batch) = stream.try_next().await? {
+        if batch.num_columns() >= column_arity {
+            for row in 0..batch.num_rows() {
+                let mut tuple = Vec::with_capacity(column_arity);
+                for col_idx in 0..column_arity {
+                    tuple.push(ScalarValue::try_from_array(batch.column(col_idx), row)?);
+                }
+                rows.push(tuple);
+            }
+        }
+    }
+    if rows.len() > max_values {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "The pivot column {pivot_col_display_name} has more than {max_values} distinct \
+             values, this could indicate an error. If this was intended, set \
+             spark.sql.pivotMaxValues to at least the number of distinct values of the pivot \
+             column."
+        )));
+    }
+    rows.sort_by(|a, b| {
+        for (x, y) in a.iter().zip(b.iter()) {
+            let ord = x
+                .partial_cmp(y)
+                .unwrap_or_else(|| x.to_string().cmp(&y.to_string()));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    });
+    let mut out = Vec::with_capacity(rows.len());
+    for tuple in rows {
+        let alias = format_pivot_tuple_alias(&tuple, None)?;
+        let casted = cast_pivot_tuple(tuple, ctx.pivot_col_types)?;
+        out.push((casted, alias));
+    }
+    Ok(out)
+}
+
 fn build_distinct_limit_subgraph(
     fragment: &PlanGraph,
-    input: sail_plan_core::graph::RelationId,
+    input: RelationId,
     columns: &[ExpressionId],
     limit_count: i64,
 ) -> PlanServiceResult<PlanGraph> {
@@ -312,82 +425,9 @@ fn build_distinct_limit_subgraph(
     Ok(graph.compact().map_err(PlanBackendError::from)?)
 }
 
-#[expect(clippy::too_many_arguments)]
-async fn discover_distinct_pivot_values(
-    op: &PlanningOperation,
-    pivot_scope: ScopeId,
-    fragment: &PlanGraph,
-    input: sail_plan_core::graph::RelationId,
-    columns: &[ExpressionId],
-    pivot_col_types: &[arrow_schema::DataType],
-    pivot_col_display_name: &str,
-    metrics: &mut PlanningMetrics,
-    observer: Option<StepObserver<'_, '_>>,
-) -> PlanServiceResult<Vec<(Vec<ScalarValue>, String)>> {
-    let max_values = op.config.pivot_max_values;
-    let column_arity = columns.len();
-    let mut distinct_graph = build_distinct_limit_subgraph(
-        fragment,
-        input,
-        columns,
-        max_values.saturating_add(1) as i64,
-    )?;
-    let distinct_op = op.child_with_pinned_resources();
-    distinct_graph.set_operation_id(distinct_op.eval_context.operation_id);
-    let mut stream = execute_graph_with_operation_observed(
-        distinct_op,
-        distinct_graph,
-        metrics,
-        Some(pivot_scope),
-        observer,
-    )
-    .await?;
-    let mut rows: Vec<Vec<ScalarValue>> = Vec::new();
-    while let Some(batch) = stream.try_next().await? {
-        if batch.num_columns() >= column_arity {
-            for row in 0..batch.num_rows() {
-                let mut tuple = Vec::with_capacity(column_arity);
-                for col_idx in 0..column_arity {
-                    tuple.push(ScalarValue::try_from_array(batch.column(col_idx), row)?);
-                }
-                rows.push(tuple);
-            }
-        }
-    }
-    if rows.len() > max_values {
-        return Err(PlanServiceError::InvalidInput(format!(
-            "The pivot column {pivot_col_display_name} has more than {max_values} distinct \
-             values, this could indicate an error. If this was intended, set \
-             spark.sql.pivotMaxValues to at least the number of distinct values of the pivot \
-             column."
-        )));
-    }
-    rows.sort_by(|a, b| {
-        for (x, y) in a.iter().zip(b.iter()) {
-            let ord = x
-                .partial_cmp(y)
-                .unwrap_or_else(|| x.to_string().cmp(&y.to_string()));
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
-    let mut out = Vec::with_capacity(rows.len());
-    for tuple in rows {
-        let alias = format_pivot_tuple_alias(&tuple, None)?;
-        let casted = cast_pivot_tuple(tuple, pivot_col_types)?;
-        out.push((casted, alias));
-    }
-    Ok(out)
-}
-
 async fn evaluate_explicit_pivot_values(
-    op: &PlanningOperation,
-    pivot_scope: ScopeId,
-    fragment: &PlanGraph,
-    values: &[sail_plan_core::graph::PivotValueSyntax],
-    pivot_col_types: &[arrow_schema::DataType],
+    ctx: &PivotValueContext<'_>,
+    values: &[PivotValueSyntax],
     column_arity: usize,
     metrics: &mut PlanningMetrics,
     observer: Option<StepObserver<'_, '_>>,
@@ -405,35 +445,33 @@ async fn evaluate_explicit_pivot_values(
         flat_exprs.extend(pv.values.iter().copied());
         let alias = pv
             .alias
-            .and_then(|sym| fragment.symbols().get(sym).map(ToString::to_string));
+            .and_then(|sym| ctx.fragment.symbols().get(sym).map(ToString::to_string));
         explicit_aliases.push(alias);
     }
 
     // Evaluate directly from `fragment` when every explicit pivot value is already a ready
     // literal or typed foldable constant, avoiding synthetic projections over Empty.
     let all_ready_literals = flat_exprs.iter().all(|&expr_id| {
-        fragment.expression(expr_id).is_some_and(|e| {
+        ctx.fragment.expression(expr_id).is_some_and(|e| {
             matches!(e.kind, ExpressionKind::Literal(_))
-                || (e.field.is_ready() && expression_is_foldable_constant(fragment, expr_id))
+                || (e.field.is_ready() && expression_is_foldable_constant(ctx.fragment, expr_id))
         })
     });
 
     let flat_scalars = if all_ready_literals {
         let mut scalars = Vec::with_capacity(flat_exprs.len());
         for &expr_id in &flat_exprs {
-            if let Some(expr) = fragment.expression(expr_id)
+            if let Some(expr) = ctx.fragment.expression(expr_id)
                 && let ExpressionKind::Literal(tv) = expr.kind
             {
-                scalars.push(sail_plan_backend::arrow::typed_value_to_scalar(
-                    fragment, tv,
-                )?);
+                scalars.push(typed_value_to_scalar(ctx.fragment, tv)?);
                 continue;
             }
             let scalar = match evaluate_constant_expression(
-                fragment,
+                ctx.fragment,
                 expr_id,
-                op.kernels.as_ref(),
-                &op.registry,
+                ctx.op.kernels.as_ref(),
+                &ctx.op.registry,
             ) {
                 ConstantEvalOutcome::Value(s) => s,
                 ConstantEvalOutcome::Error(err) => return Err(err),
@@ -449,7 +487,7 @@ async fn evaluate_explicit_pivot_values(
     } else {
         // Analyze untyped constant expressions (such as casts or function calls) in a scoped
         // child operation carrying the parent snapshot and observer.
-        let mut eval_graph = fragment.clone();
+        let mut eval_graph = ctx.fragment.clone();
         let empty_id = eval_graph
             .add_relation_detached(Relation::new(
                 RelationKind::Empty(Empty {
@@ -480,13 +518,13 @@ async fn evaluate_explicit_pivot_values(
             .map_err(PlanBackendError::from)?;
         let mut eval_graph = eval_graph.compact().map_err(PlanBackendError::from)?;
 
-        let mut eval_op = op.child_with_pinned_resources();
+        let mut eval_op = ctx.op.child_with_pinned_resources();
         eval_graph.set_operation_id(eval_op.eval_context.operation_id);
         let analyzed = analyze_graph_with_operation_observed(
             &mut eval_op,
             eval_graph,
             metrics,
-            Some(pivot_scope),
+            Some(ctx.pivot_scope),
             observer,
         )
         .await?;
@@ -548,7 +586,7 @@ async fn evaluate_explicit_pivot_values(
         }
         let raw_tuple = flat_scalars[start..end].to_vec();
         let alias = format_pivot_tuple_alias(&raw_tuple, explicit_alias)?;
-        let casted = cast_pivot_tuple(raw_tuple, pivot_col_types)?;
+        let casted = cast_pivot_tuple(raw_tuple, ctx.pivot_col_types)?;
         resolved.push((casted, alias));
     }
     Ok(resolved)
@@ -589,9 +627,24 @@ fn format_pivot_tuple_alias(
     Ok(format!("{{{}}}", parts.join(", ")))
 }
 
+fn format_spark_pivot_value_alias(scalar: &ScalarValue) -> PlanServiceResult<String> {
+    if scalar.is_null() {
+        return Ok("null".to_string());
+    }
+    let array = scalar
+        .to_array()
+        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+    let formatter = ArrayFormatter::try_new(array.as_ref(), &FormatOptions::default())
+        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+    formatter
+        .value(0)
+        .try_to_string()
+        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))
+}
+
 fn pack_pivot_resolution(
     pivot_col_types: &[arrow_schema::DataType],
-    agg_names: &[String],
+    aggregate_names: &[String],
     uses_pivot_first: bool,
     resolved_pairs: &[(Vec<ScalarValue>, String)],
 ) -> PlanServiceResult<ExternalPivotResolution> {
@@ -603,8 +656,8 @@ fn pack_pivot_resolution(
     for dt in pivot_col_types {
         portable_col_types.push(data_type_from_arrow(&mut symbols, &mut data_types, dt)?);
     }
-    let mut portable_agg_names = Vec::with_capacity(agg_names.len());
-    for name in agg_names {
+    let mut portable_agg_names = Vec::with_capacity(aggregate_names.len());
+    for name in aggregate_names {
         portable_agg_names.push(symbols.intern(name).map_err(PlanBackendError::from)?);
     }
     let mut portable_values = Vec::with_capacity(resolved_pairs.len());
@@ -622,70 +675,8 @@ fn pack_pivot_resolution(
         data_types,
         values,
         pivot_col_types: portable_col_types,
-        agg_names: portable_agg_names,
+        aggregate_names: portable_agg_names,
         uses_pivot_first,
         pivot_values: portable_values,
     })
-}
-
-fn analyzed_relation_arrow_schema(graph: &PlanGraph) -> PlanServiceResult<arrow_schema::Schema> {
-    let PlanRoot::Relation(root_id) = graph.root() else {
-        return Err(PlanServiceError::InvalidInput(
-            "expected analyzed relation root for pivot".to_string(),
-        ));
-    };
-    let relation = graph.relation(root_id).ok_or_else(|| {
-        PlanServiceError::InvalidInput("invalid analyzed pivot relation root".to_string())
-    })?;
-    let Deferred::Ready(relation_schema) = &relation.schema else {
-        return Err(PlanServiceError::InvalidInput(
-            "analyzed pivot relation schema is not ready".to_string(),
-        ));
-    };
-    Ok(relation_schema_to_arrow(
-        graph.symbols(),
-        graph.data_types(),
-        relation_schema,
-    )?)
-}
-
-fn spark_pivot_first_supports_data_type(data_type: &arrow_schema::DataType) -> bool {
-    use arrow_schema::DataType;
-    matches!(
-        data_type,
-        DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Decimal32(_, _)
-            | DataType::Decimal64(_, _)
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _)
-    )
-}
-
-fn format_spark_pivot_value_alias(scalar: &ScalarValue) -> PlanServiceResult<String> {
-    if scalar.is_null() {
-        return Ok("null".to_string());
-    }
-    let array = scalar
-        .to_array()
-        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-    let formatter = sail_common_datafusion::display::ArrayFormatter::try_new(
-        array.as_ref(),
-        &sail_common_datafusion::display::FormatOptions::default(),
-    )
-    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-    formatter
-        .value(0)
-        .try_to_string()
-        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))
 }

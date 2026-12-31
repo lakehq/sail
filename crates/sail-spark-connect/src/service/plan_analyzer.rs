@@ -8,10 +8,14 @@ use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_data_source::listing::input_files::{input_files, input_files_from_physical_plan};
 use sail_plan::explain::{ExplainOptions, explain_string};
 use sail_plan::resolver::PlanResolver;
 use sail_plan::resolver::plan::NamedPlan;
 use sail_plan::shared_cte::analyze_shared_ctes;
+use sail_plan_service::migration::{
+    self, build_physical_plan_with_placement, explain_plan, resolve_data_type,
+};
 use sail_session::unified_planner::Planner;
 
 use crate::config::get_pyspark_version;
@@ -45,7 +49,7 @@ async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc:
         let spark = ctx.extension::<SparkSession>()?;
         let service_config = spark.service_plan_config(ctx)?;
         let spec_plan = spec::Plan::Query(plan.try_into()?);
-        let schema = sail_plan_service::migration::analyze_schema(
+        let schema = migration::analyze_schema(
             ctx,
             &service_config,
             unified.kernels_for_config(&service_config),
@@ -114,7 +118,7 @@ pub(crate) async fn handle_analyze_explain(
         let spark = ctx.extension::<SparkSession>()?;
         let service_config = spark.service_plan_config(ctx)?;
         let spec_plan = spec::Plan::Query(plan.try_into()?);
-        let output = sail_plan_service::migration::explain_plan(
+        let output = explain_plan(
             ctx,
             &service_config,
             unified.kernels_for_config(&service_config),
@@ -185,19 +189,19 @@ pub(crate) async fn handle_analyze_input_files(
             let NamedPlan { plan, .. } = resolver
                 .resolve_named_plan(spec::Plan::Query(plan.try_into()?))
                 .await?;
-            sail_data_source::listing::input_files::input_files(ctx, plan).await?
+            input_files(ctx, plan).await?
         }
         Planner::Unified(unified) => {
             let service_config = spark.service_plan_config(ctx)?;
             let spec_plan = spec::Plan::Query(plan.try_into()?);
-            let built = sail_plan_service::migration::build_physical_plan_with_placement(
+            let built = build_physical_plan_with_placement(
                 ctx,
                 &service_config,
                 unified.kernels_for_config(&service_config),
                 &spec_plan,
             )
             .await?;
-            sail_data_source::listing::input_files::input_files_from_physical_plan(&built.plan)?
+            input_files_from_physical_plan(&built.plan)?
         }
     };
     Ok(InputFilesResponse { files })
@@ -224,7 +228,7 @@ pub(crate) async fn handle_analyze_ddl_parse(
         }
         Planner::Unified(_) => {
             let service_config = spark.service_plan_config(ctx)?;
-            sail_plan_service::migration::resolve_data_type(&service_config, &data_type)?
+            resolve_data_type(&service_config, &data_type)?
         }
     };
     Ok(DdlParseResponse {

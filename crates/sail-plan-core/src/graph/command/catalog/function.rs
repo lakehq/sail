@@ -75,39 +75,39 @@ pub struct DropFunction {
 }
 
 impl ShowFunctions {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_optional_name_valid(graph, &self.database)
             && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl ListFunctions {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_optional_name_valid(graph, &self.database)
             && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl GetFunction {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.function)
     }
 }
 
 impl FunctionExists {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.function)
     }
 }
 
 impl DescribeFunction {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.function)
     }
 }
 
 impl RegisterFunction {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_symbol_valid(graph, self.name)
             && match self.output_type {
                 Some(dt) => is_data_type_valid(graph, dt),
@@ -117,7 +117,7 @@ impl RegisterFunction {
 }
 
 impl RegisterTableFunction {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_symbol_valid(graph, self.name)
             && match self.output_type {
                 Some(dt) => is_data_type_valid(graph, dt),
@@ -127,13 +127,13 @@ impl RegisterTableFunction {
 }
 
 impl RefreshFunction {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.function)
     }
 }
 
 impl DropFunction {
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         is_name_valid(graph, &self.function)
     }
 }

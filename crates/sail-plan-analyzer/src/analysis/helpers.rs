@@ -4,11 +4,12 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    AliasSyntax, BetweenSyntax, CaseExpression, CastExpression, Deferred, ExprComparePolicy,
-    Expression, ExpressionId, ExpressionKind, FunctionCall, FunctionSyntax, GetStructField,
-    GroupingSetExpr, InListExpression, LambdaExpression, LikeExpression, MultiAliasSyntax, Origin,
-    PlanGraph, SortOrderExpr, UpdateFields, WindowExpression, WindowFrame, WindowFrameBoundary,
-    WindowSpec, exprs_equal,
+    AliasSyntax, BetweenSyntax, CaseExpression, CastExpression, Deferred, Expression,
+    ExpressionComparePolicy, ExpressionId, ExpressionKind, ExpressionProperties, Field,
+    FunctionCall, FunctionSyntax, GetStructField, GroupingSetExpression, InListExpression,
+    LambdaExpression, LikeExpression, MultiAliasSyntax, Origin, PlanGraph, RelationId,
+    RelationKind, SortOrderExpression, UpdateFields, WindowExpression, WindowFrame,
+    WindowFrameBoundary, WindowSpec, expressions_equal,
 };
 use sail_plan_core::rewrite::{remap_call_arguments, require_mapped_expression};
 
@@ -36,13 +37,13 @@ pub(crate) fn remap_mapped_opt_expr(
 }
 
 pub(crate) fn remap_mapped_sort_orders(
-    orders: &[SortOrderExpr],
+    orders: &[SortOrderExpression],
     mapped: &[Option<ExpressionId>],
     origin: Origin,
-) -> PlanResult<Vec<SortOrderExpr>> {
+) -> PlanResult<Vec<SortOrderExpression>> {
     let mut out = Vec::with_capacity(orders.len());
     for order in orders {
-        out.push(SortOrderExpr {
+        out.push(SortOrderExpression {
             expression: require_mapped_expression(mapped, order.expression, origin)?,
             ascending: order.ascending,
             nulls_first: order.nulls_first,
@@ -59,59 +60,13 @@ pub(crate) fn remap_mapped_window_frame(
     origin: Origin,
 ) -> PlanResult<Option<WindowFrame>> {
     match frame {
-        Some(f) => Ok(Some(WindowFrame {
-            kind: f.kind,
-            lower: remap_mapped_window_boundary(f.lower, mapped, origin)?,
-            upper: remap_mapped_window_boundary(f.upper, mapped, origin)?,
+        Some(frame) => Ok(Some(WindowFrame {
+            kind: frame.kind,
+            lower: remap_mapped_window_boundary(frame.lower, mapped, origin)?,
+            upper: remap_mapped_window_boundary(frame.upper, mapped, origin)?,
         })),
         None => Ok(None),
     }
-}
-
-fn remap_mapped_window_boundary(
-    boundary: WindowFrameBoundary,
-    mapped: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<WindowFrameBoundary> {
-    match boundary {
-        WindowFrameBoundary::Preceding(id) => Ok(WindowFrameBoundary::Preceding(
-            require_mapped_expression(mapped, id, origin)?,
-        )),
-        WindowFrameBoundary::Following(id) => Ok(WindowFrameBoundary::Following(
-            require_mapped_expression(mapped, id, origin)?,
-        )),
-        WindowFrameBoundary::Value(id) => Ok(WindowFrameBoundary::Value(
-            require_mapped_expression(mapped, id, origin)?,
-        )),
-        other => Ok(other),
-    }
-}
-
-fn remap_mapped_case_branches(
-    branches: &[(ExpressionId, ExpressionId)],
-    mapped: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Vec<(ExpressionId, ExpressionId)>> {
-    let mut out = Vec::with_capacity(branches.len());
-    for &(w, t) in branches {
-        out.push((
-            require_mapped_expression(mapped, w, origin)?,
-            require_mapped_expression(mapped, t, origin)?,
-        ));
-    }
-    Ok(out)
-}
-
-fn remap_mapped_grouping_sets(
-    sets: &[Vec<ExpressionId>],
-    mapped: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Vec<Vec<ExpressionId>>> {
-    let mut out = Vec::with_capacity(sets.len());
-    for set in sets {
-        out.push(remap_mapped_exprs(set.as_slice(), mapped, origin)?);
-    }
-    Ok(out)
 }
 
 /// Rebuilds an `ExpressionKind` with all child `ExpressionId` values remapped through `mapped`.
@@ -122,8 +77,8 @@ pub(crate) fn rebuild_expression_with_mapped_children(
     origin: Origin,
 ) -> PlanResult<ExpressionId> {
     let rebuilt = match kind {
-        ExpressionKind::Literal(tv) => ExpressionKind::Literal(tv),
-        ExpressionKind::Column(c) => ExpressionKind::Column(c),
+        ExpressionKind::Literal(typed_value) => ExpressionKind::Literal(typed_value),
+        ExpressionKind::Column(column) => ExpressionKind::Column(column),
         ExpressionKind::OuterReference { attribute } => {
             ExpressionKind::OuterReference { attribute }
         }
@@ -152,7 +107,7 @@ pub(crate) fn rebuild_expression_with_mapped_children(
         ExpressionKind::Case(case) => ExpressionKind::Case(CaseExpression {
             operand: remap_mapped_opt_expr(case.operand, mapped, origin)?,
             when_then: remap_mapped_case_branches(case.when_then.as_slice(), mapped, origin)?,
-            else_expr: remap_mapped_opt_expr(case.else_expr, mapped, origin)?,
+            else_expression: remap_mapped_opt_expr(case.else_expression, mapped, origin)?,
         }),
         ExpressionKind::InList(in_list) => ExpressionKind::InList(InListExpression {
             expression: require_mapped_expression(mapped, in_list.expression, origin)?,
@@ -177,9 +132,9 @@ pub(crate) fn rebuild_expression_with_mapped_children(
             extraction: require_mapped_expression(mapped, extraction, origin)?,
         },
         ExpressionKind::UpdateFields(update) => ExpressionKind::UpdateFields(UpdateFields {
-            struct_expr: require_mapped_expression(mapped, update.struct_expr, origin)?,
+            struct_expression: require_mapped_expression(mapped, update.struct_expression, origin)?,
             field_path: update.field_path,
-            value_expr: remap_mapped_opt_expr(update.value_expr, mapped, origin)?,
+            value_expression: remap_mapped_opt_expr(update.value_expression, mapped, origin)?,
         }),
         ExpressionKind::FunctionCall(call) => {
             let function = match call.function {
@@ -234,18 +189,18 @@ pub(crate) fn rebuild_expression_with_mapped_children(
         }),
         ExpressionKind::LambdaVariable { name, id } => ExpressionKind::LambdaVariable { name, id },
         ExpressionKind::GroupingSet(grouping) => {
-            let g = match grouping {
-                GroupingSetExpr::Rollup(items) => {
-                    GroupingSetExpr::Rollup(remap_mapped_exprs(items.as_slice(), mapped, origin)?)
-                }
-                GroupingSetExpr::Cube(items) => {
-                    GroupingSetExpr::Cube(remap_mapped_exprs(items.as_slice(), mapped, origin)?)
-                }
-                GroupingSetExpr::GroupingSets(sets) => GroupingSetExpr::GroupingSets(
+            let grouping_set = match grouping {
+                GroupingSetExpression::Rollup(items) => GroupingSetExpression::Rollup(
+                    remap_mapped_exprs(items.as_slice(), mapped, origin)?,
+                ),
+                GroupingSetExpression::Cube(items) => GroupingSetExpression::Cube(
+                    remap_mapped_exprs(items.as_slice(), mapped, origin)?,
+                ),
+                GroupingSetExpression::GroupingSets(sets) => GroupingSetExpression::GroupingSets(
                     remap_mapped_grouping_sets(sets.as_slice(), mapped, origin)?,
                 ),
             };
-            ExpressionKind::GroupingSet(g)
+            ExpressionKind::GroupingSet(grouping_set)
         }
         ExpressionKind::ScalarSubquery { subquery } => ExpressionKind::ScalarSubquery { subquery },
         ExpressionKind::Exists { subquery, negated } => {
@@ -303,7 +258,7 @@ pub(crate) fn rebuild_expression_with_mapped_children(
         ExpressionKind::UnresolvedTemporal { kind, value } => {
             ExpressionKind::UnresolvedTemporal { kind, value }
         }
-        ExpressionKind::SortOrder(order) => ExpressionKind::SortOrder(SortOrderExpr {
+        ExpressionKind::SortOrder(order) => ExpressionKind::SortOrder(SortOrderExpression {
             expression: require_mapped_expression(mapped, order.expression, origin)?,
             ascending: order.ascending,
             nulls_first: order.nulls_first,
@@ -319,8 +274,8 @@ pub(crate) fn rebuild_expression_with_mapped_children(
 pub(crate) fn rebuild_expression_preserving_bound_fn(
     graph: &mut PlanGraph,
     kind: ExpressionKind,
-    field: Deferred<sail_plan_core::graph::Field>,
-    properties: Deferred<sail_plan_core::graph::ExpressionProperties>,
+    field: Deferred<Field>,
+    properties: Deferred<ExpressionProperties>,
     mapped: &[Option<ExpressionId>],
     origin: Origin,
 ) -> PlanResult<ExpressionId> {
@@ -337,20 +292,10 @@ pub(crate) fn rebuild_expression_preserving_bound_fn(
     Ok(rebuilt_id)
 }
 
-fn mapped_matches_relation(
-    entry: Option<sail_plan_core::graph::RelationId>,
-    child: sail_plan_core::graph::RelationId,
-) -> bool {
-    match entry {
-        Some(m) => m.0 == child.0,
-        None => false,
-    }
-}
-
 /// Checks whether every direct child `RelationId` of `kind` mapped to itself in `mapped`.
 pub(crate) fn relation_inputs_unchanged(
-    kind: &sail_plan_core::graph::RelationKind,
-    mapped: &[Option<sail_plan_core::graph::RelationId>],
+    kind: &RelationKind,
+    mapped: &[Option<RelationId>],
 ) -> bool {
     let mut children = Vec::new();
     kind.push_inputs(&mut children);
@@ -378,18 +323,18 @@ pub(crate) fn relation_inputs_unchanged(
 pub(crate) fn flatten_grouping_expressions(
     graph: &PlanGraph,
     grouping: &[ExpressionId],
-    policy: ExprComparePolicy,
+    policy: ExpressionComparePolicy,
 ) -> Vec<(ExpressionId, bool)> {
-    let mut out: Vec<(ExpressionId, bool)> = Vec::new();
+    let mut out = Vec::new();
     let mut i = 0usize;
     while i < grouping.len() {
-        let g = grouping[i];
-        match grouping_set_clone(graph, g) {
-            Some(gs) => {
-                append_grouping_set_exprs(graph, &gs, policy, &mut out);
+        let expression_id = grouping[i];
+        match grouping_set_clone(graph, expression_id) {
+            Some(grouping_set) => {
+                append_grouping_set_exprs(graph, &grouping_set, policy, &mut out);
             }
             None => {
-                out.push((g, false));
+                out.push((expression_id, false));
             }
         }
         i += 1;
@@ -397,31 +342,85 @@ pub(crate) fn flatten_grouping_expressions(
     out
 }
 
-pub(crate) fn grouping_set_clone(graph: &PlanGraph, id: ExpressionId) -> Option<GroupingSetExpr> {
-    match graph.expression(id) {
-        Some(e) => match &e.kind {
-            ExpressionKind::GroupingSet(gs) => Some(gs.clone()),
-            _ => None,
-        },
-        None => None,
+pub(crate) fn grouping_set_clone(
+    graph: &PlanGraph,
+    id: ExpressionId,
+) -> Option<GroupingSetExpression> {
+    let expression = graph.expression(id)?;
+    let ExpressionKind::GroupingSet(grouping_set) = &expression.kind else {
+        return None;
+    };
+    Some(grouping_set.clone())
+}
+
+fn remap_mapped_window_boundary(
+    boundary: WindowFrameBoundary,
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<WindowFrameBoundary> {
+    match boundary {
+        WindowFrameBoundary::Preceding(id) => Ok(WindowFrameBoundary::Preceding(
+            require_mapped_expression(mapped, id, origin)?,
+        )),
+        WindowFrameBoundary::Following(id) => Ok(WindowFrameBoundary::Following(
+            require_mapped_expression(mapped, id, origin)?,
+        )),
+        WindowFrameBoundary::Value(id) => Ok(WindowFrameBoundary::Value(
+            require_mapped_expression(mapped, id, origin)?,
+        )),
+        other => Ok(other),
+    }
+}
+
+fn remap_mapped_case_branches(
+    branches: &[(ExpressionId, ExpressionId)],
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<(ExpressionId, ExpressionId)>> {
+    let mut out = Vec::with_capacity(branches.len());
+    for &(when_expr, then_expr) in branches {
+        out.push((
+            require_mapped_expression(mapped, when_expr, origin)?,
+            require_mapped_expression(mapped, then_expr, origin)?,
+        ));
+    }
+    Ok(out)
+}
+
+fn remap_mapped_grouping_sets(
+    sets: &[Vec<ExpressionId>],
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<Vec<ExpressionId>>> {
+    let mut out = Vec::with_capacity(sets.len());
+    for set in sets {
+        out.push(remap_mapped_exprs(set.as_slice(), mapped, origin)?);
+    }
+    Ok(out)
+}
+
+fn mapped_matches_relation(entry: Option<RelationId>, child: RelationId) -> bool {
+    match entry {
+        Some(mapped) => mapped.0 == child.0,
+        None => false,
     }
 }
 
 fn append_grouping_set_exprs(
     graph: &PlanGraph,
-    gs: &GroupingSetExpr,
-    policy: ExprComparePolicy,
+    grouping_set: &GroupingSetExpression,
+    policy: ExpressionComparePolicy,
     out: &mut Vec<(ExpressionId, bool)>,
 ) {
-    match gs {
-        GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
+    match grouping_set {
+        GroupingSetExpression::Rollup(items) | GroupingSetExpression::Cube(items) => {
             let mut j = 0usize;
             while j < items.len() {
                 out.push((items[j], true));
                 j += 1;
             }
         }
-        GroupingSetExpr::GroupingSets(sets) => {
+        GroupingSetExpression::GroupingSets(sets) => {
             let mut s = 0usize;
             while s < sets.len() {
                 append_unique_grouping_exprs(graph, sets[s].as_slice(), policy, out);
@@ -434,7 +433,7 @@ fn append_grouping_set_exprs(
 fn append_unique_grouping_exprs(
     graph: &PlanGraph,
     set: &[ExpressionId],
-    policy: ExprComparePolicy,
+    policy: ExpressionComparePolicy,
     out: &mut Vec<(ExpressionId, bool)>,
 ) {
     let mut j = 0usize;
@@ -451,11 +450,11 @@ fn grouping_list_contains(
     graph: &PlanGraph,
     existing: &[(ExpressionId, bool)],
     target: ExpressionId,
-    policy: ExprComparePolicy,
+    policy: ExpressionComparePolicy,
 ) -> bool {
     let mut i = 0usize;
     while i < existing.len() {
-        if exprs_equal(graph, existing[i].0, target, policy) {
+        if expressions_equal(graph, existing[i].0, target, policy) {
             return true;
         }
         i += 1;

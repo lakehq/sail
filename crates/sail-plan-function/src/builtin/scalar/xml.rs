@@ -9,15 +9,17 @@ use sail_function::scalar::xml::xpath::Xpath;
 use sail_function::scalar::xml::xpath_typed::{XpathTyped, XpathTypedKind};
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::error::PlanResult;
+use crate::error::PlanFunctionResult;
 use crate::kernel::{BoundExpr, call_udf};
 
-fn xpath(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn xpath(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (xml, path) = input.arguments.two()?;
     Ok(call_udf(ScalarUDF::from(Xpath::new()), vec![xml, path]))
 }
 
-fn xpath_typed(kind: XpathTypedKind) -> impl Fn(ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn xpath_typed(
+    kind: XpathTypedKind,
+) -> impl Fn(ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     move |input: ScalarFunctionInput| {
         let (xml, path) = input.arguments.two()?;
         Ok(call_udf(
@@ -27,7 +29,7 @@ fn xpath_typed(kind: XpathTypedKind) -> impl Fn(ScalarFunctionInput) -> PlanResu
     }
 }
 
-fn to_xml(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn to_xml(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let tz = input.function_context.plan_config.session_timezone.clone();
     Ok(call_udf(ScalarUDF::from(ToXml::new(tz)), input.arguments))
 }
@@ -37,7 +39,7 @@ fn from_xml(
         arguments,
         function_context,
     }: ScalarFunctionInput,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     let tz = function_context.plan_config.session_timezone.clone();
     Ok(call_udf(ScalarUDF::from(FromXml::new(tz)), arguments))
 }

@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::graph::{
-    ExpressionId, ExpressionKind, Origin, PlanGraph, PlanRoot, Relation, RelationId,
+    CommandId, ExpressionId, ExpressionKind, Origin, PlanGraph, PlanRoot, Relation, RelationId,
 };
 use crate::rewrite::expression::WalkControl;
 
@@ -65,10 +65,10 @@ pub fn walk_relations_unique<V: RelationVisitor>(
             WalkControl::Continue => {
                 inputs.clear();
                 relation.kind.push_inputs(&mut inputs);
-                let mut c = inputs.len();
-                while c > 0 {
-                    c -= 1;
-                    stack.push((inputs[c], false));
+                let mut child_index = inputs.len();
+                while child_index > 0 {
+                    child_index -= 1;
+                    stack.push((inputs[child_index], false));
                 }
             }
         }
@@ -112,76 +112,36 @@ pub fn set_mapped_relation_root(
         PlanRoot::Command(_) => {
             let reachable_commands = graph.reachable_commands();
             let command_count = graph.commands().len();
-            let mut idx = 0usize;
-            while idx < command_count {
-                if idx < reachable_commands.len() && reachable_commands[idx] {
-                    let command_id = crate::graph::CommandId(idx as u32);
+            let mut index = 0usize;
+            while index < command_count {
+                if index < reachable_commands.len() && reachable_commands[index] {
+                    let command_id = CommandId(index as u32);
                     let Some(command) = graph.command(command_id).cloned() else {
                         return Err(PlanError::InvalidIndex {
                             origin: Origin::none(),
                         });
                     };
-                    let mut expr_roots = Vec::new();
-                    command.push_expressions(&mut expr_roots);
-                    let mut expr_i = 0usize;
-                    while expr_i < expr_roots.len() {
-                        remap_subquery_relations_in_expr_tree(graph, expr_roots[expr_i], mapped);
-                        expr_i += 1;
+                    let mut expression_roots = Vec::new();
+                    command.push_expressions(&mut expression_roots);
+                    let mut expression_index = 0usize;
+                    while expression_index < expression_roots.len() {
+                        remap_subquery_relations_in_expression_tree(
+                            graph,
+                            expression_roots[expression_index],
+                            mapped,
+                        );
+                        expression_index += 1;
                     }
-                    let remapped_cmd = command.remap_relations(mapped)?;
+                    let remapped_command = command.remap_relations(mapped)?;
                     if let Some(slot) = graph.command_mut(command_id) {
-                        *slot = remapped_cmd;
+                        *slot = remapped_command;
                     }
                 }
-                idx += 1;
+                index += 1;
             }
         }
     }
     Ok(())
-}
-
-fn lookup_mapped_relation(mapped: &[Option<RelationId>], rel: RelationId) -> RelationId {
-    match mapped.get(rel.0 as usize) {
-        Some(&Some(remapped)) => remapped,
-        _ => rel,
-    }
-}
-
-fn remap_subquery_relations_in_expr_tree(
-    graph: &mut PlanGraph,
-    root: ExpressionId,
-    mapped: &[Option<RelationId>],
-) {
-    let expr_count = graph.expressions().len();
-    let mut visited = vec![false; expr_count];
-    let mut stack = vec![root];
-    while let Some(expr_id) = stack.pop() {
-        let idx = expr_id.0 as usize;
-        if idx >= visited.len() || visited[idx] {
-            continue;
-        }
-        visited[idx] = true;
-        if let Some(expr) = graph.expression(expr_id) {
-            expr.push_children(&mut stack);
-        }
-        if let Some(expr_mut) = graph.expression_mut(expr_id) {
-            match &mut expr_mut.kind {
-                ExpressionKind::ScalarSubquery { subquery } => {
-                    *subquery = lookup_mapped_relation(mapped, *subquery);
-                }
-                ExpressionKind::Exists { subquery, .. } => {
-                    *subquery = lookup_mapped_relation(mapped, *subquery);
-                }
-                ExpressionKind::InSubquery { subquery, .. } => {
-                    *subquery = lookup_mapped_relation(mapped, *subquery);
-                }
-                ExpressionKind::TableArgument { relation } => {
-                    *relation = lookup_mapped_relation(mapped, *relation);
-                }
-                _ => {}
-            }
-        }
-    }
 }
 
 /// Rewrites all reachable relations in topological order without updating the root or compacting,
@@ -212,6 +172,50 @@ pub fn rewrite_relations<R: RelationRewriter>(
     let mapped = rewrite_relations_without_compact(&mut graph, rewriter)?;
     set_mapped_relation_root(&mut graph, mapped.as_slice())?;
     graph.compact()
+}
+
+fn find_mapped_relation(mapped: &[Option<RelationId>], relation: RelationId) -> RelationId {
+    match mapped.get(relation.0 as usize) {
+        Some(&Some(remapped)) => remapped,
+        _ => relation,
+    }
+}
+
+fn remap_subquery_relations_in_expression_tree(
+    graph: &mut PlanGraph,
+    root: ExpressionId,
+    mapped: &[Option<RelationId>],
+) {
+    let expression_count = graph.expressions().len();
+    let mut visited = vec![false; expression_count];
+    let mut stack = vec![root];
+    while let Some(expression_id) = stack.pop() {
+        let index = expression_id.0 as usize;
+        if index >= visited.len() || visited[index] {
+            continue;
+        }
+        visited[index] = true;
+        if let Some(expression) = graph.expression(expression_id) {
+            expression.push_children(&mut stack);
+        }
+        if let Some(expression_mut) = graph.expression_mut(expression_id) {
+            match &mut expression_mut.kind {
+                ExpressionKind::ScalarSubquery { subquery } => {
+                    *subquery = find_mapped_relation(mapped, *subquery);
+                }
+                ExpressionKind::Exists { subquery, .. } => {
+                    *subquery = find_mapped_relation(mapped, *subquery);
+                }
+                ExpressionKind::InSubquery { subquery, .. } => {
+                    *subquery = find_mapped_relation(mapped, *subquery);
+                }
+                ExpressionKind::TableArgument { relation } => {
+                    *relation = find_mapped_relation(mapped, *relation);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn rewrite_relations_loop<R: RelationRewriter>(

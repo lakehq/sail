@@ -173,9 +173,9 @@ pub(crate) async fn plan_delta_table_scan(
                 .iter()
                 .map(|&index| {
                     snapshot.adds().get(index).cloned().ok_or_else(|| {
-                        datafusion_common::DataFusionError::Internal(format!(
+                        datafusion_common::internal_datafusion_err!(
                             "Delta file selection index {index} is out of range"
-                        ))
+                        )
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;

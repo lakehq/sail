@@ -27,18 +27,48 @@ set_option maxRecDepth 2048
 
 namespace sail_plan_analyzer
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumns]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 51:0-51:26
-    Visibility: public -/
-@[reducible]
-def analysis.resolve_columns.ResolveColumns := Unit
+/-- [sail_plan_analyzer::analysis::resolve_columns::display::TypeFormatWork]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 77:0-83:1 -/
+@[discriminant isize]
+inductive analysis.resolve_columns.display.TypeFormatWork where
+| «Type» :
+  sail_plan_core.graph.id.DataTypeId →
+  analysis.resolve_columns.display.TypeFormatWork
+| ExitType :
+  sail_plan_core.graph.id.DataTypeId →
+  analysis.resolve_columns.display.TypeFormatWork
+| FieldType :
+  sail_plan_core.graph.data_type.Field →
+  analysis.resolve_columns.display.TypeFormatWork
+| Static : Str → analysis.resolve_columns.display.TypeFormatWork
+| Symbol :
+  sail_plan_core.graph.id.SymbolId →
+  analysis.resolve_columns.display.TypeFormatWork
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::display::FormatWork]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 69:0-75:1 -/
+@[discriminant isize]
+inductive analysis.resolve_columns.display.FormatWork where
+| Expr :
+  sail_plan_core.graph.id.ExpressionId →
+  analysis.resolve_columns.display.FormatWork
+| ExitExpr :
+  sail_plan_core.graph.id.ExpressionId →
+  analysis.resolve_columns.display.FormatWork
+| Static : Str → analysis.resolve_columns.display.FormatWork
+| Symbol :
+  sail_plan_core.graph.id.SymbolId →
+  analysis.resolve_columns.display.FormatWork
+| DataType :
+  sail_plan_core.graph.id.DataTypeId →
+  analysis.resolve_columns.display.FormatWork
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 414:0-423:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/mod.rs', lines 82:0-91:1 -/
 structure analysis.resolve_columns.ResolveColumnsRelationRewriter where
   case_sensitive : Bool
   allow_deferred_outer : Bool
-  mapped_rels : alloc.vec.Vec (core.option.Option
+  mapped_relations : alloc.vec.Vec (core.option.Option
     sail_plan_core.graph.id.RelationId)
   placeholder_null_type : sail_plan_core.graph.id.DataTypeId
   int64_type : sail_plan_core.graph.id.DataTypeId
@@ -46,130 +76,135 @@ structure analysis.resolve_columns.ResolveColumnsRelationRewriter where
   float64_type : sail_plan_core.graph.id.DataTypeId
   utf8_type : sail_plan_core.graph.id.DataTypeId
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{closure}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4582:52-4582:70 -/
+/-- [sail_plan_analyzer::analysis::resolve_columns::expression::resolve_unqualified_column::{closure}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/expression.rs', lines 114:25-114:68 -/
 @[reducible]
-def analysis.resolve_columns.rewrite_outer_struct_in_relation.closure := Unit
+def analysis.resolve_columns.expression.resolve_unqualified_column.closure :=
+Unit
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::OuterStructSteps]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4191:0-4194:1 -/
-@[discriminant isize]
-inductive analysis.resolve_columns.OuterStructSteps where
-| StructFields :
-  alloc.vec.Vec (Std.U32 × sail_plan_core.graph.id.SymbolId) →
-  analysis.resolve_columns.OuterStructSteps
-| ExtractPath :
-  alloc.vec.Vec sail_plan_core.graph.id.SymbolId →
-  analysis.resolve_columns.OuterStructSteps
-
-/-- [sail_plan_analyzer::analysis::resolve_columns::OuterStructRefRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4275:0-4279:1 -/
-structure analysis.resolve_columns.OuterStructRefRewriter where
-  outer_schema : sail_plan_core.graph.data_type.RelationSchema
-  case_sensitive : Bool
-  placeholder_null_type : sail_plan_core.graph.id.DataTypeId
-
-/-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expression_subqueries::OuterSubqueryCollector]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4084:4-4086:5 -/
-structure analysis.resolve_columns.bind_outer_refs_in_expression_subqueries.OuterSubqueryCollector
+/-- [sail_plan_analyzer::analysis::resolve_columns::expression::ResolveColumnsExpressionRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/expression.rs', lines 59:0-67:1 -/
+structure analysis.resolve_columns.expression.ResolveColumnsExpressionRewriter
   where
-  subqueries : alloc.vec.Vec sail_plan_core.graph.id.RelationId
-
-/-- [sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{closure}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2056:25-2056:62 -/
-@[reducible]
-def analysis.resolve_columns.resolve_unqualified_column.closure := Unit
-
-/-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2001:0-2009:1 -/
-structure analysis.resolve_columns.ResolveColumnsExpressionRewriter where
   input_schema : sail_plan_core.graph.data_type.RelationSchema
   lateral_aliases : core.option.Option (Slice (sail_plan_core.graph.id.SymbolId
     × sail_plan_core.graph.id.AttributeId))
-  mapped_rels : Slice (core.option.Option sail_plan_core.graph.id.RelationId)
+  mapped_relations : Slice (core.option.Option
+    sail_plan_core.graph.id.RelationId)
   case_sensitive : Bool
   allow_deferred_outer : Bool
   strict_qualifiers : Bool
   allow_default_keyword : Bool
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::TypeFormatWork]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4822:0-4828:1 -/
-@[discriminant isize]
-inductive analysis.resolve_columns.TypeFormatWork where
-| «Type» :
-  sail_plan_core.graph.id.DataTypeId →
-  analysis.resolve_columns.TypeFormatWork
-| ExitType :
-  sail_plan_core.graph.id.DataTypeId →
-  analysis.resolve_columns.TypeFormatWork
-| FieldType :
-  sail_plan_core.graph.data_type.Field →
-  analysis.resolve_columns.TypeFormatWork
-| Static : Str → analysis.resolve_columns.TypeFormatWork
-| Symbol :
-  sail_plan_core.graph.id.SymbolId →
-  analysis.resolve_columns.TypeFormatWork
-
-/-- [sail_plan_analyzer::analysis::resolve_columns::FormatWork]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3445:0-3451:1 -/
-@[discriminant isize]
-inductive analysis.resolve_columns.FormatWork where
-| Expr :
-  sail_plan_core.graph.id.ExpressionId →
-  analysis.resolve_columns.FormatWork
-| ExitExpr :
-  sail_plan_core.graph.id.ExpressionId →
-  analysis.resolve_columns.FormatWork
-| Static : Str → analysis.resolve_columns.FormatWork
-| Symbol :
-  sail_plan_core.graph.id.SymbolId →
-  analysis.resolve_columns.FormatWork
-| DataType :
-  sail_plan_core.graph.id.DataTypeId →
-  analysis.resolve_columns.FormatWork
-
-/-- [sail_plan_analyzer::analysis::resolve_columns::JoinSidesVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3028:0-3033:1 -/
-structure analysis.resolve_columns.JoinSidesVisitor where
-  left_schema : sail_plan_core.graph.data_type.RelationSchema
-  right_schema : sail_plan_core.graph.data_type.RelationSchema
-  has_left : Bool
-  has_right : Bool
-
-/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1853:38-1853:65 -/
+/-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumns]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/mod.rs', lines 38:0-38:26
+    Visibility: public -/
 @[reducible]
-def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_item.closure
-  :=
-  sail_plan_core.graph.id.AttributeId
+def analysis.resolve_columns.ResolveColumns := Unit
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::LambdaBindAction]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 240:0-245:1 -/
+/-- [sail_plan_analyzer::analysis::resolve_columns::scope::LambdaBindAction]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/scope.rs', lines 192:0-197:1 -/
 @[discriminant isize]
-inductive analysis.resolve_columns.LambdaBindAction where
+inductive analysis.resolve_columns.scope.LambdaBindAction where
 | RewriteVar :
   sail_plan_core.graph.id.SymbolId →
   sail_plan_core.graph.id.LambdaId →
-  analysis.resolve_columns.LambdaBindAction
+  analysis.resolve_columns.scope.LambdaBindAction
 | RewriteStructPath :
   sail_plan_core.graph.id.SymbolId →
   sail_plan_core.graph.id.LambdaId →
   alloc.vec.Vec sail_plan_core.graph.id.SymbolId →
   sail_plan_core.graph.origin.Origin →
-  analysis.resolve_columns.LambdaBindAction
+  analysis.resolve_columns.scope.LambdaBindAction
 | EnterLambda :
   alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
     sail_plan_core.graph.id.LambdaId) →
   sail_plan_core.graph.id.ExpressionId →
-  analysis.resolve_columns.LambdaBindAction
+  analysis.resolve_columns.scope.LambdaBindAction
 | VisitChildren :
   alloc.vec.Vec sail_plan_core.graph.id.ExpressionId →
-  analysis.resolve_columns.LambdaBindAction
+  analysis.resolve_columns.scope.LambdaBindAction
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::scope::OuterSubqueryCollector]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/scope.rs', lines 431:0-433:1 -/
+structure analysis.resolve_columns.scope.OuterSubqueryCollector where
+  subqueries : alloc.vec.Vec sail_plan_core.graph.id.RelationId
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::scope::OuterStructSteps]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/scope.rs', lines 516:0-519:1 -/
+@[discriminant isize]
+inductive analysis.resolve_columns.scope.OuterStructSteps where
+| StructFields :
+  alloc.vec.Vec (Std.U32 × sail_plan_core.graph.id.SymbolId) →
+  analysis.resolve_columns.scope.OuterStructSteps
+| ExtractPath :
+  alloc.vec.Vec sail_plan_core.graph.id.SymbolId →
+  analysis.resolve_columns.scope.OuterStructSteps
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::scope::OuterBindContext]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/scope.rs', lines 24:0-28:1 -/
+structure analysis.resolve_columns.scope.OuterBindContext where
+  outer_schema : sail_plan_core.graph.data_type.RelationSchema
+  case_sensitive : Bool
+  placeholder_null_type : sail_plan_core.graph.id.DataTypeId
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::scope::OuterStructRefRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/scope.rs', lines 596:0-598:1 -/
+structure analysis.resolve_columns.scope.OuterStructRefRewriter where
+  context : analysis.resolve_columns.scope.OuterBindContext
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::relation::JoinSidesVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/relation.rs', lines 2102:0-2107:1 -/
+structure analysis.resolve_columns.relation.JoinSidesVisitor where
+  left_schema : sail_plan_core.graph.data_type.RelationSchema
+  right_schema : sail_plan_core.graph.data_type.RelationSchema
+  has_left : Bool
+  has_right : Bool
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::relation::UsingKeyProjectionContext]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/relation.rs', lines 62:0-68:1 -/
+structure analysis.resolve_columns.relation.UsingKeyProjectionContext where
+  kind : sail_plan_core.graph.relation.join.JoinKind
+  coalesce_symbol : sail_plan_core.graph.id.SymbolId
+  right_schema : sail_plan_core.graph.data_type.RelationSchema
+  join_schema : sail_plan_core.graph.data_type.RelationSchema
+  origin : sail_plan_core.graph.origin.Origin
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::relation::UsingJoinContext]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/relation.rs', lines 50:0-59:1 -/
+structure analysis.resolve_columns.relation.UsingJoinContext where
+  left : sail_plan_core.graph.id.RelationId
+  right : sail_plan_core.graph.id.RelationId
+  kind : sail_plan_core.graph.relation.join.JoinKind
+  left_schema : sail_plan_core.graph.data_type.RelationSchema
+  right_schema : sail_plan_core.graph.data_type.RelationSchema
+  join_data_type : core.option.Option
+    sail_plan_core.graph.relation.join.JoinDataType
+  strategy : sail_plan_core.graph.deferred.Deferred
+    sail_plan_core.graph.relation.join.JoinStrategy Unit
+  origin : sail_plan_core.graph.origin.Origin
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::relation::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/relation.rs', lines 1487:38-1487:65 -/
+@[reducible]
+def analysis.resolve_columns.relation.ResolveColumnsRelationRewriter.resolve_project_item.closure
+  :=
+  sail_plan_core.graph.id.AttributeId
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::relation::ProjectItemContext]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/relation.rs', lines 71:0-77:1 -/
+structure analysis.resolve_columns.relation.ProjectItemContext where
+  child_schema : sail_plan_core.graph.data_type.RelationSchema
+  current_schema : sail_plan_core.graph.data_type.RelationSchema
+  lateral_aliases : Slice (sail_plan_core.graph.id.SymbolId ×
+    sail_plan_core.graph.id.AttributeId)
+  position : Std.Usize
+  origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsCommandExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 114:0-117:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/mod.rs', lines 112:0-115:1 -/
 structure analysis.resolve_columns.ResolveColumnsCommandExprRewriter where
-  rel_rewriter : analysis.resolve_columns.ResolveColumnsRelationRewriter
+  relation_rewriter : analysis.resolve_columns.ResolveColumnsRelationRewriter
   mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId)
 
 end sail_plan_analyzer

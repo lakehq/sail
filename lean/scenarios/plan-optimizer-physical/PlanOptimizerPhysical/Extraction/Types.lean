@@ -27,34 +27,34 @@ set_option maxRecDepth 2048
 
 namespace sail_plan_optimizer
 
-/-- [sail_plan_optimizer::physical::bind_columns::BindColumns]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 57:0-57:23
-    Visibility: public -/
-@[reducible]
-def physical.bind_columns.BindColumns := Unit
+/-- [sail_plan_optimizer::physical::bind_columns::expression::VerifySourceBoundVisitor]
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns/expression.rs', lines 238:0-240:1 -/
+structure physical.bind_columns.expression.VerifySourceBoundVisitor where
+  source_schema : sail_plan_core.graph.data_type.Schema
 
-/-- [sail_plan_optimizer::physical::bind_columns::BindColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 469:0-472:1 -/
-structure physical.bind_columns.BindColumnsExpressionRewriter where
+/-- [sail_plan_optimizer::physical::bind_columns::expression::BindColumnsExpressionRewriter]
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns/expression.rs', lines 145:0-148:1 -/
+structure physical.bind_columns.expression.BindColumnsExpressionRewriter where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
   right_schema : core.option.Option
     sail_plan_core.graph.data_type.RelationSchema
 
-/-- [sail_plan_optimizer::physical::bind_columns::VerifySourceBoundVisitor]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 690:0-692:1 -/
-structure physical.bind_columns.VerifySourceBoundVisitor where
-  source_schema : sail_plan_core.graph.data_type.Schema
-
-/-- [sail_plan_optimizer::physical::bind_columns::BindColumnsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 187:0-187:35 -/
-@[reducible]
-def physical.bind_columns.BindColumnsRelationRewriter := Unit
-
-/-- [sail_plan_optimizer::physical::command::PlanEffects]
-    Source: 'crates/sail-plan-optimizer/src/physical/command/mod.rs', lines 46:0-46:23
+/-- [sail_plan_optimizer::physical::bind_columns::relation::BindColumns]
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns/relation.rs', lines 58:0-58:23
     Visibility: public -/
 @[reducible]
-def physical.command.PlanEffects := Unit
+def physical.bind_columns.relation.BindColumns := Unit
+
+/-- [sail_plan_optimizer::physical::bind_columns::relation::BindColumnsRelationRewriter]
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns/relation.rs', lines 75:0-75:35 -/
+@[reducible]
+def physical.bind_columns.relation.BindColumnsRelationRewriter := Unit
+
+/-- [sail_plan_optimizer::physical::command::plan::PlanEffects]
+    Source: 'crates/sail-plan-optimizer/src/physical/command/plan.rs', lines 42:0-42:23
+    Visibility: public -/
+@[reducible]
+def physical.command.plan.PlanEffects := Unit
 
 /-- [sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements]
     Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 37:0-37:39

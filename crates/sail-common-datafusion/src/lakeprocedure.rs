@@ -532,7 +532,7 @@ pub trait LakeProcedureProvider: Send + Sync {
         LakeProcedureResolution::Unrecognized
     }
 
-    /// Looks up a provider-owned procedure for native SQL planning and execution revalidation.
+    /// Looks up a provider-owned procedure for SQL planning and execution revalidation.
     /// This does not register the procedure as a public SQL CALL name.
     fn get_procedure(&self, name: &str) -> LakeProcedureResolution;
 

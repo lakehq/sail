@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     BinaryOperator, DataType, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind,
     ExpressionProperties, Field, Filter, Origin, PlanGraph, Project, Relation, RelationId,
-    RelationKind, SelectItem, SymbolId, TypedValue, UnaryOperator, Value,
+    RelationKind, SelectItem, SymbolId, TypedValue, UnaryOperator, Value, expressions_equal_bound,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, combine_conjuncts, is_pure_total_expression,
@@ -506,8 +507,8 @@ fn split_disjuncts(
     right: ExpressionId,
 ) -> PlanResult<Vec<ExpressionId>> {
     let mut disjuncts = Vec::new();
-    let mut active = alloc::vec![false; graph.expressions().len()];
-    let mut stack: Vec<(ExpressionId, bool)> = Vec::new();
+    let mut active = vec![false; graph.expressions().len()];
+    let mut stack = Vec::new();
     stack.push((right, false));
     stack.push((left, false));
     while let Some((expr_id, exiting)) = stack.pop() {
@@ -595,7 +596,7 @@ fn collect_branch_conjuncts(
     graph: &PlanGraph,
     disjuncts: &[ExpressionId],
 ) -> PlanResult<Vec<Vec<ExpressionId>>> {
-    let mut branch_conjuncts: Vec<Vec<ExpressionId>> = Vec::with_capacity(disjuncts.len());
+    let mut branch_conjuncts = Vec::with_capacity(disjuncts.len());
     let mut i = 0usize;
     while i < disjuncts.len() {
         branch_conjuncts.push(split_conjuncts(graph, disjuncts[i])?);
@@ -623,7 +624,7 @@ fn find_common_conjuncts(
     graph: &PlanGraph,
     branch_conjuncts: &[Vec<ExpressionId>],
 ) -> Vec<ExpressionId> {
-    let mut common: Vec<ExpressionId> = Vec::new();
+    let mut common = Vec::new();
     if branch_conjuncts.is_empty() {
         return common;
     }
@@ -648,7 +649,7 @@ fn filter_non_common_conjuncts(
     branch: &[ExpressionId],
     common: &[ExpressionId],
 ) -> Vec<ExpressionId> {
-    let mut kept: Vec<ExpressionId> = Vec::new();
+    let mut kept = Vec::new();
     let mut i = 0usize;
     while i < branch.len() {
         let expr_id = branch[i];
@@ -668,7 +669,7 @@ fn build_remaining_branches(
     and_name: SymbolId,
     origin: Origin,
 ) -> PlanResult<(Vec<ExpressionId>, bool)> {
-    let mut remaining_branches: Vec<ExpressionId> = Vec::with_capacity(branch_conjuncts.len());
+    let mut remaining_branches = Vec::with_capacity(branch_conjuncts.len());
     let mut has_true_branch = false;
     let mut i = 0usize;
     while i < branch_conjuncts.len() {
@@ -714,7 +715,7 @@ fn expressions_structurally_equal(
     left_root: ExpressionId,
     right_root: ExpressionId,
 ) -> bool {
-    if sail_plan_core::graph::exprs_equal_bound(graph, left_root, right_root) {
+    if expressions_equal_bound(graph, left_root, right_root) {
         return true;
     }
     let Some((op_a, la, ra)) = extract_commutative_binary(graph, left_root) else {
@@ -723,9 +724,7 @@ fn expressions_structurally_equal(
     let Some((op_b, lb, rb)) = extract_commutative_binary(graph, right_root) else {
         return false;
     };
-    op_a == op_b
-        && sail_plan_core::graph::exprs_equal_bound(graph, la, rb)
-        && sail_plan_core::graph::exprs_equal_bound(graph, ra, lb)
+    op_a == op_b && expressions_equal_bound(graph, la, rb) && expressions_equal_bound(graph, ra, lb)
 }
 
 fn extract_commutative_binary(

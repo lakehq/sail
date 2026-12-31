@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::error::PlanResult;
 use crate::graph::command::effect::CommandEffects;
-use crate::graph::command::{map_cmd, map_relation};
+use crate::graph::command::{map_command, map_relation};
 use crate::graph::id::{CommandId, RelationId};
 use crate::graph::origin::Origin;
 use crate::graph::{PlanGraph, PlanRoot};
@@ -36,19 +36,19 @@ impl Explain {
         CommandEffects::read_only()
     }
 
-    pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
+    pub(crate) fn push_input_relations(&self, out: &mut Vec<RelationId>) {
         if let PlanRoot::Relation(relation_id) = self.target {
             out.push(relation_id);
         }
     }
 
-    pub fn push_nested_commands(&self, out: &mut Vec<CommandId>) {
+    pub(crate) fn push_nested_commands(&self, out: &mut Vec<CommandId>) {
         if let PlanRoot::Command(command_id) = self.target {
             out.push(command_id);
         }
     }
 
-    pub fn remap_ids(
+    pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         command_map: Option<&[Option<CommandId>]>,
@@ -58,7 +58,9 @@ impl Explain {
             PlanRoot::Relation(relation_id) => {
                 PlanRoot::Relation(map_relation(relation_map, relation_id, origin)?)
             }
-            PlanRoot::Command(cmd_id) => PlanRoot::Command(map_cmd(command_map, cmd_id, origin)?),
+            PlanRoot::Command(command_id) => {
+                PlanRoot::Command(map_command(command_map, command_id, origin)?)
+            }
         };
         Ok(Self {
             mode: self.mode,
@@ -66,10 +68,10 @@ impl Explain {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph, max_command_rank: usize) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph, max_command_rank: usize) -> bool {
         match self.target {
             PlanRoot::Relation(relation_id) => (relation_id.0 as usize) < graph.relations().len(),
-            PlanRoot::Command(cmd_id) => (cmd_id.0 as usize) < max_command_rank,
+            PlanRoot::Command(command_id) => (command_id.0 as usize) < max_command_rank,
         }
     }
 }

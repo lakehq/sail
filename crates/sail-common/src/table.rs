@@ -167,7 +167,9 @@ pub enum SnapshotReferenceOperation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::table::{ColumnChange, ColumnPosition};
 
     #[test]
     fn add_metadata_round_trips_and_maps_types() -> Result<(), Box<dyn std::error::Error>> {

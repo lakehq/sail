@@ -1087,7 +1087,7 @@ mod tests {
         use sail_catalog::manager::CatalogManagerOptions;
         use sail_catalog::provider::CatalogProvider;
         use sail_catalog_memory::MemoryCatalogProvider;
-        use sail_common_datafusion::lakeprocedure::LakeProcedureParameter;
+        use sail_common_datafusion::lakeprocedure::{LakeProcedureEffects, LakeProcedureParameter};
 
         use crate::config::PlanConfig;
 
@@ -1132,7 +1132,7 @@ mod tests {
                     output: vec![],
                     access: LakeProcedureAccess::MetadataCommit,
                     target: LakeProcedureTarget::Catalog,
-                    effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(),
+                    effects: LakeProcedureEffects::catalog_and_data(),
                 },
                 arguments: vec![LakeProcedureValue::Utf8(
                     "files.default.wrong_catalog".to_string(),

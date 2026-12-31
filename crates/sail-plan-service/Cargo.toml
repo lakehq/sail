@@ -37,6 +37,7 @@ chrono = { workspace = true }
 datafusion = { workspace = true }
 datafusion-common = { workspace = true }
 datafusion-expr = { workspace = true }
+educe = { workspace = true }
 futures = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -46,6 +47,7 @@ uuid = { workspace = true }
 sail-catalog-memory = { path = "../sail-catalog-memory" }
 sail-plan-function = { path = "../sail-plan-function" }
 sail-sql-analyzer = { path = "../sail-sql-analyzer" }
+
 arrow = { workspace = true }
 futures = { workspace = true }
 parquet = { workspace = true }

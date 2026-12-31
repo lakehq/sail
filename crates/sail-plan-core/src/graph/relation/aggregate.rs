@@ -18,9 +18,9 @@ pub enum AggregateMode {
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum AggregateOutputSlot {
     /// Output column comes from physical grouping expression at index `group_index`.
-    GroupingExpr(u32),
+    GroupingExpression(u32),
     /// Output column comes from aggregate expression at index `agg_index`.
-    AggregateExpr(u32),
+    AggregateExpression(u32),
 }
 
 /// Explicit grouping layout and aggregate slot mappings computed during portable column binding
@@ -29,14 +29,14 @@ pub enum AggregateOutputSlot {
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct AggregateSlotMapping {
     /// Flat ordered list of unique physical grouping expressions.
-    pub flat_group_exprs: Vec<ExpressionId>,
+    pub flat_group_expressions: Vec<ExpressionId>,
     /// Per-grouping-set nullability bitmask (`true` means the grouping column is nulled out).
     pub grouping_set_masks: Vec<Vec<bool>>,
     /// Whether the aggregate uses grouping sets, rollup, or cube semantics.
     pub has_grouping_sets: bool,
     /// Explicit grouping argument slot positions for each aggregate expression that is a
     /// `grouping(...)` or `grouping_id(...)` call (indexed parallel to `Aggregate::aggregates`).
-    pub grouping_fn_arg_slots: Vec<Option<Vec<u32>>>,
+    pub grouping_function_argument_slots: Vec<Option<Vec<u32>>>,
     /// Ordered output column slots emitted by this aggregate operator.
     pub output_slots: Vec<AggregateOutputSlot>,
 }
@@ -60,5 +60,5 @@ pub struct Aggregate {
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Distinct {
     pub input: RelationId,
-    pub on_exprs: Option<Vec<ExpressionId>>,
+    pub on_expressions: Option<Vec<ExpressionId>>,
 }

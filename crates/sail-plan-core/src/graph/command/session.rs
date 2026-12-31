@@ -86,7 +86,7 @@ impl SessionCommand {
         }
     }
 
-    pub fn remap_relations(
+    pub(crate) fn remap_relations(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         origin: Origin,
@@ -106,7 +106,7 @@ impl SessionCommand {
         }
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             SessionCommand::CurrentCatalog | SessionCommand::CurrentDatabase => true,
             SessionCommand::SetCurrentCatalog(cmd) => is_symbol_valid(graph, cmd.catalog),

@@ -26,11 +26,11 @@ pub struct Update {
 }
 
 impl Update {
-    pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
+    pub(crate) fn push_input_relations(&self, out: &mut Vec<RelationId>) {
         out.push(self.target.relation);
     }
 
-    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+    pub(crate) fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
         if let Some(cond) = self.condition {
             let slot = out.len() as u32;
             out.push(ScopedExpression {
@@ -53,7 +53,7 @@ impl Update {
         }
     }
 
-    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+    pub(crate) fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
         if let Some(cond) = self.condition {
             out.push(cond);
         }
@@ -64,7 +64,7 @@ impl Update {
         }
     }
 
-    pub fn remap_ids(
+    pub(crate) fn remap_ids(
         &self,
         relation_map: Option<&[Option<RelationId>]>,
         expression_map: Option<&[Option<ExpressionId>]>,
@@ -78,7 +78,7 @@ impl Update {
         })
     }
 
-    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+    pub(crate) fn is_valid(&self, graph: &PlanGraph) -> bool {
         self.target.is_valid(graph)
             && is_optional_expression_valid(graph, self.condition)
             && is_optional_symbol_valid(graph, self.condition_source)

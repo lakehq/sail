@@ -5,22 +5,20 @@ use std::sync::{Arc, OnceLock};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::prelude::SessionContext;
-pub use sail_catalog::error::CatalogError;
 use sail_common::config::PlannerMode;
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
-pub use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
-pub use sail_plan_core::graph::{ExplainMode, PlanGraph};
+use sail_plan_core::graph::{ExplainMode, PlanGraph};
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
-pub use sail_plan_service::config::{ServicePlanConfig, StoreAssignmentPolicy};
-pub use sail_plan_service::diagnostics::OriginMap;
-pub use sail_plan_service::error::{PlanServiceError, PlanServiceResult};
+use sail_plan_service::config::ServicePlanConfig;
+use sail_plan_service::diagnostics::OriginMap;
+use sail_plan_service::error::PlanServiceResult;
 use sail_plan_service::execute::{
     BuiltExecutionPlan, analyze_graph_schema_with_origins, build_graph_with_operation,
     execute_built_plan,
 };
 use sail_plan_service::explain::explain_graph_with_operation;
-pub use sail_plan_service::operation::PlanningOperation;
+use sail_plan_service::operation::PlanningOperation;
 
 static FUNCTION_PRIMITIVES: OnceLock<Arc<FunctionPrimitiveRegistry>> = OnceLock::new();
 
@@ -33,7 +31,7 @@ pub fn global_function_primitives() -> Arc<FunctionPrimitiveRegistry> {
 
 /// Unified planner handle installed on a session when `AppConfig.planner` is `Unified`.
 ///
-/// Exposes only native portable `PlanGraph` and `ExplainMode` operations. Callers translating
+/// Exposes only portable `PlanGraph` and `ExplainMode` operations. Callers translating
 /// from Sail spec use `sail_plan_service::migration` at the upstream adapter boundary.
 #[derive(Clone)]
 pub struct UnifiedPlanner {
@@ -55,7 +53,7 @@ impl UnifiedPlanner {
         self.kernels()
     }
 
-    /// Creates a native `PlanningOperation` bound to the immutable function registry of this
+    /// Creates a `PlanningOperation` bound to the immutable function registry of this
     /// planner.
     pub fn new_operation(
         &self,
@@ -69,7 +67,7 @@ impl UnifiedPlanner {
         )
     }
 
-    /// Compiles and builds an executable `BuiltExecutionPlan` from a native `PlanGraph`.
+    /// Compiles and builds an executable `BuiltExecutionPlan` from a `PlanGraph`.
     pub async fn build_graph_with_placement(
         &self,
         op: PlanningOperation,
@@ -88,7 +86,7 @@ impl UnifiedPlanner {
         execute_built_plan(context, built).await
     }
 
-    /// Analyzes a native `PlanGraph` and returns its Arrow output schema without executing.
+    /// Analyzes a `PlanGraph` and returns its Arrow output schema without executing.
     pub async fn analyze_graph_schema(
         &self,
         op: &mut PlanningOperation,
@@ -98,7 +96,7 @@ impl UnifiedPlanner {
         analyze_graph_schema_with_origins(op, origins, graph).await
     }
 
-    /// Explains a native `PlanGraph` under `mode` without executing side effects.
+    /// Explains a `PlanGraph` under `mode` without executing side effects.
     pub async fn explain_graph(
         &self,
         op: PlanningOperation,

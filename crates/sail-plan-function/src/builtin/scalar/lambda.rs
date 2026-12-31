@@ -25,7 +25,7 @@ use sail_function::scalar::map::utils::map_type_from_key_value_types;
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
 use crate::builtin::datetime_utils::cast_timestamp_ntz_to_ltz;
 use crate::context::MapKeyDedupPolicy;
-use crate::error::{PlanError, PlanResult};
+use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{
     BoundExpr, call_higher_order, call_udf, cast, lambda, lambda_var, lit, udf_fn,
 };
@@ -100,12 +100,12 @@ pub(crate) fn is_higher_order_function(name: &str) -> bool {
 }
 
 #[expect(dead_code)]
-pub(crate) fn get_lambda_parameters(
+pub(crate) fn resolve_lambda_parameters(
     function_name: &str,
     fields: &[ValueOrLambda<FieldRef, Option<FieldRef>>],
     ansi_mode: bool,
     session_timezone: &str,
-) -> PlanResult<Vec<Vec<FieldRef>>> {
+) -> PlanFunctionResult<Vec<Vec<FieldRef>>> {
     let normalized_function_name = function_name.trim().to_lowercase();
     let map_zip_with_udf = Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(
         ansi_mode,
@@ -124,14 +124,14 @@ pub(crate) fn get_lambda_parameters(
         "array_sort" => &SPARK_ARRAY_SORT_UDF,
         "zip_with" => &SPARK_ARRAY_ZIP_WITH_UDF,
         other => {
-            return Err(PlanError::internal(format!(
+            return Err(PlanFunctionError::internal(format!(
                 "not a higher-order function: {other}"
             )));
         }
     };
     match udf.lambda_parameters(0, fields)? {
         LambdaParametersProgress::Complete(params) => Ok(params),
-        LambdaParametersProgress::Partial(_) => Err(PlanError::internal(format!(
+        LambdaParametersProgress::Partial(_) => Err(PlanFunctionError::internal(format!(
             "unresolved lambda parameters for function: {function_name}"
         ))),
     }
@@ -150,11 +150,11 @@ fn array_lambda_with_index(
     input: ScalarFunctionInput,
     udf: &LazyLock<Arc<HigherOrderUDF>>,
     udf_index_first: &LazyLock<Arc<HigherOrderUDF>>,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     let (array, lambda_arg) = input.arguments.two()?;
-    let (func, lambda_arg) = if let Some(params) = lambda_arg.lambda_params() {
+    let (func, lambda_arg) = if let Some(params) = lambda_arg.lambda_parameters() {
         if params.len() > 2 {
-            return Err(PlanError::AnalysisError(format!(
+            return Err(PlanFunctionError::AnalysisError(format!(
                 "`{name}` expects a lambda function with 1 or 2 parameters, got {}",
                 params.len()
             )));
@@ -175,7 +175,7 @@ fn array_lambda_with_index(
     Ok(call_higher_order(func, vec![array, lambda_arg]))
 }
 
-fn filter(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn filter(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     array_lambda_with_index(
         "filter",
         input,
@@ -184,7 +184,7 @@ fn filter(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     )
 }
 
-fn map_filter(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn map_filter(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (mut map, predicate) = input.arguments.two()?;
     let predicate = if predicate.is_lambda() {
         predicate
@@ -227,7 +227,7 @@ fn bind_map_entry_function(
     name: &str,
     mut map: BoundExpr,
     function: BoundExpr,
-) -> PlanResult<(BoundExpr, BoundExpr)> {
+) -> PlanFunctionResult<(BoundExpr, BoundExpr)> {
     let function = if function.is_lambda() {
         function
     } else {
@@ -252,7 +252,7 @@ fn bind_map_entry_function(
     Ok((map, function))
 }
 
-fn transform_values(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn transform_values(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (map, function) = input.arguments.two()?;
     let (map, function) = bind_map_entry_function("transform_values", map, function)?;
     Ok(call_higher_order(
@@ -261,7 +261,7 @@ fn transform_values(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn transform_keys(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn transform_keys(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let (map, function) = input.arguments.two()?;
@@ -272,7 +272,7 @@ fn transform_keys(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn transform(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn transform(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     array_lambda_with_index(
         "transform",
         input,
@@ -281,7 +281,7 @@ fn transform(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     )
 }
 
-fn exists(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn exists(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (array, lambda_arg) = input.arguments.two()?;
     Ok(call_higher_order(
         Arc::clone(&SPARK_ARRAY_EXISTS_UDF),
@@ -289,7 +289,7 @@ fn exists(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn forall(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn forall(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (array, lambda_arg) = input.arguments.two()?;
     Ok(call_higher_order(
         Arc::clone(&SPARK_ARRAY_FORALL_UDF),
@@ -297,11 +297,11 @@ fn forall(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     ))
 }
 
-fn expect_lambda_arity(role: &str, expr: &BoundExpr, arity: usize) -> PlanResult<()> {
-    if let Some(params) = expr.lambda_params()
+fn expect_lambda_arity(role: &str, expr: &BoundExpr, arity: usize) -> PlanFunctionResult<()> {
+    if let Some(params) = expr.lambda_parameters()
         && params.len() != arity
     {
-        return Err(PlanError::AnalysisError(format!(
+        return Err(PlanFunctionError::AnalysisError(format!(
             "Invalid lambda function call. The {role} lambda function expects {arity} arguments, but got {}",
             params.len()
         )));
@@ -316,7 +316,7 @@ fn bind_zip_function(
     mut function: BoundExpr,
     parameter_names: &[&str],
     null_input_type: DataType,
-) -> PlanResult<(BoundExpr, BoundExpr, BoundExpr)> {
+) -> PlanFunctionResult<(BoundExpr, BoundExpr, BoundExpr)> {
     if !function.is_lambda() {
         for input in [&mut left, &mut right] {
             if input.data_type()? == DataType::Null {
@@ -344,13 +344,13 @@ fn untyped_null_array_type() -> DataType {
     DataType::List(Arc::new(Field::new_list_field(DataType::Null, true)))
 }
 
-fn aggregate(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn aggregate(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let args = input.arguments;
     let (array, zero, merge, finish) = match args.len() {
         3 => {
             let (array, zero, merge) = args.three()?;
             let acc = merge
-                .lambda_params()
+                .lambda_parameters()
                 .and_then(|params| params.first().cloned())
                 .unwrap_or_else(|| "acc".to_string());
             let zero_field = zero.field_ref()?;
@@ -360,14 +360,14 @@ fn aggregate(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         }
         4 => args.four()?,
         n => {
-            return Err(PlanError::AnalysisError(format!(
+            return Err(PlanFunctionError::AnalysisError(format!(
                 "`aggregate` expects 3 or 4 arguments, got {n}"
             )));
         }
     };
     expect_lambda_arity("merge", &merge, 2)?;
     expect_lambda_arity("finish", &finish, 1)?;
-    let (func, merge) = if let Some(params) = merge.lambda_params()
+    let (func, merge) = if let Some(params) = merge.lambda_parameters()
         && params.len() == 2
         && !merge.uses_lambda_param(&params[0])
         && merge.uses_lambda_param(&params[1])
@@ -384,7 +384,7 @@ fn aggregate(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     Ok(call_higher_order(func, vec![array, zero, merge, finish]))
 }
 
-fn array_sort_spark(array: BoundExpr, asc: BoundExpr) -> PlanResult<BoundExpr> {
+fn array_sort_spark(array: BoundExpr, asc: BoundExpr) -> PlanFunctionResult<BoundExpr> {
     let (sort, nulls) = match asc.as_literal() {
         Some(ScalarValue::Boolean(Some(true))) => (
             lit(ScalarValue::Utf8(Some("ASC".to_string()))),
@@ -395,7 +395,7 @@ fn array_sort_spark(array: BoundExpr, asc: BoundExpr) -> PlanResult<BoundExpr> {
             lit(ScalarValue::Utf8(Some("NULLS LAST".to_string()))),
         ),
         _ => {
-            return Err(PlanError::invalid(format!(
+            return Err(PlanFunctionError::invalid(format!(
                 "Invalid asc value for array_sort_spark: {asc:?}"
             )));
         }
@@ -403,7 +403,7 @@ fn array_sort_spark(array: BoundExpr, asc: BoundExpr) -> PlanResult<BoundExpr> {
     Ok(udf_fn::array_sort(array, Some(sort), Some(nulls)))
 }
 
-fn array_sort(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn array_sort(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (array, rest) = input.arguments.at_least_one()?;
 
     if rest.is_empty() {
@@ -411,9 +411,9 @@ fn array_sort(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     }
 
     let comparator = rest.one()?;
-    let (func, comparator) = if let Some(params) = comparator.lambda_params() {
+    let (func, comparator) = if let Some(params) = comparator.lambda_parameters() {
         if params.len() != 2 {
-            return Err(PlanError::AnalysisError(format!(
+            return Err(PlanFunctionError::AnalysisError(format!(
                 "`array_sort` expects a comparator lambda with 2 parameters, got {}",
                 params.len()
             )));
@@ -453,7 +453,7 @@ pub(super) fn list_built_in_lambda_functions() -> Vec<(&'static str, ScalarFunct
     ]
 }
 
-fn zip_with(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn zip_with(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (left, right, function) = input.arguments.three()?;
     let (left, right, function) = bind_zip_function(
         "zip_with",
@@ -485,7 +485,7 @@ fn rewrite_map_zip_with_temporal_key(
     target_key_type: &DataType,
     ansi_mode: bool,
     session_timezone: &Arc<str>,
-) -> PlanResult<BoundExpr> {
+) -> PlanFunctionResult<BoundExpr> {
     let map_type = map.data_type()?;
     let DataType::Map(entries, _) = &map_type else {
         return Ok(map);
@@ -544,7 +544,7 @@ fn rewrite_map_zip_with_temporal_key(
     ))
 }
 
-fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+fn map_zip_with(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let plan_config = input.function_context.plan_config;
     let (left, right, function) = input.arguments.three()?;
     let (mut left, mut right, function) = bind_zip_function(

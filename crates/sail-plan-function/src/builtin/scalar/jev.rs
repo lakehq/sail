@@ -12,7 +12,7 @@ pub(super) fn list_built_in_jev_functions() -> Vec<(&'static str, ScalarFunction
             (
                 kind.name(),
                 F::var_arg(move |args| {
-                    Ok::<_, crate::error::PlanError>(call_udf(kind.udf(), args))
+                    Ok::<_, crate::error::PlanFunctionError>(call_udf(kind.udf(), args))
                 }),
             )
         })
