@@ -25,7 +25,6 @@ use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::range::{Range, RangeNode};
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
 use sail_logical_plan::seeded_random::{SeededRandomColumn, SeededRandomNode};
-use sail_logical_plan::shared_subplan::{SharedSubplanNode, SharedSubplanScanNode};
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 use sail_logical_plan::spark_partition_id::SparkPartitionIdNode;
 use sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
@@ -507,28 +506,22 @@ impl NameNormalizer {
             return Ok(None);
         };
         let input = || Arc::new(input.clone());
-        Ok(Some(
-            if let Some(mono) = node.downcast_ref::<MonotonicIdNode>() {
-                Arc::new(if mono.is_ephemeral_row_id() {
-                    MonotonicIdNode::try_new_ephemeral_row_id(input(), self.fresh())?
-                } else {
-                    MonotonicIdNode::try_new(input(), self.fresh())?
-                })
-            } else if node.is::<SparkPartitionIdNode>() {
-                Arc::new(SparkPartitionIdNode::try_new(input(), self.fresh())?)
-            } else if let Some(map) = node.downcast_ref::<MapPartitionsNode>() {
-                let width = map.udf().output_schema().fields().len();
-                let names = Vec::from_fn(width, |_| self.fresh());
-                Arc::new(MapPartitionsNode::try_new(
-                    input(),
-                    names,
-                    vec![None; width],
-                    self.stream_udf(map.udf())?,
-                )?)
-            } else {
-                return Ok(None);
-            },
-        ))
+        Ok(Some(if node.is::<MonotonicIdNode>() {
+            Arc::new(MonotonicIdNode::try_new(input(), self.fresh())?)
+        } else if node.is::<SparkPartitionIdNode>() {
+            Arc::new(SparkPartitionIdNode::try_new(input(), self.fresh())?)
+        } else if let Some(map) = node.downcast_ref::<MapPartitionsNode>() {
+            let width = map.udf().output_schema().fields().len();
+            let names = Vec::from_fn(width, |_| self.fresh());
+            Arc::new(MapPartitionsNode::try_new(
+                input(),
+                names,
+                vec![None; width],
+                self.stream_udf(map.udf())?,
+            )?)
+        } else {
+            return Ok(None);
+        }))
     }
 
     /// Returns the UDF with canonical output names, since a scalar iterator UDF names its
@@ -600,8 +593,6 @@ fn is_deterministic_extension(node: &dyn UserDefinedLogicalNode) -> bool {
         || node.is::<RequiredSortNode>()
         || node.is::<SortWithinPartitionsNode>()
         || node.is::<ExplicitRepartitionNode>()
-        || node.is::<SharedSubplanNode>()
-        || node.is::<SharedSubplanScanNode>()
 }
 
 /// Returns whether calls to the volatile scalar function compute the same result for the

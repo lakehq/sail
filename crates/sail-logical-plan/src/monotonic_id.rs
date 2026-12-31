@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
@@ -15,25 +14,12 @@ use sail_common_datafusion::utils::items::ItemTaker;
 pub struct MonotonicIdNode {
     input: Arc<LogicalPlan>,
     column_name: String,
-    ephemeral_row_id: bool,
     #[educe(PartialOrd(ignore))]
     schema: DFSchemaRef,
 }
 
 impl MonotonicIdNode {
     pub fn try_new(input: Arc<LogicalPlan>, column_name: String) -> Result<Self> {
-        Self::try_new_with_options(input, column_name, false)
-    }
-
-    pub fn try_new_ephemeral_row_id(input: Arc<LogicalPlan>, column_name: String) -> Result<Self> {
-        Self::try_new_with_options(input, column_name, true)
-    }
-
-    fn try_new_with_options(
-        input: Arc<LogicalPlan>,
-        column_name: String,
-        ephemeral_row_id: bool,
-    ) -> Result<Self> {
         let mut qualified_fields = input
             .schema()
             .iter()
@@ -49,7 +35,6 @@ impl MonotonicIdNode {
         Ok(Self {
             input,
             column_name,
-            ephemeral_row_id,
             schema: Arc::new(schema),
         })
     }
@@ -60,10 +45,6 @@ impl MonotonicIdNode {
 
     pub fn column_name(&self) -> &str {
         &self.column_name
-    }
-
-    pub fn is_ephemeral_row_id(&self) -> bool {
-        self.ephemeral_row_id
     }
 }
 
@@ -84,18 +65,6 @@ impl UserDefinedLogicalNodeCore for MonotonicIdNode {
         vec![]
     }
 
-    fn prevent_predicate_push_down_columns(&self) -> HashSet<String> {
-        if self.ephemeral_row_id {
-            HashSet::from([self.column_name.clone()])
-        } else {
-            self.schema
-                .fields()
-                .iter()
-                .map(|f| f.name().clone())
-                .collect()
-        }
-    }
-
     fn fmt_for_explain(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "MonotonicId")
     }
@@ -103,7 +72,7 @@ impl UserDefinedLogicalNodeCore for MonotonicIdNode {
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
         exprs.zero()?;
         let input = Arc::new(inputs.one()?);
-        Self::try_new_with_options(input, self.column_name.clone(), self.ephemeral_row_id)
+        Self::try_new(input, self.column_name.clone())
     }
 
     fn necessary_children_exprs(&self, _output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
