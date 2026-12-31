@@ -26,6 +26,8 @@ use crate::spec::{ManifestContentType, ManifestFile, ManifestStatus, PartitionSp
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ManifestPruning {
+    #[serde(default)]
+    pub(crate) trusted_imports: crate::spec::TrustedImports,
     pub(crate) predicate: Predicate,
     pub(crate) specs: Vec<PartitionSpec>,
     pub(crate) floating_field_ids: Option<Vec<i32>>,
@@ -256,7 +258,13 @@ impl ExecutionPlan for IcebergManifestScanExec {
                                     .specs
                                     .iter()
                                     .find(|spec| spec.spec_id() == partition_spec_id);
-                                if !pruning.predicate.file(df, spec).may_match() {
+                                let added_snapshot_id =
+                                    entry.snapshot_id.unwrap_or(manifest_snapshot_id);
+                                if !pruning.predicate.raw_file_may_match(
+                                    df,
+                                    spec,
+                                    pruning.trusted_imports.contains(added_snapshot_id),
+                                ) {
                                     continue;
                                 }
                                 if let Some(remaining) = &mut pruning.limit {
@@ -275,8 +283,7 @@ impl ExecutionPlan for IcebergManifestScanExec {
                                         ids.iter().all(|id| df.nan_value_counts.get(id) == Some(&0))
                                     },
                                 ));
-                                added_snapshot_ids
-                                    .push(entry.snapshot_id.unwrap_or(manifest_snapshot_id));
+                                added_snapshot_ids.push(added_snapshot_id);
                             }
 
                             if file_paths.is_empty() {

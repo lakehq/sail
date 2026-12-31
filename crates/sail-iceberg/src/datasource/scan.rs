@@ -157,6 +157,8 @@ pub struct IcebergScan {
     schema: Schema,
     schema_history: Vec<Schema>,
     name_mapping: Option<crate::spec::name_mapping::NameMapping>,
+    /// Imports whose footer metrics still refer to the columns the reader resolves.
+    pub(super) trusted_imports: crate::spec::TrustedImports,
     format_version: crate::spec::FormatVersion,
     /// The snapshot to read, or the inclusive end of an incremental scan.
     snapshot: Option<Snapshot>,
@@ -227,6 +229,13 @@ impl IcebergScan {
         datum: &Datum,
     ) -> Option<ScalarValue> {
         let field = self.schema.field_by_id(field_id)?;
+        // Variant bounds describe individual paths, never the entire value.
+        if matches!(
+            field.field_type.as_ref(),
+            crate::spec::Type::Primitive(crate::spec::PrimitiveType::Variant)
+        ) {
+            return None;
+        }
         // Iceberg bounds exclude NaNs. They cannot prove a floating column is
         // constant unless the file explicitly records that there are no NaNs.
         if matches!(
@@ -280,6 +289,7 @@ impl IcebergScan {
             table_uri: table_uri_str,
             schema_history: vec![schema.clone()],
             name_mapping: None,
+            trusted_imports: Default::default(),
             format_version: crate::spec::FormatVersion::V2,
             schema,
             snapshot: Some(snapshot),
@@ -322,6 +332,7 @@ impl IcebergScan {
             table_uri: table_uri_str,
             schema_history: vec![schema.clone()],
             name_mapping: None,
+            trusted_imports: Default::default(),
             format_version: crate::spec::FormatVersion::V2,
             schema,
             snapshot: None,
@@ -380,15 +391,8 @@ impl IcebergScan {
             )
         };
         self.name_mapping = metadata
-            .properties
-            .get(crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING)
-            .map(|value| serde_json::from_str(value))
-            .transpose()
-            .map_err(|error| {
-                datafusion::common::DataFusionError::Plan(format!(
-                    "Invalid Iceberg name mapping: {error}"
-                ))
-            })?;
+            .name_mapping()
+            .map_err(datafusion::common::DataFusionError::Plan)?;
         if let Some(mapping) = &self.name_mapping {
             self.arrow_schema = Arc::new(crate::datasource::type_converter::apply_name_mapping(
                 &self.arrow_schema,
@@ -396,6 +400,8 @@ impl IcebergScan {
             )?);
             self.output_schema = self.arrow_schema.clone();
         }
+        self.trusted_imports =
+            crate::spec::TrustedImports::new(metadata, self.name_mapping.as_ref())?;
         Ok(())
     }
 
@@ -1044,14 +1050,14 @@ impl IcebergScan {
                     .lower_bounds()
                     .get(&field_id)
                     .and_then(|datum| self.statistic_scalar(data_file, field_id, datum))
-                    .map(Self::bound_precision)
+                    .map(|value| Self::bound_precision(data_file, field_id, value))
                     .unwrap_or(Precision::Absent);
 
                 let max_value = data_file
                     .upper_bounds()
                     .get(&field_id)
                     .and_then(|datum| self.statistic_scalar(data_file, field_id, datum))
-                    .map(Self::bound_precision)
+                    .map(|value| Self::bound_precision(data_file, field_id, value))
                     .unwrap_or(Precision::Absent);
 
                 let byte_size = Self::column_output_size(
@@ -1275,7 +1281,17 @@ impl IcebergScan {
         stats
     }
 
-    fn bound_precision(value: ScalarValue) -> Precision<ScalarValue> {
+    fn bound_precision(file: &DataFile, id: i32, value: ScalarValue) -> Precision<ScalarValue> {
+        // add_files always records a column size alongside the footer bounds,
+        // without split offsets. Iceberg has no exactness flag, so treat every
+        // such range as potentially conservative, even after table properties
+        // change. Equal endpoints still prove a singleton.
+        if file.split_offsets.is_empty()
+            && file.column_sizes.contains_key(&id)
+            && file.lower_bounds.get(&id) != file.upper_bounds.get(&id)
+        {
+            return Precision::Inexact(value);
+        }
         // Bounds from older files may be truncated regardless of the current metrics mode.
         if matches!(
             value.data_type(),
@@ -2130,6 +2146,7 @@ impl IcebergScan {
             self.table_uri.clone(),
             snapshot.clone(),
             ManifestPruning {
+                trusted_imports: self.trusted_imports.clone(),
                 predicate: Predicate::conjunction(&self.schema, filters),
                 limit: limit.filter(|_| filters.is_empty()),
                 floating_field_ids: self
@@ -2548,6 +2565,30 @@ mod tests {
             first[0].object_meta.last_modified,
             reused[0].object_meta.last_modified
         );
+        Ok(())
+    }
+
+    #[test]
+    fn imported_bounds_do_not_prove_exact_extrema() -> Result<()> {
+        let (scan, mut file) = statistics_fixture()?;
+        file.column_sizes.insert(1, 64);
+        file.upper_bounds
+            .insert(1, Datum::new(PrimitiveType::Int, PrimitiveLiteral::Int(9)));
+        for stats in [
+            scan.create_file_statistics(&file),
+            scan.aggregate_statistics(&[file.clone()]),
+        ] {
+            let column = &stats.column_statistics[0];
+            assert_eq!(
+                column.min_value,
+                Precision::Inexact(ScalarValue::Int32(Some(2)))
+            );
+            assert_eq!(
+                column.max_value,
+                Precision::Inexact(ScalarValue::Int32(Some(9)))
+            );
+            assert_eq!(column.null_count, Precision::Exact(0));
+        }
         Ok(())
     }
 

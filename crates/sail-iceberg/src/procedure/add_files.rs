@@ -22,6 +22,8 @@ use super::migration::SourceScan;
 use super::snapshot::operation::PreparedSnapshotOperation;
 use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext};
 use crate::operations::snapshot::manifest_merge::{ManifestInput, ManifestMerge, merge_bin};
+use crate::operations::write::base_writer::{AggregatedMetadata, imported_parquet_metrics};
+use crate::operations::write::metrics::MetricsConfig;
 use crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::*;
@@ -549,11 +551,42 @@ impl AddFiles {
             return plan_err!("Cannot find any matching partitions in table");
         }
         let expected = migration.then(|| Arc::new(ImportSchema::new(schema)));
+        let collect_metrics = !migration
+            && candidates
+                .iter()
+                .any(|(_, _, _, _, format)| format == "parquet");
+        let mut mapping_update = None;
+        let mapping = match metadata.properties.get(DEFAULT_SCHEMA_NAME_MAPPING) {
+            Some(json) if collect_metrics => {
+                let mapping: NameMapping = serde_json::from_str(json).map_err(|e| {
+                    DataFusionError::Plan(format!("Invalid Iceberg name mapping: {e}"))
+                })?;
+                Some(mapping)
+            }
+            Some(_) => None,
+            None => {
+                let mapping =
+                    NameMapping::new(schema.fields().iter().map(|f| mapped_field(f)).collect());
+                mapping_update = Some(TableUpdate::SetProperties {
+                    updates: HashMap::from([(
+                        DEFAULT_SCHEMA_NAME_MAPPING.into(),
+                        serde_json::to_string(&mapping)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                    )]),
+                });
+                collect_metrics.then_some(mapping)
+            }
+        };
+        let mapping_fingerprint = mapping.as_ref().map(NameMapping::fingerprint).transpose()?;
+        let parquet_metrics = mapping
+            .map(|mapping| ImportMetrics::new(metadata, schema, mapping))
+            .transpose()?;
         let files = futures::stream::iter(
             candidates
                 .into_iter()
                 .map(|(object, partition, source_store, source_url, format)| {
                     let expected = expected.clone();
+                    let parquet_metrics = parquet_metrics.as_ref();
                     async move {
                         let partition = partition
                             .iter()
@@ -577,11 +610,12 @@ impl AddFiles {
                                     .map_err(DataFusionError::Plan)
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        let (file_format, record_count) = match import_record_count(
+                        let (file_format, record_count, mut metrics) = match import_file_metrics(
                             source_store.clone(),
                             &object,
                             &format,
                             expected,
+                            parquet_metrics,
                         )
                         .await
                         {
@@ -597,6 +631,9 @@ impl AddFiles {
                             }
                             Err(error) => return Err(error),
                         };
+                        if parquet_metrics.is_some() {
+                            check_partition_metrics(&mut metrics, spec, &partition, record_count);
+                        }
                         let file_path = format!(
                             "{}/{}",
                             &source_url[..url::Position::BeforePath],
@@ -609,12 +646,12 @@ impl AddFiles {
                             partition,
                             record_count,
                             file_size_in_bytes: object.size,
-                            column_sizes: HashMap::new(),
-                            value_counts: HashMap::new(),
-                            null_value_counts: HashMap::new(),
-                            nan_value_counts: HashMap::new(),
-                            lower_bounds: HashMap::new(),
-                            upper_bounds: HashMap::new(),
+                            column_sizes: metrics.column_sizes,
+                            value_counts: metrics.value_counts,
+                            null_value_counts: metrics.null_value_counts,
+                            nan_value_counts: metrics.nan_value_counts,
+                            lower_bounds: metrics.lower_bounds,
+                            upper_bounds: metrics.upper_bounds,
                             block_size_in_bytes: None,
                             key_metadata: None,
                             split_offsets: vec![],
@@ -658,16 +695,19 @@ impl AddFiles {
                     .properties
                     .get("compatibility.snapshot-id-inheritance.enabled")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true")));
-        prepare_append(
+        let mut operation = prepare_append(
             store,
             table_url,
             metadata,
             spec,
             files,
             report_partitions,
+            mapping_fingerprint,
             output_schema,
         )
-        .await
+        .await?;
+        operation.updates.extend(mapping_update);
+        Ok(operation)
     }
     fn source_spec<'a>(
         &self,
@@ -700,12 +740,78 @@ fn validate_source_store(source_url: &url::Url, table_url: &url::Url) -> Result<
     Ok(())
 }
 
-async fn import_record_count(
+struct ImportMetrics<'a> {
+    schema: &'a Schema,
+    aliases: HashMap<i32, Vec<String>>,
+    config: MetricsConfig,
+}
+
+impl<'a> ImportMetrics<'a> {
+    fn new(metadata: &TableMetadata, schema: &'a Schema, mapping: NameMapping) -> Result<Self> {
+        let order = metadata
+            .sort_orders
+            .iter()
+            .find(|order| Some(order.order_id as i32) == metadata.default_sort_order_id)
+            .cloned()
+            .unwrap_or_else(SortOrder::unsorted_order);
+        let config = MetricsConfig::from_properties(schema, &order, &metadata.properties)
+            .map_err(DataFusionError::Plan)?;
+        Ok(Self {
+            schema,
+            aliases: mapping.field_names().map_err(DataFusionError::Plan)?,
+            config,
+        })
+    }
+}
+
+/// A Hive file can retain a physical copy of the identity partition column.
+/// If the footer contradicts the path, combining the two can prune every row.
+/// Keep sizes and the statistics for independent columns.
+fn check_partition_metrics(
+    metrics: &mut AggregatedMetadata,
+    spec: &PartitionSpec,
+    partition: &[Option<Literal>],
+    rows: u64,
+) {
+    use crate::datasource::predicate::compare;
+    for (field, value) in spec.fields().iter().zip(partition) {
+        if field.transform != Transform::Identity {
+            continue;
+        }
+        let id = field.source_id;
+        let lower = metrics.lower_bounds.get(&id);
+        let upper = metrics.upper_bounds.get(&id);
+        let contradicts = match value {
+            Some(Literal::Primitive(v)) => {
+                lower.is_some_and(|b| compare(&b.literal, v).is_some_and(|o| o.is_gt()))
+                    || upper.is_some_and(|b| compare(&b.literal, v).is_some_and(|o| o.is_lt()))
+            }
+            None => lower.is_some() || upper.is_some(),
+            _ => false,
+        };
+        let expected_nulls = if value.is_none() { rows } else { 0 };
+        if contradicts
+            || metrics
+                .null_value_counts
+                .get(&id)
+                .is_some_and(|count| *count != expected_nulls)
+        {
+            metrics.value_counts.remove(&id);
+            metrics.null_value_counts.remove(&id);
+            metrics.nan_value_counts.remove(&id);
+            metrics.lower_bounds.remove(&id);
+            metrics.upper_bounds.remove(&id);
+        }
+    }
+}
+
+async fn import_file_metrics(
     store: Arc<dyn object_store::ObjectStore>,
     object: &object_store::ObjectMeta,
     format: &str,
     expected: Option<Arc<ImportSchema>>,
-) -> Result<(DataFileFormat, u64)> {
+    metrics: Option<&ImportMetrics<'_>>,
+) -> Result<(DataFileFormat, u64, AggregatedMetadata)> {
     let mut reader = object_store::buffered::BufReader::new(store, object);
     match format {
         "parquet" => {
@@ -717,7 +823,18 @@ async fn import_record_count(
             }
             let rows = u64::try_from(metadata.file_metadata().num_rows())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            Ok((DataFileFormat::Parquet, rows))
+            let columns = if let Some(metrics) = metrics {
+                let ids = super::import_schema::parquet_field_ids(
+                    metadata.file_metadata(),
+                    metrics.schema,
+                    &metrics.aliases,
+                )?;
+                imported_parquet_metrics(&metadata, metrics.schema, &metrics.config, &ids)
+                    .map_err(DataFusionError::Execution)?
+            } else {
+                AggregatedMetadata::default()
+            };
+            Ok((DataFileFormat::Parquet, rows, columns))
         }
         "avro" => {
             let path = object.location.clone();
@@ -739,7 +856,7 @@ async fn import_record_count(
                     avro_reader.avro_header().sync()
                 };
                 let rows = count_avro_ocf_records(&mut sync_reader, sync_marker)?;
-                Ok((DataFileFormat::Avro, rows))
+                Ok((DataFileFormat::Avro, rows, AggregatedMetadata::default()))
             })
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -866,6 +983,7 @@ async fn prepare_append(
     spec: &PartitionSpec,
     files: Vec<DataFile>,
     report_partitions: bool,
+    mapping_fingerprint: Option<String>,
     output_schema: ImportOutput,
 ) -> Result<PreparedSnapshotOperation> {
     let schema = metadata
@@ -995,6 +1113,9 @@ async fn prepare_append(
         .with_property("added-data-files", count.to_string())
         .with_property("added-records", rows.to_string())
         .with_property("added-files-size", size.to_string());
+    if let Some(fingerprint) = mapping_fingerprint {
+        summary = summary.with_property(IMPORT_MAPPING_FINGERPRINT, fingerprint);
+    }
     if let Some(partitions) = partitions {
         summary = summary.with_property("changed-partition-count", partitions.to_string());
     }
@@ -1046,7 +1167,7 @@ async fn prepare_append(
             max_snapshot_age_ms: None,
             max_ref_age_ms: None,
         });
-    let mut updates = vec![
+    let updates = vec![
         TableUpdate::AddSnapshot {
             snapshot: snapshot.build().map_err(DataFusionError::Execution)?,
         },
@@ -1058,26 +1179,6 @@ async fn prepare_append(
             },
         },
     ];
-    if !metadata
-        .properties
-        .contains_key(DEFAULT_SCHEMA_NAME_MAPPING)
-    {
-        let mapping = NameMapping::new(
-            schema
-                .as_struct()
-                .fields()
-                .iter()
-                .map(|f| mapped_field(f))
-                .collect(),
-        );
-        updates.push(TableUpdate::SetProperties {
-            updates: HashMap::from([(
-                DEFAULT_SCHEMA_NAME_MAPPING.into(),
-                serde_json::to_string(&mapping)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
-            )]),
-        });
-    }
     Ok(PreparedSnapshotOperation {
         changed: true,
         requirements: vec![
@@ -1118,7 +1219,7 @@ mod tests {
     use object_store::buffered::DEFAULT_BUFFER_SIZE;
     use object_store::memory::InMemory;
 
-    use super::{ImportOutput, SourceScan, import_record_count, validate_source_store};
+    use super::{ImportOutput, SourceScan, import_file_metrics, validate_source_store};
     use crate::io::test_store::TestStore;
 
     #[test]
@@ -1194,6 +1295,20 @@ mod tests {
             )]))?;
         }
         let avro = writer.into_inner()?;
+        let field = crate::spec::NestedField::optional(
+            7,
+            "value",
+            crate::spec::Type::Primitive(crate::spec::PrimitiveType::String),
+        );
+        let mapping = crate::spec::NameMapping::new(vec![super::mapped_field(&field)]);
+        let schema = crate::spec::Schema::builder()
+            .with_fields([Arc::new(field)])
+            .build()?;
+        let metrics = super::ImportMetrics {
+            schema: &schema,
+            aliases: mapping.field_names()?,
+            config: super::MetricsConfig::counts(),
+        };
         for (format, bytes) in [("parquet", parquet), ("avro", avro)] {
             let size = bytes.len();
             assert!(size > DEFAULT_BUFFER_SIZE);
@@ -1202,11 +1317,14 @@ mod tests {
             inner.put(&path, bytes.into()).await?;
             let meta = inner.head(&path).await?;
             let store = Arc::new(TestStore::new(inner));
-            let (_, rows) = import_record_count(store.clone(), &meta, format, None).await?;
+            let (_, rows, columns) =
+                import_file_metrics(store.clone(), &meta, format, None, Some(&metrics)).await?;
             assert_eq!(rows, batch.num_rows() as u64);
             if format == "avro" {
+                assert!(columns.value_counts.is_empty());
                 assert!(store.largest_read.load(Ordering::Relaxed) <= DEFAULT_BUFFER_SIZE);
             } else {
+                assert_eq!(columns.value_counts.get(&7), Some(&rows));
                 assert!(store.bytes_read.load(Ordering::Relaxed) < size);
             }
         }
@@ -1226,7 +1344,7 @@ mod tests {
         let empty_path = "empty.avro".into();
         store.put(&empty_path, empty_avro.into()).await?;
         let meta = store.head(&empty_path).await?;
-        let (_, rows) = import_record_count(store.clone(), &meta, "avro", None).await?;
+        let (_, rows, _) = import_file_metrics(store.clone(), &meta, "avro", None, None).await?;
         assert_eq!(rows, 0);
 
         // Multi-block deflate-compressed Avro file.
@@ -1253,7 +1371,7 @@ mod tests {
             .put(&compressed_path, compressed_avro.clone().into())
             .await?;
         let meta = store.head(&compressed_path).await?;
-        let (_, rows) = import_record_count(store.clone(), &meta, "avro", None).await?;
+        let (_, rows, _) = import_file_metrics(store.clone(), &meta, "avro", None, None).await?;
         assert_eq!(rows, 500);
 
         // Corrupt sync marker at the end of the file must fail loudly.
@@ -1264,7 +1382,7 @@ mod tests {
         store.put(&bad_sync_path, bad_sync.into()).await?;
         let meta = store.head(&bad_sync_path).await?;
         assert!(
-            import_record_count(store.clone(), &meta, "avro", None)
+            import_file_metrics(store.clone(), &meta, "avro", None, None)
                 .await
                 .is_err()
         );
@@ -1275,7 +1393,7 @@ mod tests {
         store.put(&truncated_path, truncated.into()).await?;
         let meta = store.head(&truncated_path).await?;
         assert!(
-            import_record_count(store, &meta, "avro", None)
+            import_file_metrics(store, &meta, "avro", None, None)
                 .await
                 .is_err()
         );
