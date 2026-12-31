@@ -897,13 +897,32 @@ def test_join_hint_preserves_order_in_correlated_limit_one_scalar_subquery(spark
     query = spark.sql(f"""
         SELECT o.id,
                (SELECT /*+ {hint} */ i.a
-                FROM (SELECT id AS a FROM range(0, 50000, 1, 8) ORDER BY id * 10 DESC) i
+                FROM (SELECT id AS a FROM range(0, 50000, 1, 8)) i
                 WHERE i.a % 10 = o.id
+                ORDER BY i.a * 10 DESC
                 LIMIT 1) AS v
         FROM range(10) o
         ORDER BY o.id
     """)  # noqa: S608
     assert query.collect() == [Row(id=i, v=49990 + i) for i in range(10)]
+
+
+@pytest.mark.parametrize("hint", ["BROADCAST", "MERGE", "SHUFFLE_HASH"])
+def test_join_hint_preserves_derived_table_order_in_correlated_limit(spark, hint_config, hint):  # noqa: ARG001
+    sql = """
+        SELECT o.id,
+               (SELECT {hint} i.a
+                FROM (SELECT id AS a FROM range(0, 50000, 1, 8) ORDER BY id * 10 DESC) i
+                WHERE i.a % 10 = o.id
+                LIMIT 1) AS v
+        FROM range(10) o
+        ORDER BY o.id
+    """
+    # Spark can discard the derived table's sort because LIMIT is in the outer query block.
+    expected = spark.sql(sql.format(hint="")).collect()
+    if not is_jvm_spark():
+        assert expected == [Row(id=i, v=49990 + i) for i in range(10)]
+    assert spark.sql(sql.format(hint=f"/*+ {hint} */")).collect() == expected
 
 
 def test_join_hint_preserves_scalar_subquery_reuse(spark, hint_config):  # noqa: ARG001
@@ -913,10 +932,13 @@ def test_join_hint_preserves_scalar_subquery_reuse(spark, hint_config):  # noqa:
 
     hint_rand_udf = hint_rand_udf.asNondeterministic()
     spark.udf.register("hint_rand_udf", hint_rand_udf)
-    same = spark.sql("""
-        SELECT (SELECT /*+ MERGE(a) */ first(hint_rand_udf(a.id)) FROM range(5) a JOIN range(5) b ON a.id = b.id)
-             = (SELECT /*+ MERGE(a) */ first(hint_rand_udf(a.id)) FROM range(5) a JOIN range(5) b ON a.id = b.id) AS eq
-    """)
+    # Spark requires nondeterministic expressions to be projected before aggregation.
+    subquery = """
+        SELECT first(v) FROM (
+            SELECT /*+ MERGE(a) */ hint_rand_udf(a.id) AS v FROM range(5) a JOIN range(5) b ON a.id = b.id
+        )
+    """
+    same = spark.sql(f"SELECT ({subquery}) = ({subquery}) AS eq")
     assert same.collect() == [Row(eq=True)]
 
     case_in = spark.sql("""
