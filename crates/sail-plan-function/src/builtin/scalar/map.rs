@@ -11,12 +11,12 @@ use sail_function::scalar::map::map_from::{MapFromArrays, MapFromEntries};
 use sail_function::scalar::map::str_to_map::StrToMap;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::builtin::datetime_utils::{
+use crate::builtin::scalar::datetime::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
 };
 use crate::context::MapKeyDedupPolicy;
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, call_udf, cast, lit, udf_fn, when};
+use crate::kernel::{BoundExpr, builtin, call_udf, cast, lit, when};
 
 fn map(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     use crate::builtin::common::ScalarFunctionBuilder as F;
@@ -159,14 +159,14 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         .iter()
         .map(|map| {
             (
-                udf_fn::map_keys(map.clone()),
-                udf_fn::map_values(map.clone()),
+                builtin::map_keys(map.clone()),
+                builtin::map_values(map.clone()),
             )
         })
         .unzip();
 
-    let keys = udf_fn::array_concat(keys);
-    let values = udf_fn::array_concat(values);
+    let keys = builtin::array_concat(keys);
+    let values = builtin::array_concat(values);
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let result = F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
@@ -188,11 +188,11 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
 fn map_contains_key(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (map, key) = input.arguments.two()?;
     let (keys, key) = coerce_timestamp_ntz_array_element(
-        udf_fn::map_keys(map),
+        builtin::map_keys(map),
         key,
         &input.function_context.plan_config.session_timezone,
     )?;
-    Ok(udf_fn::array_has(keys, key))
+    Ok(builtin::array_has(keys, key))
 }
 
 fn str_to_map(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -219,8 +219,8 @@ pub(super) fn list_built_in_map_functions() -> Vec<(&'static str, ScalarFunction
         ("map_entries", F::custom(map_entries)),
         ("map_from_arrays", F::custom(map_from_arrays)),
         ("map_from_entries", F::custom(map_from_entries)),
-        ("map_keys", F::unary(udf_fn::map_keys)),
-        ("map_values", F::unary(udf_fn::map_values)),
+        ("map_keys", F::unary(builtin::map_keys)),
+        ("map_values", F::unary(builtin::map_values)),
         ("str_to_map", F::custom(str_to_map)),
     ]
 }

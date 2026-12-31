@@ -18,11 +18,11 @@ use sail_physical_plan::identity_generate::{IdentityGenerateColumn, IdentityGene
 
 use crate::config::ServicePlanConfig;
 use crate::services::command::write::PreAnalyzedWriteMetadata;
-use crate::services::command::write::input::default_slots::is_column_omittable;
+use crate::services::command::write::input::default::is_column_omittable;
 use crate::services::command::write::input::generated::{
     apply_generated_columns_if_needed, eval_omitted_column_physical_expr,
 };
-use crate::services::replace_matching::{
+use crate::services::command::write::replace::{
     ReplaceMatchingContext, capture_replace_using_source_keys_aligned,
     prepare_replace_matching_input,
 };

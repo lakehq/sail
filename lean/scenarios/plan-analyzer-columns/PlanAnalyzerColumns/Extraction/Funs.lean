@@ -8150,7 +8150,7 @@ def
   analysis.resolve_columns.relation.ResolveColumnsRelationRewriter.resolve_set_op
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
-  (operation : sail_plan_core.graph.relation.set_op.SetOperation)
+  (operation : sail_plan_core.graph.relation.set.SetOperation)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId

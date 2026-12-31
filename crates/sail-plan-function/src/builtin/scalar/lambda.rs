@@ -23,11 +23,11 @@ use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::map::utils::map_type_from_key_value_types;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::builtin::datetime_utils::cast_timestamp_ntz_to_ltz;
+use crate::builtin::scalar::datetime::cast_timestamp_ntz_to_ltz;
 use crate::context::MapKeyDedupPolicy;
 use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{
-    BoundExpr, call_higher_order, call_udf, cast, lambda, lambda_var, lit, udf_fn,
+    BoundExpr, builtin, call_higher_order, call_udf, cast, lambda, lambda_var, lit,
 };
 
 static SPARK_ARRAY_FILTER_UDF: LazyLock<Arc<HigherOrderUDF>> =
@@ -400,7 +400,7 @@ fn array_sort_spark(array: BoundExpr, asc: BoundExpr) -> PlanFunctionResult<Boun
             )));
         }
     };
-    Ok(udf_fn::array_sort(array, Some(sort), Some(nulls)))
+    Ok(builtin::array_sort(array, Some(sort), Some(nulls)))
 }
 
 fn array_sort(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {

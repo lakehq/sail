@@ -8,10 +8,10 @@ use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_inse
 use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus};
 use sail_common_datafusion::variant::is_variant_storage_field;
 
-use crate::services::replace_matching::types::compatible_delta_write_type;
-use crate::services::replace_matching::{ReplaceMatchingContext, delta_write_widening};
+use crate::services::command::write::replace::types::compatible_delta_write_type;
+use crate::services::command::write::replace::{ReplaceMatchingContext, delta_write_widening};
 
-pub(in crate::services::replace_matching) fn validate_replace_matching(
+pub(in crate::services::command::write::replace) fn validate_replace_matching(
     ctx: &ReplaceMatchingContext<'_>,
     input_schema: &Schema,
 ) -> Result<()> {

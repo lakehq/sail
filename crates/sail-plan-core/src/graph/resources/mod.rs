@@ -6,8 +6,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::graph::data_type::{DataType, Field, Schema};
+use crate::graph::expression::fragment::ExpressionFragment;
 use crate::graph::expression::{ExpressionProperties, GeneratorOutputShape};
-use crate::graph::expression_fragment::ExpressionFragment;
 use crate::graph::id::{DataTypeId, SourceId, SymbolId};
 use crate::graph::symbol::SymbolTable;
 use crate::graph::value::{TypedValue, ValueStore};
@@ -79,6 +79,11 @@ pub struct SnapshotDefinition {
 pub struct FunctionPrimitiveKey {
     pub name: SymbolId,
     pub version: u32,
+}
+
+impl FunctionPrimitiveKey {
+    /// Default version for built-in function primitives.
+    pub const DEFAULT_VERSION: u32 = 1;
 }
 
 /// Portable identity for an external or built-in function definition.

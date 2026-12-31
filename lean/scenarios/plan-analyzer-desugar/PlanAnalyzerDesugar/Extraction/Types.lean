@@ -73,12 +73,12 @@ structure analysis.desugar.aggregate.BareAggregateSpec where
   include_grouping_in_scope : Bool
   origin : sail_plan_core.graph.origin.Origin
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::PartitionOpKind]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 23:0-26:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::PartitionOpKind]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 23:0-26:1 -/
 @[discriminant isize]
-inductive analysis.desugar.partition_op.PartitionOpKind where
-| SparkPartitionId : analysis.desugar.partition_op.PartitionOpKind
-| MonotonicId : analysis.desugar.partition_op.PartitionOpKind
+inductive analysis.desugar.partition.PartitionOpKind where
+| SparkPartitionId : analysis.desugar.partition.PartitionOpKind
+| MonotonicId : analysis.desugar.partition.PartitionOpKind
 
 /-- [sail_plan_analyzer::analysis::desugar::aggregate::MixedAggregateSpec]
     Source: 'crates/sail-plan-analyzer/src/analysis/desugar/aggregate.rs', lines 78:0-94:1 -/
@@ -96,7 +96,7 @@ structure analysis.desugar.aggregate.MixedAggregateSpec where
   with_grouping_expressions : Bool
   mode : sail_plan_core.graph.relation.aggregate.AggregateMode
   extracted_partition_ops : alloc.vec.Vec
-    (analysis.desugar.partition_op.PartitionOpKind ×
+    (analysis.desugar.partition.PartitionOpKind ×
     sail_plan_core.graph.id.SymbolId)
   extracted_windows : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
     sail_plan_core.graph.id.SymbolId)
@@ -112,9 +112,8 @@ structure analysis.desugar.aggregate.AggregateHavingContext where
   explicit_aliases : Slice (core.option.Option
     sail_plan_core.graph.id.SymbolId)
   flat_grouping : Slice sail_plan_core.graph.id.ExpressionId
-  extracted_partition_ops : Slice
-    (analysis.desugar.partition_op.PartitionOpKind ×
-    sail_plan_core.graph.id.SymbolId)
+  extracted_partition_ops : Slice (analysis.desugar.partition.PartitionOpKind
+    × sail_plan_core.graph.id.SymbolId)
   extracted_windows : Slice (sail_plan_core.graph.id.ExpressionId ×
     sail_plan_core.graph.id.SymbolId)
   origin : sail_plan_core.graph.origin.Origin
@@ -186,21 +185,21 @@ structure analysis.desugar.window.ExtractedAggregateWindowGenerators where
   extracted_windows : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
     sail_plan_core.graph.id.SymbolId)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::ExtractPartitionOpsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 35:0-38:1 -/
-structure analysis.desugar.partition_op.ExtractPartitionOpsRewriter where
-  ops : alloc.vec.Vec (analysis.desugar.partition_op.PartitionOpKind ×
+/-- [sail_plan_analyzer::analysis::desugar::partition::ExtractPartitionOpsRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 35:0-38:1 -/
+structure analysis.desugar.partition.ExtractPartitionOpsRewriter where
+  ops : alloc.vec.Vec (analysis.desugar.partition.PartitionOpKind ×
     sail_plan_core.graph.id.SymbolId)
   reuse_existing : Bool
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::ExtractedAggregatePartitionOps]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 28:0-33:1 -/
-structure analysis.desugar.partition_op.ExtractedAggregatePartitionOps where
+/-- [sail_plan_analyzer::analysis::desugar::partition::ExtractedAggregatePartitionOps]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 28:0-33:1 -/
+structure analysis.desugar.partition.ExtractedAggregatePartitionOps where
   input : sail_plan_core.graph.id.RelationId
   grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
   aggregates : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
-  extracted_ops : alloc.vec.Vec (analysis.desugar.partition_op.PartitionOpKind
-    × sail_plan_core.graph.id.SymbolId)
+  extracted_ops : alloc.vec.Vec (analysis.desugar.partition.PartitionOpKind ×
+    sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter]
     Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 90:0-99:1 -/
@@ -406,11 +405,10 @@ structure analysis.desugar.window.ReplaceExistingWindowGenRewriter where
     sail_plan_core.graph.id.SymbolId)
   case_sensitive : Bool
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::ReplaceExistingPartitionOpsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 69:0-71:1 -/
-structure analysis.desugar.partition_op.ReplaceExistingPartitionOpsRewriter
-  where
-  ops : Slice (analysis.desugar.partition_op.PartitionOpKind ×
+/-- [sail_plan_analyzer::analysis::desugar::partition::ReplaceExistingPartitionOpsRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 69:0-71:1 -/
+structure analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter where
+  ops : Slice (analysis.desugar.partition.PartitionOpKind ×
     sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::grouping::HavingAliasContext]

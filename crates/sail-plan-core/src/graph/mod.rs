@@ -9,7 +9,6 @@ mod context;
 mod data_type;
 mod deferred;
 mod expression;
-mod expression_fragment;
 mod fragment;
 mod id;
 mod metadata;
@@ -64,6 +63,9 @@ pub use crate::graph::data_type::{
     UnionField, UnionMode,
 };
 pub use crate::graph::deferred::Deferred;
+pub use crate::graph::expression::fragment::{
+    CompactTableBuilder, ExpressionFragment, ImportedFunctionBinding,
+};
 pub use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CaseExpression,
     CastExpression, CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties,
@@ -73,9 +75,6 @@ pub use crate::graph::expression::{
     SortOrderExpression, SubqueryRefKind, TemporalLiteralKind, UnaryOperator, UnresolvedColumn,
     UpdateFields, WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame,
     WindowFrameBoundary, WindowFrameKind, WindowSpec,
-};
-pub use crate::graph::expression_fragment::{
-    CompactTableBuilder, ExpressionFragment, ImportedFunctionBinding,
 };
 pub use crate::graph::fragment::{
     ExchangeDependency, FragmentInput, FragmentOutputContract, FragmentRoot, PlanFragment,

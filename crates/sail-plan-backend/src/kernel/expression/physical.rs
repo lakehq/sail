@@ -22,10 +22,9 @@ use sail_function::scalar::math::negative::Negative;
 use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
 use sail_function::scalar::r#struct::drop_struct_field::DropStructField;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
-use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::graph::{
     BinaryOperator, ColumnReference, Deferred, ExpressionId, ExpressionKind, FunctionKind,
-    LambdaId, PlanGraph, RelationSchema, UnaryOperator,
+    FunctionPrimitiveKey, LambdaId, PlanGraph, RelationSchema, UnaryOperator,
 };
 
 use crate::arrow::{data_type_to_arrow, field_to_arrow, require_symbol, typed_value_to_scalar};
@@ -860,7 +859,7 @@ pub(crate) fn build_physical_expression_inner(
                 )));
             }
             let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
-            if definition.primitive.version != BUILTIN_PRIMITIVE_VERSION {
+            if definition.primitive.version != FunctionPrimitiveKey::DEFAULT_VERSION {
                 return Err(PlanBackendError::MissingKernel {
                     name: primitive_name,
                     version: definition.primitive.version,

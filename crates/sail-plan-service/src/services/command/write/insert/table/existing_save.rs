@@ -31,15 +31,15 @@ use crate::services::command::write::insert::table::format_path::{
     FormatPathWriteRequest, execute_format_path_table_write,
 };
 use crate::services::command::write::partition::ResolvedInsertPartitions;
+use crate::services::command::write::replace::{
+    ReplaceMatchingContext, capture_replace_using_source_keys_aligned,
+    prepare_replace_matching_input,
+};
 use crate::services::command::write::target::{
     infer_lake_path_metadata_with_ctx, merge_refreshed_target_columns,
     resolve_write_lakehouse_table,
 };
 use crate::services::command::write::{PreAnalyzedWriteMetadata, lake_write_capabilities};
-use crate::services::replace_matching::{
-    ReplaceMatchingContext, capture_replace_using_source_keys_aligned,
-    prepare_replace_matching_input,
-};
 
 pub(crate) async fn execute_existing_table_save(
     context: &SessionContext,

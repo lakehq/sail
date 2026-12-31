@@ -13,12 +13,13 @@ use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchema, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::expr::LambdaVariable;
-use datafusion_expr::{Expr, ExprSchemable, lit, when};
+use datafusion_expr::{Expr, ExprSchemable, ScalarUDF, lit, when};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::{
     DeltaCheckConstraintExpr, DeltaConstraintViolation, SinkMode,
 };
+use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
 use sail_plan_backend::arrow::data_type_to_arrow;
 use sail_plan_backend::registry::{BoundFunctionImplementation, parse_leased_udf_id};
@@ -30,7 +31,6 @@ use sail_python_udf::udf::pyspark_udf::PySparkUDF;
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
-use crate::services::command::write::constraint::build_raise_error_expr;
 use crate::services::command::write::target::infer_lake_path_metadata_with_ctx;
 use crate::services::command::write::{
     PreAnalyzedWriteMetadata, is_expression_volatile, lake_write_capabilities,
@@ -49,6 +49,12 @@ pub(crate) struct DeltaConstraintEnforcementContext<'a> {
 
 pub(crate) fn are_delta_constraint_names_equal(left: &str, right: &str) -> bool {
     left.to_lowercase() == right.to_lowercase()
+}
+
+/// Builds a direct DataFusion `raise_error(<message>)` expression without constructing a
+/// temporary `PlanGraph`.
+pub(crate) fn build_raise_error_expr(message: &str) -> Expr {
+    ScalarUDF::from(RaiseError::new()).call(vec![lit(message)])
 }
 
 pub(crate) fn validate_check_expression(

@@ -20,7 +20,7 @@ use crate::analysis::desugar::helpers::{
     build_passthrough_items_by_index, derive_expression_name, extract_item_explicit_alias,
     extract_item_multi_alias, unwrap_top_alias,
 };
-use crate::analysis::desugar::partition_op::{
+use crate::analysis::desugar::partition::{
     extract_partition_ops_from_expr, extract_partition_ops_from_expr_list,
     extract_partition_ops_from_project,
 };

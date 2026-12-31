@@ -406,11 +406,11 @@ inductive analysis.source.types.ExternalInsertMode where
 | Overwrite : analysis.source.types.ExternalInsertMode
 | OverwritePartitions : analysis.source.types.ExternalInsertMode
 | ReplaceWhere :
-  sail_plan_core.graph.expression_fragment.ExpressionFragment →
+  sail_plan_core.graph.expression.fragment.ExpressionFragment →
   core.option.Option sail_plan_core.graph.id.SymbolId →
   analysis.source.types.ExternalInsertMode
 | ReplaceOn :
-  sail_plan_core.graph.expression_fragment.ExpressionFragment →
+  sail_plan_core.graph.expression.fragment.ExpressionFragment →
   core.option.Option sail_plan_core.graph.id.SymbolId →
   core.option.Option sail_plan_core.graph.id.SymbolId →
   analysis.source.types.ExternalInsertMode
@@ -422,7 +422,7 @@ inductive analysis.source.types.ExternalInsertMode where
     Source: 'crates/sail-plan-analyzer/src/analysis/source/types.rs', lines 101:0-108:1
     Visibility: public -/
 structure analysis.source.types.ExternalDynamicExpression where
-  fragment : sail_plan_core.graph.expression_fragment.ExpressionFragment
+  fragment : sail_plan_core.graph.expression.fragment.ExpressionFragment
   root_index : Std.U32
   role : sail_plan_core.graph.command.scope.DynamicExpressionRole
   label : core.option.Option sail_plan_core.graph.id.SymbolId
@@ -479,7 +479,7 @@ structure analysis.source.command.ImportCommandAnalysis where
   entries : alloc.vec.Vec analysis.source.types.CommandAnalysisEntry
 
 /-- [sail_plan_analyzer::analysis::source::fragment::FragmentImportContext]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 23:0-31:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 26:0-34:1 -/
 structure analysis.source.fragment.FragmentImportContext where
   symbol_map : Slice sail_plan_core.graph.id.SymbolId
   type_map : Slice sail_plan_core.graph.id.DataTypeId
@@ -529,7 +529,7 @@ structure analysis.source.types.ExternalSchemaDescription where
     analysis.source.types.ExternalInsertMode
   defer_command_expressions : Bool
   insert_defaults : core.option.Option (alloc.vec.Vec (core.option.Option
-    sail_plan_core.graph.expression_fragment.ExpressionFragment))
+    sail_plan_core.graph.expression.fragment.ExpressionFragment))
   action : analysis.source.types.CommandResolutionAction
   effects : sail_plan_core.graph.command.effect.CommandEffects
   skipped : Bool

@@ -4,6 +4,7 @@ mod arithmetic;
 mod extract;
 mod format;
 mod parse;
+mod utils;
 mod window;
 
 use std::sync::Arc;
@@ -24,7 +25,6 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::year::Year;
 
 use crate::builtin::common::{FunctionContextInput, ScalarFunction};
-use crate::builtin::datetime_utils::cast_timestamp_ntz_to_ltz;
 use crate::builtin::scalar::datetime::arithmetic::{
     dateadd, datediff, interval_arithmetic, months_between, timestampadd,
 };
@@ -42,6 +42,12 @@ use crate::builtin::scalar::datetime::parse::{
     make_date, make_timestamp, make_timestamp_ltz, make_timestamp_ntz, time_from_micros,
     time_from_seconds, time_to_micros, time_to_seconds, to_date, to_time, to_unix_timestamp,
     try_to_time, try_to_timestamp, unix_time_unit, unix_timestamp,
+};
+pub(crate) use crate::builtin::scalar::datetime::utils::{
+    cast_timestamp_ntz_to_ltz, cast_to_session_timestamp, coerce_timestamp_ntz_array_element,
+    coerce_timestamp_ntz_arrays, coerce_timestamp_ntz_values, is_interval, is_timestamp_ntz_mix,
+    session_timestamp_interval_arithmetic, session_timestamp_subtraction,
+    with_timestamp_ntz_coercion,
 };
 pub(crate) use crate::builtin::scalar::datetime::window::window;
 use crate::builtin::scalar::datetime::window::window_time;

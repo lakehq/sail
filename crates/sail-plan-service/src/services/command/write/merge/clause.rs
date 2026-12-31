@@ -19,7 +19,7 @@ use crate::services::command::symbol_strings;
 use crate::services::command::write::assignment::{
     DefaultColumnContext, build_write_expression, resolve_default_column_from_analyzed,
 };
-use crate::services::command::write::merge::preparation::bind_merge_expression;
+use crate::services::command::write::merge::builder::bind_merge_expression;
 use crate::services::command::write::{has_default_expression, is_default_expression};
 
 type GroupedMergeAssignments = Vec<(String, Vec<(Vec<String>, Expr)>)>;

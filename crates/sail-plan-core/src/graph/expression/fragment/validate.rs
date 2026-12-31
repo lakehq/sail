@@ -7,12 +7,12 @@ use crate::graph::data_type::{
     Attribute, DataType, Field, RelationSchema, TimestampZone, UnionField,
 };
 use crate::graph::deferred::Deferred;
+use crate::graph::expression::fragment::ExpressionFragment;
 use crate::graph::expression::{
     CallArgument, CaseExpression, ColumnReference, Expression, ExpressionKind, FunctionCall,
     GroupingSetExpression, LambdaParameter, SortOrderExpression, WindowFrame, WindowFrameBoundary,
     WindowSpec,
 };
-use crate::graph::expression_fragment::ExpressionFragment;
 use crate::graph::id::{AttributeId, ExpressionId, SymbolId, ValueId};
 use crate::graph::metadata::Metadata;
 use crate::graph::resources::FunctionDefinition;

@@ -15,15 +15,15 @@ use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::variant::is_variant_storage_field;
 
 use crate::config::StoreAssignmentPolicy;
-use crate::services::replace_matching::cast::{
+use crate::services::command::write::replace::cast::{
     cast_struct_positionally, relax_struct_nullability_for_cast, replace_matching_cast,
 };
-use crate::services::replace_matching::types::{
+use crate::services::command::write::replace::types::{
     nested_struct_fields_subset, replace_matching_nested_type, requires_nested_struct_cast,
 };
-use crate::services::replace_matching::{ReplaceMatchingContext, delta_write_widening};
+use crate::services::command::write::replace::{ReplaceMatchingContext, delta_write_widening};
 
-pub(in crate::services::replace_matching) fn align_replace_matching_columns(
+pub(in crate::services::command::write::replace) fn align_replace_matching_columns(
     ctx: &ReplaceMatchingContext<'_>,
     input: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -170,7 +170,7 @@ pub(in crate::services::replace_matching) fn align_replace_matching_columns(
     Ok(Arc::new(ProjectionExec::try_new(proj_exprs, input)?))
 }
 
-pub(in crate::services::replace_matching) fn extend_replace_matching_schema(
+pub(in crate::services::command::write::replace) fn extend_replace_matching_schema(
     ctx: &ReplaceMatchingContext<'_>,
     input_schema: &Schema,
 ) -> Result<Vec<TableColumnStatus>> {

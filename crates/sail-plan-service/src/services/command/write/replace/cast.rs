@@ -36,10 +36,10 @@ use sail_function::scalar::variant::variant_get::VariantGet;
 
 use crate::config::StoreAssignmentPolicy;
 use crate::services::command::write::assignment::strict_store_assignment_compatible;
-use crate::services::replace_matching::ReplaceMatchingContext;
-use crate::services::replace_matching::types::can_cast_to_variant;
+use crate::services::command::write::replace::ReplaceMatchingContext;
+use crate::services::command::write::replace::types::can_cast_to_variant;
 
-pub(in crate::services::replace_matching) fn replace_matching_cast(
+pub(in crate::services::command::write::replace) fn replace_matching_cast(
     ctx: &ReplaceMatchingContext<'_>,
     value: Expr,
     from_field: &Field,
@@ -335,7 +335,7 @@ pub(in crate::services::replace_matching) fn replace_matching_cast(
     Ok(Some(result))
 }
 
-pub(in crate::services::replace_matching) fn cast_struct_positionally(
+pub(in crate::services::command::write::replace) fn cast_struct_positionally(
     expr: Expr,
     from: &DataType,
     to: &DataType,
@@ -368,7 +368,7 @@ pub(in crate::services::replace_matching) fn cast_struct_positionally(
     }
 }
 
-pub(in crate::services::replace_matching) fn relax_struct_nullability_for_cast(
+pub(in crate::services::command::write::replace) fn relax_struct_nullability_for_cast(
     from: &DataType,
     to: &DataType,
 ) -> DataType {

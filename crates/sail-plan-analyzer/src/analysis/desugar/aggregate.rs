@@ -28,7 +28,7 @@ use crate::analysis::desugar::helpers::{
     collect_derived_names, contains_expression_id, derive_expression_name, make_unresolved_col,
     push_usize_decimal, select_item_expr, unwrap_top_alias,
 };
-use crate::analysis::desugar::partition_op::{
+use crate::analysis::desugar::partition::{
     PartitionOpKind, extract_partition_ops_from_aggregate, extract_partition_ops_from_expr,
     extract_partition_ops_from_project, replace_existing_partition_ops,
 };

@@ -15259,7 +15259,7 @@ def analysis.command.write.insert.has_default_expression
 def analysis.command.write.insert.import_slot_default
   (graph1 : sail_plan_core.graph.PlanGraph)
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (slot_idx : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
@@ -15267,7 +15267,7 @@ def analysis.command.write.insert.import_slot_default
   let o ←
     core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
       (core.option.Option
-      sail_plan_core.graph.expression_fragment.ExpressionFragment))
+      sail_plan_core.graph.expression.fragment.ExpressionFragment))
       slot_defaults slot_idx
   match o with
   | core.option.Option.None =>
@@ -15315,7 +15315,7 @@ def analysis.command.write.insert.import_slot_default
         core.array.Array.as_slice
           (Std.Array.empty sail_plan_core.graph.id.ExpressionId)
       let (r, graph2) ←
-        sail_plan_core.graph.expression_fragment.PlanGraph.import_expression_fragment
+        sail_plan_core.graph.expression.fragment.PlanGraph.import_expression_fragment
           graph1 fragment s core.option.Option.None
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
@@ -15359,7 +15359,7 @@ def analysis.command.write.insert.import_slot_default
 @[rust_loop_body]
 def analysis.command.write.insert.rewrite_project_defaults_loop.body
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem) (modified : Bool)
   (slot_i : Std.Usize) :
@@ -15452,7 +15452,7 @@ def analysis.command.write.insert.rewrite_project_defaults_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (modified : Bool) (slot_i : Std.Usize) :
   RustM ((core.result.Result Bool sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (Slice
@@ -15471,7 +15471,7 @@ def analysis.command.write.insert.rewrite_project_defaults
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment)) :
+  sail_plan_core.graph.expression.fragment.ExpressionFragment)) :
   RustM ((core.result.Result Bool sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (Slice
     sail_plan_core.graph.expression.SelectItem))
@@ -15484,7 +15484,7 @@ def analysis.command.write.insert.rewrite_project_defaults
 @[rust_loop_body]
 def analysis.command.write.insert.rewrite_values_row_defaults_loop.body
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (graph1 : sail_plan_core.graph.PlanGraph)
   (row : Slice sail_plan_core.graph.id.ExpressionId) (modified : Bool)
   (slot_i : Std.Usize) :
@@ -15546,7 +15546,7 @@ def analysis.command.write.insert.rewrite_values_row_defaults_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (row : Slice sail_plan_core.graph.id.ExpressionId)
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (modified : Bool) (slot_i : Std.Usize) :
   RustM ((core.result.Result Bool sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (Slice
@@ -15565,7 +15565,7 @@ def analysis.command.write.insert.rewrite_values_row_defaults
   (graph1 : sail_plan_core.graph.PlanGraph)
   (row : Slice sail_plan_core.graph.id.ExpressionId)
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment)) :
+  sail_plan_core.graph.expression.fragment.ExpressionFragment)) :
   RustM ((core.result.Result Bool sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (Slice
     sail_plan_core.graph.id.ExpressionId))
@@ -15578,7 +15578,7 @@ def analysis.command.write.insert.rewrite_values_row_defaults
 @[rust_loop_body]
 def analysis.command.write.insert.rewrite_values_defaults_loop.body
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (modified : Bool) (row_i : Std.Usize) :
@@ -15625,7 +15625,7 @@ def analysis.command.write.insert.rewrite_values_defaults_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (modified : Bool) (row_i : Std.Usize) :
   RustM ((core.result.Result Bool sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (Slice (alloc.vec.Vec
@@ -15644,7 +15644,7 @@ def analysis.command.write.insert.rewrite_values_defaults
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment)) :
+  sail_plan_core.graph.expression.fragment.ExpressionFragment)) :
   RustM ((core.result.Result Bool sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (Slice (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId)))
@@ -15674,7 +15674,7 @@ def analysis.command.write.insert.apply_insert_defaults_to_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (relation_id : sail_plan_core.graph.id.RelationId)
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
@@ -15837,7 +15837,7 @@ def analysis.command.write.insert.apply_insert_defaults_to_relation
 @[rust_loop_body]
 def analysis.command.write.insert.apply_insert_defaults_worklist_loop.body
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph) (visited : alloc.vec.Vec Bool) :
   RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) ×
@@ -15885,7 +15885,7 @@ def analysis.command.write.insert.apply_insert_defaults_worklist_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment))
+  sail_plan_core.graph.expression.fragment.ExpressionFragment))
   (visited : alloc.vec.Vec Bool) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph)
@@ -15902,7 +15902,7 @@ def analysis.command.write.insert.apply_insert_defaults_worklist
   (graph1 : sail_plan_core.graph.PlanGraph)
   (start_relation : sail_plan_core.graph.id.RelationId)
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment)) :
+  sail_plan_core.graph.expression.fragment.ExpressionFragment)) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph)
   := do
@@ -15968,7 +15968,7 @@ def analysis.command.write.insert.apply_insert_default_fragments
   (graph1 : sail_plan_core.graph.PlanGraph)
   (command_id : sail_plan_core.graph.id.CommandId)
   (slot_defaults : Slice (core.option.Option
-  sail_plan_core.graph.expression_fragment.ExpressionFragment)) :
+  sail_plan_core.graph.expression.fragment.ExpressionFragment)) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph)
   := do
@@ -24957,7 +24957,7 @@ def analysis.resolve_functions.bind.import_expanded_fragment
   (graph1 : sail_plan_core.graph.PlanGraph)
   (entry : analysis.resolve_functions.bind.BoundFunctionEntry)
   (call : sail_plan_core.graph.expression.FunctionCall)
-  (expansion : sail_plan_core.graph.expression_fragment.ExpressionFragment)
+  (expansion : sail_plan_core.graph.expression.fragment.ExpressionFragment)
   (origin : sail_plan_core.graph.origin.Origin)
   (return_field : sail_plan_core.graph.data_type.Field)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId) :
@@ -24992,7 +24992,7 @@ def analysis.resolve_functions.bind.import_expanded_fragment
           analysis.resolve_functions.bind.collect_call_arg_expr_ids s3
         let s5 ← alloc.vec.Vec.as_slice arg_ids
         let (r3, graph4) ←
-          sail_plan_core.graph.expression_fragment.PlanGraph.import_expression_fragment
+          sail_plan_core.graph.expression.fragment.PlanGraph.import_expression_fragment
             graph3 expansion s5 (core.option.Option.Some origin)
         let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
         match cf3 with
@@ -30417,7 +30417,7 @@ def analysis.source.command.verify_command_analysis_site
           (sail_plan_core.error.PlanError.InvalidResponse cmd.origin))
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_functions]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 385:4-401:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 388:4-404:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.import_fragment_functions_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -30486,7 +30486,7 @@ def analysis.source.fragment.import_fragment_functions_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_functions]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 385:4-401:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 388:4-404:1 -/
 @[rust_loop]
 def analysis.source.fragment.import_fragment_functions_loop
   (iter : core.slice.iter.Iter
@@ -30504,7 +30504,7 @@ def analysis.source.fragment.import_fragment_functions_loop
     (iter, graph1, map)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_functions]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 379:0-401:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 382:0-404:1 -/
 def analysis.source.fragment.import_fragment_functions
   (graph1 : sail_plan_core.graph.PlanGraph)
   (functions : Slice sail_plan_core.graph.resources.FunctionDefinition)
@@ -30521,7 +30521,7 @@ def analysis.source.fragment.import_fragment_functions
     symbol_map map
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_snapshots]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 361:4-377:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 364:4-380:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.import_fragment_snapshots_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -30582,7 +30582,7 @@ def analysis.source.fragment.import_fragment_snapshots_loop.body
         ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_snapshots]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 361:4-377:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 364:4-380:1 -/
 @[rust_loop]
 def analysis.source.fragment.import_fragment_snapshots_loop
   (iter : core.slice.iter.Iter
@@ -30601,7 +30601,7 @@ def analysis.source.fragment.import_fragment_snapshots_loop
     (iter, graph1, map)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_snapshots]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 354:0-377:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 357:0-380:1 -/
 def analysis.source.fragment.import_fragment_snapshots
   (graph1 : sail_plan_core.graph.PlanGraph)
   (snapshots : Slice sail_plan_core.graph.resources.SnapshotDefinition)
@@ -30619,7 +30619,7 @@ def analysis.source.fragment.import_fragment_snapshots
     symbol_map source_map map
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_sources]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 340:4-352:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 343:4-355:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.import_fragment_sources_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -30697,7 +30697,7 @@ def analysis.source.fragment.import_fragment_sources_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_sources]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 340:4-352:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 343:4-355:1 -/
 @[rust_loop]
 def analysis.source.fragment.import_fragment_sources_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.resources.SourceDefinition)
@@ -30715,7 +30715,7 @@ def analysis.source.fragment.import_fragment_sources_loop
     (iter, graph1, map)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_sources]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 333:0-352:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 336:0-355:1 -/
 def analysis.source.fragment.import_fragment_sources
   (graph1 : sail_plan_core.graph.PlanGraph)
   (sources : Slice sail_plan_core.graph.resources.SourceDefinition)
@@ -30865,7 +30865,7 @@ def analysis.source.helpers.remap_symbol_list
   analysis.source.helpers.remap_symbol_list_loop iter symbol_map out
 
 /-- [sail_plan_analyzer::analysis::source::fragment::require_mapped_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 114:0-123:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 117:0-126:1 -/
 def analysis.source.fragment.require_mapped_expr
   (map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -30889,7 +30889,7 @@ def analysis.source.fragment.require_mapped_expr
     | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 131:4-135:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 134:4-138:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.remap_expr_list_loop.body
   (map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -30920,7 +30920,7 @@ def analysis.source.fragment.remap_expr_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 131:4-135:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 134:4-138:1 -/
 @[rust_loop]
 def analysis.source.fragment.remap_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -30936,7 +30936,7 @@ def analysis.source.fragment.remap_expr_list_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 125:0-135:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 128:0-138:1 -/
 def analysis.source.fragment.remap_expr_list
   (ids : Slice sail_plan_core.graph.id.ExpressionId)
   (map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -30952,9 +30952,9 @@ def analysis.source.fragment.remap_expr_list
       ids
   analysis.source.fragment.remap_expr_list_loop iter map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_repartition_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1064:0-1078:1 -/
-def analysis.source.fragment_relation.remap_repartition_kind
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_repartition_kind]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1064:0-1078:1 -/
+def analysis.source.fragment.relation.remap_repartition_kind
   (kind : sail_plan_core.graph.relation.misc.RepartitionKind)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -30982,7 +30982,7 @@ def analysis.source.fragment_relation.remap_repartition_kind
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_window_boundary_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 403:0-422:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 406:0-425:1 -/
 def analysis.source.fragment.remap_window_boundary_full
   (boundary : sail_plan_core.graph.expression.WindowFrameBoundary)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -31035,7 +31035,7 @@ def analysis.source.fragment.remap_window_boundary_full
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_sort_orders_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 174:4-184:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 177:4-187:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.remap_sort_orders_full_loop.body
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -31070,7 +31070,7 @@ def analysis.source.fragment.remap_sort_orders_full_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_sort_orders_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 174:4-184:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 177:4-187:1 -/
 @[rust_loop]
 def analysis.source.fragment.remap_sort_orders_full_loop
   (iter : core.slice.iter.Iter
@@ -31089,7 +31089,7 @@ def analysis.source.fragment.remap_sort_orders_full_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_sort_orders_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 168:0-184:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 171:0-187:1 -/
 def analysis.source.fragment.remap_sort_orders_full
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpression)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -31108,7 +31108,7 @@ def analysis.source.fragment.remap_sort_orders_full
   analysis.source.fragment.remap_sort_orders_full_loop iter expr_map origin out
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_window_spec_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 186:0-216:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 189:0-219:1 -/
 def analysis.source.fragment.remap_window_spec_full
   (spec : sail_plan_core.graph.expression.WindowSpec)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -31225,10 +31225,10 @@ def analysis.source.fragment.remap_window_spec_full
           sail_plan_core.graph.expression.WindowSpec (core.convert.From.Blanket
           sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_named_windows_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1055:4-1062:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_named_windows_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1055:4-1062:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_named_windows_full_loop.body
+def analysis.source.fragment.relation.remap_named_windows_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -31277,10 +31277,10 @@ def analysis.source.fragment_relation.remap_named_windows_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_named_windows_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1055:4-1062:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_named_windows_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1055:4-1062:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_named_windows_full_loop
+def analysis.source.fragment.relation.remap_named_windows_full_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.expression.WindowSpec))
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -31294,13 +31294,13 @@ def analysis.source.fragment_relation.remap_named_windows_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_named_windows_full_loop.body
+      analysis.source.fragment.relation.remap_named_windows_full_loop.body
       symbol_map expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_named_windows_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1048:0-1062:1 -/
-def analysis.source.fragment_relation.remap_named_windows_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_named_windows_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1048:0-1062:1 -/
+def analysis.source.fragment.relation.remap_named_windows_full
   (windows : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.expression.WindowSpec))
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -31317,13 +31317,13 @@ def analysis.source.fragment_relation.remap_named_windows_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       windows
-  analysis.source.fragment_relation.remap_named_windows_full_loop iter
+  analysis.source.fragment.relation.remap_named_windows_full_loop iter
     symbol_map expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_named_params_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1039:4-1046:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_named_params_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1039:4-1046:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_named_params_full_loop.body
+def analysis.source.fragment.relation.remap_named_params_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -31370,10 +31370,10 @@ def analysis.source.fragment_relation.remap_named_params_full_loop.body
           sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_named_params_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1039:4-1046:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_named_params_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1039:4-1046:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_named_params_full_loop
+def analysis.source.fragment.relation.remap_named_params_full_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.ExpressionId))
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -31386,13 +31386,13 @@ def analysis.source.fragment_relation.remap_named_params_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_named_params_full_loop.body
+      analysis.source.fragment.relation.remap_named_params_full_loop.body
       symbol_map expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_named_params_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1032:0-1046:1 -/
-def analysis.source.fragment_relation.remap_named_params_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_named_params_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1032:0-1046:1 -/
+def analysis.source.fragment.relation.remap_named_params_full
   (named : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.ExpressionId))
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -31408,13 +31408,13 @@ def analysis.source.fragment_relation.remap_named_params_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       named
-  analysis.source.fragment_relation.remap_named_params_full_loop iter
+  analysis.source.fragment.relation.remap_named_params_full_loop iter
     symbol_map expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_ctes_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1023:4-1030:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_ctes_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1023:4-1030:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_ctes_full_loop.body
+def analysis.source.fragment.relation.remap_ctes_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (relation_map : Slice (core.option.Option
   sail_plan_core.graph.id.RelationId))
@@ -31462,10 +31462,10 @@ def analysis.source.fragment_relation.remap_ctes_full_loop.body
           sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_ctes_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1023:4-1030:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_ctes_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1023:4-1030:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_ctes_full_loop
+def analysis.source.fragment.relation.remap_ctes_full_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.RelationId))
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -31479,13 +31479,13 @@ def analysis.source.fragment_relation.remap_ctes_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_ctes_full_loop.body symbol_map
+      analysis.source.fragment.relation.remap_ctes_full_loop.body symbol_map
       relation_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_ctes_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1016:0-1030:1 -/
-def analysis.source.fragment_relation.remap_ctes_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_ctes_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1016:0-1030:1 -/
+def analysis.source.fragment.relation.remap_ctes_full
   (ctes : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.RelationId))
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -31502,13 +31502,13 @@ def analysis.source.fragment_relation.remap_ctes_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       ctes
-  analysis.source.fragment_relation.remap_ctes_full_loop iter symbol_map
+  analysis.source.fragment.relation.remap_ctes_full_loop iter symbol_map
     relation_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_value_rows_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 925:4-929:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_value_rows_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 925:4-929:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_value_rows_full_loop.body
+def analysis.source.fragment.relation.remap_value_rows_full_loop.body
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -31539,10 +31539,10 @@ def analysis.source.fragment_relation.remap_value_rows_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_value_rows_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 925:4-929:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_value_rows_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 925:4-929:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_value_rows_full_loop
+def analysis.source.fragment.relation.remap_value_rows_full_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
   sail_plan_core.graph.id.ExpressionId))
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -31553,13 +31553,13 @@ def analysis.source.fragment_relation.remap_value_rows_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_value_rows_full_loop.body
+      analysis.source.fragment.relation.remap_value_rows_full_loop.body
       expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_value_rows_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 919:0-929:1 -/
-def analysis.source.fragment_relation.remap_value_rows_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_value_rows_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 919:0-929:1 -/
+def analysis.source.fragment.relation.remap_value_rows_full
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -31573,13 +31573,13 @@ def analysis.source.fragment_relation.remap_value_rows_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       rows
-  analysis.source.fragment_relation.remap_value_rows_full_loop iter expr_map
+  analysis.source.fragment.relation.remap_value_rows_full_loop iter expr_map
     origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_window_items_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 910:4-917:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_window_items_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 910:4-917:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_window_items_full_loop.body
+def analysis.source.fragment.relation.remap_window_items_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -31624,10 +31624,10 @@ def analysis.source.fragment_relation.remap_window_items_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_window_items_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 910:4-917:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_window_items_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 910:4-917:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_window_items_full_loop
+def analysis.source.fragment.relation.remap_window_items_full_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -31639,13 +31639,13 @@ def analysis.source.fragment_relation.remap_window_items_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_window_items_full_loop.body
+      analysis.source.fragment.relation.remap_window_items_full_loop.body
       symbol_map expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_window_items_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 903:0-917:1 -/
-def analysis.source.fragment_relation.remap_window_items_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_window_items_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 903:0-917:1 -/
+def analysis.source.fragment.relation.remap_window_items_full
   (items : Slice sail_plan_core.graph.relation.window.WindowItem)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -31661,13 +31661,13 @@ def analysis.source.fragment_relation.remap_window_items_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       items
-  analysis.source.fragment_relation.remap_window_items_full_loop iter
+  analysis.source.fragment.relation.remap_window_items_full_loop iter
     symbol_map expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_join_keys_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 893:4-901:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_join_keys_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 893:4-901:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_join_keys_full_loop.body
+def analysis.source.fragment.relation.remap_join_keys_full_loop.body
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -31709,10 +31709,10 @@ def analysis.source.fragment_relation.remap_join_keys_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_join_keys_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 893:4-901:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_join_keys_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 893:4-901:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_join_keys_full_loop
+def analysis.source.fragment.relation.remap_join_keys_full_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -31723,13 +31723,13 @@ def analysis.source.fragment_relation.remap_join_keys_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_join_keys_full_loop.body expr_map
+      analysis.source.fragment.relation.remap_join_keys_full_loop.body expr_map
       origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_join_keys_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 887:0-901:1 -/
-def analysis.source.fragment_relation.remap_join_keys_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_join_keys_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 887:0-901:1 -/
+def analysis.source.fragment.relation.remap_join_keys_full
   (keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -31744,11 +31744,11 @@ def analysis.source.fragment_relation.remap_join_keys_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       keys
-  analysis.source.fragment_relation.remap_join_keys_full_loop iter expr_map
+  analysis.source.fragment.relation.remap_join_keys_full_loop iter expr_map
     origin out
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_opt_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 137:0-146:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 140:0-149:1 -/
 def analysis.source.fragment.remap_opt_expr
   (id : core.option.Option sail_plan_core.graph.id.ExpressionId)
   (map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -31770,9 +31770,9 @@ def analysis.source.fragment.remap_opt_expr
         (core.option.Option sail_plan_core.graph.id.ExpressionId)
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_join_condition_deferred]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 860:0-885:1 -/
-def analysis.source.fragment_relation.remap_join_condition_deferred
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_join_condition_deferred]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 860:0-885:1 -/
+def analysis.source.fragment.relation.remap_join_condition_deferred
   (condition : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.relation.join.JoinCondition
   sail_plan_core.graph.relation.join.JoinCriteriaSyntax)
@@ -31823,7 +31823,7 @@ def analysis.source.fragment_relation.remap_join_condition_deferred
   | sail_plan_core.graph.deferred.Deferred.Ready c =>
     let s ← alloc.vec.Vec.as_slice c.equi_keys
     let r ←
-      analysis.source.fragment_relation.remap_join_keys_full s expr_map origin
+      analysis.source.fragment.relation.remap_join_keys_full s expr_map origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -31999,10 +31999,10 @@ def analysis.source.helpers.remap_opt_symbol
         (core.option.Option sail_plan_core.graph.id.SymbolId)
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_wildcard_replaces_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 850:4-858:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_wildcard_replaces_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 850:4-858:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_wildcard_replaces_full_loop.body
+def analysis.source.fragment.relation.remap_wildcard_replaces_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -32050,10 +32050,10 @@ def analysis.source.fragment_relation.remap_wildcard_replaces_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_wildcard_replaces_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 850:4-858:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_wildcard_replaces_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 850:4-858:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_wildcard_replaces_full_loop
+def analysis.source.fragment.relation.remap_wildcard_replaces_full_loop
   (iter : core.slice.iter.Iter
   sail_plan_core.graph.expression.WildcardReplaceColumn)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -32066,13 +32066,13 @@ def analysis.source.fragment_relation.remap_wildcard_replaces_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_wildcard_replaces_full_loop.body
+      analysis.source.fragment.relation.remap_wildcard_replaces_full_loop.body
       symbol_map expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_wildcard_replaces_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 843:0-858:1 -/
-def analysis.source.fragment_relation.remap_wildcard_replaces_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_wildcard_replaces_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 843:0-858:1 -/
+def analysis.source.fragment.relation.remap_wildcard_replaces_full
   (replaces : Slice sail_plan_core.graph.expression.WildcardReplaceColumn)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -32088,12 +32088,12 @@ def analysis.source.fragment_relation.remap_wildcard_replaces_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       replaces
-  analysis.source.fragment_relation.remap_wildcard_replaces_full_loop iter
+  analysis.source.fragment.relation.remap_wildcard_replaces_full_loop iter
     symbol_map expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_opt_wildcard_replaces_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 826:0-841:1 -/
-def analysis.source.fragment_relation.remap_opt_wildcard_replaces_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_opt_wildcard_replaces_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 826:0-841:1 -/
+def analysis.source.fragment.relation.remap_opt_wildcard_replaces_full
   (replaces : core.option.Option (alloc.vec.Vec
   sail_plan_core.graph.expression.WildcardReplaceColumn))
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -32109,7 +32109,7 @@ def analysis.source.fragment_relation.remap_opt_wildcard_replaces_full
   | core.option.Option.Some replaces1 =>
     let s ← alloc.vec.Vec.as_slice replaces1
     let r ←
-      analysis.source.fragment_relation.remap_wildcard_replaces_full s
+      analysis.source.fragment.relation.remap_wildcard_replaces_full s
         symbol_map expr_map origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -32121,9 +32121,9 @@ def analysis.source.fragment_relation.remap_opt_wildcard_replaces_full
         sail_plan_core.graph.expression.WildcardReplaceColumn))
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_wildcard_options_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 805:0-824:1 -/
-def analysis.source.fragment_relation.remap_wildcard_options_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_wildcard_options_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 805:0-824:1 -/
+def analysis.source.fragment.relation.remap_wildcard_options_full
   (options : sail_plan_core.graph.expression.WildcardOptions)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -32149,7 +32149,7 @@ def analysis.source.fragment_relation.remap_wildcard_options_full
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
         let r3 ←
-          analysis.source.fragment_relation.remap_opt_wildcard_replaces_full
+          analysis.source.fragment.relation.remap_opt_wildcard_replaces_full
             options.replace_columns symbol_map expr_map origin
         let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
         match cf3 with
@@ -32190,9 +32190,9 @@ def analysis.source.fragment_relation.remap_wildcard_options_full
       sail_plan_core.graph.expression.WildcardOptions
       (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_select_item_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 763:0-803:1 -/
-def analysis.source.fragment_relation.remap_select_item_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_select_item_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 763:0-803:1 -/
+def analysis.source.fragment.relation.remap_select_item_full
   (item : sail_plan_core.graph.expression.SelectItem)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -32300,7 +32300,7 @@ def analysis.source.fragment_relation.remap_select_item_full
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        analysis.source.fragment_relation.remap_wildcard_options_full options
+        analysis.source.fragment.relation.remap_wildcard_options_full options
           symbol_map expr_map origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -32328,10 +32328,10 @@ def analysis.source.fragment_relation.remap_select_item_full
         sail_plan_core.graph.expression.SelectItem (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_select_items_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 757:4-761:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_select_items_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 757:4-761:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_select_items_full_loop.body
+def analysis.source.fragment.relation.remap_select_items_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -32349,7 +32349,7 @@ def analysis.source.fragment_relation.remap_select_items_full_loop.body
   | core.option.Option.None => ok (done (core.result.Result.Ok out))
   | core.option.Option.Some item =>
     let r ←
-      analysis.source.fragment_relation.remap_select_item_full item symbol_map
+      analysis.source.fragment.relation.remap_select_item_full item symbol_map
         expr_map origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -32363,10 +32363,10 @@ def analysis.source.fragment_relation.remap_select_items_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_select_items_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 757:4-761:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_select_items_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 757:4-761:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_select_items_full_loop
+def analysis.source.fragment.relation.remap_select_items_full_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -32377,13 +32377,13 @@ def analysis.source.fragment_relation.remap_select_items_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_select_items_full_loop.body
+      analysis.source.fragment.relation.remap_select_items_full_loop.body
       symbol_map expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_select_items_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 750:0-761:1 -/
-def analysis.source.fragment_relation.remap_select_items_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_select_items_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 750:0-761:1 -/
+def analysis.source.fragment.relation.remap_select_items_full
   (items : Slice sail_plan_core.graph.expression.SelectItem)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -32397,13 +32397,13 @@ def analysis.source.fragment_relation.remap_select_items_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       items
-  analysis.source.fragment_relation.remap_select_items_full_loop iter
+  analysis.source.fragment.relation.remap_select_items_full_loop iter
     symbol_map expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_sample_fractions_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1007:4-1014:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_sample_fractions_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1007:4-1014:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_sample_fractions_full_loop.body
+def analysis.source.fragment.relation.remap_sample_fractions_full_loop.body
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
   (value_map : Slice sail_plan_core.graph.id.ValueId)
   (iter : core.slice.iter.Iter
@@ -32435,10 +32435,10 @@ def analysis.source.fragment_relation.remap_sample_fractions_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_sample_fractions_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1007:4-1014:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_sample_fractions_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1007:4-1014:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_sample_fractions_full_loop
+def analysis.source.fragment.relation.remap_sample_fractions_full_loop
   (iter : core.slice.iter.Iter
   sail_plan_core.graph.relation.surface.SampleFraction)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
@@ -32450,13 +32450,13 @@ def analysis.source.fragment_relation.remap_sample_fractions_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_sample_fractions_full_loop.body
+      analysis.source.fragment.relation.remap_sample_fractions_full_loop.body
       type_map value_map iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_sample_fractions_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 1001:0-1014:1 -/
-def analysis.source.fragment_relation.remap_sample_fractions_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_sample_fractions_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 1001:0-1014:1 -/
+def analysis.source.fragment.relation.remap_sample_fractions_full
   (fractions : Slice sail_plan_core.graph.relation.surface.SampleFraction)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
   (value_map : Slice sail_plan_core.graph.id.ValueId) :
@@ -32471,13 +32471,13 @@ def analysis.source.fragment_relation.remap_sample_fractions_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       fractions
-  analysis.source.fragment_relation.remap_sample_fractions_full_loop iter
+  analysis.source.fragment.relation.remap_sample_fractions_full_loop iter
     type_map value_map out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_unpivot_values_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 988:4-999:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_unpivot_values_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 988:4-999:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_unpivot_values_full_loop.body
+def analysis.source.fragment.relation.remap_unpivot_values_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -32547,10 +32547,10 @@ def analysis.source.fragment_relation.remap_unpivot_values_full_loop.body
             (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
         ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_unpivot_values_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 988:4-999:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_unpivot_values_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 988:4-999:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_unpivot_values_full_loop
+def analysis.source.fragment.relation.remap_unpivot_values_full_loop
   (iter : core.slice.iter.Iter
   sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -32564,13 +32564,13 @@ def analysis.source.fragment_relation.remap_unpivot_values_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_unpivot_values_full_loop.body
+      analysis.source.fragment.relation.remap_unpivot_values_full_loop.body
       symbol_map expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_unpivot_values_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 981:0-999:1 -/
-def analysis.source.fragment_relation.remap_unpivot_values_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_unpivot_values_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 981:0-999:1 -/
+def analysis.source.fragment.relation.remap_unpivot_values_full
   (values : Slice sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -32586,13 +32586,13 @@ def analysis.source.fragment_relation.remap_unpivot_values_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       values
-  analysis.source.fragment_relation.remap_unpivot_values_full_loop iter
+  analysis.source.fragment.relation.remap_unpivot_values_full_loop iter
     symbol_map expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_pivot_values_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 968:4-979:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_pivot_values_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 968:4-979:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_pivot_values_full_loop.body
+def analysis.source.fragment.relation.remap_pivot_values_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -32662,10 +32662,10 @@ def analysis.source.fragment_relation.remap_pivot_values_full_loop.body
             (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
         ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_pivot_values_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 968:4-979:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_pivot_values_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 968:4-979:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_pivot_values_full_loop
+def analysis.source.fragment.relation.remap_pivot_values_full_loop
   (iter : core.slice.iter.Iter
   sail_plan_core.graph.relation.surface.PivotValueSyntax)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -32679,13 +32679,13 @@ def analysis.source.fragment_relation.remap_pivot_values_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_pivot_values_full_loop.body
+      analysis.source.fragment.relation.remap_pivot_values_full_loop.body
       symbol_map expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_pivot_values_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 961:0-979:1 -/
-def analysis.source.fragment_relation.remap_pivot_values_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_pivot_values_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 961:0-979:1 -/
+def analysis.source.fragment.relation.remap_pivot_values_full
   (values : Slice sail_plan_core.graph.relation.surface.PivotValueSyntax)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -32701,13 +32701,13 @@ def analysis.source.fragment_relation.remap_pivot_values_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       values
-  analysis.source.fragment_relation.remap_pivot_values_full_loop iter
+  analysis.source.fragment.relation.remap_pivot_values_full_loop iter
     symbol_map expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_replacements_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 952:4-959:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_replacements_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 952:4-959:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_replacements_full_loop.body
+def analysis.source.fragment.relation.remap_replacements_full_loop.body
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
   (value_map : Slice sail_plan_core.graph.id.ValueId)
   (iter : core.slice.iter.Iter
@@ -32757,10 +32757,10 @@ def analysis.source.fragment_relation.remap_replacements_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_replacements_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 952:4-959:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_replacements_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 952:4-959:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_replacements_full_loop
+def analysis.source.fragment.relation.remap_replacements_full_loop
   (iter : core.slice.iter.Iter
   sail_plan_core.graph.relation.surface.ValueReplacement)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
@@ -32773,13 +32773,13 @@ def analysis.source.fragment_relation.remap_replacements_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_replacements_full_loop.body
+      analysis.source.fragment.relation.remap_replacements_full_loop.body
       type_map value_map iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_replacements_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 946:0-959:1 -/
-def analysis.source.fragment_relation.remap_replacements_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_replacements_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 946:0-959:1 -/
+def analysis.source.fragment.relation.remap_replacements_full
   (replacements : Slice sail_plan_core.graph.relation.surface.ValueReplacement)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
   (value_map : Slice sail_plan_core.graph.id.ValueId) :
@@ -32794,11 +32794,11 @@ def analysis.source.fragment_relation.remap_replacements_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       replacements
-  analysis.source.fragment_relation.remap_replacements_full_loop iter type_map
+  analysis.source.fragment.relation.remap_replacements_full_loop iter type_map
     value_map out
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_call_args_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 155:4-166:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 158:4-169:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.remap_call_args_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -32867,7 +32867,7 @@ def analysis.source.fragment.remap_call_args_full_loop.body
         ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_call_args_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 155:4-166:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 158:4-169:1 -/
 @[rust_loop]
 def analysis.source.fragment.remap_call_args_full_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -32886,7 +32886,7 @@ def analysis.source.fragment.remap_call_args_full_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_call_args_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 148:0-166:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 151:0-169:1 -/
 def analysis.source.fragment.remap_call_args_full
   (args : Slice sail_plan_core.graph.expression.CallArgument)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -32905,9 +32905,9 @@ def analysis.source.fragment.remap_call_args_full
   analysis.source.fragment.remap_call_args_full_loop iter symbol_map expr_map
     origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::import_surface_op]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 404:0-644:1 -/
-def analysis.source.fragment_relation.import_surface_op
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::import_surface_op]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 404:0-644:1 -/
+def analysis.source.fragment.relation.import_surface_op
   (graph1 : sail_plan_core.graph.PlanGraph)
   (op : sail_plan_core.graph.relation.surface.SurfaceRelationOp)
   (ctx : analysis.source.fragment.FragmentImportContext)
@@ -33156,7 +33156,7 @@ def analysis.source.fragment_relation.import_surface_op
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let s1 ← alloc.vec.Vec.as_slice replacements
         let r2 ←
-          analysis.source.fragment_relation.remap_replacements_full s1
+          analysis.source.fragment.relation.remap_replacements_full s1
             ctx.type_map ctx.value_map
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
@@ -33210,7 +33210,7 @@ def analysis.source.fragment_relation.import_surface_op
             | core.ops.control_flow.ControlFlow.Continue val3 =>
               let s2 ← alloc.vec.Vec.as_slice pivot.values
               let r4 ←
-                analysis.source.fragment_relation.remap_pivot_values_full s2
+                analysis.source.fragment.relation.remap_pivot_values_full s2
                   ctx.symbol_map expr_map origin
               let cf4 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
@@ -33296,7 +33296,7 @@ def analysis.source.fragment_relation.import_surface_op
               | core.ops.control_flow.ControlFlow.Continue val4 =>
                 let s3 ← alloc.vec.Vec.as_slice pivot.values
                 let r5 ←
-                  analysis.source.fragment_relation.remap_pivot_values_full s3
+                  analysis.source.fragment.relation.remap_pivot_values_full s3
                     ctx.symbol_map expr_map origin
                 let cf5 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
@@ -33413,7 +33413,7 @@ def analysis.source.fragment_relation.import_surface_op
       | core.option.Option.Some v =>
         let s ← alloc.vec.Vec.as_slice v
         let r ←
-          analysis.source.fragment_relation.remap_unpivot_values_full s
+          analysis.source.fragment.relation.remap_unpivot_values_full s
             ctx.symbol_map expr_map origin
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
@@ -33536,7 +33536,7 @@ def analysis.source.fragment_relation.import_surface_op
         | core.option.Option.Some v =>
           let s1 ← alloc.vec.Vec.as_slice v
           let r1 ←
-            analysis.source.fragment_relation.remap_unpivot_values_full s1
+            analysis.source.fragment.relation.remap_unpivot_values_full s1
               ctx.symbol_map expr_map origin
           let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
           match cf1 with
@@ -33891,7 +33891,7 @@ def analysis.source.fragment_relation.import_surface_op
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let s ← alloc.vec.Vec.as_slice fractions
         let r2 ←
-          analysis.source.fragment_relation.remap_sample_fractions_full s
+          analysis.source.fragment.relation.remap_sample_fractions_full s
             ctx.type_map ctx.value_map
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
@@ -34172,10 +34172,10 @@ def analysis.source.fragment_relation.import_surface_op
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (r1, graph1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_pushed_filters_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 937:4-944:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_pushed_filters_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 937:4-944:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_relation.remap_pushed_filters_full_loop.body
+def analysis.source.fragment.relation.remap_pushed_filters_full_loop.body
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.scan.PushedFilter)
@@ -34205,10 +34205,10 @@ def analysis.source.fragment_relation.remap_pushed_filters_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_pushed_filters_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 937:4-944:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_pushed_filters_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 937:4-944:1 -/
 @[rust_loop]
-def analysis.source.fragment_relation.remap_pushed_filters_full_loop
+def analysis.source.fragment.relation.remap_pushed_filters_full_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.scan.PushedFilter)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -34219,13 +34219,13 @@ def analysis.source.fragment_relation.remap_pushed_filters_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_relation.remap_pushed_filters_full_loop.body
+      analysis.source.fragment.relation.remap_pushed_filters_full_loop.body
       expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_pushed_filters_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 931:0-944:1 -/
-def analysis.source.fragment_relation.remap_pushed_filters_full
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_pushed_filters_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 931:0-944:1 -/
+def analysis.source.fragment.relation.remap_pushed_filters_full
   (filters : Slice sail_plan_core.graph.relation.scan.PushedFilter)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -34240,12 +34240,12 @@ def analysis.source.fragment_relation.remap_pushed_filters_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       filters
-  analysis.source.fragment_relation.remap_pushed_filters_full_loop iter
+  analysis.source.fragment.relation.remap_pushed_filters_full_loop iter
     expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_snapshot_selector]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 726:0-748:1 -/
-def analysis.source.fragment_relation.remap_snapshot_selector
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_snapshot_selector]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 726:0-748:1 -/
+def analysis.source.fragment.relation.remap_snapshot_selector
   (selector : sail_plan_core.graph.relation.scan.SnapshotSelector)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -34378,9 +34378,9 @@ def analysis.source.helpers.remap_source_options
       options
   analysis.source.helpers.remap_source_options_loop iter symbol_map out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::remap_source_syntax]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 670:0-724:1 -/
-def analysis.source.fragment_relation.remap_source_syntax
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::remap_source_syntax]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 670:0-724:1 -/
+def analysis.source.fragment.relation.remap_source_syntax
   («syntax» : sail_plan_core.graph.relation.scan.SourceSyntax)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
@@ -34655,9 +34655,9 @@ def analysis.source.fragment_relation.remap_source_syntax
         sail_plan_core.graph.relation.scan.SourceSyntax
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::require_mapped_snapshot]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 658:0-668:1 -/
-def analysis.source.fragment_relation.require_mapped_snapshot
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::require_mapped_snapshot]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 658:0-668:1 -/
+def analysis.source.fragment.relation.require_mapped_snapshot
   (snapshot_map : Slice sail_plan_core.graph.id.SnapshotId)
   (id : sail_plan_core.graph.id.SnapshotId)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -34674,9 +34674,9 @@ def analysis.source.fragment_relation.require_mapped_snapshot
     let si ← Slice.index_usize snapshot_map idx
     ok (core.result.Result.Ok si)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::require_mapped_source]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 646:0-656:1 -/
-def analysis.source.fragment_relation.require_mapped_source
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::require_mapped_source]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 646:0-656:1 -/
+def analysis.source.fragment.relation.require_mapped_source
   (source_map : Slice sail_plan_core.graph.id.SourceId)
   (id : sail_plan_core.graph.id.SourceId)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -34693,9 +34693,9 @@ def analysis.source.fragment_relation.require_mapped_source
     let si ← Slice.index_usize source_map idx
     ok (core.result.Result.Ok si)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::import_scan_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 352:0-402:1 -/
-def analysis.source.fragment_relation.import_scan_relation
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::import_scan_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 352:0-402:1 -/
+def analysis.source.fragment.relation.import_scan_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (scan : sail_plan_core.graph.relation.scan.Scan)
   (ctx : analysis.source.fragment.FragmentImportContext)
@@ -34712,7 +34712,7 @@ def analysis.source.fragment_relation.import_scan_relation
     match scan.source with
     | sail_plan_core.graph.deferred.Deferred.Pending «syntax» =>
       let r1 ←
-        analysis.source.fragment_relation.remap_source_syntax «syntax»
+        analysis.source.fragment.relation.remap_source_syntax «syntax»
           ctx.symbol_map ctx.type_map expr_map origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -34720,7 +34720,7 @@ def analysis.source.fragment_relation.import_scan_relation
         match scan.snapshot with
         | sail_plan_core.graph.deferred.Deferred.Pending selector =>
           let r2 ←
-            analysis.source.fragment_relation.remap_snapshot_selector selector
+            analysis.source.fragment.relation.remap_snapshot_selector selector
               ctx.symbol_map expr_map origin
           let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
           match cf2 with
@@ -34746,7 +34746,7 @@ def analysis.source.fragment_relation.import_scan_relation
                   core.U32.Insts.CoreCloneClone) read.projection
               let s ← alloc.vec.Vec.as_slice read.pushed_filters
               let r3 ←
-                analysis.source.fragment_relation.remap_pushed_filters_full s
+                analysis.source.fragment.relation.remap_pushed_filters_full s
                   expr_map origin
               let cf3 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
@@ -34800,7 +34800,7 @@ def analysis.source.fragment_relation.import_scan_relation
                   core.U32.Insts.CoreCloneClone) read.projection
               let s ← alloc.vec.Vec.as_slice read.pushed_filters
               let r2 ←
-                analysis.source.fragment_relation.remap_pushed_filters_full s
+                analysis.source.fragment.relation.remap_pushed_filters_full s
                   expr_map origin
               let cf2 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
@@ -34825,7 +34825,7 @@ def analysis.source.fragment_relation.import_scan_relation
                 ok (r3, graph2)
           | core.option.Option.Some id =>
             let r2 ←
-              analysis.source.fragment_relation.require_mapped_snapshot
+              analysis.source.fragment.relation.require_mapped_snapshot
                 ctx.snapshot_map id origin
             let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
             match cf2 with
@@ -34853,7 +34853,7 @@ def analysis.source.fragment_relation.import_scan_relation
                     core.U32.Insts.CoreCloneClone) read.projection
                 let s ← alloc.vec.Vec.as_slice read.pushed_filters
                 let r3 ←
-                  analysis.source.fragment_relation.remap_pushed_filters_full s
+                  analysis.source.fragment.relation.remap_pushed_filters_full s
                     expr_map origin
                 let cf3 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
@@ -34895,7 +34895,7 @@ def analysis.source.fragment_relation.import_scan_relation
         ok (r2, graph2)
     | sail_plan_core.graph.deferred.Deferred.Ready id =>
       let r1 ←
-        analysis.source.fragment_relation.require_mapped_source ctx.source_map
+        analysis.source.fragment.relation.require_mapped_source ctx.source_map
           id origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -34903,7 +34903,7 @@ def analysis.source.fragment_relation.import_scan_relation
         match scan.snapshot with
         | sail_plan_core.graph.deferred.Deferred.Pending selector =>
           let r2 ←
-            analysis.source.fragment_relation.remap_snapshot_selector selector
+            analysis.source.fragment.relation.remap_snapshot_selector selector
               ctx.symbol_map expr_map origin
           let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
           match cf2 with
@@ -34928,7 +34928,7 @@ def analysis.source.fragment_relation.import_scan_relation
                   core.U32.Insts.CoreCloneClone) read.projection
               let s ← alloc.vec.Vec.as_slice read.pushed_filters
               let r3 ←
-                analysis.source.fragment_relation.remap_pushed_filters_full s
+                analysis.source.fragment.relation.remap_pushed_filters_full s
                   expr_map origin
               let cf3 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
@@ -34981,7 +34981,7 @@ def analysis.source.fragment_relation.import_scan_relation
                   core.U32.Insts.CoreCloneClone) read.projection
               let s ← alloc.vec.Vec.as_slice read.pushed_filters
               let r2 ←
-                analysis.source.fragment_relation.remap_pushed_filters_full s
+                analysis.source.fragment.relation.remap_pushed_filters_full s
                   expr_map origin
               let cf2 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
@@ -35006,7 +35006,7 @@ def analysis.source.fragment_relation.import_scan_relation
                 ok (r3, graph2)
           | core.option.Option.Some id1 =>
             let r2 ←
-              analysis.source.fragment_relation.require_mapped_snapshot
+              analysis.source.fragment.relation.require_mapped_snapshot
                 ctx.snapshot_map id1 origin
             let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
             match cf2 with
@@ -35034,7 +35034,7 @@ def analysis.source.fragment_relation.import_scan_relation
                     core.U32.Insts.CoreCloneClone) read.projection
                 let s ← alloc.vec.Vec.as_slice read.pushed_filters
                 let r3 ←
-                  analysis.source.fragment_relation.remap_pushed_filters_full s
+                  analysis.source.fragment.relation.remap_pushed_filters_full s
                     expr_map origin
                 let cf3 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
@@ -35082,7 +35082,7 @@ def analysis.source.fragment_relation.import_scan_relation
     ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_with_relation_ids]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 108:4-112:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 111:4-115:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.remap_with_relation_ids_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -35120,7 +35120,7 @@ def analysis.source.fragment.remap_with_relation_ids_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_with_relation_ids]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 108:4-112:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 111:4-115:1 -/
 @[rust_loop]
 def analysis.source.fragment.remap_with_relation_ids_loop
   (iter : core.slice.iter.Iter ((core.option.Option Std.I64) ×
@@ -35139,7 +35139,7 @@ def analysis.source.fragment.remap_with_relation_ids_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_with_relation_ids]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 102:0-112:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 105:0-115:1 -/
 def analysis.source.fragment.remap_with_relation_ids
   (refs : Slice ((core.option.Option Std.I64) ×
   sail_plan_core.graph.id.RelationId))
@@ -35158,7 +35158,7 @@ def analysis.source.fragment.remap_with_relation_ids
   analysis.source.fragment.remap_with_relation_ids_loop iter mapped origin out
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_relation_ids]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 96:4-100:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 99:4-103:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.remap_relation_ids_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -35190,7 +35190,7 @@ def analysis.source.fragment.remap_relation_ids_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_relation_ids]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 96:4-100:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 99:4-103:1 -/
 @[rust_loop]
 def analysis.source.fragment.remap_relation_ids_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -35206,7 +35206,7 @@ def analysis.source.fragment.remap_relation_ids_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::remap_relation_ids]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 90:0-100:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 93:0-103:1 -/
 def analysis.source.fragment.remap_relation_ids
   (ids : Slice sail_plan_core.graph.id.RelationId)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -35221,9 +35221,9 @@ def analysis.source.fragment.remap_relation_ids
       ids
   analysis.source.fragment.remap_relation_ids_loop iter mapped origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_relation::import_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_relation.rs', lines 30:0-350:1 -/
-def analysis.source.fragment_relation.import_relation
+/-- [sail_plan_analyzer::analysis::source::fragment::relation::import_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/relation.rs', lines 30:0-350:1 -/
+def analysis.source.fragment.relation.import_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.relation.Relation)
   (ctx : analysis.source.fragment.FragmentImportContext)
@@ -35241,7 +35241,7 @@ def analysis.source.fragment_relation.import_relation
   match relation.kind with
   | sail_plan_core.graph.relation.RelationKind.Scan scan =>
     let (r, graph2) ←
-      analysis.source.fragment_relation.import_scan_relation graph1 scan ctx
+      analysis.source.fragment.relation.import_scan_relation graph1 scan ctx
         expr_map origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -35265,7 +35265,7 @@ def analysis.source.fragment_relation.import_relation
     | core.ops.control_flow.ControlFlow.Continue val =>
       let s ← alloc.vec.Vec.as_slice project.items
       let r1 ←
-        analysis.source.fragment_relation.remap_select_items_full s
+        analysis.source.fragment.relation.remap_select_items_full s
           ctx.symbol_map expr_map origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -35331,7 +35331,7 @@ def analysis.source.fragment_relation.import_relation
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let r2 ←
-          analysis.source.fragment_relation.remap_join_condition_deferred
+          analysis.source.fragment.relation.remap_join_condition_deferred
             join.condition ctx.symbol_map expr_map origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
@@ -35444,7 +35444,7 @@ def analysis.source.fragment_relation.import_relation
     | core.ops.control_flow.ControlFlow.Continue val =>
       let s ← alloc.vec.Vec.as_slice window.items
       let r1 ←
-        analysis.source.fragment_relation.remap_window_items_full s
+        analysis.source.fragment.relation.remap_window_items_full s
           ctx.symbol_map expr_map origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -35619,7 +35619,7 @@ def analysis.source.fragment_relation.import_relation
   | sail_plan_core.graph.relation.RelationKind.Values values =>
     let s ← alloc.vec.Vec.as_slice values.rows
     let r ←
-      analysis.source.fragment_relation.remap_value_rows_full s expr_map origin
+      analysis.source.fragment.relation.remap_value_rows_full s expr_map origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -35830,7 +35830,7 @@ def analysis.source.fragment_relation.import_relation
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        analysis.source.fragment_relation.remap_repartition_kind rep.kind
+        analysis.source.fragment.relation.remap_repartition_kind rep.kind
           expr_map origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -36146,7 +36146,7 @@ def analysis.source.fragment_relation.import_relation
     | core.ops.control_flow.ControlFlow.Continue val =>
       let s ← alloc.vec.Vec.as_slice with_ctes.ctes
       let r1 ←
-        analysis.source.fragment_relation.remap_ctes_full s ctx.symbol_map
+        analysis.source.fragment.relation.remap_ctes_full s ctx.symbol_map
           relation_map origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -36212,7 +36212,7 @@ def analysis.source.fragment_relation.import_relation
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let s1 ← alloc.vec.Vec.as_slice params.named
         let r2 ←
-          analysis.source.fragment_relation.remap_named_params_full s1
+          analysis.source.fragment.relation.remap_named_params_full s1
             ctx.symbol_map expr_map origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
@@ -36249,7 +36249,7 @@ def analysis.source.fragment_relation.import_relation
     | core.ops.control_flow.ControlFlow.Continue val =>
       let s ← alloc.vec.Vec.as_slice windows.windows
       let r1 ←
-        analysis.source.fragment_relation.remap_named_windows_full s
+        analysis.source.fragment.relation.remap_named_windows_full s
           ctx.symbol_map expr_map origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -36331,7 +36331,7 @@ def analysis.source.fragment_relation.import_relation
       ok (r1, graph1)
   | sail_plan_core.graph.relation.RelationKind.SurfaceOp op =>
     let (r, graph2) ←
-      analysis.source.fragment_relation.import_surface_op graph1 op ctx
+      analysis.source.fragment.relation.import_surface_op graph1 op ctx
         relation_map expr_map origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -36348,7 +36348,7 @@ def analysis.source.fragment_relation.import_relation
       ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::all_relations_mapped]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 325:4-331:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 328:4-334:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.all_relations_mapped_loop.body
   (map : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -36373,7 +36373,7 @@ def analysis.source.fragment.all_relations_mapped_loop.body
       | core.option.Option.Some _ => ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::all_relations_mapped]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 325:4-331:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 328:4-334:1 -/
 @[rust_loop]
 def analysis.source.fragment.all_relations_mapped_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -36386,7 +36386,7 @@ def analysis.source.fragment.all_relations_mapped_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::source::fragment::all_relations_mapped]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 324:0-331:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 327:0-334:1 -/
 def analysis.source.fragment.all_relations_mapped
   (ids : Slice sail_plan_core.graph.id.RelationId)
   (map : Slice (core.option.Option sail_plan_core.graph.id.RelationId)) :
@@ -36398,7 +36398,7 @@ def analysis.source.fragment.all_relations_mapped
   analysis.source.fragment.all_relations_mapped_loop iter map
 
 /-- [sail_plan_analyzer::analysis::source::fragment::all_expressions_mapped]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 316:4-322:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 319:4-325:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.all_expressions_mapped_loop.body
   (map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -36423,7 +36423,7 @@ def analysis.source.fragment.all_expressions_mapped_loop.body
       | core.option.Option.Some _ => ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::all_expressions_mapped]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 316:4-322:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 319:4-325:1 -/
 @[rust_loop]
 def analysis.source.fragment.all_expressions_mapped_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -36436,7 +36436,7 @@ def analysis.source.fragment.all_expressions_mapped_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::source::fragment::all_expressions_mapped]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 315:0-322:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 318:0-325:1 -/
 def analysis.source.fragment.all_expressions_mapped
   (ids : Slice sail_plan_core.graph.id.ExpressionId)
   (map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId)) :
@@ -36448,7 +36448,7 @@ def analysis.source.fragment.all_expressions_mapped
   analysis.source.fragment.all_expressions_mapped_loop iter map
 
 /-- [sail_plan_analyzer::analysis::source::fragment::relation_deps_ready]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 300:0-313:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 303:0-316:1 -/
 def analysis.source.fragment.relation_deps_ready
   (relation : sail_plan_core.graph.relation.Relation)
   (relation_map : Slice (core.option.Option
@@ -36474,7 +36474,7 @@ def analysis.source.fragment.relation_deps_ready
   else ok false
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_ready_relations]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 271:4-283:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 274:4-286:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.import_ready_relations_loop.body
   (s : Slice sail_plan_core.graph.id.SymbolId)
@@ -36518,7 +36518,7 @@ def analysis.source.fragment.import_ready_relations_loop.body
       if b1
       then
         let (r, graph2) ←
-          analysis.source.fragment_relation.import_relation graph1 relation
+          analysis.source.fragment.relation.import_relation graph1 relation
             {
               symbol_map := s,
               type_map := s1,
@@ -36555,7 +36555,7 @@ def analysis.source.fragment.import_ready_relations_loop.body
       else ok (cont (iter1, graph1, relation_map, progressed))
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_ready_relations]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 271:4-283:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 274:4-286:1 -/
 @[rust_loop]
 def analysis.source.fragment.import_ready_relations_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -36583,7 +36583,7 @@ def analysis.source.fragment.import_ready_relations_loop
     (iter, graph1, relation_map, progressed)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_ready_relations]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 263:0-283:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 266:0-286:1 -/
 def analysis.source.fragment.import_ready_relations
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fragment : sail_plan_core.graph.PlanGraph)
@@ -36605,6 +36605,32 @@ def analysis.source.fragment.import_ready_relations
   analysis.source.fragment.import_ready_relations_loop iter graph1
     ctx.symbol_map ctx.type_map ctx.value_map ctx.source_map ctx.snapshot_map
     ctx.function_map ctx.origin relation_map expression_map false
+
+/-- [sail_plan_analyzer::analysis::source::fragment::expression_deps_ready]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 288:0-301:1 -/
+def analysis.source.fragment.expression_deps_ready
+  (expr : sail_plan_core.graph.expression.Expression)
+  (expression_map : Slice (core.option.Option
+  sail_plan_core.graph.id.ExpressionId))
+  (relation_map : Slice (core.option.Option
+  sail_plan_core.graph.id.RelationId)) :
+  RustM Bool
+  := do
+  let child_exprs ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+  let child_exprs1 ←
+    sail_plan_core.graph.expression.ops.Expression.push_children expr
+      child_exprs
+  let s ← alloc.vec.Vec.as_slice child_exprs1
+  let b ← analysis.source.fragment.all_expressions_mapped s expression_map
+  if b
+  then
+    let subqueries ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
+    let subqueries1 ←
+      sail_plan_core.graph.expression.ops.Expression.push_subquery_relations
+        expr subqueries
+    let s1 ← alloc.vec.Vec.as_slice subqueries1
+    analysis.source.fragment.all_relations_mapped s1 relation_map
+  else ok false
 
 /-- [sail_plan_analyzer::analysis::source::helpers::remap_opt_metadata]:
     Source: 'crates/sail-plan-analyzer/src/analysis/source/helpers.rs', lines 137:0-145:1 -/
@@ -36628,10 +36654,10 @@ def analysis.source.helpers.remap_opt_metadata
         (core.option.Option sail_plan_core.graph.metadata.Metadata)
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_grouping_sets_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 424:4-428:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_grouping_sets_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 424:4-428:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_expr.remap_grouping_sets_full_loop.body
+def analysis.source.fragment.expression.remap_grouping_sets_full_loop.body
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -36662,10 +36688,10 @@ def analysis.source.fragment_expr.remap_grouping_sets_full_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_grouping_sets_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 424:4-428:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_grouping_sets_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 424:4-428:1 -/
 @[rust_loop]
-def analysis.source.fragment_expr.remap_grouping_sets_full_loop
+def analysis.source.fragment.expression.remap_grouping_sets_full_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
   sail_plan_core.graph.id.ExpressionId))
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -36676,13 +36702,13 @@ def analysis.source.fragment_expr.remap_grouping_sets_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_expr.remap_grouping_sets_full_loop.body expr_map
-      origin iter1 out1)
+      analysis.source.fragment.expression.remap_grouping_sets_full_loop.body
+      expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_grouping_sets_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 418:0-428:1 -/
-def analysis.source.fragment_expr.remap_grouping_sets_full
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_grouping_sets_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 418:0-428:1 -/
+def analysis.source.fragment.expression.remap_grouping_sets_full
   (sets : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -36696,12 +36722,12 @@ def analysis.source.fragment_expr.remap_grouping_sets_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       sets
-  analysis.source.fragment_expr.remap_grouping_sets_full_loop iter expr_map
-    origin out
+  analysis.source.fragment.expression.remap_grouping_sets_full_loop iter
+    expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_grouping_set_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 396:0-416:1 -/
-def analysis.source.fragment_expr.remap_grouping_set_expr
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_grouping_set_expr]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 396:0-416:1 -/
+def analysis.source.fragment.expression.remap_grouping_set_expr
   (grouping : sail_plan_core.graph.expression.GroupingSetExpression)
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -36737,7 +36763,8 @@ def analysis.source.fragment_expr.remap_grouping_set_expr
   | sail_plan_core.graph.expression.GroupingSetExpression.GroupingSets sets =>
     let s ← alloc.vec.Vec.as_slice sets
     let r ←
-      analysis.source.fragment_expr.remap_grouping_sets_full s expr_map origin
+      analysis.source.fragment.expression.remap_grouping_sets_full s expr_map
+        origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -36749,10 +36776,10 @@ def analysis.source.fragment_expr.remap_grouping_set_expr
         sail_plan_core.graph.expression.GroupingSetExpression
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_lambda_params_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 382:4-394:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_lambda_params_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 382:4-394:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_expr.remap_lambda_params_full_loop.body
+def analysis.source.fragment.expression.remap_lambda_params_full_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.LambdaParameter)
@@ -36819,10 +36846,10 @@ def analysis.source.fragment_expr.remap_lambda_params_full_loop.body
             (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
         ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_lambda_params_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 382:4-394:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_lambda_params_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 382:4-394:1 -/
 @[rust_loop]
-def analysis.source.fragment_expr.remap_lambda_params_full_loop
+def analysis.source.fragment.expression.remap_lambda_params_full_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.LambdaParameter)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
@@ -36833,13 +36860,13 @@ def analysis.source.fragment_expr.remap_lambda_params_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_expr.remap_lambda_params_full_loop.body
+      analysis.source.fragment.expression.remap_lambda_params_full_loop.body
       symbol_map type_map iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_lambda_params_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 376:0-394:1 -/
-def analysis.source.fragment_expr.remap_lambda_params_full
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_lambda_params_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 376:0-394:1 -/
+def analysis.source.fragment.expression.remap_lambda_params_full
   (params : Slice sail_plan_core.graph.expression.LambdaParameter)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId) :
@@ -36854,13 +36881,13 @@ def analysis.source.fragment_expr.remap_lambda_params_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       params
-  analysis.source.fragment_expr.remap_lambda_params_full_loop iter symbol_map
-    type_map out
+  analysis.source.fragment.expression.remap_lambda_params_full_loop iter
+    symbol_map type_map out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_case_branches_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 367:4-374:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_case_branches_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 367:4-374:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_expr.remap_case_branches_full_loop.body
+def analysis.source.fragment.expression.remap_case_branches_full_loop.body
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -36906,10 +36933,10 @@ def analysis.source.fragment_expr.remap_case_branches_full_loop.body
           sail_plan_core.error.PlanError) residual
       ok (done r1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_case_branches_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 367:4-374:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_case_branches_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 367:4-374:1 -/
 @[rust_loop]
-def analysis.source.fragment_expr.remap_case_branches_full_loop
+def analysis.source.fragment.expression.remap_case_branches_full_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -36922,13 +36949,13 @@ def analysis.source.fragment_expr.remap_case_branches_full_loop
   := do
   loop
     (fun (iter1, out1) =>
-      analysis.source.fragment_expr.remap_case_branches_full_loop.body expr_map
-      origin iter1 out1)
+      analysis.source.fragment.expression.remap_case_branches_full_loop.body
+      expr_map origin iter1 out1)
     (iter, out)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_case_branches_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 361:0-374:1 -/
-def analysis.source.fragment_expr.remap_case_branches_full
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_case_branches_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 361:0-374:1 -/
+def analysis.source.fragment.expression.remap_case_branches_full
   (branches : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (expr_map : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -36944,12 +36971,12 @@ def analysis.source.fragment_expr.remap_case_branches_full
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       branches
-  analysis.source.fragment_expr.remap_case_branches_full_loop iter expr_map
-    origin out
+  analysis.source.fragment.expression.remap_case_branches_full_loop iter
+    expr_map origin out
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_opt_typed_value_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 444:0-453:1 -/
-def analysis.source.fragment_expr.remap_opt_typed_value_full
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_opt_typed_value_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 444:0-453:1 -/
+def analysis.source.fragment.expression.remap_opt_typed_value_full
   (opt : core.option.Option sail_plan_core.graph.value.TypedValue)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
   (value_map : Slice sail_plan_core.graph.id.ValueId) :
@@ -36970,10 +36997,10 @@ def analysis.source.fragment_expr.remap_opt_typed_value_full
         (core.option.Option sail_plan_core.graph.value.TypedValue)
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_opt_typed_values_full]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 437:4-442:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_opt_typed_values_full]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 437:4-442:1 -/
 @[rust_loop_body]
-def analysis.source.fragment_expr.remap_opt_typed_values_full_loop.body
+def analysis.source.fragment.expression.remap_opt_typed_values_full_loop.body
   (values : Slice (core.option.Option sail_plan_core.graph.value.TypedValue))
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
   (value_map : Slice sail_plan_core.graph.id.ValueId)
@@ -36989,7 +37016,7 @@ def analysis.source.fragment_expr.remap_opt_typed_values_full_loop.body
   then
     let o ← Slice.index_usize values i
     let r ←
-      analysis.source.fragment_expr.remap_opt_typed_value_full o type_map
+      analysis.source.fragment.expression.remap_opt_typed_value_full o type_map
         value_map
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -37006,10 +37033,10 @@ def analysis.source.fragment_expr.remap_opt_typed_values_full_loop.body
       ok (done r1)
   else ok (done (core.result.Result.Ok out))
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_opt_typed_values_full]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 437:4-442:1 -/
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_opt_typed_values_full]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 437:4-442:1 -/
 @[rust_loop]
-def analysis.source.fragment_expr.remap_opt_typed_values_full_loop
+def analysis.source.fragment.expression.remap_opt_typed_values_full_loop
   (values : Slice (core.option.Option sail_plan_core.graph.value.TypedValue))
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
   (value_map : Slice sail_plan_core.graph.id.ValueId)
@@ -37020,13 +37047,13 @@ def analysis.source.fragment_expr.remap_opt_typed_values_full_loop
   := do
   loop
     (fun (out1, i1) =>
-      analysis.source.fragment_expr.remap_opt_typed_values_full_loop.body
+      analysis.source.fragment.expression.remap_opt_typed_values_full_loop.body
       values type_map value_map out1 i1)
     (out, i)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::remap_opt_typed_values_full]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 430:0-442:1 -/
-def analysis.source.fragment_expr.remap_opt_typed_values_full
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::remap_opt_typed_values_full]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 430:0-442:1 -/
+def analysis.source.fragment.expression.remap_opt_typed_values_full
   (values : Slice (core.option.Option sail_plan_core.graph.value.TypedValue))
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
   (value_map : Slice sail_plan_core.graph.id.ValueId) :
@@ -37037,12 +37064,12 @@ def analysis.source.fragment_expr.remap_opt_typed_values_full
   let out ←
     alloc.vec.Vec.with_capacity (core.option.Option
       sail_plan_core.graph.value.TypedValue) i
-  analysis.source.fragment_expr.remap_opt_typed_values_full_loop values
+  analysis.source.fragment.expression.remap_opt_typed_values_full_loop values
     type_map value_map out 0#usize
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::require_mapped_function]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 349:0-359:1 -/
-def analysis.source.fragment_expr.require_mapped_function
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::require_mapped_function]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 349:0-359:1 -/
+def analysis.source.fragment.expression.require_mapped_function
   (function_map : Slice sail_plan_core.graph.id.FunctionId)
   (id : sail_plan_core.graph.id.FunctionId)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -37059,9 +37086,9 @@ def analysis.source.fragment_expr.require_mapped_function
     let fi ← Slice.index_usize function_map idx
     ok (core.result.Result.Ok fi)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::import_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 302:0-347:1 -/
-def analysis.source.fragment_expr.import_function_call
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::import_function_call]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 302:0-347:1 -/
+def analysis.source.fragment.expression.import_function_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)
   (ctx : analysis.source.fragment.FragmentImportContext)
@@ -37096,8 +37123,8 @@ def analysis.source.fragment_expr.import_function_call
           | core.ops.control_flow.ControlFlow.Continue val3 =>
             let s2 ← alloc.vec.Vec.as_slice call.argument_constants
             let r4 ←
-              analysis.source.fragment_expr.remap_opt_typed_values_full s2
-                ctx.type_map ctx.value_map
+              analysis.source.fragment.expression.remap_opt_typed_values_full
+                s2 ctx.type_map ctx.value_map
             let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
             match cf4 with
             | core.ops.control_flow.ControlFlow.Continue val4 =>
@@ -37193,14 +37220,14 @@ def analysis.source.fragment_expr.import_function_call
         ok (r2, graph2)
     | sail_plan_core.graph.deferred.Deferred.Ready id =>
       let r1 ←
-        analysis.source.fragment_expr.require_mapped_function ctx.function_map
-          id origin
+        analysis.source.fragment.expression.require_mapped_function
+          ctx.function_map id origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let s ← alloc.vec.Vec.as_slice call.argument_constants
         let r2 ←
-          analysis.source.fragment_expr.remap_opt_typed_values_full s
+          analysis.source.fragment.expression.remap_opt_typed_values_full s
             ctx.type_map ctx.value_map
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
@@ -37279,9 +37306,9 @@ def analysis.source.fragment_expr.import_function_call
         sail_plan_core.error.PlanError) residual
     ok (r1, graph2)
 
-/-- [sail_plan_analyzer::analysis::source::fragment_expr::import_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment_expr.rs', lines 24:0-300:1 -/
-def analysis.source.fragment_expr.import_expression
+/-- [sail_plan_analyzer::analysis::source::fragment::expression::import_expression]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/expression.rs', lines 24:0-300:1 -/
+def analysis.source.fragment.expression.import_expression
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.expression.Expression)
   (ctx : analysis.source.fragment.FragmentImportContext)
@@ -37447,7 +37474,7 @@ def analysis.source.fragment_expr.import_expression
     | core.ops.control_flow.ControlFlow.Continue val =>
       let s ← alloc.vec.Vec.as_slice case.when_then
       let r1 ←
-        analysis.source.fragment_expr.remap_case_branches_full s expr_map
+        analysis.source.fragment.expression.remap_case_branches_full s expr_map
           origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -37649,7 +37676,7 @@ def analysis.source.fragment_expr.import_expression
       ok (r1, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
     let (r, graph2) ←
-      analysis.source.fragment_expr.import_function_call graph1 call ctx
+      analysis.source.fragment.expression.import_function_call graph1 call ctx
         expr_map origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -37698,8 +37725,8 @@ def analysis.source.fragment_expr.import_expression
   | sail_plan_core.graph.expression.ExpressionKind.Lambda lambda =>
     let s ← alloc.vec.Vec.as_slice lambda.parameters
     let r ←
-      analysis.source.fragment_expr.remap_lambda_params_full s ctx.symbol_map
-        ctx.type_map
+      analysis.source.fragment.expression.remap_lambda_params_full s
+        ctx.symbol_map ctx.type_map
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -37746,8 +37773,8 @@ def analysis.source.fragment_expr.import_expression
       ok (r1, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.GroupingSet grouping =>
     let r ←
-      analysis.source.fragment_expr.remap_grouping_set_expr grouping expr_map
-        origin
+      analysis.source.fragment.expression.remap_grouping_set_expr grouping
+        expr_map origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -38107,34 +38134,8 @@ def analysis.source.fragment_expr.import_expression
           sail_plan_core.error.PlanError) residual
       ok (r1, graph1)
 
-/-- [sail_plan_analyzer::analysis::source::fragment::expression_deps_ready]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 285:0-298:1 -/
-def analysis.source.fragment.expression_deps_ready
-  (expr : sail_plan_core.graph.expression.Expression)
-  (expression_map : Slice (core.option.Option
-  sail_plan_core.graph.id.ExpressionId))
-  (relation_map : Slice (core.option.Option
-  sail_plan_core.graph.id.RelationId)) :
-  RustM Bool
-  := do
-  let child_exprs ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
-  let child_exprs1 ←
-    sail_plan_core.graph.expression.ops.Expression.push_children expr
-      child_exprs
-  let s ← alloc.vec.Vec.as_slice child_exprs1
-  let b ← analysis.source.fragment.all_expressions_mapped s expression_map
-  if b
-  then
-    let subqueries ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
-    let subqueries1 ←
-      sail_plan_core.graph.expression.ops.Expression.push_subquery_relations
-        expr subqueries
-    let s1 ← alloc.vec.Vec.as_slice subqueries1
-    analysis.source.fragment.all_relations_mapped s1 relation_map
-  else ok false
-
 /-- [sail_plan_analyzer::analysis::source::fragment::import_ready_expressions]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 249:4-261:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 252:4-264:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.import_ready_expressions_loop.body
   (s : Slice sail_plan_core.graph.id.SymbolId)
@@ -38178,7 +38179,7 @@ def analysis.source.fragment.import_ready_expressions_loop.body
       if b1
       then
         let (r, graph2) ←
-          analysis.source.fragment_expr.import_expression graph1 expr
+          analysis.source.fragment.expression.import_expression graph1 expr
             {
               symbol_map := s,
               type_map := s1,
@@ -38214,7 +38215,7 @@ def analysis.source.fragment.import_ready_expressions_loop.body
       else ok (cont (iter1, graph1, expression_map, progressed))
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_ready_expressions]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 249:4-261:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 252:4-264:1 -/
 @[rust_loop]
 def analysis.source.fragment.import_ready_expressions_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -38242,7 +38243,7 @@ def analysis.source.fragment.import_ready_expressions_loop
     (iter, graph1, expression_map, progressed)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_ready_expressions]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 241:0-261:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 244:0-264:1 -/
 def analysis.source.fragment.import_ready_expressions
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fragment : sail_plan_core.graph.PlanGraph)
@@ -38266,7 +38267,7 @@ def analysis.source.fragment.import_ready_expressions
     ctx.function_map ctx.origin relation_map expression_map false
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_nodes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 226:4-239:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 229:4-242:1 -/
 @[rust_loop_body]
 def analysis.source.fragment.import_fragment_nodes_loop.body
   (fragment : sail_plan_core.graph.PlanGraph)
@@ -38348,7 +38349,7 @@ def analysis.source.fragment.import_fragment_nodes_loop.body
       ok (done (r1, graph2, relation_map, expression_map1))
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_nodes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 226:4-239:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 229:4-242:1 -/
 @[rust_loop]
 def analysis.source.fragment.import_fragment_nodes_loop
   (iter : core.ops.range.Range Std.Usize)
@@ -38377,7 +38378,7 @@ def analysis.source.fragment.import_fragment_nodes_loop
     (iter, graph1, relation_map, expression_map)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_fragment_nodes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 218:0-239:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 221:0-242:1 -/
 def analysis.source.fragment.import_fragment_nodes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fragment : sail_plan_core.graph.PlanGraph)
@@ -38403,7 +38404,7 @@ def analysis.source.fragment.import_fragment_nodes
     ctx.origin relation_map expression_map
 
 /-- [sail_plan_analyzer::analysis::source::fragment::import_plan_graph_fragment]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 35:0-88:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 38:0-91:1 -/
 def analysis.source.fragment.import_plan_graph_fragment
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fragment : sail_plan_core.graph.PlanGraph)
@@ -38886,7 +38887,7 @@ def analysis.source.command.build_insert_mode_from_external
       core.array.Array.as_slice
         (Std.Array.empty sail_plan_core.graph.id.ExpressionId)
     let (r, graph2) ←
-      sail_plan_core.graph.expression_fragment.PlanGraph.import_expression_fragment
+      sail_plan_core.graph.expression.fragment.PlanGraph.import_expression_fragment
         graph1 condition s core.option.Option.None
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -38943,7 +38944,7 @@ def analysis.source.command.build_insert_mode_from_external
       core.array.Array.as_slice
         (Std.Array.empty sail_plan_core.graph.id.ExpressionId)
     let (r, graph2) ←
-      sail_plan_core.graph.expression_fragment.PlanGraph.import_expression_fragment
+      sail_plan_core.graph.expression.fragment.PlanGraph.import_expression_fragment
         graph1 condition s core.option.Option.None
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -39261,7 +39262,7 @@ def analysis.source.command.import_dynamic_expression
     core.array.Array.as_slice
       (Std.Array.empty sail_plan_core.graph.id.ExpressionId)
   let (r, graph2) ←
-    sail_plan_core.graph.expression_fragment.PlanGraph.import_expression_fragment
+    sail_plan_core.graph.expression.fragment.PlanGraph.import_expression_fragment
       graph1 ext.fragment s core.option.Option.None
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
@@ -51240,7 +51241,7 @@ def analysis.source.command.apply_command_resolution_action
     ok (core.result.Result.Ok (), graph1)
 
 /-- [sail_plan_analyzer::analysis::source::fragment::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::fragment::FragmentImportContext<'a>}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 22:9-22:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 25:9-25:14
     Visibility: public -/
 def analysis.source.fragment.FragmentImportContext.Insts.CoreCloneClone.clone
   (self : analysis.source.fragment.FragmentImportContext) :
@@ -51249,7 +51250,7 @@ def analysis.source.fragment.FragmentImportContext.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::fragment::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::fragment::FragmentImportContext<'a>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment.rs', lines 22:9-22:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source/fragment/mod.rs', lines 25:9-25:14 -/
 @[reducible]
 impl_def analysis.source.fragment.FragmentImportContext.Insts.CoreCloneClone :
   core.clone.Clone analysis.source.fragment.FragmentImportContext := {
@@ -57594,7 +57595,7 @@ def analysis.source.types.ExternalDynamicExpression.Insts.CoreCloneClone.clone
   RustM analysis.source.types.ExternalDynamicExpression
   := do
   let ef ←
-    sail_plan_core.graph.expression_fragment.ExpressionFragment.Insts.CoreCloneClone.clone
+    sail_plan_core.graph.expression.fragment.ExpressionFragment.Insts.CoreCloneClone.clone
       self.fragment
   let i ← core.U32.Insts.CoreCloneClone.clone self.root_index
   let der ←
@@ -57646,7 +57647,7 @@ def analysis.source.types.ExternalInsertMode.Insts.CoreCloneClone.clone
     ok analysis.source.types.ExternalInsertMode.OverwritePartitions
   | analysis.source.types.ExternalInsertMode.ReplaceWhere __self_0 __self_1 =>
     let ef ←
-      sail_plan_core.graph.expression_fragment.ExpressionFragment.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.expression.fragment.ExpressionFragment.Insts.CoreCloneClone.clone
         __self_0
     let o ←
       core.option.Option.Insts.CoreCloneClone.clone
@@ -57655,7 +57656,7 @@ def analysis.source.types.ExternalInsertMode.Insts.CoreCloneClone.clone
   | analysis.source.types.ExternalInsertMode.ReplaceOn __self_0 __self_1
     __self_2 =>
     let ef ←
-      sail_plan_core.graph.expression_fragment.ExpressionFragment.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.expression.fragment.ExpressionFragment.Insts.CoreCloneClone.clone
         __self_0
     let o ←
       core.option.Option.Insts.CoreCloneClone.clone
@@ -57861,7 +57862,7 @@ def analysis.source.types.ExternalSchemaDescription.Insts.CoreCloneClone.clone
     core.option.Option.Insts.CoreCloneClone.clone
       (alloc.vec.Vec.Insts.CoreCloneClone
       (core.option.Option.Insts.CoreCloneClone
-      sail_plan_core.graph.expression_fragment.ExpressionFragment.Insts.CoreCloneClone))
+      sail_plan_core.graph.expression.fragment.ExpressionFragment.Insts.CoreCloneClone))
       self.insert_defaults
   let cra ←
     analysis.source.types.CommandResolutionAction.Insts.CoreCloneClone.clone

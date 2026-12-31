@@ -31,12 +31,12 @@ use crate::services::command::write::evolution::{
     MergeExplicitAlignmentContext, resolve_merge_star_fields,
     validate_and_align_explicit_merge_assignment_types,
 };
+use crate::services::command::write::merge::builder::{
+    PhysicalMergeBuilder, bind_merge_expression, build_merge_read_target, split_merge_on_predicates,
+};
 use crate::services::command::write::merge::clause::{
     MergeUpdateAssignmentContext, are_merge_names_equal, build_merge_update_assignments,
     merge_name_key, resolve_merge_insert_target_column,
-};
-use crate::services::command::write::merge::preparation::{
-    PhysicalMergeBuilder, bind_merge_expression, build_merge_read_target, split_merge_on_predicates,
 };
 use crate::services::command::write::{
     has_default_expression, is_default_expression, is_expression_volatile,

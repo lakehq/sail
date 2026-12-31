@@ -9,7 +9,7 @@ use sail_common_datafusion::lakesource::LakeSource;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::variant::is_variant_storage_field;
 
-pub(in crate::services::replace_matching) fn replace_matching_nested_type(
+pub(in crate::services::command::write::replace) fn replace_matching_nested_type(
     target: &Field,
     source: &Field,
     by_name: bool,
@@ -128,7 +128,7 @@ pub(in crate::services::replace_matching) fn replace_matching_nested_type(
     }
 }
 
-pub(in crate::services::replace_matching) fn compatible_delta_write_type(
+pub(in crate::services::command::write::replace) fn compatible_delta_write_type(
     target: &Field,
     source: &Field,
     merge_schema: bool,
@@ -171,7 +171,7 @@ pub(in crate::services::replace_matching) fn compatible_delta_write_type(
     }
 }
 
-pub(in crate::services::replace_matching) fn can_cast_to_variant(
+pub(in crate::services::command::write::replace) fn can_cast_to_variant(
     field: &Field,
     in_list: bool,
 ) -> bool {
@@ -218,7 +218,7 @@ pub(in crate::services::replace_matching) fn can_cast_to_variant(
     }
 }
 
-pub(in crate::services::replace_matching) fn requires_nested_struct_cast(
+pub(in crate::services::command::write::replace) fn requires_nested_struct_cast(
     source: &DataType,
     target: &DataType,
 ) -> bool {
@@ -246,7 +246,7 @@ pub(in crate::services::replace_matching) fn requires_nested_struct_cast(
     }
 }
 
-pub(in crate::services::replace_matching) fn nested_struct_fields_subset(
+pub(in crate::services::command::write::replace) fn nested_struct_fields_subset(
     source: &DataType,
     target: &DataType,
 ) -> bool {

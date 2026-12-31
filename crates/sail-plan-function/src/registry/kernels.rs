@@ -17,9 +17,9 @@ use sail_plan_backend::registry::{
     FunctionStability, ScalarFunctionKernel, ScalarFunctionKernelContext, WindowFunctionKernel,
     WindowFunctionKernelContext,
 };
-use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::graph::{
-    ExpressionProperties, FunctionDefinition, FunctionKind, FunctionOptions, GeneratorOutputShape,
+    ExpressionProperties, FunctionDefinition, FunctionKind, FunctionOptions, FunctionPrimitiveKey,
+    GeneratorOutputShape,
 };
 
 use crate::binding::{
@@ -177,7 +177,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                     key_name: canonical.clone(),
                     key_version: 3,
                     primitive_name: format!("{SPARK_WIN_PREFIX}{canonical}"),
-                    primitive_version: BUILTIN_PRIMITIVE_VERSION,
+                    primitive_version: FunctionPrimitiveKey::DEFAULT_VERSION,
                     kind: FunctionKind::Window,
                     options: FunctionOptions {
                         deterministic: discovered.stability != FunctionStability::Volatile,
@@ -219,7 +219,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 key_name: canonical.clone(),
                 key_version: 4,
                 primitive_name: format!("{SPARK_GEN_PREFIX}{canonical}"),
-                primitive_version: BUILTIN_PRIMITIVE_VERSION,
+                primitive_version: FunctionPrimitiveKey::DEFAULT_VERSION,
                 kind: FunctionKind::Generator,
                 options: FunctionOptions {
                     deterministic: discovered.stability != FunctionStability::Volatile,
@@ -265,7 +265,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 key_name: canonical.clone(),
                 key_version: 2,
                 primitive_name: format!("{SPARK_AGG_PREFIX}{canonical}"),
-                primitive_version: BUILTIN_PRIMITIVE_VERSION,
+                primitive_version: FunctionPrimitiveKey::DEFAULT_VERSION,
                 kind: FunctionKind::Aggregate,
                 options: FunctionOptions {
                     deterministic: discovered.stability != FunctionStability::Volatile,
@@ -342,9 +342,9 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             };
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
-                key_version: BUILTIN_PRIMITIVE_VERSION,
+                key_version: FunctionPrimitiveKey::DEFAULT_VERSION,
                 primitive_name: format!("{SPARK_SCALAR_PREFIX}{canonical}"),
-                primitive_version: BUILTIN_PRIMITIVE_VERSION,
+                primitive_version: FunctionPrimitiveKey::DEFAULT_VERSION,
                 kind: FunctionKind::Scalar,
                 options,
                 coercions,
@@ -404,7 +404,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             default_database: None,
         };
 
-        if primitive_version != BUILTIN_PRIMITIVE_VERSION {
+        if primitive_version != FunctionPrimitiveKey::DEFAULT_VERSION {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name.to_string(),
                 version: primitive_version,
@@ -459,7 +459,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         _definition: &FunctionDefinition,
         context: &AggregateFunctionKernelContext,
     ) -> PlanBackendResult<AggregateFunctionKernel> {
-        if primitive_version != BUILTIN_PRIMITIVE_VERSION {
+        if primitive_version != FunctionPrimitiveKey::DEFAULT_VERSION {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name.to_string(),
                 version: primitive_version,
@@ -604,7 +604,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         _definition: &FunctionDefinition,
         context: &WindowFunctionKernelContext,
     ) -> PlanBackendResult<WindowFunctionKernel> {
-        if primitive_version != BUILTIN_PRIMITIVE_VERSION {
+        if primitive_version != FunctionPrimitiveKey::DEFAULT_VERSION {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name.to_string(),
                 version: primitive_version,

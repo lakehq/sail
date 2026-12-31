@@ -22,7 +22,7 @@ use crate::arrow::require_symbol;
 use crate::error::PlanBackendResult;
 use crate::kernel::expression::build_physical_expression;
 use crate::kernel::input_file::stage_input_file_metadata;
-use crate::kernel::seeded_random::stage_seeded_random_calls;
+use crate::kernel::random::stage_seeded_random_calls;
 use crate::kernel::sort::pin_input_sort;
 use crate::registry::{BoundFunctionLookup, FunctionKernels};
 

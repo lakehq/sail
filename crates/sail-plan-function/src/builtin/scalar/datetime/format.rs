@@ -15,12 +15,12 @@ use sail_function::scalar::datetime::date_format::DateFormat;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 
 use crate::builtin::common::{FunctionContextInput, ScalarFunctionInput};
-use crate::builtin::datetime_utils::cast_timestamp_ltz_to_ntz;
+use crate::builtin::scalar::datetime::utils::cast_timestamp_ltz_to_ntz;
 use crate::builtin::scalar::datetime::{calendar_date_argument, session_timestamp};
 use crate::builtin::scalar::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{
-    BoundExpr, call_higher_order, call_udf, cast, lit, private_cast, udf_fn, when,
+    BoundExpr, builtin, call_higher_order, call_udf, cast, lit, private_cast, when,
 };
 
 pub(crate) fn date_format(
@@ -52,7 +52,7 @@ pub(super) fn date_to_char(
         DataType::Timestamp(_, Some(_)) => cast(value, DataType::Date32),
         _ => value,
     };
-    Ok(udf_fn::to_char(value, lit(format)))
+    Ok(builtin::to_char(value, lit(format)))
 }
 
 pub(super) fn from_unixtime(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -147,7 +147,7 @@ pub(super) fn current_localtimestamp_microseconds(
     input: ScalarFunctionInput,
 ) -> PlanFunctionResult<BoundExpr> {
     let expr = current_timestamp_microseconds(input)?;
-    Ok(udf_fn::to_local_time(vec![expr]))
+    Ok(builtin::to_local_time(vec![expr]))
 }
 
 pub(super) fn current_time_operation(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -184,7 +184,7 @@ pub(super) fn current_time_operation(input: ScalarFunctionInput) -> PlanFunction
         Some(micros),
         Some(timezone),
     ));
-    let local_ts = udf_fn::to_local_time(vec![now]);
+    let local_ts = builtin::to_local_time(vec![now]);
     let local_micros = private_cast(local_ts, DataType::Int64);
     let day_micros = lit(MICROS_PER_DAY);
     let rem = local_micros % day_micros.clone();

@@ -175,7 +175,7 @@ pub(crate) fn has_constant_offset(timezone: &str) -> bool {
         || matches!(timezone, "EST" | "MST" | "HST")
 }
 
-pub(super) fn is_interval(data_type: &DataType) -> bool {
+pub(crate) fn is_interval(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Duration(TimeUnit::Microsecond)

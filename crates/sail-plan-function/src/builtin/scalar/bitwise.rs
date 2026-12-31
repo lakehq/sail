@@ -6,7 +6,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, cast, lit, udf_fn, when};
+use crate::kernel::{BoundExpr, builtin, cast, lit, when};
 
 fn shiftrightunsigned(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
@@ -24,7 +24,7 @@ fn shiftrightunsigned(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExp
 
     let unsigned = when(
         value.clone().lt(lit(0)),
-        lit(max_const) - (udf_fn::abs(value.clone()) - lit(1)),
+        lit(max_const) - (builtin::abs(value.clone()) - lit(1)),
     )
     .otherwise(value)?;
 
@@ -37,10 +37,10 @@ pub(super) fn list_built_in_bitwise_functions() -> Vec<(&'static str, ScalarFunc
     vec![
         ("&", F::binary_op(Operator::BitwiseAnd)),
         ("^", F::binary_op(Operator::BitwiseXor)),
-        ("bit_count", F::unary(udf_fn::spark_bit_count)),
-        ("bitwise_not", F::unary(udf_fn::spark_bitwise_not)),
-        ("bit_get", F::binary(udf_fn::spark_bit_get)),
-        ("getbit", F::binary(udf_fn::spark_bit_get)),
+        ("bit_count", F::unary(builtin::spark_bit_count)),
+        ("bitwise_not", F::unary(builtin::spark_bitwise_not)),
+        ("bit_get", F::binary(builtin::spark_bit_get)),
+        ("getbit", F::binary(builtin::spark_bit_get)),
         ("shiftleft", F::binary_op(Operator::BitwiseShiftLeft)),
         ("<<", F::binary_op(Operator::BitwiseShiftLeft)),
         ("shiftright", F::binary_op(Operator::BitwiseShiftRight)),

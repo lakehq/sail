@@ -43,7 +43,7 @@ use crate::builtin::common::{FunctionContextInput, ScalarFunction, ScalarFunctio
 use crate::builtin::scalar::datetime::date_format;
 use crate::builtin::scalar::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, call_higher_order, call_udf, cast, lit, try_cast, udf_fn, when};
+use crate::kernel::{BoundExpr, builtin, call_higher_order, call_udf, cast, lit, try_cast, when};
 
 fn is_single_capture_extract(pattern: &BoundExpr, replacement: &BoundExpr) -> bool {
     let (Some(pattern), Some("$1")) = (pattern.as_str_literal(), replacement.as_str_literal())
@@ -67,9 +67,9 @@ fn is_single_capture_extract(pattern: &BoundExpr, replacement: &BoundExpr) -> bo
 fn regexp_replace(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (string, pattern, replacement) = input.arguments.three()?;
     if is_single_capture_extract(&pattern, &replacement) {
-        Ok(udf_fn::regexp_replace(vec![string, pattern, lit("${1}")]))
+        Ok(builtin::regexp_replace(vec![string, pattern, lit("${1}")]))
     } else {
-        Ok(udf_fn::regexp_replace(vec![
+        Ok(builtin::regexp_replace(vec![
             string,
             pattern,
             replacement,
@@ -83,9 +83,9 @@ fn regexp_substr(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         .arguments
         .two()
         .map_err(|_| PlanFunctionError::invalid("regexp_substr requires 2 arguments"))?;
-    let wrapped_pattern = udf_fn::concat_ws(lit(""), vec![lit("("), pattern, lit(")")]);
-    let matches = udf_fn::regexp_match(vec![string, wrapped_pattern]);
-    Ok(udf_fn::array_element(matches, lit(1i64)))
+    let wrapped_pattern = builtin::concat_ws(lit(""), vec![lit("("), pattern, lit(")")]);
+    let matches = builtin::regexp_match(vec![string, wrapped_pattern]);
+    Ok(builtin::array_element(matches, lit(1i64)))
 }
 
 fn regexp_instr(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -143,16 +143,16 @@ fn substr(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         Some(ScalarValue::Int64(Some(0))) | Some(ScalarValue::Int32(Some(0))) => lit(1i64),
         _ => when(position.clone().gt(lit(0i64)), position.clone())
             .when(position.clone().eq(lit(0i64)), lit(1i64))
-            .otherwise(udf_fn::greatest(vec![
-                cast(udf_fn::character_length(string.clone()), DataType::Int64)
+            .otherwise(builtin::greatest(vec![
+                cast(builtin::character_length(string.clone()), DataType::Int64)
                     + position
                     + lit(1i64),
                 lit(1i64),
             ]))?,
     };
     let substr_res = match length_opt {
-        Some(length) => udf_fn::substring(string, position, length),
-        None => udf_fn::substr(string, position),
+        Some(length) => builtin::substring(string, position, length),
+        None => builtin::substr(string, position),
     };
     Ok(cast(substr_res, DataType::Utf8))
 }
@@ -167,7 +167,7 @@ fn overlay(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     {
         args.pop();
     }
-    Ok(udf_fn::overlay(args))
+    Ok(builtin::overlay(args))
 }
 
 fn position(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -181,19 +181,19 @@ fn position(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         .map_err(|_| PlanFunctionError::invalid("position requires 2 or 3 arguments"))?;
     Ok(match start_opt {
         Some(start) => {
-            let str_from_pos = udf_fn::substr(str_val, start.clone());
-            let pos = udf_fn::strpos(str_from_pos, substr);
+            let str_from_pos = builtin::substr(str_val, start.clone());
+            let pos = builtin::strpos(str_from_pos, substr);
             when(start.clone().lt_eq(lit(0)), lit(0))
                 .when(pos.clone().eq(lit(0)), lit(0))
                 .when(pos.clone().gt(lit(0)), start + pos - lit(1))
                 .end()?
         }
-        None => udf_fn::strpos(str_val, substr),
+        None => builtin::strpos(str_val, substr),
     })
 }
 
 fn space(n: BoundExpr) -> BoundExpr {
-    udf_fn::repeat(lit(" "), n)
+    builtin::repeat(lit(" "), n)
 }
 
 fn replace(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -244,15 +244,15 @@ fn upper(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
 }
 
 fn startswith(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
-    in_str_str_out_bool(udf_fn::starts_with)(input)
+    in_str_str_out_bool(builtin::starts_with)(input)
 }
 
 fn endswith(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
-    in_str_str_out_bool(udf_fn::ends_with)(input)
+    in_str_str_out_bool(builtin::ends_with)(input)
 }
 
 fn contains(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
-    in_str_str_out_bool(udf_fn::contains)(input)
+    in_str_str_out_bool(builtin::contains)(input)
 }
 
 fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanFunctionResult<BoundExpr> {
@@ -317,7 +317,7 @@ fn octet_length(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
 }
 
 fn ascii(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
-    in_str_out_i32(udf_fn::ascii)(input)
+    in_str_out_i32(builtin::ascii)(input)
 }
 
 fn btrim(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -453,7 +453,7 @@ fn to_char(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
             match scalar.try_as_str() {
                 Some(Some(name)) => match name.trim().to_lowercase().as_str() {
                     "base64" => Ok(call_udf(ScalarUDF::from(Base64::new()), vec![value])),
-                    "hex" => Ok(udf_fn::spark_hex(value)),
+                    "hex" => Ok(builtin::spark_hex(value)),
                     "utf-8" => Ok(call_udf(
                         ScalarUDF::from(Decode::new()),
                         vec![value, format],
@@ -488,10 +488,10 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("base64", F::udf(Base64::new())),
         ("bit_length", F::custom(bit_length)),
         ("btrim", F::custom(btrim)),
-        ("char", F::unary(udf_fn::chr)),
+        ("char", F::unary(builtin::chr)),
         ("char_length", F::custom(length)),
         ("character_length", F::custom(length)),
-        ("chr", F::unary(udf_fn::chr)),
+        ("chr", F::unary(builtin::chr)),
         ("collate", F::unknown("collate")),
         ("collation", F::unknown("collation")),
         ("concat_ws", F::udf(ConcatWs::new())),
@@ -500,17 +500,17 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("elt", F::udf(SparkElt::new())),
         ("encode", F::udf(Encode::new())),
         ("endswith", F::custom(endswith)),
-        ("find_in_set", F::binary(udf_fn::find_in_set)),
+        ("find_in_set", F::binary(builtin::find_in_set)),
         ("format_number", F::udf(FormatNumber::new())),
         ("format_string", F::udf(FormatStringFunc::new())),
         ("from_base32", F::udf(FromBase32::new())),
-        ("initcap", F::unary(udf_fn::initcap)),
+        ("initcap", F::unary(builtin::initcap)),
         (
             "instr",
             F::custom(|input| match input.arguments.len() {
                 2 => {
                     let (string, substring) = input.arguments.two()?;
-                    Ok(udf_fn::instr(string, substring))
+                    Ok(builtin::instr(string, substring))
                 }
                 3 | 4 => Err(PlanFunctionError::todo(
                     "function: instr with start or occurrence",
@@ -526,20 +526,20 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
             F::udf(JaroWinklerSimilarity::new()),
         ),
         ("lcase", F::custom(lower)),
-        ("left", F::binary(udf_fn::left)),
+        ("left", F::binary(builtin::left)),
         ("len", F::custom(length)),
         ("length", F::custom(length)),
         ("levenshtein", F::udf(Levenshtein::new())),
         ("locate", F::custom(position)),
         ("lower", F::custom(lower)),
-        ("lpad", F::var_arg(udf_fn::lpad)),
+        ("lpad", F::var_arg(builtin::lpad)),
         (
             "ltrim",
             F::custom(trim_function(|args| {
                 call_udf(ScalarUDF::from(LtrimFunc::new()), args)
             })),
         ),
-        ("luhn_check", F::unary(udf_fn::spark_luhn_check)),
+        ("luhn_check", F::unary(builtin::spark_luhn_check)),
         ("make_valid_utf8", F::udf(MakeValidUtf8::new())),
         ("mask", F::udf(Mask::new())),
         ("octet_length", F::custom(octet_length)),
@@ -554,10 +554,10 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("regexp_instr", F::custom(regexp_instr)),
         ("regexp_replace", F::custom(regexp_replace)),
         ("regexp_substr", F::custom(regexp_substr)),
-        ("repeat", F::binary(udf_fn::repeat)),
+        ("repeat", F::binary(builtin::repeat)),
         ("replace", F::custom(replace)),
-        ("right", F::binary(udf_fn::right)),
-        ("rpad", F::var_arg(udf_fn::rpad)),
+        ("right", F::binary(builtin::right)),
+        ("rpad", F::var_arg(builtin::rpad)),
         (
             "rtrim",
             F::custom(trim_function(|args| {
@@ -568,17 +568,17 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("soundex", F::udf(Soundex::new())),
         ("space", F::unary(space)),
         ("split", F::udf(Split::new())),
-        ("split_part", F::ternary(udf_fn::split_part)),
+        ("split_part", F::ternary(builtin::split_part)),
         ("startswith", F::custom(startswith)),
         ("substr", F::custom(substr)),
         ("substring", F::custom(substr)),
-        ("substring_index", F::ternary(udf_fn::substr_index)),
+        ("substring_index", F::ternary(builtin::substr_index)),
         ("to_base32", F::udf(ToBase32::new())),
         ("to_binary", F::udf(ToBinary::new())),
         ("to_char", F::custom(to_char)),
         ("to_number", F::udf(ToNumber::new(false))),
         ("to_varchar", F::custom(to_char)),
-        ("translate", F::ternary(udf_fn::translate)),
+        ("translate", F::ternary(builtin::translate)),
         (
             "trim",
             F::custom(trim_function(|args| {
@@ -592,6 +592,6 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("unbase64", F::udf(Unbase64::new())),
         ("upper", F::custom(upper)),
         ("validate_utf8", F::custom(validate_utf8)),
-        ("strpos", F::binary(udf_fn::strpos)),
+        ("strpos", F::binary(builtin::strpos)),
     ]
 }

@@ -7,7 +7,7 @@ mod generator;
 mod grouping;
 mod helpers;
 mod join;
-mod partition_op;
+mod partition;
 mod pivot;
 mod project;
 mod recovery;

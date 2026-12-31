@@ -10,12 +10,12 @@ use sail_function::scalar::datetime::date_trunc::DateTrunc;
 use sail_function::scalar::datetime::next_day::NextDay;
 
 use crate::builtin::common::{FunctionContextInput, ScalarFunctionInput};
-use crate::builtin::datetime_utils::{
+use crate::builtin::scalar::datetime::utils::{
     cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz, with_session_timezone_label,
 };
 use crate::builtin::scalar::datetime::{calendar_date_argument, integer_part, session_timestamp};
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, call_udf, case_expr, cast, lit, private_cast, udf_fn};
+use crate::kernel::{BoundExpr, builtin, call_udf, case_expr, cast, lit, private_cast};
 
 pub(super) fn date_udf(
     mut input: ScalarFunctionInput,
@@ -53,7 +53,7 @@ pub(super) fn trunc(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr>
     let (date, part) = input.arguments.two()?;
     let date = date_part_argument(date, Some("day"), &input.function_context)?;
     Ok(cast(
-        udf_fn::date_trunc(trunc_part_conversion(part), date),
+        builtin::date_trunc(trunc_part_conversion(part), date),
         DataType::Date32,
     ))
 }

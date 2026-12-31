@@ -4,7 +4,6 @@ pub(crate) mod command;
 mod function;
 mod pivot;
 mod pushdown;
-pub(crate) mod replace_matching;
 mod source;
 
 pub use crate::services::function::{bind_function_request, discover_function_request};

@@ -35,7 +35,7 @@ axiom graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
   : graph.data_type.DataType → graph.data_type.DataType → RustM Bool
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperator> for sail_plan_core::graph::expression::BinaryOperator}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 69:22-69:31
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 70:22-70:31
     Visibility: public -/
 axiom graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
   :
@@ -43,7 +43,7 @@ axiom graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
     Bool
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnaryOperator> for sail_plan_core::graph::expression::UnaryOperator}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 52:22-52:31
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 53:22-53:31
     Visibility: public -/
 axiom graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator.eq
   :

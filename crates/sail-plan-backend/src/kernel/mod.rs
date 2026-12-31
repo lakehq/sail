@@ -9,8 +9,8 @@ mod input_file;
 mod join;
 mod misc;
 mod project;
+mod random;
 mod scan;
-mod seeded_random;
 mod sort;
 mod window;
 

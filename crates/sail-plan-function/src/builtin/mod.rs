@@ -10,7 +10,6 @@ use crate::builtin::common::ScalarFunction;
 
 mod aggregate;
 pub(crate) mod common;
-pub(crate) mod datetime_utils;
 mod generator;
 mod scalar;
 mod window;

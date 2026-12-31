@@ -15,9 +15,9 @@ use datafusion_expr::{Operator, Volatility};
 use sail_python_udf::udf::pyspark_udf::PySparkUDF;
 
 use crate::error::{PlanFunctionError, PlanFunctionResult};
+use crate::kernel::scalar::builtin;
 use crate::kernel::scalar::env::{KernelEnv, empty_arrow_schema, record_private_arg_use};
-use crate::kernel::scalar::ops::{binary, case_expr, is_null, like, lit, not};
-use crate::kernel::scalar::udf_fn;
+use crate::kernel::scalar::operator::{binary, case_expr, is_null, like, lit, not};
 
 /// Eagerly constructed physical expression handle returned by direct kernel combinators.
 /// Errors from infallible operator traits (`+`, `-`, `*`, `/`, etc.) are captured and returned
@@ -216,7 +216,7 @@ impl BoundExpr {
     }
 
     pub(crate) fn field(self, name: &str) -> Self {
-        udf_fn::get_field(self, lit(name))
+        builtin::get_field(self, lit(name))
     }
 
     #[expect(clippy::wrong_self_convention)]

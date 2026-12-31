@@ -7,6 +7,14 @@ use crate::error::{PlanError, PlanResult};
 use crate::graph::PlanGraph;
 use crate::graph::data_type::DataType;
 use crate::graph::deferred::Deferred;
+use crate::graph::expression::fragment::remap::{
+    map_case_branches, map_expression_id, map_expression_slice, map_grouping_sets,
+    map_optional_expression_id, map_sort_orders, map_window_boundary, remap_field_with_maps,
+    remap_optional_metadata_with_map, remap_single_data_type, remap_single_value,
+    remap_symbol_slice, require_data_type, require_function, require_symbol, require_value,
+};
+use crate::graph::expression::fragment::validate::are_expressions_below;
+use crate::graph::expression::fragment::{ExpressionFragment, ImportedFunctionBinding};
 use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression, ColumnReference,
     Expression, ExpressionKind, FunctionCall, FunctionSyntax, GetStructField,
@@ -14,14 +22,6 @@ use crate::graph::expression::{
     MultiAliasSyntax, SortOrderExpression, UnresolvedColumn, UpdateFields, WindowExpression,
     WindowFrame, WindowSpec,
 };
-use crate::graph::expression_fragment::remap::{
-    map_case_branches, map_expression_id, map_expression_slice, map_grouping_sets,
-    map_optional_expression_id, map_sort_orders, map_window_boundary, remap_field_with_maps,
-    remap_optional_metadata_with_map, remap_single_data_type, remap_single_value,
-    remap_symbol_slice, require_data_type, require_function, require_symbol, require_value,
-};
-use crate::graph::expression_fragment::validate::are_expressions_below;
-use crate::graph::expression_fragment::{ExpressionFragment, ImportedFunctionBinding};
 use crate::graph::id::{DataTypeId, ExpressionId, FunctionId, SiteId, SymbolId, ValueId};
 use crate::graph::origin::Origin;
 use crate::graph::resources::{

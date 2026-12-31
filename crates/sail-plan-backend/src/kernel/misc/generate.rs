@@ -16,15 +16,16 @@ use sail_function::scalar::array::array_item_with_position::ArrayItemWithPositio
 use sail_function::scalar::explode::MapExplodeEntry;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
-use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
-use sail_plan_core::graph::{Deferred, ExpressionKind, FunctionKind, Generate, PlanGraph};
+use sail_plan_core::graph::{
+    Deferred, ExpressionKind, FunctionKind, FunctionPrimitiveKey, Generate, PlanGraph,
+};
 
 use crate::arrow::require_symbol;
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::build_physical_expression;
 use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::project::project_to_schema;
-use crate::kernel::seeded_random::stage_seeded_random_calls;
+use crate::kernel::random::stage_seeded_random_calls;
 use crate::registry::{BoundFunctionLookup, FunctionKernels};
 
 /// Builds a standard DataFusion `UnnestExec` pipeline for Spark generator functions (`explode`,
@@ -65,7 +66,7 @@ pub(crate) fn build_generate_execution_plan(
         )));
     }
     let primitive_name = require_symbol(graph.symbols(), def.primitive.name)?;
-    if def.primitive.version != BUILTIN_PRIMITIVE_VERSION {
+    if def.primitive.version != FunctionPrimitiveKey::DEFAULT_VERSION {
         return Err(PlanBackendError::MissingKernel {
             name: primitive_name,
             version: def.primitive.version,

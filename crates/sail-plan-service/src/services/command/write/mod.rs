@@ -10,6 +10,7 @@ pub(crate) mod insert;
 pub(crate) mod load;
 pub(crate) mod merge;
 pub(crate) mod partition;
+pub(crate) mod replace;
 pub(crate) mod target;
 pub(crate) mod truncate;
 pub(crate) mod update;

@@ -25,7 +25,7 @@ use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, call_udf, cast, lit, not, try_cast, udf_fn, when};
+use crate::kernel::{BoundExpr, builtin, call_udf, cast, lit, not, try_cast, when};
 
 fn assert_true(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
@@ -408,7 +408,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("assert_true", F::custom(assert_true)),
         ("bitmap_bit_position", F::custom(bitmap_bit_position)),
         ("bitmap_bucket_number", F::custom(bitmap_bucket_number)),
-        ("bitmap_count", F::unary(udf_fn::spark_bitmap_count)),
+        ("bitmap_count", F::unary(builtin::spark_bitmap_count)),
         ("current_catalog", F::custom(current_catalog)),
         ("current_database", F::custom(current_database)),
         ("current_path", F::unknown("current_path")),

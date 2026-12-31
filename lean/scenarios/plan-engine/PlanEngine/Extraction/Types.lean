@@ -91,7 +91,7 @@ structure runtime.messages.ScanReadLookupRequest where
   snapshot_version : core.option.Option alloc.string.String
   candidate_indices : alloc.vec.Vec Std.U32
   filter_fragment : core.option.Option
-    sail_plan_core.graph.expression_fragment.ExpressionFragment
+    sail_plan_core.graph.expression.fragment.ExpressionFragment
 
 /-- [sail_plan_engine::runtime::messages::FunctionBindArgumentDescriptor]
     Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 217:0-223:1
@@ -102,7 +102,7 @@ structure runtime.messages.FunctionBindArgumentDescriptor where
   lambda_parameters : core.option.Option (alloc.vec.Vec alloc.string.String)
   literal_value : core.option.Option sail_plan_core.graph.value.TypedValue
   constant_fragment : core.option.Option
-    sail_plan_core.graph.expression_fragment.ExpressionFragment
+    sail_plan_core.graph.expression.fragment.ExpressionFragment
 
 /-- [sail_plan_engine::runtime::messages::FunctionBindLookupRequest]
     Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 193:0-213:1
@@ -161,11 +161,11 @@ inductive runtime.messages.SnapshotLookupSelector where
 | BranchOrTag : alloc.string.String → runtime.messages.SnapshotLookupSelector
 | VersionExpression :
   sail_plan_core.graph.id.ExpressionId →
-  sail_plan_core.graph.expression_fragment.ExpressionFragment →
+  sail_plan_core.graph.expression.fragment.ExpressionFragment →
   runtime.messages.SnapshotLookupSelector
 | TimestampExpression :
   sail_plan_core.graph.id.ExpressionId →
-  sail_plan_core.graph.expression_fragment.ExpressionFragment →
+  sail_plan_core.graph.expression.fragment.ExpressionFragment →
   runtime.messages.SnapshotLookupSelector
 
 /-- [sail_plan_engine::runtime::messages::SourceSchemaDescriptor]
@@ -202,7 +202,7 @@ inductive runtime.messages.SourceLookupSyntax where
 | TableFunction :
   alloc.vec.Vec alloc.string.String →
   core.option.Option
-    sail_plan_core.graph.expression_fragment.ExpressionFragment →
+    sail_plan_core.graph.expression.fragment.ExpressionFragment →
   alloc.vec.Vec (core.option.Option alloc.string.String) →
   alloc.vec.Vec runtime.messages.DecodedSourceOption →
   sail_plan_core.graph.id.RelationId →
@@ -280,7 +280,7 @@ structure runtime.messages.CommandPrepareResponse where
     Visibility: public -/
 structure runtime.messages.ScanReadLookupResponse where
   filter_statuses : alloc.vec.Vec
-    sail_plan_optimizer.physical.reads.FilterPushdownStatus
+    sail_plan_optimizer.physical.import_scan_reads.FilterPushdownStatus
   partition_count : Std.U32
 
 /-- [sail_plan_engine::runtime::messages::ResponsePayload]
@@ -568,7 +568,7 @@ inductive schedule.pipeline.state.EngineStage where
 | WaitScanReads :
   schedule.markers.Plan schedule.markers.LogicalInvariant →
   alloc.vec.Vec (schedule.pipeline.state.PendingWait
-    sail_plan_optimizer.physical.reads.ScanReadCandidate) →
+    sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate) →
   schedule.pipeline.state.EngineStage
 | CollectCommandPreparations :
   schedule.markers.Plan schedule.markers.SourcesPreparedMarker →

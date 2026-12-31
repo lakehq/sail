@@ -24,21 +24,22 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::string::btrim::BTrimFunc;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::builtin::datetime_utils::{
+use crate::builtin::is_spark_compatible_arrow_fixed_offset;
+use crate::builtin::scalar::datetime::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, with_timestamp_ntz_coercion,
 };
-use crate::builtin::is_spark_compatible_arrow_fixed_offset;
 use crate::builtin::scalar::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{
-    BoundExpr, call_higher_order, call_udf, cast, is_null, lit, not, or, private_cast, udf_fn, when,
+    BoundExpr, builtin, call_higher_order, call_udf, cast, is_null, lit, not, or, private_cast,
+    when,
 };
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (element, count) = input.arguments.two()?;
     let count = cast(count, DataType::Int64);
     let output_type = make_nullable_array_type(
-        &udf_fn::array_repeat(element.clone(), count.clone()).data_type()?,
+        &builtin::array_repeat(element.clone(), count.clone()).data_type()?,
     );
     array_repeat_with_nullable_element(element, count, output_type)
 }
@@ -51,7 +52,7 @@ fn array_repeat_with_nullable_element(
     let element_type = make_nullable_array_type(&element.data_type()?);
     let nullable_element = when(lit(true), cast(element, element_type)).end()?;
     Ok(cast(
-        udf_fn::array_repeat(nullable_element, count),
+        builtin::array_repeat(nullable_element, count),
         output_type,
     ))
 }
@@ -102,7 +103,7 @@ fn slice_expr(
     let length = cast(length, DataType::Int64);
     let end = start.clone() + length - lit(1_i64);
     Ok(cast(
-        udf_fn::array_slice(array, start, end, None),
+        builtin::array_slice(array, start, end, None),
         output_type,
     ))
 }
@@ -135,7 +136,7 @@ fn sort_array(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
             )));
         }
     };
-    Ok(udf_fn::array_sort(array, Some(sort), Some(nulls)))
+    Ok(builtin::array_sort(array, Some(sort), Some(nulls)))
 }
 
 fn array_append(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -146,7 +147,7 @@ fn array_append(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         &input.function_context.plan_config.session_timezone,
     )?;
     let array_input = cast_list_value_nullability(array.clone(), true)?;
-    let appended = udf_fn::array_append(array_input, element);
+    let appended = builtin::array_append(array_input, element);
     let output_type = with_list_value_nullability(&appended.data_type()?, true);
     let appended = cast(appended, output_type);
     when(array.is_not_null(), appended).end()
@@ -162,27 +163,27 @@ fn array_prepend(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let array = cast_list_value_nullability(array, true)?;
     when(
         array.clone().is_not_null(),
-        udf_fn::array_prepend(element, array),
+        builtin::array_prepend(element, array),
     )
     .end()
 }
 
 fn array_element(array: BoundExpr, element: BoundExpr) -> BoundExpr {
-    udf_fn::array_element(array, element + lit(1_i64))
+    builtin::array_element(array, element + lit(1_i64))
 }
 
 fn array_contains(array: BoundExpr, element: BoundExpr) -> PlanFunctionResult<BoundExpr> {
     Ok(call_udf(
         ScalarUDF::from(CoalesceFunc::new()),
         vec![
-            udf_fn::array_has(array.clone(), element),
+            builtin::array_has(array.clone(), element),
             when(array.is_not_null(), lit(false)).end()?,
         ],
     ))
 }
 
 fn array_contains_all(array: BoundExpr, element: BoundExpr) -> BoundExpr {
-    udf_fn::nvl(udf_fn::array_has_all(array, element), lit(false))
+    builtin::nvl(builtin::array_has_all(array, element), lit(false))
 }
 
 fn array_insert(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -195,7 +196,7 @@ fn array_insert(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let array_input = cast_list_value_nullability(array.clone(), true)?;
     let output_type = array_update_output_type(&array_input, &value)?;
     let array_input = cast(array_input, output_type.clone());
-    let array_len = cast(udf_fn::array_length(array.clone()), DataType::Int64);
+    let array_len = cast(builtin::array_length(array.clone()), DataType::Int64);
 
     let pos_from_zero = when(position.clone().gt(lit(0)), position.clone() - lit(1))
         .when(
@@ -218,7 +219,7 @@ fn array_insert(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         .when(pos_from_zero.clone().is_null(), zero_index_error)
         .when(
             pos_from_zero.clone().lt(lit(0)),
-            udf_fn::array_concat(vec![
+            builtin::array_concat(vec![
                 array_repeat_with_nullable_element(value.clone(), lit(1), output_type.clone())?,
                 array_repeat_with_nullable_element(
                     lit(ScalarValue::Null),
@@ -230,16 +231,16 @@ fn array_insert(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         )
         .when(
             pos_from_zero.clone().eq(lit(0)),
-            udf_fn::array_prepend(value.clone(), array_input.clone()),
+            builtin::array_prepend(value.clone(), array_input.clone()),
         )
         .when(
             pos_from_zero
                 .clone()
                 .between(lit(1), array_len.clone() - lit(1)),
-            udf_fn::array_concat(vec![
-                udf_fn::array_slice(array_input.clone(), lit(1), pos_from_zero.clone(), None),
+            builtin::array_concat(vec![
+                builtin::array_slice(array_input.clone(), lit(1), pos_from_zero.clone(), None),
                 array_repeat_with_nullable_element(value.clone(), lit(1), output_type.clone())?,
-                udf_fn::array_slice(
+                builtin::array_slice(
                     array_input.clone(),
                     pos_from_zero.clone() + lit(1),
                     array_len.clone(),
@@ -249,11 +250,11 @@ fn array_insert(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         )
         .when(
             pos_from_zero.clone().eq(array_len.clone()),
-            udf_fn::array_append(array_input.clone(), value.clone()),
+            builtin::array_append(array_input.clone(), value.clone()),
         )
         .when(
             pos_from_zero.clone().gt(array_len.clone()),
-            udf_fn::array_concat(vec![
+            builtin::array_concat(vec![
                 array_input,
                 array_repeat_with_nullable_element(
                     lit(ScalarValue::Null),
@@ -280,12 +281,12 @@ fn arrays_overlap(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let left = cast(left, nullable_array_type.clone());
     let right = cast(right, nullable_array_type.clone());
     let same_type_null_only_array = cast(
-        udf_fn::make_array(vec![lit(ScalarValue::Null)]),
+        builtin::make_array(vec![lit(ScalarValue::Null)]),
         nullable_array_type,
     );
 
-    let left_has_null = udf_fn::array_has_any(left.clone(), same_type_null_only_array.clone());
-    let right_has_null = udf_fn::array_has_any(right.clone(), same_type_null_only_array);
+    let left_has_null = builtin::array_has_any(left.clone(), same_type_null_only_array.clone());
+    let right_has_null = builtin::array_has_any(right.clone(), same_type_null_only_array);
 
     when(
         or(is_null(left.clone()), is_null(right.clone())),
@@ -294,11 +295,11 @@ fn arrays_overlap(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     .when(
         or(left_has_null, right_has_null),
         or(
-            udf_fn::array_has_any(array_compact(left.clone()), array_compact(right.clone())),
+            builtin::array_has_any(array_compact(left.clone()), array_compact(right.clone())),
             lit(ScalarValue::Null),
         ),
     )
-    .when(lit(true), udf_fn::array_has_any(left, right))
+    .when(lit(true), builtin::array_has_any(left, right))
     .end()
 }
 
@@ -312,13 +313,13 @@ fn flatten(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let nullable_array = cast(array, nullable_array_type.clone());
 
     let same_type_null_only_array = cast(
-        udf_fn::make_array(vec![lit(ScalarValue::Null)]),
+        builtin::make_array(vec![lit(ScalarValue::Null)]),
         nullable_array_type,
     );
 
-    let array_has_null = udf_fn::array_has_any(nullable_array.clone(), same_type_null_only_array);
+    let array_has_null = builtin::array_has_any(nullable_array.clone(), same_type_null_only_array);
 
-    when(not(array_has_null), udf_fn::flatten(nullable_array)).end()
+    when(not(array_has_null), builtin::flatten(nullable_array)).end()
 }
 
 fn sequence_timestamp_ltz_cast(argument: BoundExpr, timezone: &Arc<str>) -> BoundExpr {
@@ -432,7 +433,7 @@ fn array_update_output_type(
     array: &BoundExpr,
     element: &BoundExpr,
 ) -> PlanFunctionResult<DataType> {
-    let updated = udf_fn::array_append(array.clone(), element.clone());
+    let updated = builtin::array_append(array.clone(), element.clone());
     Ok(with_list_value_nullability(&updated.data_type()?, true))
 }
 
@@ -542,11 +543,11 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
             F::custom(with_array_element_timestamp_ntz_coercion(array_contains)),
         ),
         ("array_contains_all", F::binary(array_contains_all)),
-        ("array_distinct", F::unary(udf_fn::array_distinct)),
+        ("array_distinct", F::unary(builtin::array_distinct)),
         (
             "array_except",
             F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
-                Ok(udf_fn::array_except(left, right))
+                Ok(builtin::array_except(left, right))
             })),
         ),
         ("array_insert", F::custom(array_insert)),
@@ -577,18 +578,18 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         (
             "array_remove",
             F::custom(with_array_element_timestamp_ntz_coercion(
-                |array, element| Ok(udf_fn::array_remove_all(array, element)),
+                |array, element| Ok(builtin::array_remove_all(array, element)),
             )),
         ),
         ("array_repeat", F::custom(array_repeat)),
         (
             "array_size",
-            F::unary(|array| cast(udf_fn::array_length(array), DataType::Int32)),
+            F::unary(|array| cast(builtin::array_length(array), DataType::Int32)),
         ),
         (
             "array_union",
             F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
-                Ok(udf_fn::array_union(left, right))
+                Ok(builtin::array_union(left, right))
             })),
         ),
         ("arrays_overlap", F::custom(arrays_overlap)),

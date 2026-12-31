@@ -4,7 +4,7 @@ mod exists;
 mod filter;
 mod grouping;
 mod helpers;
-mod in_simplify;
+mod in_predicate;
 mod in_subquery;
 mod join;
 mod lateral;
@@ -34,7 +34,7 @@ use crate::logical::rewrite_subqueries::helpers::{
     SubqueryRewriteContext, build_join_schema, combine_optional_filters,
     expressions_contain_subquery, project_to_attributes, sort_orders_contain_subquery,
 };
-use crate::logical::rewrite_subqueries::in_simplify::{
+use crate::logical::rewrite_subqueries::in_predicate::{
     expressions_contain_in_subquery, push_not_into_in_subquery_expr, simplify_in_predicate_expr,
 };
 use crate::logical::rewrite_subqueries::join::{

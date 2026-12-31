@@ -26,8 +26,8 @@ use crate::builtin::common::{AggFunctionInput, extract_arguments_and_ignore_null
 use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::scalar::BoundExprValue;
 use crate::kernel::{
-    AggregatePlan, BoundExpr, call_higher_order, call_udf, case_expr, cast, lambda, lambda_var,
-    lit, try_cast, udf_fn, when,
+    AggregatePlan, BoundExpr, builtin, call_higher_order, call_udf, case_expr, cast, lambda,
+    lambda_var, lit, try_cast, when,
 };
 
 pub(crate) fn coerce_string_sum_arguments(
@@ -350,7 +350,7 @@ fn normalize_vector_aggregate_argument(arg: BoundExpr) -> PlanFunctionResult<Bou
     };
     let parameter = "__sail_vector_aggregate_element".to_string();
     let variable = lambda_var(parameter.clone(), Some(field));
-    let body = when(udf_fn::isnan(variable.clone()), lit(f32::NAN))
+    let body = when(builtin::isnan(variable.clone()), lit(f32::NAN))
         .when(variable.clone().eq(lit(0.0f32)), lit(0.0f32))
         .otherwise(variable)?;
     Ok(call_higher_order(
@@ -447,7 +447,7 @@ fn normalize_nan_and_zero(arg: BoundExpr) -> PlanFunctionResult<BoundExpr> {
         ),
         _ => return Ok(arg),
     };
-    when(udf_fn::isnan(arg.clone()), lit(nan))
+    when(builtin::isnan(arg.clone()), lit(nan))
         .when(arg.clone().eq(lit(zero.clone())), lit(zero))
         .otherwise(arg)
 }

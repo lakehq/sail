@@ -12,16 +12,16 @@ use crate::error::{PlanError, PlanResult};
 use crate::graph::context::PlanContext;
 use crate::graph::data_type::{Attribute, DataType, Field, RelationSchema};
 use crate::graph::deferred::Deferred;
-use crate::graph::expression::{Expression, ExpressionKind, ExpressionProperties};
-use crate::graph::expression_fragment::extract::extract_expression_fragment;
-use crate::graph::expression_fragment::import::{
+use crate::graph::expression::fragment::extract::extract_expression_fragment;
+use crate::graph::expression::fragment::import::{
     import_expression_fragment, import_external_function_binding,
 };
-use crate::graph::expression_fragment::remap::{
+use crate::graph::expression::fragment::remap::{
     copy_metadata, mark_reachable_types_from_id, mark_reachable_values_from_id,
     remap_data_type_with_optional_map, remap_value_with_optional_map,
 };
-use crate::graph::expression_fragment::validate::validate_fragment;
+use crate::graph::expression::fragment::validate::validate_fragment;
+use crate::graph::expression::{Expression, ExpressionKind, ExpressionProperties};
 use crate::graph::id::{DataTypeId, ExpressionId, FunctionId, RelationId, SymbolId, ValueId};
 use crate::graph::origin::Origin;
 use crate::graph::relation::{Empty, Relation, RelationKind};

@@ -1480,42 +1480,42 @@ def analysis.desugar.scope.require_scope
         analysis.desugar.scope.ScopeInfo.Insts.CoreCloneClone.clone scope
       ok (core.result.Result.Ok si)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::wrap_partition_op_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 318:0-335:1 -/
-def analysis.desugar.partition_op.wrap_partition_op_relation
+/-- [sail_plan_analyzer::analysis::desugar::partition::wrap_partition_op_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 318:0-335:1 -/
+def analysis.desugar.partition.wrap_partition_op_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
-  (kind : analysis.desugar.partition_op.PartitionOpKind)
+  (kind : analysis.desugar.partition.PartitionOpKind)
   (column_name : sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   match kind with
-  | analysis.desugar.partition_op.PartitionOpKind.SparkPartitionId =>
+  | analysis.desugar.partition.PartitionOpKind.SparkPartitionId =>
     let r ←
       sail_plan_core.graph.relation.Relation.new
         (sail_plan_core.graph.relation.RelationKind.SparkPartitionId
         { input, column_name }) origin
     sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph r
-  | analysis.desugar.partition_op.PartitionOpKind.MonotonicId =>
+  | analysis.desugar.partition.PartitionOpKind.MonotonicId =>
     let r ←
       sail_plan_core.graph.relation.Relation.new
         (sail_plan_core.graph.relation.RelationKind.MonotonicId
         { input, column_name }) origin
     sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph r
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::wrap_partition_op_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 312:4-316:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::wrap_partition_op_list]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 312:4-316:1 -/
 @[rust_loop_body]
-def analysis.desugar.partition_op.wrap_partition_op_list_loop.body
+def analysis.desugar.partition.wrap_partition_op_list_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : alloc.vec.into_iter.IntoIter
-  (analysis.desugar.partition_op.PartitionOpKind ×
+  (analysis.desugar.partition.PartitionOpKind ×
   sail_plan_core.graph.id.SymbolId)) (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId) :
   RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
-    (analysis.desugar.partition_op.PartitionOpKind ×
+    (analysis.desugar.partition.PartitionOpKind ×
     sail_plan_core.graph.id.SymbolId)) × sail_plan_core.graph.PlanGraph ×
     sail_plan_core.graph.id.RelationId) ((core.result.Result
     sail_plan_core.graph.id.RelationId sail_plan_core.error.PlanError) ×
@@ -1528,7 +1528,7 @@ def analysis.desugar.partition_op.wrap_partition_op_list_loop.body
   | core.option.Option.Some p =>
     let (kind, column_name) := p
     let (r, graph1) ←
-      analysis.desugar.partition_op.wrap_partition_op_relation graph input kind
+      analysis.desugar.partition.wrap_partition_op_relation graph input kind
         column_name origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -1541,12 +1541,12 @@ def analysis.desugar.partition_op.wrap_partition_op_list_loop.body
           sail_plan_core.error.PlanError) residual
       ok (done (r1, graph1))
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::wrap_partition_op_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 312:4-316:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::wrap_partition_op_list]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 312:4-316:1 -/
 @[rust_loop]
-def analysis.desugar.partition_op.wrap_partition_op_list_loop
+def analysis.desugar.partition.wrap_partition_op_list_loop
   (iter : alloc.vec.into_iter.IntoIter
-  (analysis.desugar.partition_op.PartitionOpKind ×
+  (analysis.desugar.partition.PartitionOpKind ×
   sail_plan_core.graph.id.SymbolId)) (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -1555,16 +1555,16 @@ def analysis.desugar.partition_op.wrap_partition_op_list_loop
   := do
   loop
     (fun (iter1, graph1, input1) =>
-      analysis.desugar.partition_op.wrap_partition_op_list_loop.body origin
-      iter1 graph1 input1)
+      analysis.desugar.partition.wrap_partition_op_list_loop.body origin iter1
+      graph1 input1)
     (iter, graph, input)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::wrap_partition_op_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 306:0-316:1 -/
-def analysis.desugar.partition_op.wrap_partition_op_list
+/-- [sail_plan_analyzer::analysis::desugar::partition::wrap_partition_op_list]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 306:0-316:1 -/
+def analysis.desugar.partition.wrap_partition_op_list
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
-  (ops : alloc.vec.Vec (analysis.desugar.partition_op.PartitionOpKind ×
+  (ops : alloc.vec.Vec (analysis.desugar.partition.PartitionOpKind ×
   sail_plan_core.graph.id.SymbolId))
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
@@ -1573,12 +1573,12 @@ def analysis.desugar.partition_op.wrap_partition_op_list
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       ops
-  analysis.desugar.partition_op.wrap_partition_op_list_loop iter graph input
+  analysis.desugar.partition.wrap_partition_op_list_loop iter graph input
     origin
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::intern_partition_op_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 368:0-372:1 -/
-def analysis.desugar.partition_op.intern_partition_op_column_name
+/-- [sail_plan_analyzer::analysis::desugar::partition::intern_partition_op_column_name]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 368:0-372:1 -/
+def analysis.desugar.partition.intern_partition_op_column_name
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
@@ -1590,26 +1590,26 @@ def analysis.desugar.partition_op.intern_partition_op_column_name
   let s ← alloc.string.String.as_str name1
   sail_plan_core.graph.builder.PlanGraph.intern_symbol graph s
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::desugar::partition_op::PartitionOpKind> for sail_plan_analyzer::analysis::desugar::partition_op::PartitionOpKind}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 21:22-21:31
+/-- [sail_plan_analyzer::analysis::desugar::partition::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::desugar::partition::PartitionOpKind> for sail_plan_analyzer::analysis::desugar::partition::PartitionOpKind}::eq]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 21:22-21:31
     Visibility: public -/
 def
-  analysis.desugar.partition_op.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind.eq
-  (self : analysis.desugar.partition_op.PartitionOpKind)
-  (other : analysis.desugar.partition_op.PartitionOpKind) :
+  analysis.desugar.partition.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind.eq
+  (self : analysis.desugar.partition.PartitionOpKind)
+  (other : analysis.desugar.partition.PartitionOpKind) :
   RustM Bool
   := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
   ok (self1 = other1)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::find_existing_partition_op]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 359:4-366:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::find_existing_partition_op]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 359:4-366:1 -/
 @[rust_loop_body]
-def analysis.desugar.partition_op.find_existing_partition_op_loop.body
-  (ops : Slice (analysis.desugar.partition_op.PartitionOpKind ×
+def analysis.desugar.partition.find_existing_partition_op_loop.body
+  (ops : Slice (analysis.desugar.partition.PartitionOpKind ×
   sail_plan_core.graph.id.SymbolId))
-  (kind : analysis.desugar.partition_op.PartitionOpKind) (i : Std.Usize) :
+  (kind : analysis.desugar.partition.PartitionOpKind) (i : Std.Usize) :
   RustM (ControlFlow Std.Usize (core.option.Option
     sail_plan_core.graph.id.SymbolId))
   := do
@@ -1618,7 +1618,7 @@ def analysis.desugar.partition_op.find_existing_partition_op_loop.body
   then
     let (pok, si) ← Slice.index_usize ops i
     let b ←
-      analysis.desugar.partition_op.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind.eq
+      analysis.desugar.partition.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind.eq
         pok kind
     if b
     then ok (done (core.option.Option.Some si))
@@ -1626,39 +1626,37 @@ def analysis.desugar.partition_op.find_existing_partition_op_loop.body
          ok (cont i2)
   else ok (done core.option.Option.None)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::find_existing_partition_op]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 359:4-366:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::find_existing_partition_op]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 359:4-366:1 -/
 @[rust_loop]
-def analysis.desugar.partition_op.find_existing_partition_op_loop
-  (ops : Slice (analysis.desugar.partition_op.PartitionOpKind ×
+def analysis.desugar.partition.find_existing_partition_op_loop
+  (ops : Slice (analysis.desugar.partition.PartitionOpKind ×
   sail_plan_core.graph.id.SymbolId))
-  (kind : analysis.desugar.partition_op.PartitionOpKind) (i : Std.Usize) :
+  (kind : analysis.desugar.partition.PartitionOpKind) (i : Std.Usize) :
   RustM (core.option.Option sail_plan_core.graph.id.SymbolId)
   := do
   loop
-    (fun i1 =>
-      analysis.desugar.partition_op.find_existing_partition_op_loop.body ops
-      kind i1)
+    (fun i1 => analysis.desugar.partition.find_existing_partition_op_loop.body
+      ops kind i1)
     i
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::find_existing_partition_op]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 354:0-366:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::find_existing_partition_op]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 354:0-366:1 -/
 @[reducible]
-def analysis.desugar.partition_op.find_existing_partition_op
-  (ops : Slice (analysis.desugar.partition_op.PartitionOpKind ×
+def analysis.desugar.partition.find_existing_partition_op
+  (ops : Slice (analysis.desugar.partition.PartitionOpKind ×
   sail_plan_core.graph.id.SymbolId))
-  (kind : analysis.desugar.partition_op.PartitionOpKind) :
+  (kind : analysis.desugar.partition.PartitionOpKind) :
   RustM (core.option.Option sail_plan_core.graph.id.SymbolId)
   := do
-  analysis.desugar.partition_op.find_existing_partition_op_loop ops kind
-    0#usize
+  analysis.desugar.partition.find_existing_partition_op_loop ops kind 0#usize
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::classify_partition_op_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 337:0-352:1 -/
-def analysis.desugar.partition_op.classify_partition_op_call
+/-- [sail_plan_analyzer::analysis::desugar::partition::classify_partition_op_call]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 337:0-352:1 -/
+def analysis.desugar.partition.classify_partition_op_call
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
-  RustM (core.option.Option analysis.desugar.partition_op.PartitionOpKind)
+  RustM (core.option.Option analysis.desugar.partition.PartitionOpKind)
   := do
   match call.function with
   | sail_plan_core.graph.deferred.Deferred.Pending «syntax» =>
@@ -1680,7 +1678,7 @@ def analysis.desugar.partition_op.classify_partition_op_call
         if b
         then
           ok (core.option.Option.Some
-            analysis.desugar.partition_op.PartitionOpKind.SparkPartitionId)
+            analysis.desugar.partition.PartitionOpKind.SparkPartitionId)
         else
           let b1 ←
             core.str.Str.eq_ignore_ascii_case val (toStr
@@ -1688,27 +1686,27 @@ def analysis.desugar.partition_op.classify_partition_op_call
           if b1
           then
             ok (core.option.Option.Some
-              analysis.desugar.partition_op.PartitionOpKind.MonotonicId)
+              analysis.desugar.partition.PartitionOpKind.MonotonicId)
           else ok core.option.Option.None
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-          analysis.desugar.partition_op.PartitionOpKind residual
+          analysis.desugar.partition.PartitionOpKind residual
   | sail_plan_core.graph.deferred.Deferred.Ready _ =>
     ok core.option.Option.None
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::partition_op::ExtractPartitionOpsRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 41:4-66:5
+/-- [sail_plan_analyzer::analysis::desugar::partition::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::partition::ExtractPartitionOpsRewriter}::rewrite]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 41:4-66:5
     Visibility: public -/
 def
-  analysis.desugar.partition_op.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
-  (self : analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+  analysis.desugar.partition.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+  (self : analysis.desugar.partition.ExtractPartitionOpsRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
   (expression : sail_plan_core.graph.expression.Expression)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter ×
+    analysis.desugar.partition.ExtractPartitionOpsRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   match expression.kind with
@@ -1777,7 +1775,7 @@ def
     if b
     then
       let o ←
-        analysis.desugar.partition_op.classify_partition_op_call graph call
+        analysis.desugar.partition.classify_partition_op_call graph call
       match o with
       | core.option.Option.None =>
         let (r, graph1) ←
@@ -1789,13 +1787,13 @@ def
         then
           let s ← alloc.vec.Vec.as_slice self.ops
           let o1 ←
-            analysis.desugar.partition_op.find_existing_partition_op s kind
+            analysis.desugar.partition.find_existing_partition_op s kind
           match o1 with
           | core.option.Option.None =>
             let i ← alloc.vec.Vec.len self.ops
             let (r, graph1) ←
-              analysis.desugar.partition_op.intern_partition_op_column_name
-                graph i
+              analysis.desugar.partition.intern_partition_op_column_name graph
+                i
             let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
             match cf with
             | core.ops.control_flow.ControlFlow.Continue val =>
@@ -1819,8 +1817,7 @@ def
         else
           let i ← alloc.vec.Vec.len self.ops
           let (r, graph1) ←
-            analysis.desugar.partition_op.intern_partition_op_column_name graph
-              i
+            analysis.desugar.partition.intern_partition_op_column_name graph i
           let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
@@ -1942,32 +1939,32 @@ def
         graph expression.kind mapped expression.origin
     ok (r, self, graph1)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::partition_op::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::partition_op::ExtractPartitionOpsRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 40:0-67:1 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::partition::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::partition::ExtractPartitionOpsRewriter}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 40:0-67:1 -/
 @[reducible]
 def
-  analysis.desugar.partition_op.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+  analysis.desugar.partition.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
   : sail_plan_core.rewrite.expression.ExpressionRewriter
-  analysis.desugar.partition_op.ExtractPartitionOpsRewriter := {
+  analysis.desugar.partition.ExtractPartitionOpsRewriter := {
   rewrite :=
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+    analysis.desugar.partition.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
 }
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::rewrite_expr_list_partition_ops]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 300:4-304:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::rewrite_expr_list_partition_ops]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 300:4-304:1 -/
 @[rust_loop_body]
-def analysis.desugar.partition_op.rewrite_expr_list_partition_ops_loop.body
+def analysis.desugar.partition.rewrite_expr_list_partition_ops_loop.body
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
   (graph : sail_plan_core.graph.PlanGraph)
-  (rewriter : analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+  (rewriter : analysis.desugar.partition.ExtractPartitionOpsRewriter)
   (out : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
   RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
     sail_plan_core.graph.id.ExpressionId) × sail_plan_core.graph.PlanGraph ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter × (alloc.vec.Vec
+    analysis.desugar.partition.ExtractPartitionOpsRewriter × (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId)) ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter))
+    analysis.desugar.partition.ExtractPartitionOpsRewriter))
   := do
   let (o, iter1) ←
     alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
@@ -1977,7 +1974,7 @@ def analysis.desugar.partition_op.rewrite_expr_list_partition_ops_loop.body
   | core.option.Option.Some expr =>
     let (r, graph1, rewriter1) ←
       sail_plan_core.rewrite.expression.rewrite_expression
-        analysis.desugar.partition_op.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+        analysis.desugar.partition.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
         graph expr false rewriter
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -1991,35 +1988,35 @@ def analysis.desugar.partition_op.rewrite_expr_list_partition_ops_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done (r1, graph1, rewriter1))
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::rewrite_expr_list_partition_ops]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 300:4-304:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::rewrite_expr_list_partition_ops]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 300:4-304:1 -/
 @[rust_loop]
-def analysis.desugar.partition_op.rewrite_expr_list_partition_ops_loop
+def analysis.desugar.partition.rewrite_expr_list_partition_ops_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
   (graph : sail_plan_core.graph.PlanGraph)
-  (rewriter : analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+  (rewriter : analysis.desugar.partition.ExtractPartitionOpsRewriter)
   (out : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
   RustM ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+    analysis.desugar.partition.ExtractPartitionOpsRewriter)
   := do
   loop
     (fun (iter1, graph1, rewriter1, out1) =>
-      analysis.desugar.partition_op.rewrite_expr_list_partition_ops_loop.body
+      analysis.desugar.partition.rewrite_expr_list_partition_ops_loop.body
       iter1 graph1 rewriter1 out1)
     (iter, graph, rewriter, out)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::rewrite_expr_list_partition_ops]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 294:0-304:1 -/
-def analysis.desugar.partition_op.rewrite_expr_list_partition_ops
+/-- [sail_plan_analyzer::analysis::desugar::partition::rewrite_expr_list_partition_ops]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 294:0-304:1 -/
+def analysis.desugar.partition.rewrite_expr_list_partition_ops
   (graph : sail_plan_core.graph.PlanGraph)
   (expressions : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (rewriter : analysis.desugar.partition_op.ExtractPartitionOpsRewriter) :
+  (rewriter : analysis.desugar.partition.ExtractPartitionOpsRewriter) :
   RustM ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+    analysis.desugar.partition.ExtractPartitionOpsRewriter)
   := do
   let i ← alloc.vec.Vec.len expressions
   let out ←
@@ -2027,42 +2024,42 @@ def analysis.desugar.partition_op.rewrite_expr_list_partition_ops
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       expressions
-  analysis.desugar.partition_op.rewrite_expr_list_partition_ops_loop iter graph
+  analysis.desugar.partition.rewrite_expr_list_partition_ops_loop iter graph
     rewriter out
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 172:0-193:1 -/
-def analysis.desugar.partition_op.extract_partition_ops_from_aggregate
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_aggregate]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 172:0-193:1 -/
+def analysis.desugar.partition.extract_partition_ops_from_aggregate
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (aggregates : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result
-    analysis.desugar.partition_op.ExtractedAggregatePartitionOps
+    analysis.desugar.partition.ExtractedAggregatePartitionOps
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let v ←
-    alloc.vec.Vec.new (analysis.desugar.partition_op.PartitionOpKind ×
+    alloc.vec.Vec.new (analysis.desugar.partition.PartitionOpKind ×
       sail_plan_core.graph.id.SymbolId)
   let (r, graph1, rewriter) ←
-    analysis.desugar.partition_op.rewrite_expr_list_partition_ops graph
-      grouping { ops := v, reuse_existing := true }
+    analysis.desugar.partition.rewrite_expr_list_partition_ops graph grouping
+      { ops := v, reuse_existing := true }
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (r1, graph2, rewriter1) ←
-      analysis.desugar.partition_op.rewrite_expr_list_partition_ops graph1
+      analysis.desugar.partition.rewrite_expr_list_partition_ops graph1
         aggregates rewriter
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       let extracted_ops ←
         alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone
-          (analysis.desugar.partition_op.PartitionOpKind ×
+          (analysis.desugar.partition.PartitionOpKind ×
           sail_plan_core.graph.id.SymbolId)) rewriter1.ops
       let (r2, graph3) ←
-        analysis.desugar.partition_op.wrap_partition_op_list graph2 input
+        analysis.desugar.partition.wrap_partition_op_list graph2 input
           rewriter1.ops origin
       let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
       match cf2 with
@@ -2073,19 +2070,19 @@ def analysis.desugar.partition_op.extract_partition_ops_from_aggregate
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r3 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            analysis.desugar.partition_op.ExtractedAggregatePartitionOps
+            analysis.desugar.partition.ExtractedAggregatePartitionOps
             (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
         ok (r3, graph3)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r2 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          analysis.desugar.partition_op.ExtractedAggregatePartitionOps
+          analysis.desugar.partition.ExtractedAggregatePartitionOps
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (r2, graph2)
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        analysis.desugar.partition_op.ExtractedAggregatePartitionOps
+        analysis.desugar.partition.ExtractedAggregatePartitionOps
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
     ok (r1, graph1)
 
@@ -16080,25 +16077,25 @@ def analysis.desugar.scope.ScopeInfo.empty
   let v ← alloc.vec.Vec.new analysis.desugar.scope.ScopedColumn
   ok { columns := v, transparent_parent := core.option.Option.None }
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::rewrite_project_partition_ops]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 262:4-292:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::rewrite_project_partition_ops]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 262:4-292:1 -/
 @[rust_loop_body]
-def analysis.desugar.partition_op.rewrite_project_partition_ops_loop.body
+def analysis.desugar.partition.rewrite_project_partition_ops_loop.body
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_core.graph.expression.SelectItem)
   (graph : sail_plan_core.graph.PlanGraph)
-  (rewriter : analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+  (rewriter : analysis.desugar.partition.ExtractPartitionOpsRewriter)
   (out_items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
   (idx : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
     sail_plan_core.graph.expression.SelectItem) ×
     sail_plan_core.graph.PlanGraph ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter × (alloc.vec.Vec
+    analysis.desugar.partition.ExtractPartitionOpsRewriter × (alloc.vec.Vec
     sail_plan_core.graph.expression.SelectItem) × Std.Usize)
     ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.expression.SelectItem) sail_plan_core.error.PlanError)
     × sail_plan_core.graph.PlanGraph ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter))
+    analysis.desugar.partition.ExtractPartitionOpsRewriter))
   := do
   let (o, iter1) ←
     alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
@@ -16112,7 +16109,7 @@ def analysis.desugar.partition_op.rewrite_project_partition_ops_loop.body
       let before_ops ← alloc.vec.Vec.len rewriter.ops
       let (r, graph1, rewriter1) ←
         sail_plan_core.rewrite.expression.rewrite_expression
-          analysis.desugar.partition_op.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+          analysis.desugar.partition.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
           graph expression false rewriter
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
@@ -16170,37 +16167,37 @@ def analysis.desugar.partition_op.rewrite_project_partition_ops_loop.body
       let idx1 ← idx + 1#usize
       ok (cont (iter1, graph, rewriter, out_items1, idx1))
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::rewrite_project_partition_ops]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 262:4-292:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::rewrite_project_partition_ops]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 262:4-292:1 -/
 @[rust_loop]
-def analysis.desugar.partition_op.rewrite_project_partition_ops_loop
+def analysis.desugar.partition.rewrite_project_partition_ops_loop
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_core.graph.expression.SelectItem)
   (graph : sail_plan_core.graph.PlanGraph)
-  (rewriter : analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+  (rewriter : analysis.desugar.partition.ExtractPartitionOpsRewriter)
   (out_items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
   (idx : Std.Usize) :
   RustM ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.expression.SelectItem) sail_plan_core.error.PlanError)
     × sail_plan_core.graph.PlanGraph ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+    analysis.desugar.partition.ExtractPartitionOpsRewriter)
   := do
   loop
     (fun (iter1, graph1, rewriter1, out_items1, idx1) =>
-      analysis.desugar.partition_op.rewrite_project_partition_ops_loop.body
-      iter1 graph1 rewriter1 out_items1 idx1)
+      analysis.desugar.partition.rewrite_project_partition_ops_loop.body iter1
+      graph1 rewriter1 out_items1 idx1)
     (iter, graph, rewriter, out_items, idx)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::rewrite_project_partition_ops]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 255:0-292:1 -/
-def analysis.desugar.partition_op.rewrite_project_partition_ops
+/-- [sail_plan_analyzer::analysis::desugar::partition::rewrite_project_partition_ops]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 255:0-292:1 -/
+def analysis.desugar.partition.rewrite_project_partition_ops
   (graph : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
-  (rewriter : analysis.desugar.partition_op.ExtractPartitionOpsRewriter) :
+  (rewriter : analysis.desugar.partition.ExtractPartitionOpsRewriter) :
   RustM ((core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.expression.SelectItem) sail_plan_core.error.PlanError)
     × sail_plan_core.graph.PlanGraph ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+    analysis.desugar.partition.ExtractPartitionOpsRewriter)
   := do
   let i ← alloc.vec.Vec.len items
   let out_items ←
@@ -16208,12 +16205,12 @@ def analysis.desugar.partition_op.rewrite_project_partition_ops
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       items
-  analysis.desugar.partition_op.rewrite_project_partition_ops_loop iter graph
+  analysis.desugar.partition.rewrite_project_partition_ops_loop iter graph
     rewriter out_items 0#usize
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_project]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 157:0-170:1 -/
-def analysis.desugar.partition_op.extract_partition_ops_from_project
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_project]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 157:0-170:1 -/
+def analysis.desugar.partition.extract_partition_ops_from_project
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
@@ -16223,16 +16220,16 @@ def analysis.desugar.partition_op.extract_partition_ops_from_project
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let v ←
-    alloc.vec.Vec.new (analysis.desugar.partition_op.PartitionOpKind ×
+    alloc.vec.Vec.new (analysis.desugar.partition.PartitionOpKind ×
       sail_plan_core.graph.id.SymbolId)
   let (r, graph1, rewriter) ←
-    analysis.desugar.partition_op.rewrite_project_partition_ops graph items
+    analysis.desugar.partition.rewrite_project_partition_ops graph items
       { ops := v, reuse_existing := false }
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (r1, graph2) ←
-      analysis.desugar.partition_op.wrap_partition_op_list graph1 input
+      analysis.desugar.partition.wrap_partition_op_list graph1 input
         rewriter.ops origin
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
@@ -16366,9 +16363,9 @@ def analysis.desugar.generator.expression_contains_generator
       graph root { found := false }
   ok visitor.found
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_single_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 126:0-139:1 -/
-def analysis.desugar.partition_op.extract_partition_ops_from_single_expr
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_single_expr]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 126:0-139:1 -/
+def analysis.desugar.partition.extract_partition_ops_from_single_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -16378,17 +16375,17 @@ def analysis.desugar.partition_op.extract_partition_ops_from_single_expr
     sail_plan_core.graph.PlanGraph)
   := do
   let v ←
-    alloc.vec.Vec.new (analysis.desugar.partition_op.PartitionOpKind ×
+    alloc.vec.Vec.new (analysis.desugar.partition.PartitionOpKind ×
       sail_plan_core.graph.id.SymbolId)
   let (r, graph1, rewriter) ←
     sail_plan_core.rewrite.expression.rewrite_expression
-      analysis.desugar.partition_op.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+      analysis.desugar.partition.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
       graph expr false { ops := v, reuse_existing := false }
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (r1, graph2) ←
-      analysis.desugar.partition_op.wrap_partition_op_list graph1 input
+      analysis.desugar.partition.wrap_partition_op_list graph1 input
         rewriter.ops origin
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
@@ -18288,7 +18285,7 @@ def
       if b1
       then
         let (r1, graph2) ←
-          analysis.desugar.partition_op.extract_partition_ops_from_single_expr
+          analysis.desugar.partition.extract_partition_ops_from_single_expr
             graph1 self.current_input val expression.origin
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
@@ -18532,7 +18529,7 @@ def analysis.desugar.generator.extract_generators_from_single_item
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
             let (r2, graph3) ←
-              analysis.desugar.partition_op.extract_partition_ops_from_single_expr
+              analysis.desugar.partition.extract_partition_ops_from_single_expr
                 graph2 next_input rewritten context.origin
             let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
             match cf2 with
@@ -18916,7 +18913,7 @@ def analysis.desugar.aggregate.finish_mixed_aggregate_projection
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       let (windowed1, project_items2, output_names1) := val1
       let (r2, graph3) ←
-        analysis.desugar.partition_op.extract_partition_ops_from_project graph2
+        analysis.desugar.partition.extract_partition_ops_from_project graph2
           windowed1 project_items2 origin
       let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
       match cf2 with
@@ -19378,18 +19375,18 @@ def analysis.desugar.aggregate.extract_mixed_aggregate_items
     spec.flat_grouping spec.case_sensitive spec.origin pure_aggregates
     project_items output_names 0#usize
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_expr]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 120:4-124:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_expr]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 120:4-124:1 -/
 @[rust_loop_body]
-def analysis.desugar.partition_op.extract_partition_ops_from_expr_loop.body
+def analysis.desugar.partition.extract_partition_ops_from_expr_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
   (rewritten : sail_plan_core.graph.id.ExpressionId) (count : Std.Usize)
   (iter : alloc.vec.into_iter.IntoIter
-  (analysis.desugar.partition_op.PartitionOpKind ×
+  (analysis.desugar.partition.PartitionOpKind ×
   sail_plan_core.graph.id.SymbolId)) (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId) :
   RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
-    (analysis.desugar.partition_op.PartitionOpKind ×
+    (analysis.desugar.partition.PartitionOpKind ×
     sail_plan_core.graph.id.SymbolId)) × sail_plan_core.graph.PlanGraph ×
     sail_plan_core.graph.id.RelationId) ((core.result.Result
     (sail_plan_core.graph.id.RelationId × sail_plan_core.graph.id.ExpressionId
@@ -19404,7 +19401,7 @@ def analysis.desugar.partition_op.extract_partition_ops_from_expr_loop.body
   | core.option.Option.Some p =>
     let (kind, column_name) := p
     let (r, graph1) ←
-      analysis.desugar.partition_op.wrap_partition_op_relation graph input kind
+      analysis.desugar.partition.wrap_partition_op_relation graph input kind
         column_name origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -19418,12 +19415,12 @@ def analysis.desugar.partition_op.extract_partition_ops_from_expr_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done (r1, graph1))
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_expr]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 120:4-124:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_expr]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 120:4-124:1 -/
 @[rust_loop]
-def analysis.desugar.partition_op.extract_partition_ops_from_expr_loop
+def analysis.desugar.partition.extract_partition_ops_from_expr_loop
   (iter : alloc.vec.into_iter.IntoIter
-  (analysis.desugar.partition_op.PartitionOpKind ×
+  (analysis.desugar.partition.PartitionOpKind ×
   sail_plan_core.graph.id.SymbolId)) (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (origin : sail_plan_core.graph.origin.Origin)
@@ -19434,13 +19431,13 @@ def analysis.desugar.partition_op.extract_partition_ops_from_expr_loop
   := do
   loop
     (fun (iter1, graph1, input1) =>
-      analysis.desugar.partition_op.extract_partition_ops_from_expr_loop.body
+      analysis.desugar.partition.extract_partition_ops_from_expr_loop.body
       origin rewritten count iter1 graph1 input1)
     (iter, graph, input)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 108:0-124:1 -/
-def analysis.desugar.partition_op.extract_partition_ops_from_expr
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_expr]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 108:0-124:1 -/
+def analysis.desugar.partition.extract_partition_ops_from_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -19450,11 +19447,11 @@ def analysis.desugar.partition_op.extract_partition_ops_from_expr
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let v ←
-    alloc.vec.Vec.new (analysis.desugar.partition_op.PartitionOpKind ×
+    alloc.vec.Vec.new (analysis.desugar.partition.PartitionOpKind ×
       sail_plan_core.graph.id.SymbolId)
   let (r, graph1, rewriter) ←
     sail_plan_core.rewrite.expression.rewrite_expression
-      analysis.desugar.partition_op.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+      analysis.desugar.partition.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
       graph expr false { ops := v, reuse_existing := false }
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
@@ -19463,8 +19460,8 @@ def analysis.desugar.partition_op.extract_partition_ops_from_expr
     let iter ←
       alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
         rewriter.ops
-    analysis.desugar.partition_op.extract_partition_ops_from_expr_loop iter
-      graph1 input origin val count
+    analysis.desugar.partition.extract_partition_ops_from_expr_loop iter graph1
+      input origin val count
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -19487,7 +19484,7 @@ def analysis.desugar.aggregate.apply_optional_having_filter
   | core.option.Option.None => ok (core.result.Result.Ok aggregate_id, graph)
   | core.option.Option.Some predicate =>
     let (r, graph1) ←
-      analysis.desugar.partition_op.extract_partition_ops_from_expr graph
+      analysis.desugar.partition.extract_partition_ops_from_expr graph
         aggregate_id predicate origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -19746,19 +19743,19 @@ def analysis.desugar.window.rewrite_having_window_generators
         graph having false { windows, case_sensitive }
     ok (r, graph1)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::partition_op::ReplaceExistingPartitionOpsRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 74:4-93:5
+/-- [sail_plan_analyzer::analysis::desugar::partition::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::partition::ReplaceExistingPartitionOpsRewriter<'_0>}::rewrite]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 74:4-93:5
     Visibility: public -/
 def
-  analysis.desugar.partition_op.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
-  (self : analysis.desugar.partition_op.ReplaceExistingPartitionOpsRewriter)
+  analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+  (self : analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
   (expression : sail_plan_core.graph.expression.Expression)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) ×
-    analysis.desugar.partition_op.ReplaceExistingPartitionOpsRewriter ×
+    analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   match expression.kind with
@@ -19827,7 +19824,7 @@ def
     if b
     then
       let o ←
-        analysis.desugar.partition_op.classify_partition_op_call graph call
+        analysis.desugar.partition.classify_partition_op_call graph call
       match o with
       | core.option.Option.None =>
         let (r, graph1) ←
@@ -19836,8 +19833,7 @@ def
         ok (r, self, graph1)
       | core.option.Option.Some kind =>
         let o1 ←
-          analysis.desugar.partition_op.find_existing_partition_op self.ops
-            kind
+          analysis.desugar.partition.find_existing_partition_op self.ops kind
         match o1 with
         | core.option.Option.None =>
           let (r, graph1) ←
@@ -19956,23 +19952,23 @@ def
         graph expression.kind mapped expression.origin
     ok (r, self, graph1)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::partition_op::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::partition_op::ReplaceExistingPartitionOpsRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 73:0-94:1 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::partition::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::partition::ReplaceExistingPartitionOpsRewriter<'_0>}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 73:0-94:1 -/
 @[reducible]
 def
-  analysis.desugar.partition_op.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+  analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
   : sail_plan_core.rewrite.expression.ExpressionRewriter
-  analysis.desugar.partition_op.ReplaceExistingPartitionOpsRewriter := {
+  analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter := {
   rewrite :=
-    analysis.desugar.partition_op.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+    analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
 }
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::replace_existing_partition_ops]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 96:0-106:1 -/
-def analysis.desugar.partition_op.replace_existing_partition_ops
+/-- [sail_plan_analyzer::analysis::desugar::partition::replace_existing_partition_ops]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 96:0-106:1 -/
+def analysis.desugar.partition.replace_existing_partition_ops
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId)
-  (ops : Slice (analysis.desugar.partition_op.PartitionOpKind ×
+  (ops : Slice (analysis.desugar.partition.PartitionOpKind ×
   sail_plan_core.graph.id.SymbolId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
@@ -19983,7 +19979,7 @@ def analysis.desugar.partition_op.replace_existing_partition_ops
   else
     let (r, graph1, _) ←
       sail_plan_core.rewrite.expression.rewrite_expression
-        analysis.desugar.partition_op.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+        analysis.desugar.partition.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
         graph expr false { ops }
     ok (r, graph1)
 
@@ -20368,7 +20364,7 @@ def
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let (r1, graph2) ←
-        analysis.desugar.partition_op.replace_existing_partition_ops graph1 val
+        analysis.desugar.partition.replace_existing_partition_ops graph1 val
           context.extracted_partition_ops
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -20981,7 +20977,7 @@ def analysis.desugar.aggregate.DesugarPlanRelationRewriter.desugar_aggregate
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue val4 =>
             let (r5, graph4) ←
-              analysis.desugar.partition_op.extract_partition_ops_from_aggregate
+              analysis.desugar.partition.extract_partition_ops_from_aggregate
                 graph3 val val4 val3.expressions origin
             let cf5 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
             match cf5 with
@@ -23348,10 +23344,10 @@ def analysis.desugar.helpers.build_passthrough_items_by_index
   analysis.desugar.helpers.build_passthrough_items_by_index_loop graph columns
     count origin items 0#usize
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::trim_generate_partition_op_cols]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 234:4-252:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::trim_generate_partition_op_cols]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 234:4-252:1 -/
 @[rust_loop_body]
-def analysis.desugar.partition_op.trim_generate_partition_op_cols_loop.body
+def analysis.desugar.partition.trim_generate_partition_op_cols_loop.body
   (generated : sail_plan_core.graph.id.RelationId)
   (generated_column_names : Slice sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin) (generated_start : Std.Usize)
@@ -23395,10 +23391,10 @@ def analysis.desugar.partition_op.trim_generate_partition_op_cols_loop.body
       sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph r
     ok (done (r1, graph1))
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::trim_generate_partition_op_cols]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 234:4-252:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::trim_generate_partition_op_cols]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 234:4-252:1 -/
 @[rust_loop]
-def analysis.desugar.partition_op.trim_generate_partition_op_cols_loop
+def analysis.desugar.partition.trim_generate_partition_op_cols_loop
   (graph : sail_plan_core.graph.PlanGraph)
   (generated : sail_plan_core.graph.id.RelationId)
   (generated_column_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -23410,14 +23406,14 @@ def analysis.desugar.partition_op.trim_generate_partition_op_cols_loop
   := do
   loop
     (fun (graph1, restore_items1, offset1) =>
-      analysis.desugar.partition_op.trim_generate_partition_op_cols_loop.body
+      analysis.desugar.partition.trim_generate_partition_op_cols_loop.body
       generated generated_column_names origin generated_start graph1
       restore_items1 offset1)
     (graph, restore_items, offset)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::trim_generate_partition_op_cols]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 221:0-252:1 -/
-def analysis.desugar.partition_op.trim_generate_partition_op_cols
+/-- [sail_plan_analyzer::analysis::desugar::partition::trim_generate_partition_op_cols]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 221:0-252:1 -/
+def analysis.desugar.partition.trim_generate_partition_op_cols
   (graph : sail_plan_core.graph.PlanGraph)
   (generated : sail_plan_core.graph.id.RelationId)
   (input_columns : Slice analysis.desugar.scope.ScopedColumn)
@@ -23435,7 +23431,7 @@ def analysis.desugar.partition_op.trim_generate_partition_op_cols
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let generated_start ← orig_len + extra_partition_cols
-    analysis.desugar.partition_op.trim_generate_partition_op_cols_loop graph1
+    analysis.desugar.partition.trim_generate_partition_op_cols_loop graph1
       generated generated_column_names origin val generated_start 0#usize
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
@@ -23523,8 +23519,8 @@ def analysis.desugar.generator.DesugarPlanRelationRewriter.desugar_generate
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
         let (r3, graph2) ←
-          analysis.desugar.partition_op.extract_partition_ops_from_expr graph1
-            val val2 origin
+          analysis.desugar.partition.extract_partition_ops_from_expr graph1 val
+            val2 origin
         let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -23580,7 +23576,7 @@ def analysis.desugar.generator.DesugarPlanRelationRewriter.desugar_generate
               let s1 ← alloc.vec.Vec.as_slice val1.columns
               let s2 ← alloc.vec.Vec.as_slice generate.column_names
               let (r6, graph4) ←
-                analysis.desugar.partition_op.trim_generate_partition_op_cols
+                analysis.desugar.partition.trim_generate_partition_op_cols
                   graph3 val4 s1 extra_partition_cols s2 origin
               let cf5 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
@@ -24022,7 +24018,7 @@ def analysis.desugar.generator.finish_lateral_view_generate
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (r1, graph2) ←
-      analysis.desugar.partition_op.extract_partition_ops_from_expr graph1
+      analysis.desugar.partition.extract_partition_ops_from_expr graph1
         mapped_input generator_expr spec.origin
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
@@ -24060,8 +24056,8 @@ def analysis.desugar.generator.finish_lateral_view_generate
         then
           let s1 ← alloc.vec.Vec.as_slice input_scope.columns
           let (r4, graph4) ←
-            analysis.desugar.partition_op.trim_generate_partition_op_cols
-              graph3 val2 s1 extra_partition_cols s spec.origin
+            analysis.desugar.partition.trim_generate_partition_op_cols graph3
+              val2 s1 extra_partition_cols s spec.origin
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -30636,7 +30632,7 @@ def
               let next_columns2 ← alloc.vec.Vec.push next_columns sc
               ok (items2, next_columns2)
           let (r3, graph3) ←
-            analysis.desugar.partition_op.extract_partition_ops_from_project
+            analysis.desugar.partition.extract_partition_ops_from_project
               graph2 current items1 origin
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
@@ -31097,7 +31093,7 @@ def
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue _ =>
       let (r2, graph3) ←
-        analysis.desugar.partition_op.extract_partition_ops_from_project graph2
+        analysis.desugar.partition.extract_partition_ops_from_project graph2
           mapped_input items1 origin
       let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
       match cf2 with
@@ -43782,23 +43778,22 @@ def
               residual
           ok (r1, graph)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 206:4-219:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_sort_orders]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 206:4-219:1 -/
 @[rust_loop_body]
-def
-  analysis.desugar.partition_op.extract_partition_ops_from_sort_orders_loop.body
+def analysis.desugar.partition.extract_partition_ops_from_sort_orders_loop.body
   (input : sail_plan_core.graph.id.RelationId)
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_core.graph.expression.SortOrderExpression)
   (graph : sail_plan_core.graph.PlanGraph)
-  (rewriter : analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+  (rewriter : analysis.desugar.partition.ExtractPartitionOpsRewriter)
   (out_orders : alloc.vec.Vec
   sail_plan_core.graph.expression.SortOrderExpression) :
   RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
     sail_plan_core.graph.expression.SortOrderExpression) ×
     sail_plan_core.graph.PlanGraph ×
-    analysis.desugar.partition_op.ExtractPartitionOpsRewriter × (alloc.vec.Vec
+    analysis.desugar.partition.ExtractPartitionOpsRewriter × (alloc.vec.Vec
     sail_plan_core.graph.expression.SortOrderExpression)) ((core.result.Result
     (sail_plan_core.graph.id.RelationId × (alloc.vec.Vec
     sail_plan_core.graph.expression.SortOrderExpression) × Std.Usize)
@@ -43810,7 +43805,7 @@ def
   | core.option.Option.None =>
     let count ← alloc.vec.Vec.len rewriter.ops
     let (r, graph1) ←
-      analysis.desugar.partition_op.wrap_partition_op_list graph input
+      analysis.desugar.partition.wrap_partition_op_list graph input
         rewriter.ops origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -43826,7 +43821,7 @@ def
   | core.option.Option.Some order =>
     let (r, graph1, rewriter1) ←
       sail_plan_core.rewrite.expression.rewrite_expression
-        analysis.desugar.partition_op.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+        analysis.desugar.partition.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
         graph order.expression false rewriter
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -43842,16 +43837,16 @@ def
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done (r1, graph1))
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 206:4-219:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_sort_orders]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 206:4-219:1 -/
 @[rust_loop]
-def analysis.desugar.partition_op.extract_partition_ops_from_sort_orders_loop
+def analysis.desugar.partition.extract_partition_ops_from_sort_orders_loop
   (iter : alloc.vec.into_iter.IntoIter
   sail_plan_core.graph.expression.SortOrderExpression)
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (origin : sail_plan_core.graph.origin.Origin)
-  (rewriter : analysis.desugar.partition_op.ExtractPartitionOpsRewriter)
+  (rewriter : analysis.desugar.partition.ExtractPartitionOpsRewriter)
   (out_orders : alloc.vec.Vec
   sail_plan_core.graph.expression.SortOrderExpression) :
   RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
@@ -43861,13 +43856,13 @@ def analysis.desugar.partition_op.extract_partition_ops_from_sort_orders_loop
   := do
   loop
     (fun (iter1, graph1, rewriter1, out_orders1) =>
-      analysis.desugar.partition_op.extract_partition_ops_from_sort_orders_loop.body
+      analysis.desugar.partition.extract_partition_ops_from_sort_orders_loop.body
       input origin iter1 graph1 rewriter1 out_orders1)
     (iter, graph, rewriter, out_orders)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_sort_orders]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 195:0-219:1 -/
-def analysis.desugar.partition_op.extract_partition_ops_from_sort_orders
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_sort_orders]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 195:0-219:1 -/
+def analysis.desugar.partition.extract_partition_ops_from_sort_orders
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (orders : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpression)
@@ -43878,7 +43873,7 @@ def analysis.desugar.partition_op.extract_partition_ops_from_sort_orders
     sail_plan_core.graph.PlanGraph)
   := do
   let v ←
-    alloc.vec.Vec.new (analysis.desugar.partition_op.PartitionOpKind ×
+    alloc.vec.Vec.new (analysis.desugar.partition.PartitionOpKind ×
       sail_plan_core.graph.id.SymbolId)
   let i ← alloc.vec.Vec.len orders
   let out_orders ←
@@ -43887,8 +43882,8 @@ def analysis.desugar.partition_op.extract_partition_ops_from_sort_orders
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       orders
-  analysis.desugar.partition_op.extract_partition_ops_from_sort_orders_loop
-    iter graph input origin { ops := v, reuse_existing := false } out_orders
+  analysis.desugar.partition.extract_partition_ops_from_sort_orders_loop iter
+    graph input origin { ops := v, reuse_existing := false } out_orders
 
 /-- [sail_plan_analyzer::analysis::desugar::sort::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_sort]: loop body 0:
     Source: 'crates/sail-plan-analyzer/src/analysis/desugar/sort.rs', lines 111:8-113:9 -/
@@ -43997,7 +43992,7 @@ def analysis.desugar.sort.DesugarPlanRelationRewriter.desugar_sort
           | core.ops.control_flow.ControlFlow.Continue val4 =>
             let (work_input1, order, extra_agg_cols) := val4
             let (r5, graph4) ←
-              analysis.desugar.partition_op.extract_partition_ops_from_sort_orders
+              analysis.desugar.partition.extract_partition_ops_from_sort_orders
                 graph3 work_input1 order origin
             let cf5 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
             match cf5 with
@@ -46579,7 +46574,7 @@ def
     | core.ops.control_flow.ControlFlow.Continue val =>
       let (input1, desugared1, output_names1) := val
       let (r1, graph2) ←
-        analysis.desugar.partition_op.extract_partition_ops_from_project graph1
+        analysis.desugar.partition.extract_partition_ops_from_project graph1
           input1 desugared1 origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -46884,8 +46879,8 @@ def analysis.desugar.project.DesugarPlanRelationRewriter.desugar_filter
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
           let (r4, graph3) ←
-            analysis.desugar.partition_op.extract_partition_ops_from_expr
-              graph2 work_input val3 origin
+            analysis.desugar.partition.extract_partition_ops_from_expr graph2
+              work_input val3 origin
           let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue val4 =>
@@ -47093,9 +47088,9 @@ def analysis.desugar.project.DesugarPlanRelationRewriter.desugar_filter
         sail_plan_core.error.PlanError) residual
     ok (r1, graph)
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::extract_partition_ops_from_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 141:0-155:1 -/
-def analysis.desugar.partition_op.extract_partition_ops_from_expr_list
+/-- [sail_plan_analyzer::analysis::desugar::partition::extract_partition_ops_from_expr_list]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 141:0-155:1 -/
+def analysis.desugar.partition.extract_partition_ops_from_expr_list
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (expressions : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -47105,17 +47100,17 @@ def analysis.desugar.partition_op.extract_partition_ops_from_expr_list
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let v ←
-    alloc.vec.Vec.new (analysis.desugar.partition_op.PartitionOpKind ×
+    alloc.vec.Vec.new (analysis.desugar.partition.PartitionOpKind ×
       sail_plan_core.graph.id.SymbolId)
   let (r, graph1, rewriter) ←
-    analysis.desugar.partition_op.rewrite_expr_list_partition_ops graph
+    analysis.desugar.partition.rewrite_expr_list_partition_ops graph
       expressions { ops := v, reuse_existing := true }
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let count ← alloc.vec.Vec.len rewriter.ops
     let (r1, graph2) ←
-      analysis.desugar.partition_op.wrap_partition_op_list graph1 input
+      analysis.desugar.partition.wrap_partition_op_list graph1 input
         rewriter.ops origin
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
@@ -47293,7 +47288,7 @@ def analysis.desugar.project.DesugarPlanRelationRewriter.desugar_repartition
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           let (r3, graph2) ←
-            analysis.desugar.partition_op.extract_partition_ops_from_expr_list
+            analysis.desugar.partition.extract_partition_ops_from_expr_list
               graph1 val val2 origin
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
@@ -47641,7 +47636,7 @@ def analysis.desugar.project.merge_set_op_scope
 def analysis.desugar.project.DesugarPlanRelationRewriter.desugar_set_operation
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
-  (operation : sail_plan_core.graph.relation.set_op.SetOperation)
+  (operation : sail_plan_core.graph.relation.set.SetOperation)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
@@ -53111,37 +53106,37 @@ def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleProvidesMDesugared (M
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- [sail_plan_analyzer::analysis::desugar::partition_op::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::partition_op::PartitionOpKind}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 21:9-21:14
+/-- [sail_plan_analyzer::analysis::desugar::partition::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::partition::PartitionOpKind}::clone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 21:9-21:14
     Visibility: public -/
-def analysis.desugar.partition_op.PartitionOpKind.Insts.CoreCloneClone.clone
-  (self : analysis.desugar.partition_op.PartitionOpKind) :
-  RustM analysis.desugar.partition_op.PartitionOpKind
+def analysis.desugar.partition.PartitionOpKind.Insts.CoreCloneClone.clone
+  (self : analysis.desugar.partition.PartitionOpKind) :
+  RustM analysis.desugar.partition.PartitionOpKind
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::partition_op::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::partition_op::PartitionOpKind}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 21:9-21:14 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::partition::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::partition::PartitionOpKind}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 21:9-21:14 -/
 @[reducible]
-impl_def analysis.desugar.partition_op.PartitionOpKind.Insts.CoreCloneClone :
-  core.clone.Clone analysis.desugar.partition_op.PartitionOpKind := {
+impl_def analysis.desugar.partition.PartitionOpKind.Insts.CoreCloneClone :
+  core.clone.Clone analysis.desugar.partition.PartitionOpKind := {
   clone :=
-    analysis.desugar.partition_op.PartitionOpKind.Insts.CoreCloneClone.clone
+    analysis.desugar.partition.PartitionOpKind.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
-    analysis.desugar.partition_op.PartitionOpKind.Insts.CoreCloneClone
+    analysis.desugar.partition.PartitionOpKind.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::partition_op::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::desugar::partition_op::PartitionOpKind> for sail_plan_analyzer::analysis::desugar::partition_op::PartitionOpKind}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition_op.rs', lines 21:22-21:31 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::partition::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::desugar::partition::PartitionOpKind> for sail_plan_analyzer::analysis::desugar::partition::PartitionOpKind}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/partition.rs', lines 21:22-21:31 -/
 @[reducible]
 impl_def
-  analysis.desugar.partition_op.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind
-  : core.cmp.PartialEq analysis.desugar.partition_op.PartitionOpKind
-  analysis.desugar.partition_op.PartitionOpKind := {
+  analysis.desugar.partition.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind
+  : core.cmp.PartialEq analysis.desugar.partition.PartitionOpKind
+  analysis.desugar.partition.PartitionOpKind := {
   eq :=
-    analysis.desugar.partition_op.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind.eq
+    analysis.desugar.partition.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind.eq
   ne := core.cmp.PartialEq.ne.default
-    analysis.desugar.partition_op.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind
+    analysis.desugar.partition.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::pivot::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::pivot::PivotSyntaxContext<'a>}::clone]:

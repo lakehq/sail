@@ -5040,6 +5040,284 @@ def
     sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
 }
 
+/-- [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::check_domains::CheckDomains}::requires]:
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2
+    Visibility: public -/
+def physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule.requires
+  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  let b ←
+    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+      graph1
+  if b
+  then
+    let b1 ←
+      sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+        graph1
+    if b1
+    then
+      let b2 ←
+        sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+          graph1
+      if b2
+      then
+        let b3 ←
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+            graph1
+        if b3
+        then
+          let b4 ←
+            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
+              graph1
+          if b4
+          then
+            let b5 ←
+              sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
+                graph1
+            if b5
+            then
+              sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
+                graph1
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::check_domains::CheckDomains}::preserves]:
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2
+    Visibility: public -/
+def physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule.preserves
+  (before : sail_plan_core.graph.PlanGraph)
+  (after : sail_plan_core.graph.PlanGraph) :
+  RustM Bool
+  := do
+  ok true
+
+/-- [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::check_domains::CheckDomains}::ensures]:
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2
+    Visibility: public -/
+def physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule.ensures
+  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  let b ←
+    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+      graph1
+  if b
+  then
+    let b1 ←
+      sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+        graph1
+    if b1
+    then
+      let b2 ←
+        sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+          graph1
+      if b2
+      then
+        let b3 ←
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+            graph1
+        if b3
+        then
+          let b4 ←
+            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
+              graph1
+          if b4
+          then
+            let b5 ←
+              sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
+                graph1
+            if b5
+            then
+              let b6 ←
+                sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
+                  graph1
+              if b6
+              then
+                sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
+                  graph1
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [sail_plan_optimizer::physical::check_domains::{sail_plan_optimizer::physical::check_domains::CheckDomains}::run]:
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 36:4-43:5 -/
+def physical.check_domains.CheckDomains.run
+  (self : physical.check_domains.CheckDomains)
+  (graph1 : sail_plan_core.graph.PlanGraph) :
+  RustM (core.result.Result sail_plan_core.graph.PlanGraph
+    sail_plan_core.error.PlanError)
+  := do
+  let b ←
+    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
+      graph1
+  if b
+  then ok (core.result.Result.Ok graph1)
+  else
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err
+      (sail_plan_core.error.PlanError.ConstraintViolation o))
+
+/-- [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::check_domains::CheckDomains}::apply]:
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2
+    Visibility: public -/
+def physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule.apply
+  (self : physical.check_domains.CheckDomains)
+  (graph1 : sail_plan_core.graph.PlanGraph) :
+  RustM (core.result.Result sail_plan_core.graph.PlanGraph
+    sail_plan_core.error.PlanError)
+  := do
+  physical.check_domains.CheckDomains.run self graph1
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule :
+  sail_plan_core.rule.Rule physical.check_domains.CheckDomains := {
+  apply :=
+    physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule.apply
+  requires :=
+    physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule.requires
+  ensures :=
+    physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule.ensures
+  preserves :=
+    physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule.preserves
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleApplicable {M :
+  Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
+  sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
+  (sail_plan_coreruleSatisfiesMColumnsResolvedInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.typing.ColumnsResolved)
+  (sail_plan_coreruleSatisfiesMFunctionsResolvedInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.syntax.FunctionsResolved)
+  (sail_plan_coreruleSatisfiesMWellTypedInst : sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.typing.WellTyped)
+  (sail_plan_coreruleSatisfiesMDecorrelatedInst : sail_plan_core.rule.Satisfies
+  M sail_plan_core.constraint.syntax.Decorrelated)
+  (sail_plan_coreruleSatisfiesMSourcesPreparedInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.strategies.SourcesPrepared)
+  (sail_plan_coreruleSatisfiesMEffectsPlannedInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.syntax.EffectsPlanned) :
+  sail_plan_core.rule.Applicable physical.check_domains.CheckDomains M := {
+  RuleInst := physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def
+  physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.check_domains.CheckDomains M
+  sail_plan_core.constraint.typing.ColumnsResolved := {
+  RuleInst := physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def
+  physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.check_domains.CheckDomains M
+  sail_plan_core.constraint.syntax.Decorrelated := {
+  RuleInst := physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def
+  physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleProvidesMDesugared
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.check_domains.CheckDomains M
+  sail_plan_core.constraint.syntax.Desugared := {
+  RuleInst := physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def
+  physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.check_domains.CheckDomains M
+  sail_plan_core.constraint.strategies.DomainsConsistent := {
+  RuleInst := physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def
+  physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.check_domains.CheckDomains M
+  sail_plan_core.constraint.syntax.EffectsPlanned := {
+  RuleInst := physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def
+  physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.check_domains.CheckDomains M
+  sail_plan_core.constraint.syntax.FunctionsResolved := {
+  RuleInst := physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def
+  physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.check_domains.CheckDomains M
+  sail_plan_core.constraint.strategies.SourcesPrepared := {
+  RuleInst := physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::check_domains::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::check_domains::CheckDomains}]
+    Source: 'crates/sail-plan-optimizer/src/physical/check_domains.rs', lines 10:0-32:2 -/
+@[reducible]
+def
+  physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleProvidesMWellTyped
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.check_domains.CheckDomains M
+  sail_plan_core.constraint.typing.WellTyped := {
+  RuleInst := physical.check_domains.CheckDomains.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+}
+
 /-- [sail_plan_optimizer::physical::command::effect::collect_input_extension_effects]: loop body 0:
     Source: 'crates/sail-plan-optimizer/src/physical/command/effect.rs', lines 60:4-72:5 -/
 @[rust_loop_body]
@@ -6944,11 +7222,11 @@ def
     sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2
+/-- [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}::requires]:
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2
     Visibility: public -/
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.requires
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.requires
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -7001,22 +7279,22 @@ def
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2
+/-- [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}::preserves]:
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2
     Visibility: public -/
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.preserves
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.preserves
   (before : sail_plan_core.graph.PlanGraph)
   (after : sail_plan_core.graph.PlanGraph) :
   RustM Bool
   := do
   ok true
 
-/-- [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2
+/-- [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}::ensures]:
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2
     Visibility: public -/
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.ensures
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.ensures
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -7075,10 +7353,10 @@ def
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::physical::enforcement::{sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}::run]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 40:4-47:5 -/
-def physical.enforcement.EnforcePhysicalRequirements.run
-  (self : physical.enforcement.EnforcePhysicalRequirements)
+/-- [sail_plan_optimizer::physical::enforce_requirements::{sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}::run]:
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 40:4-47:5 -/
+def physical.enforce_requirements.EnforcePhysicalRequirements.run
+  (self : physical.enforce_requirements.EnforcePhysicalRequirements)
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
@@ -7093,40 +7371,40 @@ def physical.enforcement.EnforcePhysicalRequirements.run
     ok (core.result.Result.Err
       (sail_plan_core.error.PlanError.ConstraintViolation o))
 
-/-- [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2
+/-- [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}::apply]:
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2
     Visibility: public -/
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.apply
-  (self : physical.enforcement.EnforcePhysicalRequirements)
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.apply
+  (self : physical.enforce_requirements.EnforcePhysicalRequirements)
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  physical.enforcement.EnforcePhysicalRequirements.run self graph1
+  physical.enforce_requirements.EnforcePhysicalRequirements.run self graph1
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
-  : sail_plan_core.rule.Rule physical.enforcement.EnforcePhysicalRequirements
-  := {
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+  : sail_plan_core.rule.Rule
+  physical.enforce_requirements.EnforcePhysicalRequirements := {
   apply :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.apply
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.apply
   requires :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.requires
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.requires
   ensures :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.ensures
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.ensures
   preserves :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.preserves
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule.preserves
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleApplicable
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleApplicable
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
   (sail_plan_coreruleSatisfiesMColumnsResolvedInst :
@@ -7152,552 +7430,177 @@ def
   sail_plan_core.rule.Satisfies M
   sail_plan_core.constraint.strategies.PhysicalStrategiesSelected) :
   sail_plan_core.rule.Applicable
-  physical.enforcement.EnforcePhysicalRequirements M := {
+  physical.enforce_requirements.EnforcePhysicalRequirements M := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.typing.ColumnsResolved := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMDecorrelated
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.syntax.Decorrelated := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMDesugared
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMDesugared
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.syntax.Desugared := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.strategies.DomainsConsistent := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.syntax.EffectsPlanned := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.syntax.FunctionsResolved := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalRequirementsMet> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalRequirementsMet> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.strategies.PhysicalRequirementsMet := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalStrategiesSelected> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalStrategiesSelected> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.strategies.PhysicalStrategiesSelected := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.strategies.SourcesPrepared := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::enforcement::EnforcePhysicalRequirements}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 10:0-36:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::enforce_requirements::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::enforce_requirements::EnforcePhysicalRequirements}]
+    Source: 'crates/sail-plan-optimizer/src/physical/enforce_requirements.rs', lines 10:0-36:2 -/
 @[reducible]
 def
-  physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMWellTyped
+  physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleProvidesMWellTyped
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.EnforcePhysicalRequirements M
+  physical.enforce_requirements.EnforcePhysicalRequirements M
   sail_plan_core.constraint.typing.WellTyped := {
   RuleInst :=
-    physical.enforcement.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
+    physical.enforce_requirements.EnforcePhysicalRequirements.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::ValidateExchanges}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2
+/-- [sail_plan_optimizer::physical::import_scan_reads::{impl core::clone::Clone for sail_plan_optimizer::physical::import_scan_reads::FilterPushdownStatus}::clone]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 23:9-23:14
     Visibility: public -/
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule.requires
-  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  let b ←
-    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-      graph1
-  if b
-  then
-    let b1 ←
-      sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-        graph1
-    if b1
-    then
-      let b2 ←
-        sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-          graph1
-      if b2
-      then
-        let b3 ←
-          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
-            graph1
-        if b3
-        then
-          let b4 ←
-            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-              graph1
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                graph1
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                  graph1
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    graph1
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
-                      graph1
-                  if b8
-                  then
-                    sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
-                      graph1
-                  else ok false
-                else ok false
-              else ok false
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::ValidateExchanges}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2
-    Visibility: public -/
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule.preserves
-  (before : sail_plan_core.graph.PlanGraph)
-  (after : sail_plan_core.graph.PlanGraph) :
-  RustM Bool
-  := do
-  ok true
-
-/-- [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::ValidateExchanges}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2
-    Visibility: public -/
-def physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule.ensures
-  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  let b ←
-    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-      graph1
-  if b
-  then
-    let b1 ←
-      sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-        graph1
-    if b1
-    then
-      let b2 ←
-        sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-          graph1
-      if b2
-      then
-        let b3 ←
-          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
-            graph1
-        if b3
-        then
-          let b4 ←
-            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-              graph1
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                graph1
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                  graph1
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    graph1
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
-                      graph1
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
-                        graph1
-                    if b9
-                    then
-                      sail_plan_core.constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
-                        graph1
-                    else ok false
-                  else ok false
-                else ok false
-              else ok false
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- [sail_plan_optimizer::physical::enforcement::{sail_plan_optimizer::physical::enforcement::ValidateExchanges}::run]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 83:4-90:5 -/
-def physical.enforcement.ValidateExchanges.run
-  (self : physical.enforcement.ValidateExchanges)
-  (graph1 : sail_plan_core.graph.PlanGraph) :
-  RustM (core.result.Result sail_plan_core.graph.PlanGraph
-    sail_plan_core.error.PlanError)
-  := do
-  let b ←
-    sail_plan_core.constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
-      graph1
-  if b
-  then ok (core.result.Result.Ok graph1)
-  else
-    let o ← sail_plan_core.graph.origin.Origin.none
-    ok (core.result.Result.Err
-      (sail_plan_core.error.PlanError.ConstraintViolation o))
-
-/-- [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::ValidateExchanges}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2
-    Visibility: public -/
-def physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule.apply
-  (self : physical.enforcement.ValidateExchanges)
-  (graph1 : sail_plan_core.graph.PlanGraph) :
-  RustM (core.result.Result sail_plan_core.graph.PlanGraph
-    sail_plan_core.error.PlanError)
-  := do
-  physical.enforcement.ValidateExchanges.run self graph1
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule :
-  sail_plan_core.rule.Rule physical.enforcement.ValidateExchanges := {
-  apply :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule.apply
-  requires :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule.requires
-  ensures :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule.ensures
-  preserves :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule.preserves
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleApplicable
-  {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
-  sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
-  (sail_plan_coreruleSatisfiesMColumnsResolvedInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.typing.ColumnsResolved)
-  (sail_plan_coreruleSatisfiesMFunctionsResolvedInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.syntax.FunctionsResolved)
-  (sail_plan_coreruleSatisfiesMWellTypedInst : sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.typing.WellTyped)
-  (sail_plan_coreruleSatisfiesMDecorrelatedInst : sail_plan_core.rule.Satisfies
-  M sail_plan_core.constraint.syntax.Decorrelated)
-  (sail_plan_coreruleSatisfiesMSourcesPreparedInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.strategies.SourcesPrepared)
-  (sail_plan_coreruleSatisfiesMEffectsPlannedInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.syntax.EffectsPlanned)
-  (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.strategies.DomainsConsistent)
-  (sail_plan_coreruleSatisfiesMPhysicalStrategiesSelectedInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.strategies.PhysicalStrategiesSelected)
-  (sail_plan_coreruleSatisfiesMPhysicalRequirementsMetInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.strategies.PhysicalRequirementsMet) :
-  sail_plan_core.rule.Applicable physical.enforcement.ValidateExchanges M := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.typing.ColumnsResolved := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMDecorrelated
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.syntax.Decorrelated := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMDesugared
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.syntax.Desugared := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.strategies.DomainsConsistent := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.syntax.EffectsPlanned := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::exchanges::ExchangesValid> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMExchangesValid
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.exchanges.ExchangesValid := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.syntax.FunctionsResolved := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalRequirementsMet> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.strategies.PhysicalRequirementsMet := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalStrategiesSelected> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.strategies.PhysicalStrategiesSelected := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.strategies.SourcesPrepared := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::enforcement::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::enforcement::ValidateExchanges}]
-    Source: 'crates/sail-plan-optimizer/src/physical/enforcement.rs', lines 51:0-79:2 -/
-@[reducible]
-def
-  physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMWellTyped
-  (M : Type _) : sail_plan_core.rule.Provides
-  physical.enforcement.ValidateExchanges M
-  sail_plan_core.constraint.typing.WellTyped := {
-  RuleInst :=
-    physical.enforcement.ValidateExchanges.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- [sail_plan_optimizer::physical::reads::{impl core::clone::Clone for sail_plan_optimizer::physical::reads::FilterPushdownStatus}::clone]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 23:9-23:14
-    Visibility: public -/
-def physical.reads.FilterPushdownStatus.Insts.CoreCloneClone.clone
-  (self : physical.reads.FilterPushdownStatus) :
-  RustM physical.reads.FilterPushdownStatus
+def physical.import_scan_reads.FilterPushdownStatus.Insts.CoreCloneClone.clone
+  (self : physical.import_scan_reads.FilterPushdownStatus) :
+  RustM physical.import_scan_reads.FilterPushdownStatus
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl core::clone::Clone for sail_plan_optimizer::physical::reads::FilterPushdownStatus}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 23:9-23:14 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl core::clone::Clone for sail_plan_optimizer::physical::import_scan_reads::FilterPushdownStatus}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 23:9-23:14 -/
 @[reducible]
-impl_def physical.reads.FilterPushdownStatus.Insts.CoreCloneClone :
-  core.clone.Clone physical.reads.FilterPushdownStatus := {
-  clone := physical.reads.FilterPushdownStatus.Insts.CoreCloneClone.clone
+impl_def physical.import_scan_reads.FilterPushdownStatus.Insts.CoreCloneClone :
+  core.clone.Clone physical.import_scan_reads.FilterPushdownStatus := {
+  clone :=
+    physical.import_scan_reads.FilterPushdownStatus.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
-    physical.reads.FilterPushdownStatus.Insts.CoreCloneClone
+    physical.import_scan_reads.FilterPushdownStatus.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_optimizer::physical::reads::{impl core::clone::Clone for sail_plan_optimizer::physical::reads::ScanReadDecision}::clone]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 45:9-45:14
+/-- [sail_plan_optimizer::physical::import_scan_reads::{impl core::clone::Clone for sail_plan_optimizer::physical::import_scan_reads::ScanReadDecision}::clone]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 45:9-45:14
     Visibility: public -/
-def physical.reads.ScanReadDecision.Insts.CoreCloneClone.clone
-  (self : physical.reads.ScanReadDecision) :
-  RustM physical.reads.ScanReadDecision
+def physical.import_scan_reads.ScanReadDecision.Insts.CoreCloneClone.clone
+  (self : physical.import_scan_reads.ScanReadDecision) :
+  RustM physical.import_scan_reads.ScanReadDecision
   := do
   let ri ←
     sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone.clone
@@ -7718,7 +7621,7 @@ def physical.reads.ScanReadDecision.Insts.CoreCloneClone.clone
       self.non_pushable_filters
   let v2 ←
     alloc.vec.Vec.Insts.CoreCloneClone.clone
-      physical.reads.FilterPushdownStatus.Insts.CoreCloneClone
+      physical.import_scan_reads.FilterPushdownStatus.Insts.CoreCloneClone
       self.filter_statuses
   let v3 ←
     alloc.vec.Vec.Insts.CoreCloneClone.clone
@@ -7737,20 +7640,22 @@ def physical.reads.ScanReadDecision.Insts.CoreCloneClone.clone
       partition_count := i
     }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl core::clone::Clone for sail_plan_optimizer::physical::reads::ScanReadDecision}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 45:9-45:14 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl core::clone::Clone for sail_plan_optimizer::physical::import_scan_reads::ScanReadDecision}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 45:9-45:14 -/
 @[reducible]
-impl_def physical.reads.ScanReadDecision.Insts.CoreCloneClone :
-  core.clone.Clone physical.reads.ScanReadDecision := {
-  clone := physical.reads.ScanReadDecision.Insts.CoreCloneClone.clone
+impl_def physical.import_scan_reads.ScanReadDecision.Insts.CoreCloneClone :
+  core.clone.Clone physical.import_scan_reads.ScanReadDecision := {
+  clone :=
+    physical.import_scan_reads.ScanReadDecision.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
-    physical.reads.ScanReadDecision.Insts.CoreCloneClone
+    physical.import_scan_reads.ScanReadDecision.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::reads::ImportScanReads}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2
+/-- [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}::requires]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2
     Visibility: public -/
-def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.requires
+def
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.requires
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -7779,10 +7684,11 @@ def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.requires
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::reads::ImportScanReads}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2
+/-- [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}::preserves]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2
     Visibility: public -/
-def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.preserves
+def
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.preserves
   (before : sail_plan_core.graph.PlanGraph)
   (after : sail_plan_core.graph.PlanGraph) :
   RustM Bool
@@ -7798,10 +7704,11 @@ def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.preserves
       before after
   else ok false
 
-/-- [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::reads::ImportScanReads}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2
+/-- [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}::ensures]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2
     Visibility: public -/
-def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.ensures
+def
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.ensures
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -7836,15 +7743,16 @@ def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.ensures
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::physical::reads::find_decision]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 682:4-688:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::find_decision]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 682:4-688:1 -/
 @[rust_loop_body]
-def physical.reads.find_decision_loop.body
+def physical.import_scan_reads.find_decision_loop.body
   (relation_id : sail_plan_core.graph.id.RelationId)
   (site_id : sail_plan_core.graph.id.SiteId)
-  (iter : core.slice.iter.Iter physical.reads.ScanReadDecision) :
-  RustM (ControlFlow (core.slice.iter.Iter physical.reads.ScanReadDecision)
-    (core.option.Option physical.reads.ScanReadDecision))
+  (iter : core.slice.iter.Iter physical.import_scan_reads.ScanReadDecision) :
+  RustM (ControlFlow (core.slice.iter.Iter
+    physical.import_scan_reads.ScanReadDecision) (core.option.Option
+    physical.import_scan_reads.ScanReadDecision))
   := do
   let (o, iter1) ←
     core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
@@ -7862,41 +7770,42 @@ def physical.reads.find_decision_loop.body
       if b1
       then
         let srd ←
-          physical.reads.ScanReadDecision.Insts.CoreCloneClone.clone decision
+          physical.import_scan_reads.ScanReadDecision.Insts.CoreCloneClone.clone
+            decision
         ok (done (core.option.Option.Some srd))
       else ok (cont iter1)
     else ok (cont iter1)
 
-/-- [sail_plan_optimizer::physical::reads::find_decision]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 682:4-688:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::find_decision]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 682:4-688:1 -/
 @[rust_loop]
-def physical.reads.find_decision_loop
-  (iter : core.slice.iter.Iter physical.reads.ScanReadDecision)
+def physical.import_scan_reads.find_decision_loop
+  (iter : core.slice.iter.Iter physical.import_scan_reads.ScanReadDecision)
   (relation_id : sail_plan_core.graph.id.RelationId)
   (site_id : sail_plan_core.graph.id.SiteId) :
-  RustM (core.option.Option physical.reads.ScanReadDecision)
+  RustM (core.option.Option physical.import_scan_reads.ScanReadDecision)
   := do
   loop
-    (fun iter1 => physical.reads.find_decision_loop.body relation_id site_id
-      iter1)
+    (fun iter1 => physical.import_scan_reads.find_decision_loop.body
+      relation_id site_id iter1)
     iter
 
-/-- [sail_plan_optimizer::physical::reads::find_decision]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 677:0-688:1 -/
-def physical.reads.find_decision
-  (decisions : Slice physical.reads.ScanReadDecision)
+/-- [sail_plan_optimizer::physical::import_scan_reads::find_decision]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 677:0-688:1 -/
+def physical.import_scan_reads.find_decision
+  (decisions : Slice physical.import_scan_reads.ScanReadDecision)
   (relation_id : sail_plan_core.graph.id.RelationId)
   (site_id : sail_plan_core.graph.id.SiteId) :
-  RustM (core.option.Option physical.reads.ScanReadDecision)
+  RustM (core.option.Option physical.import_scan_reads.ScanReadDecision)
   := do
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       decisions
-  physical.reads.find_decision_loop iter relation_id site_id
+  physical.import_scan_reads.find_decision_loop iter relation_id site_id
 
-/-- [sail_plan_optimizer::physical::reads::has_projection_pushdown_support]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 668:0-675:1 -/
-def physical.reads.has_projection_pushdown_support
+/-- [sail_plan_optimizer::physical::import_scan_reads::has_projection_pushdown_support]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 668:0-675:1 -/
+def physical.import_scan_reads.has_projection_pushdown_support
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.SourceId)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -7912,10 +7821,10 @@ def physical.reads.has_projection_pushdown_support
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
       Bool (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_optimizer::physical::reads::prune_scan_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 765:4-770:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::prune_scan_schema]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 765:4-770:5 -/
 @[rust_loop_body]
-def physical.reads.prune_scan_schema_loop.body
+def physical.import_scan_reads.prune_scan_schema_loop.body
   (needed_attributes : Slice sail_plan_core.graph.id.AttributeId)
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.data_type.Attribute)) (indices : alloc.vec.Vec Std.U32)
@@ -7949,10 +7858,10 @@ def physical.reads.prune_scan_schema_loop.body
       ok (cont (iter1, indices1, attributes1))
     else ok (cont (iter1, indices, attributes))
 
-/-- [sail_plan_optimizer::physical::reads::prune_scan_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 765:4-770:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::prune_scan_schema]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 765:4-770:5 -/
 @[rust_loop]
-def physical.reads.prune_scan_schema_loop
+def physical.import_scan_reads.prune_scan_schema_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.data_type.Attribute))
   (needed_attributes : Slice sail_plan_core.graph.id.AttributeId)
@@ -7963,13 +7872,13 @@ def physical.reads.prune_scan_schema_loop
   := do
   loop
     (fun (iter1, indices1, attributes1) =>
-      physical.reads.prune_scan_schema_loop.body needed_attributes iter1
-      indices1 attributes1)
+      physical.import_scan_reads.prune_scan_schema_loop.body needed_attributes
+      iter1 indices1 attributes1)
     (iter, indices, attributes)
 
-/-- [sail_plan_optimizer::physical::reads::prune_scan_schema]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 759:0-782:1 -/
-def physical.reads.prune_scan_schema
+/-- [sail_plan_optimizer::physical::import_scan_reads::prune_scan_schema]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 759:0-782:1 -/
+def physical.import_scan_reads.prune_scan_schema
   (original_schema : sail_plan_core.graph.data_type.RelationSchema)
   (needed_attributes : Slice sail_plan_core.graph.id.AttributeId) :
   RustM ((core.option.Option (alloc.vec.Vec Std.U32)) ×
@@ -7985,8 +7894,8 @@ def physical.reads.prune_scan_schema
       (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
       sail_plan_core.graph.data_type.Attribute) i
   let (indices1, attributes1) ←
-    physical.reads.prune_scan_schema_loop iter needed_attributes indices
-      attributes
+    physical.import_scan_reads.prune_scan_schema_loop iter needed_attributes
+      indices attributes
   let i1 ← alloc.vec.Vec.len indices1
   let i2 ← alloc.vec.Vec.len original_schema.attributes
   if i1 = i2
@@ -7995,9 +7904,9 @@ def physical.reads.prune_scan_schema
     ok (core.option.Option.Some indices1,
       { original_schema with attributes := attributes1 })
 
-/-- [sail_plan_optimizer::physical::reads::maybe_prune_scan_schema]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 747:0-757:1 -/
-def physical.reads.maybe_prune_scan_schema
+/-- [sail_plan_optimizer::physical::import_scan_reads::maybe_prune_scan_schema]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 747:0-757:1 -/
+def physical.import_scan_reads.maybe_prune_scan_schema
   (enable_projection_pruning : Bool) (supports_projection : Bool)
   (original_schema : sail_plan_core.graph.data_type.RelationSchema)
   (needed_attributes : Slice sail_plan_core.graph.id.AttributeId) :
@@ -8011,14 +7920,16 @@ def physical.reads.maybe_prune_scan_schema
       let b ← core.slice.Slice.is_empty needed_attributes
       if b
       then ok (core.option.Option.None, original_schema)
-      else physical.reads.prune_scan_schema original_schema needed_attributes
+      else
+        physical.import_scan_reads.prune_scan_schema original_schema
+          needed_attributes
     else ok (core.option.Option.None, original_schema)
   else ok (core.option.Option.None, original_schema)
 
-/-- [sail_plan_optimizer::physical::reads::collect_residual_needed_attributes]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 740:4-745:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_residual_needed_attributes]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 740:4-745:1 -/
 @[rust_loop_body]
-def physical.reads.collect_residual_needed_attributes_loop.body
+def physical.import_scan_reads.collect_residual_needed_attributes_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
   (needed : alloc.vec.Vec sail_plan_core.graph.id.AttributeId) :
@@ -8049,10 +7960,10 @@ def physical.reads.collect_residual_needed_attributes_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual1
       ok (done r1)
 
-/-- [sail_plan_optimizer::physical::reads::collect_residual_needed_attributes]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 740:4-745:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_residual_needed_attributes]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 740:4-745:1 -/
 @[rust_loop]
-def physical.reads.collect_residual_needed_attributes_loop
+def physical.import_scan_reads.collect_residual_needed_attributes_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (needed : alloc.vec.Vec sail_plan_core.graph.id.AttributeId) :
@@ -8061,13 +7972,13 @@ def physical.reads.collect_residual_needed_attributes_loop
   := do
   loop
     (fun (iter1, needed1) =>
-      physical.reads.collect_residual_needed_attributes_loop.body graph1 iter1
-      needed1)
+      physical.import_scan_reads.collect_residual_needed_attributes_loop.body
+      graph1 iter1 needed1)
     (iter, needed)
 
-/-- [sail_plan_optimizer::physical::reads::collect_residual_needed_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 734:0-745:1 -/
-def physical.reads.collect_residual_needed_attributes
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_residual_needed_attributes]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 734:0-745:1 -/
+def physical.import_scan_reads.collect_residual_needed_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (base : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
   (residuals : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -8077,21 +7988,22 @@ def physical.reads.collect_residual_needed_attributes
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       residuals
-  physical.reads.collect_residual_needed_attributes_loop iter graph1 base
+  physical.import_scan_reads.collect_residual_needed_attributes_loop iter
+    graph1 base
 
-/-- [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::physical::reads::ImportScanReadsExpressionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 355:4-396:5
+/-- [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::physical::import_scan_reads::ImportScanReadsExpressionRewriter<'_0>}::rewrite]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 355:4-396:5
     Visibility: public -/
 def
-  physical.reads.ImportScanReadsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
-  (self : physical.reads.ImportScanReadsExpressionRewriter)
+  physical.import_scan_reads.ImportScanReadsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+  (self : physical.import_scan_reads.ImportScanReadsExpressionRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
   (expression : sail_plan_core.graph.expression.Expression)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) ×
-    physical.reads.ImportScanReadsExpressionRewriter ×
+    physical.import_scan_reads.ImportScanReadsExpressionRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   match expression.kind with
@@ -8288,20 +8200,20 @@ def
         expression mapped
     ok (r, self, graph2)
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::physical::reads::ImportScanReadsExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 354:0-397:1 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::physical::import_scan_reads::ImportScanReadsExpressionRewriter<'_0>}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 354:0-397:1 -/
 @[reducible]
 def
-  physical.reads.ImportScanReadsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+  physical.import_scan_reads.ImportScanReadsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
   : sail_plan_core.rewrite.expression.ExpressionRewriter
-  physical.reads.ImportScanReadsExpressionRewriter := {
+  physical.import_scan_reads.ImportScanReadsExpressionRewriter := {
   rewrite :=
-    physical.reads.ImportScanReadsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+    physical.import_scan_reads.ImportScanReadsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
 }
 
-/-- [sail_plan_optimizer::physical::reads::bind_expression_to_source_schema]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 786:0-795:1 -/
-def physical.reads.bind_expression_to_source_schema
+/-- [sail_plan_optimizer::physical::import_scan_reads::bind_expression_to_source_schema]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 786:0-795:1 -/
+def physical.import_scan_reads.bind_expression_to_source_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
   (source_relation_schema : sail_plan_core.graph.data_type.RelationSchema) :
@@ -8310,15 +8222,15 @@ def physical.reads.bind_expression_to_source_schema
   := do
   let (r, graph2, _) ←
     sail_plan_core.rewrite.expression.rewrite_expression
-      physical.reads.ImportScanReadsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+      physical.import_scan_reads.ImportScanReadsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
       graph1 root false { source_relation_schema }
   ok (r, graph2)
 
-/-- [sail_plan_optimizer::physical::reads::classify_candidate_filters]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 707:4-732:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::classify_candidate_filters]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 707:4-732:1 -/
 @[rust_loop_body]
-def physical.reads.classify_candidate_filters_loop.body
-  (v : alloc.vec.Vec physical.reads.FilterPushdownStatus)
+def physical.import_scan_reads.classify_candidate_filters_loop.body
+  (v : alloc.vec.Vec physical.import_scan_reads.FilterPushdownStatus)
   (original_schema : sail_plan_core.graph.data_type.RelationSchema)
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.id.ExpressionId))
@@ -8346,12 +8258,12 @@ def physical.reads.classify_candidate_filters_loop.body
     let fps ←
       alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
         (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        physical.reads.FilterPushdownStatus) v i
+        physical.import_scan_reads.FilterPushdownStatus) v i
     match fps with
-    | physical.reads.FilterPushdownStatus.Exact =>
+    | physical.import_scan_reads.FilterPushdownStatus.Exact =>
       let (r, graph2) ←
-        physical.reads.bind_expression_to_source_schema graph1 expression_id
-          original_schema
+        physical.import_scan_reads.bind_expression_to_source_schema graph1
+          expression_id original_schema
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -8366,10 +8278,10 @@ def physical.reads.classify_candidate_filters_loop.body
             (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
             (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
         ok (done (r1, graph2))
-    | physical.reads.FilterPushdownStatus.Inexact =>
+    | physical.import_scan_reads.FilterPushdownStatus.Inexact =>
       let (r, graph2) ←
-        physical.reads.bind_expression_to_source_schema graph1 expression_id
-          original_schema
+        physical.import_scan_reads.bind_expression_to_source_schema graph1
+          expression_id original_schema
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -8385,18 +8297,18 @@ def physical.reads.classify_candidate_filters_loop.body
             (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
             (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
         ok (done (r1, graph2))
-    | physical.reads.FilterPushdownStatus.Unsupported =>
+    | physical.import_scan_reads.FilterPushdownStatus.Unsupported =>
       let residuals1 ← alloc.vec.Vec.push residuals expression_id
       ok (cont (iter1, graph1, pushed, residuals1))
 
-/-- [sail_plan_optimizer::physical::reads::classify_candidate_filters]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 707:4-732:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::classify_candidate_filters]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 707:4-732:1 -/
 @[rust_loop]
-def physical.reads.classify_candidate_filters_loop
+def physical.import_scan_reads.classify_candidate_filters_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.id.ExpressionId))
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (v : alloc.vec.Vec physical.reads.FilterPushdownStatus)
+  (v : alloc.vec.Vec physical.import_scan_reads.FilterPushdownStatus)
   (original_schema : sail_plan_core.graph.data_type.RelationSchema)
   (pushed : alloc.vec.Vec sail_plan_core.graph.relation.scan.PushedFilter)
   (residuals : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
@@ -8407,15 +8319,15 @@ def physical.reads.classify_candidate_filters_loop
   := do
   loop
     (fun (iter1, graph2, pushed1, residuals1) =>
-      physical.reads.classify_candidate_filters_loop.body v original_schema
-      iter1 graph2 pushed1 residuals1)
+      physical.import_scan_reads.classify_candidate_filters_loop.body v
+      original_schema iter1 graph2 pushed1 residuals1)
     (iter, graph1, pushed, residuals)
 
-/-- [sail_plan_optimizer::physical::reads::classify_candidate_filters]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 700:0-732:1 -/
-def physical.reads.classify_candidate_filters
+/-- [sail_plan_optimizer::physical::import_scan_reads::classify_candidate_filters]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 700:0-732:1 -/
+def physical.import_scan_reads.classify_candidate_filters
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (decision : physical.reads.ScanReadDecision)
+  (decision : physical.import_scan_reads.ScanReadDecision)
   (original_schema : sail_plan_core.graph.data_type.RelationSchema) :
   RustM ((core.result.Result ((alloc.vec.Vec
     sail_plan_core.graph.relation.scan.PushedFilter) × (alloc.vec.Vec
@@ -8432,14 +8344,14 @@ def physical.reads.classify_candidate_filters
     core.iter.traits.iterator.Iterator.enumerate.default
       (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
       sail_plan_core.graph.id.ExpressionId) i
-  physical.reads.classify_candidate_filters_loop iter graph1
+  physical.import_scan_reads.classify_candidate_filters_loop iter graph1
     decision.filter_statuses original_schema pushed residuals
 
-/-- [sail_plan_optimizer::physical::reads::partition_pushed_and_residual]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 690:0-698:1 -/
-def physical.reads.partition_pushed_and_residual
+/-- [sail_plan_optimizer::physical::import_scan_reads::partition_pushed_and_residual]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 690:0-698:1 -/
+def physical.import_scan_reads.partition_pushed_and_residual
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (decision : physical.reads.ScanReadDecision)
+  (decision : physical.import_scan_reads.ScanReadDecision)
   (original_schema : sail_plan_core.graph.data_type.RelationSchema) :
   RustM ((core.result.Result ((alloc.vec.Vec
     sail_plan_core.graph.relation.scan.PushedFilter) × (alloc.vec.Vec
@@ -8447,7 +8359,8 @@ def physical.reads.partition_pushed_and_residual
     sail_plan_core.graph.PlanGraph)
   := do
   let (r, graph2) ←
-    physical.reads.classify_candidate_filters graph1 decision original_schema
+    physical.import_scan_reads.classify_candidate_filters graph1 decision
+      original_schema
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -8465,16 +8378,17 @@ def physical.reads.partition_pushed_and_residual
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
     ok (r1, graph2)
 
-/-- [sail_plan_optimizer::physical::reads::{sail_plan_optimizer::physical::reads::ImportScanReadsRelationRewriter<'_0>}::record_filter_residual]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 330:4-347:5 -/
-def physical.reads.ImportScanReadsRelationRewriter.record_filter_residual
-  (self : physical.reads.ImportScanReadsRelationRewriter)
+/-- [sail_plan_optimizer::physical::import_scan_reads::{sail_plan_optimizer::physical::import_scan_reads::ImportScanReadsRelationRewriter<'_0>}::record_filter_residual]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 330:4-347:5 -/
+def
+  physical.import_scan_reads.ImportScanReadsRelationRewriter.record_filter_residual
+  (self : physical.import_scan_reads.ImportScanReadsRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (filter_relation : core.option.Option sail_plan_core.graph.id.RelationId)
   (residuals : Slice sail_plan_core.graph.id.ExpressionId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    physical.reads.ImportScanReadsRelationRewriter ×
+    physical.import_scan_reads.ImportScanReadsRelationRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   match filter_relation with
@@ -8506,18 +8420,20 @@ def physical.reads.ImportScanReadsRelationRewriter.record_filter_residual
           residual
       ok (r1, self, graph2)
 
-/-- [sail_plan_optimizer::physical::reads::{sail_plan_optimizer::physical::reads::ImportScanReadsRelationRewriter<'_0>}::apply_scan_decision]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 281:4-328:5 -/
-def physical.reads.ImportScanReadsRelationRewriter.apply_scan_decision
-  (self : physical.reads.ImportScanReadsRelationRewriter)
+/-- [sail_plan_optimizer::physical::import_scan_reads::{sail_plan_optimizer::physical::import_scan_reads::ImportScanReadsRelationRewriter<'_0>}::apply_scan_decision]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 281:4-328:5 -/
+def
+  physical.import_scan_reads.ImportScanReadsRelationRewriter.apply_scan_decision
+  (self : physical.import_scan_reads.ImportScanReadsRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (scan : sail_plan_core.graph.relation.scan.Scan)
   (original_schema : sail_plan_core.graph.data_type.RelationSchema)
   (origin : sail_plan_core.graph.origin.Origin)
-  (decision : physical.reads.ScanReadDecision) (supports_projection : Bool) :
+  (decision : physical.import_scan_reads.ScanReadDecision)
+  (supports_projection : Bool) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
     sail_plan_core.error.PlanError) ×
-    physical.reads.ImportScanReadsRelationRewriter ×
+    physical.import_scan_reads.ImportScanReadsRelationRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   let i ← alloc.vec.Vec.len decision.filter_statuses
@@ -8533,8 +8449,8 @@ def physical.reads.ImportScanReadsRelationRewriter.apply_scan_decision
         (sail_plan_core.error.PlanError.InvalidResponse origin), self, graph1)
     else
       let (r, graph2) ←
-        physical.reads.partition_pushed_and_residual graph1 decision
-          original_schema
+        physical.import_scan_reads.partition_pushed_and_residual graph1
+          decision original_schema
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -8544,19 +8460,21 @@ def physical.reads.ImportScanReadsRelationRewriter.apply_scan_decision
             sail_plan_core.graph.id.AttributeId.Insts.CoreCloneClone
             decision.required_from_above
         let s ← alloc.vec.Vec.as_slice residuals
-        let r1 ← physical.reads.collect_residual_needed_attributes graph2 v s
+        let r1 ←
+          physical.import_scan_reads.collect_residual_needed_attributes graph2
+            v s
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
           let (r2, self1, graph3) ←
-            physical.reads.ImportScanReadsRelationRewriter.record_filter_residual
+            physical.import_scan_reads.ImportScanReadsRelationRewriter.record_filter_residual
               self graph2 decision.filter_relation s origin
           let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue _ =>
             let s1 ← alloc.vec.Vec.as_slice val1
             let (projection, schema) ←
-              physical.reads.maybe_prune_scan_schema
+              physical.import_scan_reads.maybe_prune_scan_schema
                 self1.enable_projection_pruning supports_projection
                 original_schema s1
             let (r3, graph4) ←
@@ -8600,10 +8518,10 @@ def physical.reads.ImportScanReadsRelationRewriter.apply_scan_decision
             sail_plan_core.error.PlanError) residual
         ok (r1, self, graph2)
 
-/-- [sail_plan_optimizer::physical::reads::{sail_plan_optimizer::physical::reads::ImportScanReadsRelationRewriter<'_0>}::import_scan]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 243:4-279:5 -/
-def physical.reads.ImportScanReadsRelationRewriter.import_scan
-  (self : physical.reads.ImportScanReadsRelationRewriter)
+/-- [sail_plan_optimizer::physical::import_scan_reads::{sail_plan_optimizer::physical::import_scan_reads::ImportScanReadsRelationRewriter<'_0>}::import_scan]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 243:4-279:5 -/
+def physical.import_scan_reads.ImportScanReadsRelationRewriter.import_scan
+  (self : physical.import_scan_reads.ImportScanReadsRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
   (scan : sail_plan_core.graph.relation.scan.Scan)
@@ -8612,7 +8530,7 @@ def physical.reads.ImportScanReadsRelationRewriter.import_scan
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
     sail_plan_core.error.PlanError) ×
-    physical.reads.ImportScanReadsRelationRewriter ×
+    physical.import_scan_reads.ImportScanReadsRelationRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   match scan.source with
@@ -8626,11 +8544,13 @@ def physical.reads.ImportScanReadsRelationRewriter.import_scan
         origin), self, graph1)
     | sail_plan_core.graph.deferred.Deferred.Ready original_schema =>
       let r ←
-        physical.reads.has_projection_pushdown_support graph1 source_id origin
+        physical.import_scan_reads.has_projection_pushdown_support graph1
+          source_id origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        let o ← physical.reads.find_decision self.decisions id scan.site
+        let o ←
+          physical.import_scan_reads.find_decision self.decisions id scan.site
         match o with
         | core.option.Option.None =>
           let b ← sail_plan_core.graph.deferred.Deferred.is_ready scan.read
@@ -8651,7 +8571,7 @@ def physical.reads.ImportScanReadsRelationRewriter.import_scan
               (sail_plan_core.error.PlanError.UnresolvedSource origin), self,
               graph1)
         | core.option.Option.Some decision =>
-          physical.reads.ImportScanReadsRelationRewriter.apply_scan_decision
+          physical.import_scan_reads.ImportScanReadsRelationRewriter.apply_scan_decision
             self graph1 scan original_schema origin decision val
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r1 ←
@@ -8660,26 +8580,26 @@ def physical.reads.ImportScanReadsRelationRewriter.import_scan
             sail_plan_core.error.PlanError) residual
         ok (r1, self, graph1)
 
-/-- [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::reads::ImportScanReadsRelationRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 188:4-239:5
+/-- [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::import_scan_reads::ImportScanReadsRelationRewriter<'_0>}::rewrite]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 188:4-239:5
     Visibility: public -/
 def
-  physical.reads.ImportScanReadsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
-  (self : physical.reads.ImportScanReadsRelationRewriter)
+  physical.import_scan_reads.ImportScanReadsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
+  (self : physical.import_scan_reads.ImportScanReadsRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
   (relation : sail_plan_core.graph.relation.Relation)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
     sail_plan_core.error.PlanError) ×
-    physical.reads.ImportScanReadsRelationRewriter ×
+    physical.import_scan_reads.ImportScanReadsRelationRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   let index ← lift (UScalar.cast .Usize id)
   match relation.kind with
   | sail_plan_core.graph.relation.RelationKind.Scan scan =>
-    physical.reads.ImportScanReadsRelationRewriter.import_scan self graph1 id
-      scan relation.schema relation.origin
+    physical.import_scan_reads.ImportScanReadsRelationRewriter.import_scan self
+      graph1 id scan relation.schema relation.origin
   | sail_plan_core.graph.relation.RelationKind.Project project =>
     let r ←
       sail_plan_core.rewrite.relation.require_mapped_relation mapped
@@ -8930,21 +8850,21 @@ def
         relation mapped
     ok (r, self, graph2)
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::reads::ImportScanReadsRelationRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 187:0-240:1 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::import_scan_reads::ImportScanReadsRelationRewriter<'_0>}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 187:0-240:1 -/
 @[reducible]
 def
-  physical.reads.ImportScanReadsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
+  physical.import_scan_reads.ImportScanReadsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
   : sail_plan_core.rewrite.relation.RelationRewriter
-  physical.reads.ImportScanReadsRelationRewriter := {
+  physical.import_scan_reads.ImportScanReadsRelationRewriter := {
   rewrite :=
-    physical.reads.ImportScanReadsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
+    physical.import_scan_reads.ImportScanReadsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
 }
 
-/-- [sail_plan_optimizer::physical::reads::{sail_plan_optimizer::physical::reads::ImportScanReads}::run]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 78:4-91:5 -/
-def physical.reads.ImportScanReads.run
-  (self : physical.reads.ImportScanReads)
+/-- [sail_plan_optimizer::physical::import_scan_reads::{sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}::run]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 78:4-91:5 -/
+def physical.import_scan_reads.ImportScanReads.run
+  (self : physical.import_scan_reads.ImportScanReads)
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
@@ -8971,7 +8891,7 @@ def physical.reads.ImportScanReads.run
           core.option.Option.None original_count
       let (r2, _) ←
         sail_plan_core.rewrite.relation.rewrite_relations
-          physical.reads.ImportScanReadsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
+          physical.import_scan_reads.ImportScanReadsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
           graph3
           {
             decisions := s1,
@@ -8990,36 +8910,39 @@ def physical.reads.ImportScanReads.run
       sail_plan_core.graph.PlanGraph (core.convert.From.Blanket
       sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::reads::ImportScanReads}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2
+/-- [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}::apply]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2
     Visibility: public -/
-def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.apply
-  (self : physical.reads.ImportScanReads)
+def
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.apply
+  (self : physical.import_scan_reads.ImportScanReads)
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  physical.reads.ImportScanReads.run self graph1
+  physical.import_scan_reads.ImportScanReads.run self graph1
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
-def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule :
-  sail_plan_core.rule.Rule physical.reads.ImportScanReads := {
-  apply := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.apply
+def physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule :
+  sail_plan_core.rule.Rule physical.import_scan_reads.ImportScanReads := {
+  apply :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.apply
   requires :=
-    physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.requires
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.requires
   ensures :=
-    physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.ensures
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.ensures
   preserves :=
-    physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.preserves
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.preserves
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
-def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleApplicable {M :
-  Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
+def
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleApplicable
+  {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
   (sail_plan_coreruleSatisfiesMColumnsResolvedInst :
   sail_plan_core.rule.Satisfies M
@@ -9031,114 +8954,132 @@ def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleApplicable {M :
   sail_plan_core.constraint.typing.WellTyped)
   (sail_plan_coreruleSatisfiesMDecorrelatedInst : sail_plan_core.rule.Satisfies
   M sail_plan_core.constraint.syntax.Decorrelated) :
-  sail_plan_core.rule.Applicable physical.reads.ImportScanReads M := {
-  RuleInst := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
+  sail_plan_core.rule.Applicable physical.import_scan_reads.ImportScanReads M
+  := {
+  RuleInst :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
 def
-  physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
-  (M : Type _) : sail_plan_core.rule.Provides physical.reads.ImportScanReads M
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.import_scan_reads.ImportScanReads M
   sail_plan_core.constraint.typing.ColumnsResolved := {
-  RuleInst := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
 def
-  physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMDecorrelated
-  (M : Type _) : sail_plan_core.rule.Provides physical.reads.ImportScanReads M
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.import_scan_reads.ImportScanReads M
   sail_plan_core.constraint.syntax.Decorrelated := {
-  RuleInst := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
-def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMDesugared
-  (M : Type _) : sail_plan_core.rule.Provides physical.reads.ImportScanReads M
+def
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMDesugared
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.import_scan_reads.ImportScanReads M
   sail_plan_core.constraint.syntax.Desugared := {
-  RuleInst := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
 def
-  physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
   {M : Type _} (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
   sail_plan_core.rule.Satisfies M
   sail_plan_core.constraint.strategies.DomainsConsistent) :
-  sail_plan_core.rule.Provides physical.reads.ImportScanReads M
+  sail_plan_core.rule.Provides physical.import_scan_reads.ImportScanReads M
   sail_plan_core.constraint.strategies.DomainsConsistent := {
-  RuleInst := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
 def
-  physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
   {M : Type _} (sail_plan_coreruleSatisfiesMEffectsPlannedInst :
   sail_plan_core.rule.Satisfies M
   sail_plan_core.constraint.syntax.EffectsPlanned) :
-  sail_plan_core.rule.Provides physical.reads.ImportScanReads M
+  sail_plan_core.rule.Provides physical.import_scan_reads.ImportScanReads M
   sail_plan_core.constraint.syntax.EffectsPlanned := {
-  RuleInst := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
 def
-  physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
-  (M : Type _) : sail_plan_core.rule.Provides physical.reads.ImportScanReads M
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.import_scan_reads.ImportScanReads M
   sail_plan_core.constraint.syntax.FunctionsResolved := {
-  RuleInst := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
 def
-  physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
-  (M : Type _) : sail_plan_core.rule.Provides physical.reads.ImportScanReads M
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.import_scan_reads.ImportScanReads M
   sail_plan_core.constraint.strategies.SourcesPrepared := {
-  RuleInst := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::reads::ImportScanReads}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 60:0-72:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::import_scan_reads::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::import_scan_reads::ImportScanReads}]
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 60:0-72:2 -/
 @[reducible]
-def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMWellTyped
-  (M : Type _) : sail_plan_core.rule.Provides physical.reads.ImportScanReads M
+def
+  physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleProvidesMWellTyped
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.import_scan_reads.ImportScanReads M
   sail_plan_core.constraint.typing.WellTyped := {
-  RuleInst := physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.import_scan_reads.ImportScanReads.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- [sail_plan_optimizer::physical::reads::classify_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 658:4-664:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::classify_conjuncts]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 658:4-664:5 -/
 @[rust_loop_body]
-def physical.reads.classify_conjuncts_loop.body
+def physical.import_scan_reads.classify_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (enable_pushdown : Bool)
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
   (candidate_filters : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -9175,10 +9116,10 @@ def physical.reads.classify_conjuncts_loop.body
         alloc.vec.Vec.push non_pushable_filters conjunct
       ok (cont (iter1, candidate_filters, non_pushable_filters1))
 
-/-- [sail_plan_optimizer::physical::reads::classify_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 658:4-664:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::classify_conjuncts]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 658:4-664:5 -/
 @[rust_loop]
-def physical.reads.classify_conjuncts_loop
+def physical.import_scan_reads.classify_conjuncts_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
   (graph1 : sail_plan_core.graph.PlanGraph) (enable_pushdown : Bool)
   (candidate_filters : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -9188,13 +9129,13 @@ def physical.reads.classify_conjuncts_loop
   := do
   loop
     (fun (iter1, candidate_filters1, non_pushable_filters1) =>
-      physical.reads.classify_conjuncts_loop.body graph1 enable_pushdown iter1
-      candidate_filters1 non_pushable_filters1)
+      physical.import_scan_reads.classify_conjuncts_loop.body graph1
+      enable_pushdown iter1 candidate_filters1 non_pushable_filters1)
     (iter, candidate_filters, non_pushable_filters)
 
-/-- [sail_plan_optimizer::physical::reads::classify_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 651:0-666:1 -/
-def physical.reads.classify_conjuncts
+/-- [sail_plan_optimizer::physical::import_scan_reads::classify_conjuncts]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 651:0-666:1 -/
+def physical.import_scan_reads.classify_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (conjuncts : Slice sail_plan_core.graph.id.ExpressionId) :
   RustM ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
@@ -9206,12 +9147,12 @@ def physical.reads.classify_conjuncts
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       conjuncts
-  physical.reads.classify_conjuncts_loop iter graph1
+  physical.import_scan_reads.classify_conjuncts_loop iter graph1
     pc.planning.enable_filter_pushdown candidate_filters candidate_filters
 
-/-- [sail_plan_optimizer::physical::reads::filter_predicate]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 643:0-649:1 -/
-def physical.reads.filter_predicate
+/-- [sail_plan_optimizer::physical::import_scan_reads::filter_predicate]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 643:0-649:1 -/
+def physical.import_scan_reads.filter_predicate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId) :
   RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -9295,14 +9236,15 @@ def physical.reads.filter_predicate
     core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
       sail_plan_core.graph.id.ExpressionId residual
 
-/-- [sail_plan_optimizer::physical::reads::collect_scan_read_candidate]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 587:0-641:1 -/
-def physical.reads.collect_scan_read_candidate
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_scan_read_candidate]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 587:0-641:1 -/
+def physical.import_scan_reads.collect_scan_read_candidate
   (graph1 : sail_plan_core.graph.PlanGraph) (scan_index : Std.Usize)
   (scan_filter : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (core.result.Result (core.option.Option
-    physical.reads.ScanReadCandidate) sail_plan_core.error.PlanError)
+    physical.import_scan_reads.ScanReadCandidate)
+    sail_plan_core.error.PlanError)
   := do
   let i ← lift (UScalar.cast .U32 scan_index)
   let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 i
@@ -9347,7 +9289,8 @@ def physical.reads.collect_scan_read_candidate
                   required_from_above
                 }))
             | core.option.Option.Some filter_id =>
-              let o1 ← physical.reads.filter_predicate graph1 filter_id
+              let o1 ←
+                physical.import_scan_reads.filter_predicate graph1 filter_id
               match o1 with
               | core.option.Option.None =>
                 let candidate_filters ←
@@ -9399,7 +9342,7 @@ def physical.reads.collect_scan_read_candidate
                 | core.ops.control_flow.ControlFlow.Continue val =>
                   let s ← alloc.vec.Vec.as_slice val
                   let (candidate_filters, non_pushable_filters) ←
-                    physical.reads.classify_conjuncts graph1 s
+                    physical.import_scan_reads.classify_conjuncts graph1 s
                   let i1 ← lift (UScalar.cast .Usize filter_id)
                   let o2 ←
                     core.slice.Slice.get
@@ -9439,7 +9382,8 @@ def physical.reads.collect_scan_read_candidate
                       }))
                 | core.ops.control_flow.ControlFlow.Break residual =>
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    (core.option.Option physical.reads.ScanReadCandidate)
+                    (core.option.Option
+                    physical.import_scan_reads.ScanReadCandidate)
                     (core.convert.From.Blanket sail_plan_core.error.PlanError)
                     residual
       else ok (core.result.Result.Ok core.option.Option.None)
@@ -9512,18 +9456,19 @@ def physical.reads.collect_scan_read_candidate
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
       ok (core.result.Result.Ok core.option.Option.None)
 
-/-- [sail_plan_optimizer::physical::reads::collect_candidates]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 576:4-585:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_candidates]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 576:4-585:1 -/
 @[rust_loop_body]
-def physical.reads.collect_candidates_loop.body
+def physical.import_scan_reads.collect_candidates_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (reachable : Slice Bool)
   (scan_filter : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   (iter : core.ops.range.Range Std.Usize)
-  (candidates : alloc.vec.Vec physical.reads.ScanReadCandidate) :
+  (candidates : alloc.vec.Vec physical.import_scan_reads.ScanReadCandidate) :
   RustM (ControlFlow ((core.ops.range.Range Std.Usize) × (alloc.vec.Vec
-    physical.reads.ScanReadCandidate)) (core.result.Result (alloc.vec.Vec
-    physical.reads.ScanReadCandidate) sail_plan_core.error.PlanError))
+    physical.import_scan_reads.ScanReadCandidate)) (core.result.Result
+    (alloc.vec.Vec physical.import_scan_reads.ScanReadCandidate)
+    sail_plan_core.error.PlanError))
   := do
   let (o, iter1) ←
     core.ops.range.Range.Insts.CoreIterTraitsIteratorIterator.next
@@ -9538,8 +9483,8 @@ def physical.reads.collect_candidates_loop.body
       if b
       then
         let r ←
-          physical.reads.collect_scan_read_candidate graph1 i scan_filter
-            demanded
+          physical.import_scan_reads.collect_scan_read_candidate graph1 i
+            scan_filter demanded
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
@@ -9551,48 +9496,52 @@ def physical.reads.collect_candidates_loop.body
         | core.ops.control_flow.ControlFlow.Break residual =>
           let r1 ←
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              (alloc.vec.Vec physical.reads.ScanReadCandidate)
+              (alloc.vec.Vec physical.import_scan_reads.ScanReadCandidate)
               (core.convert.From.Blanket sail_plan_core.error.PlanError)
               residual
           ok (done r1)
       else ok (cont (iter1, candidates))
     else ok (cont (iter1, candidates))
 
-/-- [sail_plan_optimizer::physical::reads::collect_candidates]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 576:4-585:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_candidates]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 576:4-585:1 -/
 @[rust_loop]
-def physical.reads.collect_candidates_loop
+def physical.import_scan_reads.collect_candidates_loop
   (iter : core.ops.range.Range Std.Usize)
   (graph1 : sail_plan_core.graph.PlanGraph) (reachable : Slice Bool)
   (scan_filter : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  (candidates : alloc.vec.Vec physical.reads.ScanReadCandidate) :
-  RustM (core.result.Result (alloc.vec.Vec physical.reads.ScanReadCandidate)
+  (candidates : alloc.vec.Vec physical.import_scan_reads.ScanReadCandidate) :
+  RustM (core.result.Result (alloc.vec.Vec
+    physical.import_scan_reads.ScanReadCandidate)
     sail_plan_core.error.PlanError)
   := do
   loop
-    (fun (iter1, candidates1) => physical.reads.collect_candidates_loop.body
-      graph1 reachable scan_filter demanded iter1 candidates1)
+    (fun (iter1, candidates1) =>
+      physical.import_scan_reads.collect_candidates_loop.body graph1 reachable
+      scan_filter demanded iter1 candidates1)
     (iter, candidates)
 
-/-- [sail_plan_optimizer::physical::reads::collect_candidates]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 568:0-585:1 -/
-def physical.reads.collect_candidates
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_candidates]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 568:0-585:1 -/
+def physical.import_scan_reads.collect_candidates
   (graph1 : sail_plan_core.graph.PlanGraph) (relation_count : Std.Usize)
   (reachable : Slice Bool)
   (scan_filter : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
-  RustM (core.result.Result (alloc.vec.Vec physical.reads.ScanReadCandidate)
+  RustM (core.result.Result (alloc.vec.Vec
+    physical.import_scan_reads.ScanReadCandidate)
     sail_plan_core.error.PlanError)
   := do
-  let candidates ← alloc.vec.Vec.new physical.reads.ScanReadCandidate
-  physical.reads.collect_candidates_loop
+  let candidates ←
+    alloc.vec.Vec.new physical.import_scan_reads.ScanReadCandidate
+  physical.import_scan_reads.collect_candidates_loop
     { start := 0#usize, «end» := relation_count } graph1 reachable
     scan_filter demanded candidates
 
-/-- [sail_plan_optimizer::physical::reads::is_scan_relation]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 561:0-566:1 -/
-def physical.reads.is_scan_relation
+/-- [sail_plan_optimizer::physical::import_scan_reads::is_scan_relation]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 561:0-566:1 -/
+def physical.import_scan_reads.is_scan_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId) :
   RustM Bool
@@ -9638,9 +9587,9 @@ def physical.reads.is_scan_relation
     | sail_plan_core.graph.relation.RelationKind.Hint _ => ok false
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
-/-- [sail_plan_optimizer::physical::reads::direct_scan_input_of_filter]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 549:0-559:1 -/
-def physical.reads.direct_scan_input_of_filter
+/-- [sail_plan_optimizer::physical::import_scan_reads::direct_scan_input_of_filter]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 549:0-559:1 -/
+def physical.import_scan_reads.direct_scan_input_of_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId) :
   RustM (core.option.Option sail_plan_core.graph.id.RelationId)
@@ -9655,7 +9604,7 @@ def physical.reads.direct_scan_input_of_filter
     | sail_plan_core.graph.relation.RelationKind.Project _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.relation.RelationKind.Filter filter =>
-      let b ← physical.reads.is_scan_relation graph1 filter.input
+      let b ← physical.import_scan_reads.is_scan_relation graph1 filter.input
       if b
       then ok (core.option.Option.Some filter.input)
       else ok core.option.Option.None
@@ -9727,10 +9676,10 @@ def physical.reads.direct_scan_input_of_filter
     core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
       sail_plan_core.graph.id.RelationId residual
 
-/-- [sail_plan_optimizer::physical::reads::find_direct_scan_filters]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 535:4-545:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::find_direct_scan_filters]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 535:4-545:5 -/
 @[rust_loop_body]
-def physical.reads.find_direct_scan_filters_loop.body
+def physical.import_scan_reads.find_direct_scan_filters_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (reachable : Slice Bool)
   (parent_count : Slice Std.U32) (iter : core.ops.range.Range Std.Usize)
   (scan_filter : alloc.vec.Vec (core.option.Option
@@ -9752,7 +9701,8 @@ def physical.reads.find_direct_scan_filters_loop.body
       if b
       then
         let i2 ← lift (UScalar.cast .U32 i)
-        let o1 ← physical.reads.direct_scan_input_of_filter graph1 i2
+        let o1 ←
+          physical.import_scan_reads.direct_scan_input_of_filter graph1 i2
         match o1 with
         | core.option.Option.None => ok (cont (iter1, scan_filter))
         | core.option.Option.Some scan_id =>
@@ -9776,10 +9726,10 @@ def physical.reads.find_direct_scan_filters_loop.body
       else ok (cont (iter1, scan_filter))
     else ok (cont (iter1, scan_filter))
 
-/-- [sail_plan_optimizer::physical::reads::find_direct_scan_filters]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 535:4-545:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::find_direct_scan_filters]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 535:4-545:5 -/
 @[rust_loop]
-def physical.reads.find_direct_scan_filters_loop
+def physical.import_scan_reads.find_direct_scan_filters_loop
   (iter : core.ops.range.Range Std.Usize)
   (graph1 : sail_plan_core.graph.PlanGraph) (reachable : Slice Bool)
   (parent_count : Slice Std.U32)
@@ -9789,13 +9739,13 @@ def physical.reads.find_direct_scan_filters_loop
   := do
   loop
     (fun (iter1, scan_filter1) =>
-      physical.reads.find_direct_scan_filters_loop.body graph1 reachable
-      parent_count iter1 scan_filter1)
+      physical.import_scan_reads.find_direct_scan_filters_loop.body graph1
+      reachable parent_count iter1 scan_filter1)
     (iter, scan_filter)
 
-/-- [sail_plan_optimizer::physical::reads::find_direct_scan_filters]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 528:0-547:1 -/
-def physical.reads.find_direct_scan_filters
+/-- [sail_plan_optimizer::physical::import_scan_reads::find_direct_scan_filters]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 528:0-547:1 -/
+def physical.import_scan_reads.find_direct_scan_filters
   (graph1 : sail_plan_core.graph.PlanGraph) (relation_count : Std.Usize)
   (reachable : Slice Bool) (parent_count : Slice Std.U32) :
   RustM (alloc.vec.Vec (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -9804,14 +9754,14 @@ def physical.reads.find_direct_scan_filters
     alloc.vec.from_elem_global (core.option.Option.Insts.CoreCloneClone
       sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone)
       core.option.Option.None relation_count
-  physical.reads.find_direct_scan_filters_loop
+  physical.import_scan_reads.find_direct_scan_filters_loop
     { start := 0#usize, «end» := relation_count } graph1 reachable
     parent_count scan_filter
 
-/-- [sail_plan_optimizer::physical::reads::collect_project_item_references]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 519:4-526:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_project_item_references]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 519:4-526:1 -/
 @[rust_loop_body]
-def physical.reads.collect_project_item_references_loop.body
+def physical.import_scan_reads.collect_project_item_references_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
   (needed : alloc.vec.Vec sail_plan_core.graph.id.AttributeId) :
@@ -9848,10 +9798,10 @@ def physical.reads.collect_project_item_references_loop.body
     | sail_plan_core.graph.expression.SelectItem.Regex _ _ =>
       ok (cont (iter1, needed))
 
-/-- [sail_plan_optimizer::physical::reads::collect_project_item_references]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 519:4-526:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_project_item_references]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 519:4-526:1 -/
 @[rust_loop]
-def physical.reads.collect_project_item_references_loop
+def physical.import_scan_reads.collect_project_item_references_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (needed : alloc.vec.Vec sail_plan_core.graph.id.AttributeId) :
@@ -9860,13 +9810,13 @@ def physical.reads.collect_project_item_references_loop
   := do
   loop
     (fun (iter1, needed1) =>
-      physical.reads.collect_project_item_references_loop.body graph1 iter1
-      needed1)
+      physical.import_scan_reads.collect_project_item_references_loop.body
+      graph1 iter1 needed1)
     (iter, needed)
 
-/-- [sail_plan_optimizer::physical::reads::collect_project_item_references]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 514:0-526:1 -/
-def physical.reads.collect_project_item_references
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_project_item_references]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 514:0-526:1 -/
+def physical.import_scan_reads.collect_project_item_references
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem) :
   RustM (core.result.Result (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
@@ -9876,12 +9826,13 @@ def physical.reads.collect_project_item_references
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       items
-  physical.reads.collect_project_item_references_loop iter graph1 needed
+  physical.import_scan_reads.collect_project_item_references_loop iter graph1
+    needed
 
-/-- [sail_plan_optimizer::physical::reads::collect_schema_attribute_ids]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 401:4-403:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_schema_attribute_ids]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 401:4-403:5 -/
 @[rust_loop_body]
-def physical.reads.collect_schema_attribute_ids_loop.body
+def physical.import_scan_reads.collect_schema_attribute_ids_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
   (attributes : alloc.vec.Vec sail_plan_core.graph.id.AttributeId) :
   RustM (ControlFlow ((core.slice.iter.Iter
@@ -9897,22 +9848,23 @@ def physical.reads.collect_schema_attribute_ids_loop.body
     let attributes1 ← alloc.vec.Vec.push attributes «attribute».id
     ok (cont (iter1, attributes1))
 
-/-- [sail_plan_optimizer::physical::reads::collect_schema_attribute_ids]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 401:4-403:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_schema_attribute_ids]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 401:4-403:5 -/
 @[rust_loop]
-def physical.reads.collect_schema_attribute_ids_loop
+def physical.import_scan_reads.collect_schema_attribute_ids_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
   (attributes : alloc.vec.Vec sail_plan_core.graph.id.AttributeId) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
   := do
   loop
     (fun (iter1, attributes1) =>
-      physical.reads.collect_schema_attribute_ids_loop.body iter1 attributes1)
+      physical.import_scan_reads.collect_schema_attribute_ids_loop.body iter1
+      attributes1)
     (iter, attributes)
 
-/-- [sail_plan_optimizer::physical::reads::collect_schema_attribute_ids]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 399:0-405:1 -/
-def physical.reads.collect_schema_attribute_ids
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_schema_attribute_ids]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 399:0-405:1 -/
+def physical.import_scan_reads.collect_schema_attribute_ids
   (schema : sail_plan_core.graph.data_type.RelationSchema) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
   := do
@@ -9922,12 +9874,12 @@ def physical.reads.collect_schema_attribute_ids
   let iter ←
     alloc.SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       schema.attributes
-  physical.reads.collect_schema_attribute_ids_loop iter attributes
+  physical.import_scan_reads.collect_schema_attribute_ids_loop iter attributes
 
-/-- [sail_plan_optimizer::physical::reads::demand_all_inputs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 500:4-511:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::demand_all_inputs]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 500:4-511:5 -/
 @[rust_loop_body]
-def physical.reads.demand_all_inputs_loop.body
+def physical.import_scan_reads.demand_all_inputs_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
   (parent_count : Slice Std.U32)
@@ -9960,7 +9912,8 @@ def physical.reads.demand_all_inputs_loop.body
       match o1 with
       | core.option.Option.None => ok (cont (iter1, parent_count1, demanded))
       | core.option.Option.Some schema =>
-        let all_ids ← physical.reads.collect_schema_attribute_ids schema
+        let all_ids ←
+          physical.import_scan_reads.collect_schema_attribute_ids schema
         let (v, index_mut_back) ← Slice.index_mut_usize demanded input_index
         let s ← alloc.vec.Vec.as_slice all_ids
         let v1 ← sail_plan_core.rewrite.expression.push_unique_attributes v s
@@ -9968,10 +9921,10 @@ def physical.reads.demand_all_inputs_loop.body
         ok (cont (iter1, parent_count1, s1))
     else ok (cont (iter1, parent_count1, demanded))
 
-/-- [sail_plan_optimizer::physical::reads::demand_all_inputs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 500:4-511:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::demand_all_inputs]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 500:4-511:5 -/
 @[rust_loop]
-def physical.reads.demand_all_inputs_loop
+def physical.import_scan_reads.demand_all_inputs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph) (parent_count : Slice Std.U32)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -9980,13 +9933,13 @@ def physical.reads.demand_all_inputs_loop
   := do
   loop
     (fun (iter1, parent_count1, demanded1) =>
-      physical.reads.demand_all_inputs_loop.body graph1 iter1 parent_count1
-      demanded1)
+      physical.import_scan_reads.demand_all_inputs_loop.body graph1 iter1
+      parent_count1 demanded1)
     (iter, parent_count, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::demand_all_inputs]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 494:0-512:1 -/
-def physical.reads.demand_all_inputs
+/-- [sail_plan_optimizer::physical::import_scan_reads::demand_all_inputs]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 494:0-512:1 -/
+def physical.import_scan_reads.demand_all_inputs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (inputs : Slice sail_plan_core.graph.id.RelationId)
   (parent_count : Slice Std.U32)
@@ -9997,11 +9950,12 @@ def physical.reads.demand_all_inputs
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       inputs
-  physical.reads.demand_all_inputs_loop iter graph1 parent_count demanded
+  physical.import_scan_reads.demand_all_inputs_loop iter graph1 parent_count
+    demanded
 
-/-- [sail_plan_optimizer::physical::reads::propagate_relation_demand]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 423:0-492:1 -/
-def physical.reads.propagate_relation_demand
+/-- [sail_plan_optimizer::physical::import_scan_reads::propagate_relation_demand]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 423:0-492:1 -/
+def physical.import_scan_reads.propagate_relation_demand
   (graph1 : sail_plan_core.graph.PlanGraph) (relation_index : Std.Usize)
   (parent_count : Slice Std.U32)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10034,7 +9988,8 @@ def physical.reads.propagate_relation_demand
           Slice.update parent_count input_index i4
         else ok parent_count
       let s ← alloc.vec.Vec.as_slice project.items
-      let r ← physical.reads.collect_project_item_references graph1 s
+      let r ←
+        physical.import_scan_reads.collect_project_item_references graph1 s
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -10103,7 +10058,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10112,7 +10068,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Window _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10121,7 +10078,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Sort _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10130,7 +10088,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Limit _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10139,7 +10098,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10148,7 +10108,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10157,7 +10118,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Values _ =>
       ok (core.result.Result.Ok (), parent_count, demanded)
@@ -10174,7 +10136,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10183,7 +10146,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10192,7 +10156,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Sample _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10201,7 +10166,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Tail _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10210,7 +10176,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10219,7 +10186,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10228,7 +10196,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10237,7 +10206,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10246,7 +10216,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Extension _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10255,7 +10226,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.ExchangeWrite write =>
       let i1 := write.input
@@ -10321,7 +10293,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10330,7 +10303,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10339,7 +10313,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10348,7 +10323,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10357,7 +10333,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.Hint _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10366,7 +10343,8 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
@@ -10375,13 +10353,14 @@ def physical.reads.propagate_relation_demand
           relation.kind inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let (parent_count1, demanded1) ←
-        physical.reads.demand_all_inputs graph1 s parent_count demanded
+        physical.import_scan_reads.demand_all_inputs graph1 s parent_count
+          demanded
       ok (core.result.Result.Ok (), parent_count1, demanded1)
 
-/-- [sail_plan_optimizer::physical::reads::propagate_demand]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 414:4-421:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::propagate_demand]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 414:4-421:1 -/
 @[rust_loop_body]
-def physical.reads.propagate_demand_loop.body
+def physical.import_scan_reads.propagate_demand_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (relation_count : Std.Usize)
   (reachable : Slice Bool) (iter : core.ops.range.Range Std.Usize)
   (parent_count : Slice Std.U32)
@@ -10407,8 +10386,8 @@ def physical.reads.propagate_demand_loop.body
       if b
       then
         let (r, parent_count1, demanded1) ←
-          physical.reads.propagate_relation_demand graph1 relation_index
-            parent_count demanded
+          physical.import_scan_reads.propagate_relation_demand graph1
+            relation_index parent_count demanded
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -10422,10 +10401,10 @@ def physical.reads.propagate_demand_loop.body
       else ok (cont (iter1, parent_count, demanded))
     else ok (cont (iter1, parent_count, demanded))
 
-/-- [sail_plan_optimizer::physical::reads::propagate_demand]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 414:4-421:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::propagate_demand]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 414:4-421:1 -/
 @[rust_loop]
-def physical.reads.propagate_demand_loop
+def physical.import_scan_reads.propagate_demand_loop
   (iter : core.ops.range.Range Std.Usize)
   (graph1 : sail_plan_core.graph.PlanGraph) (relation_count : Std.Usize)
   (reachable : Slice Bool) (parent_count : Slice Std.U32)
@@ -10435,27 +10414,27 @@ def physical.reads.propagate_demand_loop
   := do
   loop
     (fun (iter1, parent_count1, demanded1) =>
-      physical.reads.propagate_demand_loop.body graph1 relation_count reachable
-      iter1 parent_count1 demanded1)
+      physical.import_scan_reads.propagate_demand_loop.body graph1
+      relation_count reachable iter1 parent_count1 demanded1)
     (iter, parent_count, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::propagate_demand]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 407:0-421:1 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::propagate_demand]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 407:0-421:1 -/
 @[reducible]
-def physical.reads.propagate_demand
+def physical.import_scan_reads.propagate_demand
   (graph1 : sail_plan_core.graph.PlanGraph) (relation_count : Std.Usize)
   (reachable : Slice Bool) (parent_count : Slice Std.U32)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) × (Slice
     Std.U32) × (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)))
   := do
-  physical.reads.propagate_demand_loop
+  physical.import_scan_reads.propagate_demand_loop
     { start := 0#usize, «end» := relation_count } graph1 relation_count
     reachable parent_count demanded
 
-/-- [sail_plan_optimizer::physical::reads::seed_relation_demand]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 134:0-141:1 -/
-def physical.reads.seed_relation_demand
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_relation_demand]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 134:0-141:1 -/
+def physical.import_scan_reads.seed_relation_demand
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10470,16 +10449,16 @@ def physical.reads.seed_relation_demand
     match o with
     | core.option.Option.None => ok demanded
     | core.option.Option.Some schema =>
-      let v ← physical.reads.collect_schema_attribute_ids schema
+      let v ← physical.import_scan_reads.collect_schema_attribute_ids schema
       let (v1, index_mut_back) ← Slice.index_mut_usize demanded idx
       let demanded1 := index_mut_back v1
       Slice.update demanded1 idx v
   else ok demanded
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0_loop0.body
+def physical.import_scan_reads.seed_root_demand_loop0_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10493,27 +10472,29 @@ def physical.reads.seed_root_demand_loop0_loop0.body
   match o with
   | core.option.Option.None => ok (done demanded)
   | core.option.Option.Some input =>
-    let demanded1 ← physical.reads.seed_relation_demand graph1 input demanded
+    let demanded1 ←
+      physical.import_scan_reads.seed_relation_demand graph1 input demanded
     ok (cont (iter1, demanded1))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0_loop0
+def physical.import_scan_reads.seed_root_demand_loop0_loop0
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (iter1, demanded1) => physical.reads.seed_root_demand_loop0_loop0.body
-      graph1 iter1 demanded1)
+    (fun (iter1, demanded1) =>
+      physical.import_scan_reads.seed_root_demand_loop0_loop0.body graph1 iter1
+      demanded1)
     (iter, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 2:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0_loop1.body
+def physical.import_scan_reads.seed_root_demand_loop0_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10527,27 +10508,29 @@ def physical.reads.seed_root_demand_loop0_loop1.body
   match o with
   | core.option.Option.None => ok (done demanded)
   | core.option.Option.Some input =>
-    let demanded1 ← physical.reads.seed_relation_demand graph1 input demanded
+    let demanded1 ←
+      physical.import_scan_reads.seed_relation_demand graph1 input demanded
     ok (cont (iter1, demanded1))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 2:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0_loop1
+def physical.import_scan_reads.seed_root_demand_loop0_loop1
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (iter1, demanded1) => physical.reads.seed_root_demand_loop0_loop1.body
-      graph1 iter1 demanded1)
+    (fun (iter1, demanded1) =>
+      physical.import_scan_reads.seed_root_demand_loop0_loop1.body graph1 iter1
+      demanded1)
     (iter, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 3:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0_loop2.body
+def physical.import_scan_reads.seed_root_demand_loop0_loop2.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10561,27 +10544,29 @@ def physical.reads.seed_root_demand_loop0_loop2.body
   match o with
   | core.option.Option.None => ok (done demanded)
   | core.option.Option.Some input =>
-    let demanded1 ← physical.reads.seed_relation_demand graph1 input demanded
+    let demanded1 ←
+      physical.import_scan_reads.seed_relation_demand graph1 input demanded
     ok (cont (iter1, demanded1))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 3:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0_loop2
+def physical.import_scan_reads.seed_root_demand_loop0_loop2
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (iter1, demanded1) => physical.reads.seed_root_demand_loop0_loop2.body
-      graph1 iter1 demanded1)
+    (fun (iter1, demanded1) =>
+      physical.import_scan_reads.seed_root_demand_loop0_loop2.body graph1 iter1
+      demanded1)
     (iter, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 4:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 4:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0_loop3.body
+def physical.import_scan_reads.seed_root_demand_loop0_loop3.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10595,27 +10580,29 @@ def physical.reads.seed_root_demand_loop0_loop3.body
   match o with
   | core.option.Option.None => ok (done demanded)
   | core.option.Option.Some input =>
-    let demanded1 ← physical.reads.seed_relation_demand graph1 input demanded
+    let demanded1 ←
+      physical.import_scan_reads.seed_relation_demand graph1 input demanded
     ok (cont (iter1, demanded1))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 4:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 4:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0_loop3
+def physical.import_scan_reads.seed_root_demand_loop0_loop3
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (iter1, demanded1) => physical.reads.seed_root_demand_loop0_loop3.body
-      graph1 iter1 demanded1)
+    (fun (iter1, demanded1) =>
+      physical.import_scan_reads.seed_root_demand_loop0_loop3.body graph1 iter1
+      demanded1)
     (iter, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 5:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 5:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0_loop4.body
+def physical.import_scan_reads.seed_root_demand_loop0_loop4.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10629,27 +10616,29 @@ def physical.reads.seed_root_demand_loop0_loop4.body
   match o with
   | core.option.Option.None => ok (done demanded)
   | core.option.Option.Some input =>
-    let demanded1 ← physical.reads.seed_relation_demand graph1 input demanded
+    let demanded1 ←
+      physical.import_scan_reads.seed_relation_demand graph1 input demanded
     ok (cont (iter1, demanded1))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 5:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 5:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0_loop4
+def physical.import_scan_reads.seed_root_demand_loop0_loop4
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (iter1, demanded1) => physical.reads.seed_root_demand_loop0_loop4.body
-      graph1 iter1 demanded1)
+    (fun (iter1, demanded1) =>
+      physical.import_scan_reads.seed_root_demand_loop0_loop4.body graph1 iter1
+      demanded1)
     (iter, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 6:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 6:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0_loop5.body
+def physical.import_scan_reads.seed_root_demand_loop0_loop5.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10663,27 +10652,29 @@ def physical.reads.seed_root_demand_loop0_loop5.body
   match o with
   | core.option.Option.None => ok (done demanded)
   | core.option.Option.Some input =>
-    let demanded1 ← physical.reads.seed_relation_demand graph1 input demanded
+    let demanded1 ←
+      physical.import_scan_reads.seed_relation_demand graph1 input demanded
     ok (cont (iter1, demanded1))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 6:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 6:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0_loop5
+def physical.import_scan_reads.seed_root_demand_loop0_loop5
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (iter1, demanded1) => physical.reads.seed_root_demand_loop0_loop5.body
-      graph1 iter1 demanded1)
+    (fun (iter1, demanded1) =>
+      physical.import_scan_reads.seed_root_demand_loop0_loop5.body graph1 iter1
+      demanded1)
     (iter, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 7:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 7:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0_loop6.body
+def physical.import_scan_reads.seed_root_demand_loop0_loop6.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10697,27 +10688,29 @@ def physical.reads.seed_root_demand_loop0_loop6.body
   match o with
   | core.option.Option.None => ok (done demanded)
   | core.option.Option.Some input =>
-    let demanded1 ← physical.reads.seed_relation_demand graph1 input demanded
+    let demanded1 ←
+      physical.import_scan_reads.seed_relation_demand graph1 input demanded
     ok (cont (iter1, demanded1))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 7:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 7:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0_loop6
+def physical.import_scan_reads.seed_root_demand_loop0_loop6
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (iter1, demanded1) => physical.reads.seed_root_demand_loop0_loop6.body
-      graph1 iter1 demanded1)
+    (fun (iter1, demanded1) =>
+      physical.import_scan_reads.seed_root_demand_loop0_loop6.body graph1 iter1
+      demanded1)
     (iter, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 8:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 8:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0_loop7.body
+def physical.import_scan_reads.seed_root_demand_loop0_loop7.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10731,27 +10724,29 @@ def physical.reads.seed_root_demand_loop0_loop7.body
   match o with
   | core.option.Option.None => ok (done demanded)
   | core.option.Option.Some input =>
-    let demanded1 ← physical.reads.seed_relation_demand graph1 input demanded
+    let demanded1 ←
+      physical.import_scan_reads.seed_relation_demand graph1 input demanded
     ok (cont (iter1, demanded1))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 8:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 8:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0_loop7
+def physical.import_scan_reads.seed_root_demand_loop0_loop7
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (iter1, demanded1) => physical.reads.seed_root_demand_loop0_loop7.body
-      graph1 iter1 demanded1)
+    (fun (iter1, demanded1) =>
+      physical.import_scan_reads.seed_root_demand_loop0_loop7.body graph1 iter1
+      demanded1)
     (iter, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 9:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 9:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0_loop8.body
+def physical.import_scan_reads.seed_root_demand_loop0_loop8.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10765,27 +10760,29 @@ def physical.reads.seed_root_demand_loop0_loop8.body
   match o with
   | core.option.Option.None => ok (done demanded)
   | core.option.Option.Some input =>
-    let demanded1 ← physical.reads.seed_relation_demand graph1 input demanded
+    let demanded1 ←
+      physical.import_scan_reads.seed_relation_demand graph1 input demanded
     ok (cont (iter1, demanded1))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 9:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 169:20-171:21 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 9:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 169:20-171:21 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0_loop8
+def physical.import_scan_reads.seed_root_demand_loop0_loop8
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
   RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (iter1, demanded1) => physical.reads.seed_root_demand_loop0_loop8.body
-      graph1 iter1 demanded1)
+    (fun (iter1, demanded1) =>
+      physical.import_scan_reads.seed_root_demand_loop0_loop8.body graph1 iter1
+      demanded1)
     (iter, demanded)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 147:4-176:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 147:4-176:5 -/
 @[rust_loop_body]
-def physical.reads.seed_root_demand_loop0.body
+def physical.import_scan_reads.seed_root_demand_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   (current : sail_plan_core.graph.PlanRoot)
@@ -10801,7 +10798,7 @@ def physical.reads.seed_root_demand_loop0.body
     match current with
     | sail_plan_core.graph.PlanRoot.Relation root_id =>
       let demanded1 ←
-        physical.reads.seed_relation_demand graph1 root_id demanded
+        physical.import_scan_reads.seed_relation_demand graph1 root_id demanded
       ok (cont (demanded1, current, visited_commands, true))
     | sail_plan_core.graph.PlanRoot.Command command_id =>
       let command_index ← lift (UScalar.cast .Usize command_id)
@@ -10839,8 +10836,8 @@ def physical.reads.seed_root_demand_loop0.body
                   inputs1
               let visited_commands1 := index_mut_back true
               let demanded1 ←
-                physical.reads.seed_root_demand_loop0_loop0 iter graph1
-                  demanded
+                physical.import_scan_reads.seed_root_demand_loop0_loop0 iter
+                  graph1 demanded
               ok (cont (demanded1, current, visited_commands1, true))
             | sail_plan_core.graph.command.CommandKind.Write _ =>
               let inputs ←
@@ -10853,8 +10850,8 @@ def physical.reads.seed_root_demand_loop0.body
                   inputs1
               let visited_commands1 := index_mut_back true
               let demanded1 ←
-                physical.reads.seed_root_demand_loop0_loop1 iter graph1
-                  demanded
+                physical.import_scan_reads.seed_root_demand_loop0_loop1 iter
+                  graph1 demanded
               ok (cont (demanded1, current, visited_commands1, true))
             | sail_plan_core.graph.command.CommandKind.Maintenance _ =>
               let inputs ←
@@ -10867,8 +10864,8 @@ def physical.reads.seed_root_demand_loop0.body
                   inputs1
               let visited_commands1 := index_mut_back true
               let demanded1 ←
-                physical.reads.seed_root_demand_loop0_loop2 iter graph1
-                  demanded
+                physical.import_scan_reads.seed_root_demand_loop0_loop2 iter
+                  graph1 demanded
               ok (cont (demanded1, current, visited_commands1, true))
             | sail_plan_core.graph.command.CommandKind.Cache _ =>
               let inputs ←
@@ -10881,8 +10878,8 @@ def physical.reads.seed_root_demand_loop0.body
                   inputs1
               let visited_commands1 := index_mut_back true
               let demanded1 ←
-                physical.reads.seed_root_demand_loop0_loop3 iter graph1
-                  demanded
+                physical.import_scan_reads.seed_root_demand_loop0_loop3 iter
+                  graph1 demanded
               ok (cont (demanded1, current, visited_commands1, true))
             | sail_plan_core.graph.command.CommandKind.Session _ =>
               let inputs ←
@@ -10895,8 +10892,8 @@ def physical.reads.seed_root_demand_loop0.body
                   inputs1
               let visited_commands1 := index_mut_back true
               let demanded1 ←
-                physical.reads.seed_root_demand_loop0_loop4 iter graph1
-                  demanded
+                physical.import_scan_reads.seed_root_demand_loop0_loop4 iter
+                  graph1 demanded
               ok (cont (demanded1, current, visited_commands1, true))
             | sail_plan_core.graph.command.CommandKind.Procedure _ =>
               let inputs ←
@@ -10909,8 +10906,8 @@ def physical.reads.seed_root_demand_loop0.body
                   inputs1
               let visited_commands1 := index_mut_back true
               let demanded1 ←
-                physical.reads.seed_root_demand_loop0_loop5 iter graph1
-                  demanded
+                physical.import_scan_reads.seed_root_demand_loop0_loop5 iter
+                  graph1 demanded
               ok (cont (demanded1, current, visited_commands1, true))
             | sail_plan_core.graph.command.CommandKind.Streaming _ =>
               let inputs ←
@@ -10923,8 +10920,8 @@ def physical.reads.seed_root_demand_loop0.body
                   inputs1
               let visited_commands1 := index_mut_back true
               let demanded1 ←
-                physical.reads.seed_root_demand_loop0_loop6 iter graph1
-                  demanded
+                physical.import_scan_reads.seed_root_demand_loop0_loop6 iter
+                  graph1 demanded
               ok (cont (demanded1, current, visited_commands1, true))
             | sail_plan_core.graph.command.CommandKind.Display _ =>
               let inputs ←
@@ -10937,8 +10934,8 @@ def physical.reads.seed_root_demand_loop0.body
                   inputs1
               let visited_commands1 := index_mut_back true
               let demanded1 ←
-                physical.reads.seed_root_demand_loop0_loop7 iter graph1
-                  demanded
+                physical.import_scan_reads.seed_root_demand_loop0_loop7 iter
+                  graph1 demanded
               ok (cont (demanded1, current, visited_commands1, true))
             | sail_plan_core.graph.command.CommandKind.Explain explain =>
               let visited_commands1 := index_mut_back true
@@ -10954,14 +10951,14 @@ def physical.reads.seed_root_demand_loop0.body
                   inputs1
               let visited_commands1 := index_mut_back true
               let demanded1 ←
-                physical.reads.seed_root_demand_loop0_loop8 iter graph1
-                  demanded
+                physical.import_scan_reads.seed_root_demand_loop0_loop8 iter
+                  graph1 demanded
               ok (cont (demanded1, current, visited_commands1, true))
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 147:4-176:5 -/
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 147:4-176:5 -/
 @[rust_loop]
-def physical.reads.seed_root_demand_loop0
+def physical.import_scan_reads.seed_root_demand_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   (current : sail_plan_core.graph.PlanRoot)
@@ -10970,13 +10967,13 @@ def physical.reads.seed_root_demand_loop0
   := do
   loop
     (fun (demanded1, current1, visited_commands1, done2) =>
-      physical.reads.seed_root_demand_loop0.body graph1 demanded1 current1
-      visited_commands1 done2)
+      physical.import_scan_reads.seed_root_demand_loop0.body graph1 demanded1
+      current1 visited_commands1 done2)
     (demanded, current, visited_commands, done1)
 
-/-- [sail_plan_optimizer::physical::reads::seed_root_demand]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 143:0-177:1 -/
-def physical.reads.seed_root_demand
+/-- [sail_plan_optimizer::physical::import_scan_reads::seed_root_demand]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 143:0-177:1 -/
+def physical.import_scan_reads.seed_root_demand
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.PlanRoot)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -10986,15 +10983,16 @@ def physical.reads.seed_root_demand
   let i ← core.slice.Slice.len s
   let visited_commands ←
     alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
-  physical.reads.seed_root_demand_loop0 graph1 demanded root visited_commands
-    false
+  physical.import_scan_reads.seed_root_demand_loop0 graph1 demanded root
+    visited_commands false
 
-/-- [sail_plan_optimizer::physical::reads::collect_scan_read_candidates]:
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 95:0-132:1
+/-- [sail_plan_optimizer::physical::import_scan_reads::collect_scan_read_candidates]:
+    Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 95:0-132:1
     Visibility: public -/
-def physical.reads.collect_scan_read_candidates
+def physical.import_scan_reads.collect_scan_read_candidates
   (graph1 : sail_plan_core.graph.PlanGraph) :
-  RustM (core.result.Result (alloc.vec.Vec physical.reads.ScanReadCandidate)
+  RustM (core.result.Result (alloc.vec.Vec
+    physical.import_scan_reads.ScanReadCandidate)
     sail_plan_core.error.PlanError)
   := do
   let b ← sail_plan_core.graph.validate.PlanGraph.is_valid_storage graph1
@@ -11015,38 +11013,41 @@ def physical.reads.collect_scan_read_candidates
         relation_count
     let pr ← sail_plan_core.graph.access.PlanGraph.root graph1
     let (s1, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice demanded
-    let s2 ← physical.reads.seed_root_demand graph1 pr s1
+    let s2 ← physical.import_scan_reads.seed_root_demand graph1 pr s1
     let s3 ← alloc.vec.Vec.as_slice reachable
     let (s4, as_mut_slice_back1) ← alloc.vec.Vec.as_mut_slice parent_count
     let demanded1 := as_mut_slice_back s2
     let (s5, as_mut_slice_back2) ← alloc.vec.Vec.as_mut_slice demanded1
     let (r, s6, s7) ←
-      physical.reads.propagate_demand graph1 relation_count s3 s4 s5
+      physical.import_scan_reads.propagate_demand graph1 relation_count s3 s4
+        s5
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
       let parent_count1 := as_mut_slice_back1 s6
       let s8 ← alloc.vec.Vec.as_slice parent_count1
       let scan_filter ←
-        physical.reads.find_direct_scan_filters graph1 relation_count s3 s8
+        physical.import_scan_reads.find_direct_scan_filters graph1
+          relation_count s3 s8
       let s9 ← alloc.vec.Vec.as_slice scan_filter
       let demanded2 := as_mut_slice_back2 s7
       let s10 ← alloc.vec.Vec.as_slice demanded2
-      physical.reads.collect_candidates graph1 relation_count s3 s9 s10
+      physical.import_scan_reads.collect_candidates graph1 relation_count s3 s9
+        s10
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        (alloc.vec.Vec physical.reads.ScanReadCandidate)
+        (alloc.vec.Vec physical.import_scan_reads.ScanReadCandidate)
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
   else
     let o ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidStorage
       o))
 
-/-- [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2
+/-- [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}::requires]:
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2
     Visibility: public -/
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.requires
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.requires
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -11093,22 +11094,22 @@ def
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2
+/-- [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}::preserves]:
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2
     Visibility: public -/
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.preserves
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.preserves
   (before : sail_plan_core.graph.PlanGraph)
   (after : sail_plan_core.graph.PlanGraph) :
   RustM Bool
   := do
   ok true
 
-/-- [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2
+/-- [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}::ensures]:
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2
     Visibility: public -/
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.ensures
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.ensures
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -11161,19 +11162,19 @@ def
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::strategies::SelectStrategiesRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 58:4-105:5
+/-- [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::select_strategies::SelectStrategiesRelationRewriter}::rewrite]:
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 58:4-105:5
     Visibility: public -/
 def
-  physical.strategies.SelectStrategiesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
-  (self : physical.strategies.SelectStrategiesRelationRewriter)
+  physical.select_strategies.SelectStrategiesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
+  (self : physical.select_strategies.SelectStrategiesRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
   (relation : sail_plan_core.graph.relation.Relation)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
     sail_plan_core.error.PlanError) ×
-    physical.strategies.SelectStrategiesRelationRewriter ×
+    physical.select_strategies.SelectStrategiesRelationRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   match relation.kind with
@@ -11459,28 +11460,28 @@ def
         relation mapped
     ok (r, self, graph2)
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::strategies::SelectStrategiesRelationRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 57:0-106:1 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::select_strategies::SelectStrategiesRelationRewriter}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 57:0-106:1 -/
 @[reducible]
 def
-  physical.strategies.SelectStrategiesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
+  physical.select_strategies.SelectStrategiesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
   : sail_plan_core.rewrite.relation.RelationRewriter
-  physical.strategies.SelectStrategiesRelationRewriter := {
+  physical.select_strategies.SelectStrategiesRelationRewriter := {
   rewrite :=
-    physical.strategies.SelectStrategiesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
+    physical.select_strategies.SelectStrategiesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
 }
 
-/-- [sail_plan_optimizer::physical::strategies::{sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}::run]:
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 43:4-52:5 -/
-def physical.strategies.SelectPhysicalStrategies.run
-  (self : physical.strategies.SelectPhysicalStrategies)
+/-- [sail_plan_optimizer::physical::select_strategies::{sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}::run]:
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 43:4-52:5 -/
+def physical.select_strategies.SelectPhysicalStrategies.run
+  (self : physical.select_strategies.SelectPhysicalStrategies)
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
   let (r, _) ←
     sail_plan_core.rewrite.relation.rewrite_relations
-      physical.strategies.SelectStrategiesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
+      physical.select_strategies.SelectStrategiesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
       graph1 ()
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
@@ -11499,38 +11500,40 @@ def physical.strategies.SelectPhysicalStrategies.run
       sail_plan_core.graph.PlanGraph (core.convert.From.Blanket
       sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2
+/-- [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}::apply]:
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2
     Visibility: public -/
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.apply
-  (self : physical.strategies.SelectPhysicalStrategies)
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.apply
+  (self : physical.select_strategies.SelectPhysicalStrategies)
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  physical.strategies.SelectPhysicalStrategies.run self graph1
+  physical.select_strategies.SelectPhysicalStrategies.run self graph1
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
-@[reducible]
-def physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule :
-  sail_plan_core.rule.Rule physical.strategies.SelectPhysicalStrategies := {
-  apply :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.apply
-  requires :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.requires
-  ensures :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.ensures
-  preserves :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.preserves
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleApplicable
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+  : sail_plan_core.rule.Rule
+  physical.select_strategies.SelectPhysicalStrategies := {
+  apply :=
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.apply
+  requires :=
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.requires
+  ensures :=
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.ensures
+  preserves :=
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule.preserves
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
+@[reducible]
+def
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleApplicable
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
   (sail_plan_coreruleSatisfiesMColumnsResolvedInst :
@@ -11552,196 +11555,143 @@ def
   (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
   sail_plan_core.rule.Satisfies M
   sail_plan_core.constraint.strategies.DomainsConsistent) :
-  sail_plan_core.rule.Applicable physical.strategies.SelectPhysicalStrategies M
-  := {
+  sail_plan_core.rule.Applicable
+  physical.select_strategies.SelectPhysicalStrategies M := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.strategies.SelectPhysicalStrategies M
+  physical.select_strategies.SelectPhysicalStrategies M
   sail_plan_core.constraint.typing.ColumnsResolved := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMDecorrelated
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.strategies.SelectPhysicalStrategies M
+  physical.select_strategies.SelectPhysicalStrategies M
   sail_plan_core.constraint.syntax.Decorrelated := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMDesugared
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMDesugared
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.strategies.SelectPhysicalStrategies M
+  physical.select_strategies.SelectPhysicalStrategies M
   sail_plan_core.constraint.syntax.Desugared := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.strategies.SelectPhysicalStrategies M
+  physical.select_strategies.SelectPhysicalStrategies M
   sail_plan_core.constraint.strategies.DomainsConsistent := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.strategies.SelectPhysicalStrategies M
+  physical.select_strategies.SelectPhysicalStrategies M
   sail_plan_core.constraint.syntax.EffectsPlanned := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.strategies.SelectPhysicalStrategies M
+  physical.select_strategies.SelectPhysicalStrategies M
   sail_plan_core.constraint.syntax.FunctionsResolved := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalStrategiesSelected> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalStrategiesSelected> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.strategies.SelectPhysicalStrategies M
+  physical.select_strategies.SelectPhysicalStrategies M
   sail_plan_core.constraint.strategies.PhysicalStrategiesSelected := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.strategies.SelectPhysicalStrategies M
+  physical.select_strategies.SelectPhysicalStrategies M
   sail_plan_core.constraint.strategies.SourcesPrepared := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies}]
-    Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 15:0-39:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::select_strategies::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::select_strategies::SelectPhysicalStrategies}]
+    Source: 'crates/sail-plan-optimizer/src/physical/select_strategies.rs', lines 15:0-39:2 -/
 @[reducible]
 def
-  physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMWellTyped
+  physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleProvidesMWellTyped
   (M : Type _) : sail_plan_core.rule.Provides
-  physical.strategies.SelectPhysicalStrategies M
+  physical.select_strategies.SelectPhysicalStrategies M
   sail_plan_core.constraint.typing.WellTyped := {
   RuleInst :=
-    physical.strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
+    physical.select_strategies.SelectPhysicalStrategies.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::streaming::CheckDomains}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2
+/-- [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}::requires]:
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2
     Visibility: public -/
-def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.requires
-  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  let b ←
-    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-      graph1
-  if b
-  then
-    let b1 ←
-      sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-        graph1
-    if b1
-    then
-      let b2 ←
-        sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-          graph1
-      if b2
-      then
-        let b3 ←
-          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
-            graph1
-        if b3
-        then
-          let b4 ←
-            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-              graph1
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                graph1
-            if b5
-            then
-              sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                graph1
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::streaming::CheckDomains}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2
-    Visibility: public -/
-def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.preserves
-  (before : sail_plan_core.graph.PlanGraph)
-  (after : sail_plan_core.graph.PlanGraph) :
-  RustM Bool
-  := do
-  ok true
-
-/-- [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::streaming::CheckDomains}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2
-    Visibility: public -/
-def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.ensures
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule.requires
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -11778,8 +11728,20 @@ def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.ensures
                   graph1
               if b6
               then
-                sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                  graph1
+                let b7 ←
+                  sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
+                    graph1
+                if b7
+                then
+                  let b8 ←
+                    sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
+                      graph1
+                  if b8
+                  then
+                    sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
+                      graph1
+                  else ok false
+                else ok false
               else ok false
             else ok false
           else ok false
@@ -11788,16 +11750,96 @@ def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.ensures
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::physical::streaming::{sail_plan_optimizer::physical::streaming::CheckDomains}::run]:
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 36:4-43:5 -/
-def physical.streaming.CheckDomains.run
-  (self : physical.streaming.CheckDomains)
+/-- [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}::preserves]:
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2
+    Visibility: public -/
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule.preserves
+  (before : sail_plan_core.graph.PlanGraph)
+  (after : sail_plan_core.graph.PlanGraph) :
+  RustM Bool
+  := do
+  ok true
+
+/-- [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}::ensures]:
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2
+    Visibility: public -/
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule.ensures
+  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  let b ←
+    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+      graph1
+  if b
+  then
+    let b1 ←
+      sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+        graph1
+    if b1
+    then
+      let b2 ←
+        sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+          graph1
+      if b2
+      then
+        let b3 ←
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+            graph1
+        if b3
+        then
+          let b4 ←
+            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
+              graph1
+          if b4
+          then
+            let b5 ←
+              sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
+                graph1
+            if b5
+            then
+              let b6 ←
+                sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
+                  graph1
+              if b6
+              then
+                let b7 ←
+                  sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
+                    graph1
+                if b7
+                then
+                  let b8 ←
+                    sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
+                      graph1
+                  if b8
+                  then
+                    let b9 ←
+                      sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
+                        graph1
+                    if b9
+                    then
+                      sail_plan_core.constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
+                        graph1
+                    else ok false
+                  else ok false
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [sail_plan_optimizer::physical::validate_exchanges::{sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}::run]:
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 42:4-49:5 -/
+def physical.validate_exchanges.ValidateExchanges.run
+  (self : physical.validate_exchanges.ValidateExchanges)
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
   let b ←
-    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
+    sail_plan_core.constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
       graph1
   if b
   then ok (core.result.Result.Ok graph1)
@@ -11806,36 +11848,39 @@ def physical.streaming.CheckDomains.run
     ok (core.result.Result.Err
       (sail_plan_core.error.PlanError.ConstraintViolation o))
 
-/-- [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::streaming::CheckDomains}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2
+/-- [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}::apply]:
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2
     Visibility: public -/
-def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.apply
-  (self : physical.streaming.CheckDomains)
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule.apply
+  (self : physical.validate_exchanges.ValidateExchanges)
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  physical.streaming.CheckDomains.run self graph1
+  physical.validate_exchanges.ValidateExchanges.run self graph1
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
-def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule :
-  sail_plan_core.rule.Rule physical.streaming.CheckDomains := {
-  apply := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.apply
+def physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
+  : sail_plan_core.rule.Rule physical.validate_exchanges.ValidateExchanges := {
+  apply :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule.apply
   requires :=
-    physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.requires
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule.requires
   ensures :=
-    physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.ensures
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule.ensures
   preserves :=
-    physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule.preserves
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule.preserves
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
-def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleApplicable {M :
-  Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleApplicable
+  {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
   (sail_plan_coreruleSatisfiesMColumnsResolvedInst :
   sail_plan_core.rule.Satisfies M
@@ -11852,101 +11897,172 @@ def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleApplicable {M :
   sail_plan_core.constraint.strategies.SourcesPrepared)
   (sail_plan_coreruleSatisfiesMEffectsPlannedInst :
   sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.syntax.EffectsPlanned) :
-  sail_plan_core.rule.Applicable physical.streaming.CheckDomains M := {
-  RuleInst := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule
+  sail_plan_core.constraint.syntax.EffectsPlanned)
+  (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.strategies.DomainsConsistent)
+  (sail_plan_coreruleSatisfiesMPhysicalStrategiesSelectedInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.strategies.PhysicalStrategiesSelected)
+  (sail_plan_coreruleSatisfiesMPhysicalRequirementsMetInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.strategies.PhysicalRequirementsMet) :
+  sail_plan_core.rule.Applicable physical.validate_exchanges.ValidateExchanges
+  M := {
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
 def
-  physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
-  (M : Type _) : sail_plan_core.rule.Provides physical.streaming.CheckDomains M
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
   sail_plan_core.constraint.typing.ColumnsResolved := {
-  RuleInst := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
 def
-  physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleProvidesMDecorrelated
-  (M : Type _) : sail_plan_core.rule.Provides physical.streaming.CheckDomains M
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
   sail_plan_core.constraint.syntax.Decorrelated := {
-  RuleInst := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
-def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleProvidesMDesugared
-  (M : Type _) : sail_plan_core.rule.Provides physical.streaming.CheckDomains M
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMDesugared
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
   sail_plan_core.constraint.syntax.Desugared := {
-  RuleInst := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
 def
-  physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
-  (M : Type _) : sail_plan_core.rule.Provides physical.streaming.CheckDomains M
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
   sail_plan_core.constraint.strategies.DomainsConsistent := {
-  RuleInst := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
 def
-  physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
-  (M : Type _) : sail_plan_core.rule.Provides physical.streaming.CheckDomains M
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
   sail_plan_core.constraint.syntax.EffectsPlanned := {
-  RuleInst := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::exchanges::ExchangesValid> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
 def
-  physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
-  (M : Type _) : sail_plan_core.rule.Provides physical.streaming.CheckDomains M
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMExchangesValid
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
+  sail_plan_core.constraint.exchanges.ExchangesValid := {
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
+@[reducible]
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
   sail_plan_core.constraint.syntax.FunctionsResolved := {
-  RuleInst := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalRequirementsMet> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
 def
-  physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
-  (M : Type _) : sail_plan_core.rule.Provides physical.streaming.CheckDomains M
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMPhysicalRequirementsMet
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
+  sail_plan_core.constraint.strategies.PhysicalRequirementsMet := {
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::PhysicalStrategiesSelected> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
+@[reducible]
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMPhysicalStrategiesSelected
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
+  sail_plan_core.constraint.strategies.PhysicalStrategiesSelected := {
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
+@[reducible]
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
   sail_plan_core.constraint.strategies.SourcesPrepared := {
-  RuleInst := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::streaming::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::streaming::CheckDomains}]
-    Source: 'crates/sail-plan-optimizer/src/physical/streaming.rs', lines 10:0-32:2 -/
+/-- Trait implementation: [sail_plan_optimizer::physical::validate_exchanges::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::physical::validate_exchanges::ValidateExchanges}]
+    Source: 'crates/sail-plan-optimizer/src/physical/validate_exchanges.rs', lines 10:0-38:2 -/
 @[reducible]
-def physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleProvidesMWellTyped
-  (M : Type _) : sail_plan_core.rule.Provides physical.streaming.CheckDomains M
+def
+  physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleProvidesMWellTyped
+  (M : Type _) : sail_plan_core.rule.Provides
+  physical.validate_exchanges.ValidateExchanges M
   sail_plan_core.constraint.typing.WellTyped := {
-  RuleInst := physical.streaming.CheckDomains.Insts.Sail_plan_coreRuleRule
+  RuleInst :=
+    physical.validate_exchanges.ValidateExchanges.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
 }

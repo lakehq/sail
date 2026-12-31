@@ -12,7 +12,7 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, call_udf, cast, lit, udf_fn, when};
+use crate::kernel::{BoundExpr, builtin, call_udf, cast, lit, when};
 
 fn size(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let value = input.arguments.one()?;
@@ -22,8 +22,8 @@ fn size(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         | DataType::ListView(_)
         | DataType::FixedSizeList(..)
         | DataType::LargeList(_)
-        | DataType::LargeListView(_) => Ok(cast(udf_fn::array_length(value), DataType::Int32)),
-        DataType::Map(..) => Ok(cast(udf_fn::cardinality(value), DataType::Int32)),
+        | DataType::LargeListView(_) => Ok(cast(builtin::array_length(value), DataType::Int32)),
+        DataType::Map(..) => Ok(cast(builtin::cardinality(value), DataType::Int32)),
         wrong_type => Err(PlanFunctionError::InvalidArgument(format!(
             "size expects List or Map as argument, got {wrong_type:?}"
         ))),
@@ -71,8 +71,8 @@ fn element_at(input: ScalarFunctionInput, is_try: bool) -> PlanFunctionResult<Bo
             ),
         )
         .when(
-            udf_fn::abs(element.clone())
-                .not_between(lit(1), udf_fn::array_length(collection.clone())),
+            builtin::abs(element.clone())
+                .not_between(lit(1), builtin::array_length(collection.clone())),
             null_or_out_of_bounds,
         )
         .when(
@@ -101,7 +101,7 @@ pub(super) fn list_built_in_collection_functions() -> Vec<(&'static str, ScalarF
 
     vec![
         ("cardinality", F::custom(size)),
-        ("deep_size", F::unary(udf_fn::cardinality)),
+        ("deep_size", F::unary(builtin::cardinality)),
         ("element_at", F::custom(|input| element_at(input, false))),
         ("size", F::custom(size)),
         ("array_concat", F::udf(Concat::new())),

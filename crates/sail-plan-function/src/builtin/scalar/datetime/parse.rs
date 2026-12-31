@@ -13,19 +13,21 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
 
 use crate::builtin::common::ScalarFunctionInput;
-use crate::builtin::datetime_utils::{cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz};
 use crate::builtin::scalar::datetime::format::convert_tz;
 use crate::builtin::scalar::datetime::timestamp_micros;
+use crate::builtin::scalar::datetime::utils::{
+    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+};
 use crate::context::DefaultTimestampType;
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, call_udf, cast, lit, private_cast, try_cast, udf_fn, when};
+use crate::kernel::{BoundExpr, builtin, call_udf, cast, lit, private_cast, try_cast, when};
 
 pub(super) fn make_date(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (year, month, day) = input.arguments.three()?;
     if year.is_null_literal() || month.is_null_literal() || day.is_null_literal() {
         Ok(lit(ScalarValue::Null))
     } else {
-        Ok(udf_fn::make_date(year, month, day))
+        Ok(builtin::make_date(year, month, day))
     }
 }
 
@@ -194,7 +196,7 @@ pub(super) fn time_from_micros(micros: BoundExpr) -> BoundExpr {
 
 pub(super) fn time_from_seconds(expr: BoundExpr) -> BoundExpr {
     time_from_micros(cast(
-        udf_fn::round(vec![cast(expr, DataType::Float64) * lit(1_000_000.0_f64)]),
+        builtin::round(vec![cast(expr, DataType::Float64) * lit(1_000_000.0_f64)]),
         DataType::Int64,
     ))
 }

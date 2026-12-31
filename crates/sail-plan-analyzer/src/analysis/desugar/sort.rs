@@ -21,7 +21,7 @@ use crate::analysis::desugar::helpers::{
     build_passthrough_items_by_index, derive_expression_name, make_indexed_unresolved_col,
     make_unresolved_col, push_usize_decimal, rename_unresolved_column_symbol,
 };
-use crate::analysis::desugar::partition_op::extract_partition_ops_from_sort_orders;
+use crate::analysis::desugar::partition::extract_partition_ops_from_sort_orders;
 use crate::analysis::desugar::recovery::RecoveryRequest;
 use crate::analysis::desugar::scope::{ScopeInfo, require_scope, unresolved_col_resolves_in_scope};
 use crate::analysis::helpers::rebuild_expression_with_mapped_children;

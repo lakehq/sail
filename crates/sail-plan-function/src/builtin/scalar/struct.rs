@@ -5,7 +5,7 @@ use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
 use crate::error::PlanFunctionResult;
-use crate::kernel::{BoundExpr, call_udf, udf_fn};
+use crate::kernel::{BoundExpr, builtin, call_udf};
 
 fn r#struct(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let field_names: Vec<String> = input
@@ -48,7 +48,7 @@ fn named_struct(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
             ));
         }
     }
-    Ok(udf_fn::named_struct(input.arguments))
+    Ok(builtin::named_struct(input.arguments))
 }
 
 pub(super) fn list_built_in_struct_functions() -> Vec<(&'static str, ScalarFunction)> {

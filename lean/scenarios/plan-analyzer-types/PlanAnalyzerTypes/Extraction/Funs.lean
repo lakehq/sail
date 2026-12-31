@@ -17956,7 +17956,7 @@ def analysis.type_check.relation.wrap_cast_projection
 def analysis.type_check.relation.TypeCheckRelationRewriter.type_check_set_op
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (operation : sail_plan_core.graph.relation.set_op.SetOperation)
+  (operation : sail_plan_core.graph.relation.set.SetOperation)
   (existing_schema : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.data_type.RelationSchema Unit)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))

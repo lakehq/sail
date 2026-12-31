@@ -14,13 +14,13 @@ use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 
 use crate::builtin::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
-use crate::builtin::datetime_utils::{
+use crate::builtin::scalar::datetime::{
     cast_to_session_timestamp, coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
 };
 use crate::builtin::scalar::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{
-    BoundExpr, call_higher_order, call_udf, case_expr, cast, lit, private_cast, try_cast, udf_fn,
+    BoundExpr, builtin, call_higher_order, call_udf, case_expr, cast, lit, private_cast, try_cast,
     when,
 };
 
@@ -166,7 +166,7 @@ fn nullif(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let timezone = &function_context.plan_config.session_timezone;
     let right_type = right.data_type()?;
     if right_type == left_type || right_type.is_null() {
-        return Ok(udf_fn::nullif(left, right));
+        return Ok(builtin::nullif(left, right));
     }
     let (left_value, right_value) =
         coerce_date_timestamp_values(vec![left.clone(), right], &function_context)?.two()?;
@@ -352,7 +352,7 @@ pub(super) fn list_built_in_conditional_functions() -> Vec<(&'static str, Scalar
         ("coalesce", F::custom(coalesce)),
         ("if", F::custom(if_expr)),
         ("ifnull", F::custom(nvl)),
-        ("nanvl", F::binary(udf_fn::nanvl)),
+        ("nanvl", F::binary(builtin::nanvl)),
         ("nullif", F::custom(nullif)),
         ("nullifzero", F::custom(nullifzero)),
         ("nvl", F::custom(nvl)),

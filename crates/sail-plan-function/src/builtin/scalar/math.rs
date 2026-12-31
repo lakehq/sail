@@ -37,13 +37,13 @@ use sail_function::scalar::math::uniform::Uniform;
 use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
-use crate::builtin::datetime_utils::{
+use crate::builtin::scalar::datetime::{
     is_interval, session_timestamp_interval_arithmetic, session_timestamp_subtraction,
     with_timestamp_ntz_coercion,
 };
 use crate::error::{PlanFunctionError, PlanFunctionResult};
 use crate::kernel::{
-    BoundExpr, call_udf, case_expr, cast, lit, private_cast, try_cast, udf_fn, when,
+    BoundExpr, builtin, call_udf, case_expr, cast, lit, private_cast, try_cast, when,
 };
 
 fn try_interval_arithmetic(
@@ -295,7 +295,7 @@ fn make_safe_divisor(
         let raise = call_udf(ScalarUDF::from(RaiseError::new()), vec![lit(error_message)]);
         case_expr(None, vec![(zero_check, raise)], Some(divisor))
     } else {
-        udf_fn::nullif(divisor, lit(0))
+        builtin::nullif(divisor, lit(0))
     }
 }
 
@@ -388,12 +388,12 @@ fn spark_div(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
 }
 
 fn power(base: BoundExpr, exponent: BoundExpr) -> BoundExpr {
-    cast(udf_fn::power(base, exponent), DataType::Float64)
+    cast(builtin::power(base, exponent), DataType::Float64)
 }
 
 fn hypot(expr1: BoundExpr, expr2: BoundExpr) -> BoundExpr {
     let sum_squared = expr1.clone() * expr1 + expr2.clone() * expr2;
-    cast(udf_fn::sqrt(sum_squared), DataType::Float64)
+    cast(builtin::sqrt(sum_squared), DataType::Float64)
 }
 
 fn positive(expr: BoundExpr) -> BoundExpr {
@@ -401,7 +401,7 @@ fn positive(expr: BoundExpr) -> BoundExpr {
 }
 
 fn rint(expr: BoundExpr) -> BoundExpr {
-    cast(udf_fn::round(vec![expr]), DataType::Float64)
+    cast(builtin::round(vec![expr]), DataType::Float64)
 }
 
 fn positive_or_null(expr: BoundExpr) -> BoundExpr {
@@ -457,23 +457,23 @@ fn ceil_floor(input: ScalarFunctionInput, name: &str) -> PlanFunctionResult<Boun
 }
 
 fn ln(expr: BoundExpr) -> BoundExpr {
-    udf_fn::ln(positive_or_null(expr))
+    builtin::ln(positive_or_null(expr))
 }
 
 fn log(base: BoundExpr, num: BoundExpr) -> BoundExpr {
-    udf_fn::log(base, positive_or_null(num))
+    builtin::log(base, positive_or_null(num))
 }
 
 fn log10(expr: BoundExpr) -> BoundExpr {
-    udf_fn::log10(positive_or_null(expr))
+    builtin::log10(positive_or_null(expr))
 }
 
 fn log1p(expr: BoundExpr) -> BoundExpr {
-    udf_fn::ln(positive_or_null(expr + lit(1.0_f64)))
+    builtin::ln(positive_or_null(expr + lit(1.0_f64)))
 }
 
 fn log2(expr: BoundExpr) -> BoundExpr {
-    udf_fn::log2(positive_or_null(expr))
+    builtin::log2(positive_or_null(expr))
 }
 
 fn double(func: impl Fn(BoundExpr) -> BoundExpr) -> impl Fn(BoundExpr) -> BoundExpr {
@@ -595,7 +595,7 @@ fn spark_round(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
             DataType::Float64,
         );
     }
-    Ok(udf_fn::round(arguments))
+    Ok(builtin::round(arguments))
 }
 
 fn spark_unary_negate(arg: BoundExpr, ansi_mode: bool) -> BoundExpr {
@@ -635,39 +635,39 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("-", F::custom(spark_minus)),
         ("/", F::custom(spark_divide)),
         ("abs", F::custom(spark_abs)),
-        ("acos", F::unary(double(udf_fn::acos))),
-        ("acosh", F::unary(double(udf_fn::acosh))),
-        ("asin", F::unary(double(udf_fn::asin))),
-        ("asinh", F::unary(double(udf_fn::asinh))),
-        ("atan", F::unary(double(udf_fn::atan))),
-        ("atan2", F::binary(double2(udf_fn::atan2))),
-        ("atanh", F::unary(double(udf_fn::atanh))),
+        ("acos", F::unary(double(builtin::acos))),
+        ("acosh", F::unary(double(builtin::acosh))),
+        ("asin", F::unary(double(builtin::asin))),
+        ("asinh", F::unary(double(builtin::asinh))),
+        ("atan", F::unary(double(builtin::atan))),
+        ("atan2", F::binary(double2(builtin::atan2))),
+        ("atanh", F::unary(double(builtin::atanh))),
         ("bin", F::custom(spark_bin)),
         ("bround", F::udf(BRound::new())),
-        ("cbrt", F::unary(double(udf_fn::cbrt))),
+        ("cbrt", F::unary(double(builtin::cbrt))),
         ("ceil", F::custom(|arg| ceil_floor(arg, "ceil"))),
         ("ceiling", F::custom(|arg| ceil_floor(arg, "ceil"))),
         ("conv", F::udf(Conv::new())),
-        ("cos", F::unary(double(udf_fn::cos))),
-        ("cosh", F::unary(double(udf_fn::cosh))),
-        ("cot", F::unary(double(udf_fn::cot))),
-        ("csc", F::unary(double(|arg| lit(1.0) / udf_fn::sin(arg)))),
-        ("degrees", F::unary(double(udf_fn::degrees))),
+        ("cos", F::unary(double(builtin::cos))),
+        ("cosh", F::unary(double(builtin::cosh))),
+        ("cot", F::unary(double(builtin::cot))),
+        ("csc", F::unary(double(|arg| lit(1.0) / builtin::sin(arg)))),
+        ("degrees", F::unary(double(builtin::degrees))),
         ("div", F::custom(spark_div)),
         ("e", F::nullary(eulers_constant)),
-        ("exp", F::unary(double(udf_fn::exp))),
-        ("expm1", F::unary(udf_fn::spark_expm1)),
-        ("factorial", F::unary(udf_fn::factorial)),
+        ("exp", F::unary(double(builtin::exp))),
+        ("expm1", F::unary(builtin::spark_expm1)),
+        ("factorial", F::unary(builtin::factorial)),
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
         (
             "greatest",
-            F::custom(with_timestamp_ntz_coercion(udf_fn::greatest)),
+            F::custom(with_timestamp_ntz_coercion(builtin::greatest)),
         ),
-        ("hex", F::unary(udf_fn::spark_hex)),
+        ("hex", F::unary(builtin::spark_hex)),
         ("hypot", F::binary(hypot)),
         (
             "least",
-            F::custom(with_timestamp_ntz_coercion(udf_fn::least)),
+            F::custom(with_timestamp_ntz_coercion(builtin::least)),
         ),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),
@@ -676,26 +676,26 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("log2", F::unary(double(log2))),
         ("mod", F::custom(spark_modulo)),
         ("negative", F::custom(spark_negative)),
-        ("pi", F::nullary(udf_fn::pi)),
+        ("pi", F::nullary(builtin::pi)),
         ("pmod", F::custom(spark_pmod)),
         ("positive", F::unary(positive)),
         ("pow", F::binary(power)),
         ("power", F::binary(power)),
-        ("radians", F::unary(double(udf_fn::radians))),
+        ("radians", F::unary(double(builtin::radians))),
         ("rand", F::udf(Random::new())),
         ("random_poisson", F::udf(RandPoisson::new())),
         ("randn", F::udf(Randn::new())),
         ("random", F::udf(Random::new())),
         ("rint", F::unary(rint)),
         ("round", F::custom(spark_round)),
-        ("sec", F::unary(double(|arg| lit(1.0) / udf_fn::cos(arg)))),
+        ("sec", F::unary(double(|arg| lit(1.0) / builtin::cos(arg)))),
         ("sign", F::udf(Signum::new())),
         ("signum", F::udf(Signum::new())),
-        ("sin", F::unary(double(udf_fn::sin))),
-        ("sinh", F::unary(double(udf_fn::sinh))),
+        ("sin", F::unary(double(builtin::sin))),
+        ("sinh", F::unary(double(builtin::sinh))),
         ("sqrt", F::unary(spark_sqrt)),
-        ("tan", F::unary(double(udf_fn::tan))),
-        ("tanh", F::unary(double(udf_fn::tanh))),
+        ("tan", F::unary(double(builtin::tan))),
+        ("tanh", F::unary(double(builtin::tanh))),
         (
             "try_add",
             F::custom(|input| try_interval_arithmetic(input, false)),
@@ -709,6 +709,6 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         ("unhex", F::udf(UnHex::new())),
         ("uniform", F::udf(Uniform::new())),
-        ("width_bucket", F::quaternary(udf_fn::spark_width_bucket)),
+        ("width_bucket", F::quaternary(builtin::spark_width_bucket)),
     ]
 }

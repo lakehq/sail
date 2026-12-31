@@ -20,7 +20,7 @@ use crate::builtin::common::{
     normalize_distinct_floats,
 };
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{AggregatePlan, call_udf, cast, lit, udf_fn, when};
+use crate::kernel::{AggregatePlan, builtin, call_udf, cast, lit, when};
 
 pub(super) fn grouping_id(input: AggFunctionInput) -> PlanFunctionResult<AggregatePlan> {
     let AggFunctionInput {
@@ -176,7 +176,7 @@ pub(super) fn listagg(input: AggFunctionInput) -> PlanFunctionResult<AggregatePl
         delim
     };
     plan.with_post(|slot| {
-        let string_agg = udf_fn::array_to_string(
+        let string_agg = builtin::array_to_string(
             cast(
                 slot,
                 DataType::List(Arc::new(Field::new(

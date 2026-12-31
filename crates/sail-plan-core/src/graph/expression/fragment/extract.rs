@@ -7,6 +7,12 @@ use crate::error::{PlanError, PlanResult};
 use crate::graph::PlanGraph;
 use crate::graph::data_type::{Attribute, Field, RelationSchema};
 use crate::graph::deferred::Deferred;
+use crate::graph::expression::fragment::remap::{
+    copy_metadata, copy_optional_metadata, map_case_branches, map_expression_id,
+    map_expression_slice, map_grouping_sets, map_optional_expression_id, map_sort_orders,
+    map_window_boundary,
+};
+use crate::graph::expression::fragment::{CompactTableBuilder, ExpressionFragment};
 use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression, ColumnReference,
     Expression, ExpressionKind, FunctionCall, FunctionSyntax, GetStructField,
@@ -14,12 +20,6 @@ use crate::graph::expression::{
     MultiAliasSyntax, SortOrderExpression, UnresolvedColumn, UpdateFields, WindowExpression,
     WindowFrame, WindowSpec,
 };
-use crate::graph::expression_fragment::remap::{
-    copy_metadata, copy_optional_metadata, map_case_branches, map_expression_id,
-    map_expression_slice, map_grouping_sets, map_optional_expression_id, map_sort_orders,
-    map_window_boundary,
-};
-use crate::graph::expression_fragment::{CompactTableBuilder, ExpressionFragment};
 use crate::graph::id::{ExpressionId, FunctionId, SymbolId};
 use crate::graph::origin::Origin;
 use crate::graph::resources::{FunctionDefinition, FunctionKey, FunctionPrimitiveKey};

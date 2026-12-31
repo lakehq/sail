@@ -22,7 +22,7 @@ use crate::analysis::desugar::helpers::{
     build_column_expr_list, build_indexed_column_expr_list, contains_symbol,
     make_indexed_unresolved_col, make_unresolved_col, symbol_in_slice, unwrap_top_alias,
 };
-use crate::analysis::desugar::partition_op::extract_partition_ops_from_project;
+use crate::analysis::desugar::partition::extract_partition_ops_from_project;
 use crate::analysis::desugar::scope::{
     ScopeInfo, ScopedColumn, build_visible_indexed_column_expr_list, collect_scoped_column_names,
     count_visible_columns, require_scope, scope_has_hidden_columns,

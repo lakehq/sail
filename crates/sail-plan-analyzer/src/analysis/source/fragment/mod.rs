@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod expression;
+mod relation;
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -12,8 +15,8 @@ use sail_plan_core::graph::{
 };
 use sail_plan_core::rewrite::require_mapped_relation;
 
-use crate::analysis::source::fragment_expr::import_expression;
-use crate::analysis::source::fragment_relation::import_relation;
+use crate::analysis::source::fragment::expression::import_expression;
+use crate::analysis::source::fragment::relation::import_relation;
 use crate::analysis::source::helpers::{
     remap_data_type_table, remap_schema, remap_symbol_table, remap_value_store,
     require_mapped_symbol,

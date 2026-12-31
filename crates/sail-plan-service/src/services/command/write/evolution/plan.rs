@@ -27,8 +27,8 @@ use crate::services::command::write::evolution::validate::{
     MergeAssignmentKind, MergePathIndex, resolve_merge_star_fields, validate_merge_added_names,
     validate_merge_field_paths, validate_portable_schema_evolution,
 };
+use crate::services::command::write::merge::builder::build_merge_read_target;
 use crate::services::command::write::merge::clause::{are_merge_names_equal, merge_update_target};
-use crate::services::command::write::merge::preparation::build_merge_read_target;
 use crate::services::command::write::target::ResolvedWriteTarget;
 
 pub(crate) struct PendingEvolutionAssignment {

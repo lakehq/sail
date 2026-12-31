@@ -19,7 +19,7 @@ use crate::analysis::desugar::DesugarPlanRelationRewriter;
 use crate::analysis::desugar::helpers::{
     collect_field_name_symbols, make_unresolved_col, push_usize_decimal,
 };
-use crate::analysis::desugar::partition_op::{
+use crate::analysis::desugar::partition::{
     extract_partition_ops_from_expr, extract_partition_ops_from_single_expr,
     trim_generate_partition_op_cols,
 };

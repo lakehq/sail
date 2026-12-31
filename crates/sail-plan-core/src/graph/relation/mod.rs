@@ -8,7 +8,7 @@ mod misc;
 mod ops;
 mod project;
 mod scan;
-mod set_op;
+mod set;
 mod sort;
 mod surface;
 mod window;
@@ -39,7 +39,7 @@ pub use crate::graph::relation::project::Project;
 pub use crate::graph::relation::scan::{
     PushedFilter, Scan, ScanRead, SnapshotSelector, SourceOption, SourceSyntax,
 };
-pub use crate::graph::relation::set_op::{SetOpKind, SetOperation};
+pub use crate::graph::relation::set::{SetOpKind, SetOperation};
 pub use crate::graph::relation::sort::{Limit, Sort, Tail};
 pub use crate::graph::relation::surface::{
     Hint, NamedWindows, PivotSyntax, PivotValueSyntax, PlanIdScope, ResolvedPivotData,

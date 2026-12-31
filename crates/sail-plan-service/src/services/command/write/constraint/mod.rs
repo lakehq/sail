@@ -2,10 +2,9 @@
 
 mod check;
 mod dynamic;
-mod raise_error;
 
 pub(crate) use crate::services::command::write::constraint::check::{
-    DeltaConstraintEnforcementContext, are_delta_constraint_names_equal,
+    DeltaConstraintEnforcementContext, are_delta_constraint_names_equal, build_raise_error_expr,
     enforce_delta_write_constraints, validate_analyzed_delta_check_expression,
     validate_check_expression, validate_resolved_delta_check_expression,
 };
@@ -14,7 +13,6 @@ pub(crate) use crate::services::command::write::constraint::dynamic::{
     build_check_constraint_dynamic_expressions, collect_column_status_default_expressions,
     collect_table_dynamic_expressions, collect_table_dynamic_expressions_with_options,
 };
-pub(crate) use crate::services::command::write::constraint::raise_error::build_raise_error_expr;
 
 #[cfg(test)]
 mod tests {

@@ -19,11 +19,11 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSource;
 
 use crate::config::ServicePlanConfig;
-use crate::services::replace_matching::align::{
+use crate::services::command::write::replace::align::{
     align_replace_matching_columns, extend_replace_matching_schema,
 };
-use crate::services::replace_matching::types::replace_matching_nested_type;
-use crate::services::replace_matching::validate::validate_replace_matching;
+use crate::services::command::write::replace::types::replace_matching_nested_type;
+use crate::services::command::write::replace::validate::validate_replace_matching;
 
 pub(crate) struct ReplaceMatchingContext<'a> {
     pub session_ctx: &'a SessionContext,
@@ -92,7 +92,7 @@ pub(crate) fn capture_replace_using_source_keys_aligned(
     Ok(source_keys)
 }
 
-pub(in crate::services::replace_matching) fn delta_write_widening(
+pub(in crate::services::command::write::replace) fn delta_write_widening(
     session_context: &SessionContext,
     format: &str,
     properties: &[(String, String)],

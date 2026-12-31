@@ -13,7 +13,7 @@ use sail_plan_core::graph::{PlanGraph, Project, SelectItem};
 use crate::arrow::is_timestamp_relabel_only;
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
-use crate::kernel::seeded_random::stage_seeded_random_expressions;
+use crate::kernel::random::stage_seeded_random_expressions;
 use crate::registry::{BoundFunctionLookup, FunctionKernels};
 
 /// Builds a `ProjectionExec` preserving exact field order, duplicate names, nullability, and metadata.

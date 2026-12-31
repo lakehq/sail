@@ -50,7 +50,7 @@ use crate::builtin::common::{
     theta_args_with_default_lg,
 };
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, WindowPlan, call_udf, cast, lit, udf_fn, when};
+use crate::kernel::{BoundExpr, WindowPlan, builtin, call_udf, cast, lit, when};
 
 lazy_static! {
     static ref BUILT_IN_WINDOW_FUNCTIONS: HashMap<&'static str, WinFunction> =
@@ -494,7 +494,7 @@ fn listagg(input: WinFunctionInput) -> PlanFunctionResult<WindowPlan> {
         delim
     };
     plan.with_post(|slot| {
-        let string_agg = udf_fn::array_to_string(
+        let string_agg = builtin::array_to_string(
             cast(
                 slot,
                 DataType::List(Arc::new(Field::new(

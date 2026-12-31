@@ -15,9 +15,8 @@ use datafusion_expr::{ScalarUDF, WindowFrame, WindowFrameBound, WindowFrameUnits
 use datafusion_physical_expr::expressions::{Column, Literal};
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
-use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::graph::{
-    Deferred, ExpressionId, ExpressionKind, FunctionKind, PlanGraph,
+    Deferred, ExpressionId, ExpressionKind, FunctionKind, FunctionPrimitiveKey, PlanGraph,
     WindowFrame as PlanWindowFrame, WindowFrameBoundary, WindowFrameKind, WindowRelation,
     WindowSpec,
 };
@@ -26,7 +25,7 @@ use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::build_physical_expression;
 use crate::kernel::input_file::stage_input_file_metadata;
-use crate::kernel::seeded_random::stage_seeded_random_calls;
+use crate::kernel::random::stage_seeded_random_calls;
 use crate::kernel::sort::build_physical_sort_exprs;
 use crate::registry::{
     BoundFunctionImplementation, BoundFunctionLookup, FunctionKernels, FunctionPolicyOptions,
@@ -155,7 +154,7 @@ pub fn build_window_execution_plan(
             )));
         }
         let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
-        if definition.primitive.version != BUILTIN_PRIMITIVE_VERSION {
+        if definition.primitive.version != FunctionPrimitiveKey::DEFAULT_VERSION {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name,
                 version: definition.primitive.version,
@@ -465,7 +464,7 @@ fn extract_raw_scalar(graph: &PlanGraph, expr_id: ExpressionId) -> PlanBackendRe
                 )));
             }
             let primitive_name = require_symbol(graph.symbols(), def.primitive.name)?;
-            if def.primitive.version != BUILTIN_PRIMITIVE_VERSION {
+            if def.primitive.version != FunctionPrimitiveKey::DEFAULT_VERSION {
                 return Err(PlanBackendError::MissingKernel {
                     name: primitive_name,
                     version: def.primitive.version,

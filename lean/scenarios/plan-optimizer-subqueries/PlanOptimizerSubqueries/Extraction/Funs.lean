@@ -11886,7 +11886,7 @@ def logical.rewrite_subqueries.helpers.add_prepared_system_call
       (sail_plan_core.error.PlanError.ConstraintViolation ctx.origin), graph1)
   | core.option.Option.Some entry =>
     let (r, graph2) ←
-      sail_plan_core.graph.expression_fragment.PlanGraph.import_external_function_binding
+      sail_plan_core.graph.expression.fragment.PlanGraph.import_external_function_binding
         graph1 entry.binding ctx.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -31852,18 +31852,18 @@ def logical.rewrite_subqueries.helpers.project_to_attributes
         sail_plan_core.error.PlanError) residual
     ok (r1, graph2)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::ContainsInSubqueryVisitor}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 110:4-121:5
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::ContainsInSubqueryVisitor}::visit]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 110:4-121:5
     Visibility: public -/
 def
-  logical.rewrite_subqueries.in_simplify.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
-  (self : logical.rewrite_subqueries.in_simplify.ContainsInSubqueryVisitor)
+  logical.rewrite_subqueries.in_predicate.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+  (self : logical.rewrite_subqueries.in_predicate.ContainsInSubqueryVisitor)
   (_graph : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
   (expr : sail_plan_core.graph.expression.Expression) :
   RustM ((core.result.Result sail_plan_core.rewrite.expression.WalkControl
     sail_plan_core.error.PlanError) ×
-    logical.rewrite_subqueries.in_simplify.ContainsInSubqueryVisitor)
+    logical.rewrite_subqueries.in_predicate.ContainsInSubqueryVisitor)
   := do
   let b ←
     match expr.kind with
@@ -31920,55 +31920,55 @@ def
     ok (core.result.Result.Ok
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
-/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::ContainsInSubqueryVisitor}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 109:0-122:1 -/
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::ContainsInSubqueryVisitor}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 109:0-122:1 -/
 @[reducible]
 def
-  logical.rewrite_subqueries.in_simplify.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+  logical.rewrite_subqueries.in_predicate.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
   : sail_plan_core.rewrite.expression.ExpressionVisitor
-  logical.rewrite_subqueries.in_simplify.ContainsInSubqueryVisitor := {
+  logical.rewrite_subqueries.in_predicate.ContainsInSubqueryVisitor := {
   visit :=
-    logical.rewrite_subqueries.in_simplify.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+    logical.rewrite_subqueries.in_predicate.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
 }
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::expressions_contain_in_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 25:0-29:1 -/
-def logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::expressions_contain_in_subquery]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 25:0-29:1 -/
+def logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
   RustM Bool
   := do
   let (_, visitor) ←
     sail_plan_core.rewrite.expression.walk_expressions_unique
-      logical.rewrite_subqueries.in_simplify.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+      logical.rewrite_subqueries.in_predicate.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
       graph1 roots { found := false }
   ok visitor.found
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_1 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::wrap_optional_not::{closure}<'_0, '_1>}::call_once]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1192:59-1192:73 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_1 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::wrap_optional_not::{closure}<'_0, '_1>}::call_once]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1192:59-1192:73 -/
 def
-  logical.rewrite_subqueries.in_simplify.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool.call_once
-  (c : logical.rewrite_subqueries.in_simplify.wrap_optional_not.closure)
+  logical.rewrite_subqueries.in_predicate.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool.call_once
+  (c : logical.rewrite_subqueries.in_predicate.wrap_optional_not.closure)
   (tupled_args : sail_plan_core.graph.data_type.Field) :
   RustM Bool
   := do
   ok tupled_args.nullable
 
-/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_1 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::wrap_optional_not::{closure}<'_0, '_1>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1192:59-1192:73 -/
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_1 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::wrap_optional_not::{closure}<'_0, '_1>}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1192:59-1192:73 -/
 @[reducible]
 def
-  logical.rewrite_subqueries.in_simplify.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool
+  logical.rewrite_subqueries.in_predicate.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool
   : core.ops.function.FnOnce
-  logical.rewrite_subqueries.in_simplify.wrap_optional_not.closure
+  logical.rewrite_subqueries.in_predicate.wrap_optional_not.closure
   sail_plan_core.graph.data_type.Field Bool := {
   call_once :=
-    logical.rewrite_subqueries.in_simplify.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool.call_once
+    logical.rewrite_subqueries.in_predicate.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool.call_once
 }
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::wrap_optional_not]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1181:0-1202:1 -/
-def logical.rewrite_subqueries.in_simplify.wrap_optional_not
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::wrap_optional_not]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1181:0-1202:1 -/
+def logical.rewrite_subqueries.in_predicate.wrap_optional_not
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId) (negate : Bool)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -31987,7 +31987,7 @@ def logical.rewrite_subqueries.in_simplify.wrap_optional_not
         sail_plan_core.graph.access.PlanGraph.expression_field graph2 expr
       let nullable ←
         core.option.Option.is_none_or
-          logical.rewrite_subqueries.in_simplify.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool
+          logical.rewrite_subqueries.in_predicate.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool
           o ()
       let f ←
         sail_plan_core.graph.data_type.Field.new val boolean_type nullable
@@ -32011,52 +32011,52 @@ def logical.rewrite_subqueries.in_simplify.wrap_optional_not
       ok (r1, graph2)
   else ok (core.result.Result.Ok expr, graph1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::apply_fold_op]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 159:0-182:1 -/
-def logical.rewrite_subqueries.in_simplify.apply_fold_op
-  (op : logical.rewrite_subqueries.in_simplify.FoldOp)
-  (value : logical.rewrite_subqueries.in_simplify.FoldedConst) :
-  RustM logical.rewrite_subqueries.in_simplify.FoldedConst
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::apply_fold_op]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 159:0-182:1 -/
+def logical.rewrite_subqueries.in_predicate.apply_fold_op
+  (op : logical.rewrite_subqueries.in_predicate.FoldOp)
+  (value : logical.rewrite_subqueries.in_predicate.FoldedConst) :
+  RustM logical.rewrite_subqueries.in_predicate.FoldedConst
   := do
   match op with
-  | logical.rewrite_subqueries.in_simplify.FoldOp.Cast is_boolean_target =>
+  | logical.rewrite_subqueries.in_predicate.FoldOp.Cast is_boolean_target =>
     match value with
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool _ =>
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool _ =>
       if is_boolean_target
       then ok value
-      else ok logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Null =>
-      ok logical.rewrite_subqueries.in_simplify.FoldedConst.Null
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown =>
-      ok logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown
-  | logical.rewrite_subqueries.in_simplify.FoldOp.Not =>
+      else ok logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Null =>
+      ok logical.rewrite_subqueries.in_predicate.FoldedConst.Null
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown =>
+      ok logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown
+  | logical.rewrite_subqueries.in_predicate.FoldOp.Not =>
     match value with
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool b =>
-      ok (logical.rewrite_subqueries.in_simplify.FoldedConst.Bool (¬ b))
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Null =>
-      ok logical.rewrite_subqueries.in_simplify.FoldedConst.Null
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown =>
-      ok logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown
-  | logical.rewrite_subqueries.in_simplify.FoldOp.IsNull =>
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool b =>
+      ok (logical.rewrite_subqueries.in_predicate.FoldedConst.Bool (¬ b))
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Null =>
+      ok logical.rewrite_subqueries.in_predicate.FoldedConst.Null
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown =>
+      ok logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown
+  | logical.rewrite_subqueries.in_predicate.FoldOp.IsNull =>
     match value with
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool _ =>
-      ok (logical.rewrite_subqueries.in_simplify.FoldedConst.Bool false)
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Null =>
-      ok (logical.rewrite_subqueries.in_simplify.FoldedConst.Bool true)
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown =>
-      ok logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown
-  | logical.rewrite_subqueries.in_simplify.FoldOp.IsNotNull =>
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool _ =>
+      ok (logical.rewrite_subqueries.in_predicate.FoldedConst.Bool false)
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Null =>
+      ok (logical.rewrite_subqueries.in_predicate.FoldedConst.Bool true)
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown =>
+      ok logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown
+  | logical.rewrite_subqueries.in_predicate.FoldOp.IsNotNull =>
     match value with
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool _ =>
-      ok (logical.rewrite_subqueries.in_simplify.FoldedConst.Bool true)
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Null =>
-      ok (logical.rewrite_subqueries.in_simplify.FoldedConst.Bool false)
-    | logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown =>
-      ok logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool _ =>
+      ok (logical.rewrite_subqueries.in_predicate.FoldedConst.Bool true)
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Null =>
+      ok (logical.rewrite_subqueries.in_predicate.FoldedConst.Bool false)
+    | logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown =>
+      ok logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::extract_i64_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 137:0-150:1 -/
-def logical.rewrite_subqueries.in_simplify.extract_i64_literal
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::extract_i64_literal]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 137:0-150:1 -/
+def logical.rewrite_subqueries.in_predicate.extract_i64_literal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
   RustM (core.option.Option Std.I64)
@@ -32208,20 +32208,20 @@ def logical.rewrite_subqueries.in_simplify.extract_i64_literal
     core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
       Std.I64 residual
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::fold_simple_const]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 190:4-282:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::fold_simple_const]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 190:4-282:5 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
+def logical.rewrite_subqueries.in_predicate.fold_simple_const_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (cur : sail_plan_core.graph.id.ExpressionId) (visited : alloc.vec.Vec Bool)
-  (ops : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.FoldOp)
-  (result : logical.rewrite_subqueries.in_simplify.FoldedConst) (done1 : Bool)
+  (ops : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.FoldOp)
+  (result : logical.rewrite_subqueries.in_predicate.FoldedConst) (done1 : Bool)
   :
   RustM (ControlFlow (sail_plan_core.graph.id.ExpressionId × (alloc.vec.Vec
-    Bool) × (alloc.vec.Vec logical.rewrite_subqueries.in_simplify.FoldOp) ×
-    logical.rewrite_subqueries.in_simplify.FoldedConst × Bool) ((alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.FoldOp) ×
-    logical.rewrite_subqueries.in_simplify.FoldedConst))
+    Bool) × (alloc.vec.Vec logical.rewrite_subqueries.in_predicate.FoldOp) ×
+    logical.rewrite_subqueries.in_predicate.FoldedConst × Bool)
+    ((alloc.vec.Vec logical.rewrite_subqueries.in_predicate.FoldOp) ×
+    logical.rewrite_subqueries.in_predicate.FoldedConst))
   := do
   if done1
   then ok (done (ops, result))
@@ -32252,7 +32252,8 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
             | core.option.Option.None =>
               let visited1 := index_mut_back true
               ok (cont (cur, visited1, ops,
-                logical.rewrite_subqueries.in_simplify.FoldedConst.Null, true))
+                logical.rewrite_subqueries.in_predicate.FoldedConst.Null,
+                true))
             | core.option.Option.Some val_id =>
               let o1 ←
                 sail_plan_core.graph.access.PlanGraph.value graph1 val_id
@@ -32260,150 +32261,150 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
               | core.option.Option.None =>
                 let visited1 := index_mut_back true
                 ok (cont (cur, visited1, ops,
-                  logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                  logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                   true))
               | core.option.Option.Some v =>
                 match v with
                 | sail_plan_core.graph.value.Value.Boolean b1 =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool b1,
-                    true))
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool
+                    b1, true))
                 | sail_plan_core.graph.value.Value.Int8 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Int16 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Int32 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Int64 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.UInt8 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.UInt16 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.UInt32 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.UInt64 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Float16Bits _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Float32Bits _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Float64Bits _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Decimal128 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Decimal256 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Utf8 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Binary _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Date32 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Date64 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Time32 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Time64 _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Timestamp _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Duration _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.IntervalYearMonth _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.IntervalDayTime _ _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.IntervalMonthDayNano _ _ _
                   =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.List _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Struct _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.value.Value.Map _ _ =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
           | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
             let visited1 := index_mut_back true
@@ -32417,7 +32418,7 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
             | sail_plan_core.graph.expression.UnaryOperator.Not =>
               let ops1 ←
                 alloc.vec.Vec.push ops
-                  logical.rewrite_subqueries.in_simplify.FoldOp.Not
+                  logical.rewrite_subqueries.in_predicate.FoldOp.Not
               let visited1 := index_mut_back true
               ok (cont (child, visited1, ops1, result, done1))
             | sail_plan_core.graph.expression.UnaryOperator.Negate =>
@@ -32434,7 +32435,7 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
               | core.option.Option.None =>
                 let ops1 ←
                   alloc.vec.Vec.push ops
-                    logical.rewrite_subqueries.in_simplify.FoldOp.IsNull
+                    logical.rewrite_subqueries.in_predicate.FoldOp.IsNull
                 let visited1 := index_mut_back true
                 ok (cont (child, visited1, ops1, result, done1))
               | core.option.Option.Some f =>
@@ -32442,13 +32443,13 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
                 then
                   let ops1 ←
                     alloc.vec.Vec.push ops
-                      logical.rewrite_subqueries.in_simplify.FoldOp.IsNull
+                      logical.rewrite_subqueries.in_predicate.FoldOp.IsNull
                   let visited1 := index_mut_back true
                   ok (cont (child, visited1, ops1, result, done1))
                 else
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool
                     false, true))
             | sail_plan_core.graph.expression.UnaryOperator.IsNotNull =>
               let o1 ←
@@ -32458,7 +32459,7 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
               | core.option.Option.None =>
                 let ops1 ←
                   alloc.vec.Vec.push ops
-                    logical.rewrite_subqueries.in_simplify.FoldOp.IsNotNull
+                    logical.rewrite_subqueries.in_predicate.FoldOp.IsNotNull
                 let visited1 := index_mut_back true
                 ok (cont (child, visited1, ops1, result, done1))
               | core.option.Option.Some f =>
@@ -32466,13 +32467,13 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
                 then
                   let ops1 ←
                     alloc.vec.Vec.push ops
-                      logical.rewrite_subqueries.in_simplify.FoldOp.IsNotNull
+                      logical.rewrite_subqueries.in_predicate.FoldOp.IsNotNull
                   let visited1 := index_mut_back true
                   ok (cont (child, visited1, ops1, result, done1))
                 else
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool
                     true, true))
             | sail_plan_core.graph.expression.UnaryOperator.IsTrue =>
               let visited1 := index_mut_back true
@@ -32495,11 +32496,11 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
           | sail_plan_core.graph.expression.ExpressionKind.Binary operator left
             right =>
             let o1 ←
-              logical.rewrite_subqueries.in_simplify.extract_i64_literal graph1
-                left
+              logical.rewrite_subqueries.in_predicate.extract_i64_literal
+                graph1 left
             let o2 ←
-              logical.rewrite_subqueries.in_simplify.extract_i64_literal graph1
-                right
+              logical.rewrite_subqueries.in_predicate.extract_i64_literal
+                graph1 right
             match o1 with
             | core.option.Option.None =>
               let visited1 := index_mut_back true
@@ -32514,130 +32515,130 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
                 | sail_plan_core.graph.expression.BinaryOperator.Equal =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool (l
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool (l
                     = r), true))
                 | sail_plan_core.graph.expression.BinaryOperator.NotEqual =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool (l
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool (l
                     != r), true))
                 | sail_plan_core.graph.expression.BinaryOperator.LessThan =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool (l
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool (l
                     < r), true))
                 |
                   sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual
                   =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool (l
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool (l
                     <= r), true))
                 | sail_plan_core.graph.expression.BinaryOperator.GreaterThan =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool (l
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool (l
                     > r), true))
                 |
                   sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual
                   =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool (l
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool (l
                     >= r), true))
                 | sail_plan_core.graph.expression.BinaryOperator.Add =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.Subtract =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.Multiply =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.Divide =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.Modulo =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.And =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.Or =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom
                   =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 |
                   sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom
                   =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Bool (l
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Bool (l
                     = r), true))
                 | sail_plan_core.graph.expression.BinaryOperator.BitwiseAnd =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.BitwiseOr =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.BitwiseXor =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 |
                   sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftLeft
                   =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 |
                   sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftRight
                   =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.StringConcat
                   =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.RegexMatch =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
                 | sail_plan_core.graph.expression.BinaryOperator.RegexNotMatch
                   =>
                   let visited1 := index_mut_back true
                   ok (cont (cur, visited1, ops,
-                    logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown,
+                    logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown,
                     true))
           | sail_plan_core.graph.expression.ExpressionKind.Cast c =>
             let b1 ←
@@ -32645,7 +32646,7 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
                 graph1 c.target_type
             let ops1 ←
               alloc.vec.Vec.push ops
-                (logical.rewrite_subqueries.in_simplify.FoldOp.Cast b1)
+                (logical.rewrite_subqueries.in_predicate.FoldOp.Cast b1)
             let visited1 := index_mut_back true
             ok (cont (c.expression, visited1, ops1, result, done1))
           | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
@@ -32736,80 +32737,80 @@ def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
             let visited1 := index_mut_back true
             ok (cont (cur, visited1, ops, result, true))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::fold_simple_const]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 190:4-282:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::fold_simple_const]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 190:4-282:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0
+def logical.rewrite_subqueries.in_predicate.fold_simple_const_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
   (cur : sail_plan_core.graph.id.ExpressionId) (visited : alloc.vec.Vec Bool)
-  (ops : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.FoldOp)
-  (result : logical.rewrite_subqueries.in_simplify.FoldedConst) (done1 : Bool)
+  (ops : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.FoldOp)
+  (result : logical.rewrite_subqueries.in_predicate.FoldedConst) (done1 : Bool)
   :
-  RustM ((alloc.vec.Vec logical.rewrite_subqueries.in_simplify.FoldOp) ×
-    logical.rewrite_subqueries.in_simplify.FoldedConst)
+  RustM ((alloc.vec.Vec logical.rewrite_subqueries.in_predicate.FoldOp) ×
+    logical.rewrite_subqueries.in_predicate.FoldedConst)
   := do
   loop
     (fun (cur1, visited1, ops1, result1, done2) =>
-      logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0.body
+      logical.rewrite_subqueries.in_predicate.fold_simple_const_loop0.body
       graph1 cur1 visited1 ops1 result1 done2)
     (cur, visited, ops, result, done1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::fold_simple_const]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 283:4-285:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::fold_simple_const]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 283:4-285:5 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop1.body
-  (ops : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.FoldOp)
-  (result : logical.rewrite_subqueries.in_simplify.FoldedConst) :
+def logical.rewrite_subqueries.in_predicate.fold_simple_const_loop1.body
+  (ops : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.FoldOp)
+  (result : logical.rewrite_subqueries.in_predicate.FoldedConst) :
   RustM (ControlFlow ((alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.FoldOp) ×
-    logical.rewrite_subqueries.in_simplify.FoldedConst)
-    logical.rewrite_subqueries.in_simplify.FoldedConst)
+    logical.rewrite_subqueries.in_predicate.FoldOp) ×
+    logical.rewrite_subqueries.in_predicate.FoldedConst)
+    logical.rewrite_subqueries.in_predicate.FoldedConst)
   := do
   let (o, ops1) ← alloc.vec.Vec.pop ops
   match o with
   | core.option.Option.None => ok (done result)
   | core.option.Option.Some op =>
     let result1 ←
-      logical.rewrite_subqueries.in_simplify.apply_fold_op op result
+      logical.rewrite_subqueries.in_predicate.apply_fold_op op result
     ok (cont (ops1, result1))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::fold_simple_const]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 283:4-285:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::fold_simple_const]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 283:4-285:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.fold_simple_const_loop1
-  (ops : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.FoldOp)
-  (result : logical.rewrite_subqueries.in_simplify.FoldedConst) :
-  RustM logical.rewrite_subqueries.in_simplify.FoldedConst
+def logical.rewrite_subqueries.in_predicate.fold_simple_const_loop1
+  (ops : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.FoldOp)
+  (result : logical.rewrite_subqueries.in_predicate.FoldedConst) :
+  RustM logical.rewrite_subqueries.in_predicate.FoldedConst
   := do
   loop
     (fun (ops1, result1) =>
-      logical.rewrite_subqueries.in_simplify.fold_simple_const_loop1.body ops1
+      logical.rewrite_subqueries.in_predicate.fold_simple_const_loop1.body ops1
       result1)
     (ops, result)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::fold_simple_const]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 184:0-287:1 -/
-def logical.rewrite_subqueries.in_simplify.fold_simple_const
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::fold_simple_const]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 184:0-287:1 -/
+def logical.rewrite_subqueries.in_predicate.fold_simple_const
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
-  RustM logical.rewrite_subqueries.in_simplify.FoldedConst
+  RustM logical.rewrite_subqueries.in_predicate.FoldedConst
   := do
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
   let visited ←
     alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
-  let ops ← alloc.vec.Vec.new logical.rewrite_subqueries.in_simplify.FoldOp
+  let ops ← alloc.vec.Vec.new logical.rewrite_subqueries.in_predicate.FoldOp
   let (ops1, result) ←
-    logical.rewrite_subqueries.in_simplify.fold_simple_const_loop0 graph1
+    logical.rewrite_subqueries.in_predicate.fold_simple_const_loop0 graph1
       expr_id visited ops
-      logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown false
-  logical.rewrite_subqueries.in_simplify.fold_simple_const_loop1 ops1 result
+      logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown false
+  logical.rewrite_subqueries.in_predicate.fold_simple_const_loop1 ops1 result
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::find_single_non_null_coalesce_arg]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 959:4-969:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::find_single_non_null_coalesce_arg]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 959:4-969:5 -/
 @[rust_loop_body]
 def
-  logical.rewrite_subqueries.in_simplify.find_single_non_null_coalesce_arg_loop.body
+  logical.rewrite_subqueries.in_predicate.find_single_non_null_coalesce_arg_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (mapped_args : Slice sail_plan_core.graph.expression.CallArgument)
   (single : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -32826,13 +32827,14 @@ def
     else
       let ca ← Slice.index_usize mapped_args k
       let fc ←
-        logical.rewrite_subqueries.in_simplify.fold_simple_const graph1
+        logical.rewrite_subqueries.in_predicate.fold_simple_const graph1
           ca.expression
       let b ←
         match fc with
-        | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool _ => ok false
-        | logical.rewrite_subqueries.in_simplify.FoldedConst.Null => ok true
-        | logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown =>
+        | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool _ =>
+          ok false
+        | logical.rewrite_subqueries.in_predicate.FoldedConst.Null => ok true
+        | logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown =>
           ok false
       let (single1, multi1) ←
         if b
@@ -32847,11 +32849,11 @@ def
       ok (cont (single1, multi1, k1))
   else ok (done (single, multi))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::find_single_non_null_coalesce_arg]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 959:4-969:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::find_single_non_null_coalesce_arg]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 959:4-969:5 -/
 @[rust_loop]
 def
-  logical.rewrite_subqueries.in_simplify.find_single_non_null_coalesce_arg_loop
+  logical.rewrite_subqueries.in_predicate.find_single_non_null_coalesce_arg_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (mapped_args : Slice sail_plan_core.graph.expression.CallArgument)
   (single : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -32860,28 +32862,28 @@ def
   := do
   loop
     (fun (single1, multi1, k1) =>
-      logical.rewrite_subqueries.in_simplify.find_single_non_null_coalesce_arg_loop.body
+      logical.rewrite_subqueries.in_predicate.find_single_non_null_coalesce_arg_loop.body
       graph1 mapped_args single1 multi1 k1)
     (single, multi, k)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::find_single_non_null_coalesce_arg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 952:0-971:1 -/
-def logical.rewrite_subqueries.in_simplify.find_single_non_null_coalesce_arg
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::find_single_non_null_coalesce_arg]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 952:0-971:1 -/
+def logical.rewrite_subqueries.in_predicate.find_single_non_null_coalesce_arg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (mapped_args : Slice sail_plan_core.graph.expression.CallArgument) :
   RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
   := do
   let (single, multi) ←
-    logical.rewrite_subqueries.in_simplify.find_single_non_null_coalesce_arg_loop
+    logical.rewrite_subqueries.in_predicate.find_single_non_null_coalesce_arg_loop
       graph1 mapped_args core.option.Option.None false 0#usize
   if multi
   then ok core.option.Option.None
   else ok single
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::map_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 941:4-950:1 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::map_call_arguments]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 941:4-950:1 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.map_call_arguments_loop.body
+def logical.rewrite_subqueries.in_predicate.map_call_arguments_loop.body
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -32914,10 +32916,10 @@ def logical.rewrite_subqueries.in_simplify.map_call_arguments_loop.body
       ok (done r1)
   else ok (done (core.result.Result.Ok out))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::map_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 941:4-950:1 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::map_call_arguments]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 941:4-950:1 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.map_call_arguments_loop
+def logical.rewrite_subqueries.in_predicate.map_call_arguments_loop
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin)
@@ -32929,13 +32931,13 @@ def logical.rewrite_subqueries.in_simplify.map_call_arguments_loop
   := do
   loop
     (fun (out1, i1) =>
-      logical.rewrite_subqueries.in_simplify.map_call_arguments_loop.body
+      logical.rewrite_subqueries.in_predicate.map_call_arguments_loop.body
       arguments mapped origin out1 i1)
     (out, i)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::map_call_arguments]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 934:0-950:1 -/
-def logical.rewrite_subqueries.in_simplify.map_call_arguments
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::map_call_arguments]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 934:0-950:1 -/
+def logical.rewrite_subqueries.in_predicate.map_call_arguments
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -32946,12 +32948,12 @@ def logical.rewrite_subqueries.in_simplify.map_call_arguments
   let i ← core.slice.Slice.len arguments
   let out ←
     alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.CallArgument i
-  logical.rewrite_subqueries.in_simplify.map_call_arguments_loop arguments
+  logical.rewrite_subqueries.in_predicate.map_call_arguments_loop arguments
     mapped origin out 0#usize
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::literal_values_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 829:0-838:1 -/
-def logical.rewrite_subqueries.in_simplify.literal_values_equal
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::literal_values_equal]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 829:0-838:1 -/
+def logical.rewrite_subqueries.in_predicate.literal_values_equal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : core.option.Option sail_plan_core.graph.id.ValueId)
   (b : core.option.Option sail_plan_core.graph.id.ValueId) :
@@ -32976,10 +32978,10 @@ def logical.rewrite_subqueries.in_simplify.literal_values_equal
         | core.option.Option.Some y =>
           graph.value.Value.Insts.CoreCmpPartialEqValue.eq x y
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::strip_alias_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 409:4-429:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::strip_alias_expr]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 409:4-429:5 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.strip_alias_expr_loop.body
+def logical.rewrite_subqueries.in_predicate.strip_alias_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
   (visited : alloc.vec.Vec Bool) (keep_going : Bool) :
@@ -33117,10 +33119,10 @@ def logical.rewrite_subqueries.in_simplify.strip_alias_expr_loop.body
             ok (cont (expr_id, visited1, false))
   else ok (done expr_id)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::strip_alias_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 409:4-429:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::strip_alias_expr]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 409:4-429:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.strip_alias_expr_loop
+def logical.rewrite_subqueries.in_predicate.strip_alias_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
   (visited : alloc.vec.Vec Bool) (keep_going : Bool) :
@@ -33128,13 +33130,13 @@ def logical.rewrite_subqueries.in_simplify.strip_alias_expr_loop
   := do
   loop
     (fun (expr_id1, visited1, keep_going1) =>
-      logical.rewrite_subqueries.in_simplify.strip_alias_expr_loop.body graph1
+      logical.rewrite_subqueries.in_predicate.strip_alias_expr_loop.body graph1
       expr_id1 visited1 keep_going1)
     (expr_id, visited, keep_going)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::strip_alias_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 406:0-431:1 -/
-def logical.rewrite_subqueries.in_simplify.strip_alias_expr
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::strip_alias_expr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 406:0-431:1 -/
+def logical.rewrite_subqueries.in_predicate.strip_alias_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
   RustM sail_plan_core.graph.id.ExpressionId
@@ -33143,21 +33145,21 @@ def logical.rewrite_subqueries.in_simplify.strip_alias_expr
   let i ← core.slice.Slice.len s
   let visited ←
     alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
-  logical.rewrite_subqueries.in_simplify.strip_alias_expr_loop graph1 expr_id
+  logical.rewrite_subqueries.in_predicate.strip_alias_expr_loop graph1 expr_id
     visited true
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::ContainsInnerColVisitor}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 323:4-334:5
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::ContainsInnerColVisitor}::visit]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 323:4-334:5
     Visibility: public -/
 def
-  logical.rewrite_subqueries.in_simplify.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
-  (self : logical.rewrite_subqueries.in_simplify.ContainsInnerColVisitor)
+  logical.rewrite_subqueries.in_predicate.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+  (self : logical.rewrite_subqueries.in_predicate.ContainsInnerColVisitor)
   (_graph : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
   (expr : sail_plan_core.graph.expression.Expression) :
   RustM ((core.result.Result sail_plan_core.rewrite.expression.WalkControl
     sail_plan_core.error.PlanError) ×
-    logical.rewrite_subqueries.in_simplify.ContainsInnerColVisitor)
+    logical.rewrite_subqueries.in_predicate.ContainsInnerColVisitor)
   := do
   let b ←
     match expr.kind with
@@ -33214,35 +33216,35 @@ def
     ok (core.result.Result.Ok
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
-/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::ContainsInnerColVisitor}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 322:0-335:1 -/
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::ContainsInnerColVisitor}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 322:0-335:1 -/
 @[reducible]
 def
-  logical.rewrite_subqueries.in_simplify.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+  logical.rewrite_subqueries.in_predicate.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
   : sail_plan_core.rewrite.expression.ExpressionVisitor
-  logical.rewrite_subqueries.in_simplify.ContainsInnerColVisitor := {
+  logical.rewrite_subqueries.in_predicate.ContainsInnerColVisitor := {
   visit :=
-    logical.rewrite_subqueries.in_simplify.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+    logical.rewrite_subqueries.in_predicate.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
 }
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::expr_contains_inner_col]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 337:0-341:1 -/
-def logical.rewrite_subqueries.in_simplify.expr_contains_inner_col
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::expr_contains_inner_col]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 337:0-341:1 -/
+def logical.rewrite_subqueries.in_predicate.expr_contains_inner_col
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
   RustM Bool
   := do
   let (_, visitor) ←
     sail_plan_core.rewrite.expression.walk_expression_unique
-      logical.rewrite_subqueries.in_simplify.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+      logical.rewrite_subqueries.in_predicate.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
       graph1 root { found := false }
   ok visitor.found
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::filter_pred_has_only_outer_only_corr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 349:4-355:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::filter_pred_has_only_outer_only_corr]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 349:4-355:5 -/
 @[rust_loop_body]
 def
-  logical.rewrite_subqueries.in_simplify.filter_pred_has_only_outer_only_corr_loop.body
+  logical.rewrite_subqueries.in_predicate.filter_pred_has_only_outer_only_corr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (conjuncts : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (ok1 : Bool)
   (i : Std.Usize) :
@@ -33264,7 +33266,7 @@ def
         then
           do
           let b1 ←
-            logical.rewrite_subqueries.in_simplify.expr_contains_inner_col
+            logical.rewrite_subqueries.in_predicate.expr_contains_inner_col
               graph1 c
           if b1
           then ok false
@@ -33275,11 +33277,11 @@ def
     else ok (done ok1)
   else ok (done ok1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::filter_pred_has_only_outer_only_corr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 349:4-355:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::filter_pred_has_only_outer_only_corr]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 349:4-355:5 -/
 @[rust_loop]
 def
-  logical.rewrite_subqueries.in_simplify.filter_pred_has_only_outer_only_corr_loop
+  logical.rewrite_subqueries.in_predicate.filter_pred_has_only_outer_only_corr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (conjuncts : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (ok1 : Bool)
   (i : Std.Usize) :
@@ -33287,13 +33289,14 @@ def
   := do
   loop
     (fun (ok2, i1) =>
-      logical.rewrite_subqueries.in_simplify.filter_pred_has_only_outer_only_corr_loop.body
+      logical.rewrite_subqueries.in_predicate.filter_pred_has_only_outer_only_corr_loop.body
       graph1 conjuncts ok2 i1)
     (ok1, i)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::filter_pred_has_only_outer_only_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 343:0-357:1 -/
-def logical.rewrite_subqueries.in_simplify.filter_pred_has_only_outer_only_corr
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::filter_pred_has_only_outer_only_corr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 343:0-357:1 -/
+def
+  logical.rewrite_subqueries.in_predicate.filter_pred_has_only_outer_only_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (pred : sail_plan_core.graph.id.ExpressionId) :
   RustM Bool
@@ -33301,13 +33304,13 @@ def logical.rewrite_subqueries.in_simplify.filter_pred_has_only_outer_only_corr
   let r ← sail_plan_core.rewrite.predicate.split_conjuncts graph1 pred
   match r with
   | core.result.Result.Ok conjuncts =>
-    logical.rewrite_subqueries.in_simplify.filter_pred_has_only_outer_only_corr_loop
+    logical.rewrite_subqueries.in_predicate.filter_pred_has_only_outer_only_corr_loop
       graph1 conjuncts true 0#usize
   | core.result.Result.Err _ => ok false
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::relation_has_only_outer_only_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 359:0-377:1 -/
-def logical.rewrite_subqueries.in_simplify.relation_has_only_outer_only_corr
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::relation_has_only_outer_only_corr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 359:0-377:1 -/
+def logical.rewrite_subqueries.in_predicate.relation_has_only_outer_only_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.relation.Relation) :
   RustM Bool
@@ -33321,7 +33324,7 @@ def logical.rewrite_subqueries.in_simplify.relation_has_only_outer_only_corr
         filter.predicate
     if b
     then
-      logical.rewrite_subqueries.in_simplify.filter_pred_has_only_outer_only_corr
+      logical.rewrite_subqueries.in_predicate.filter_pred_has_only_outer_only_corr
         graph1 filter.predicate
     else ok true
   | sail_plan_core.graph.relation.RelationKind.Join join =>
@@ -33366,21 +33369,21 @@ def logical.rewrite_subqueries.in_simplify.relation_has_only_outer_only_corr
   | sail_plan_core.graph.relation.RelationKind.Hint _ => ok true
   | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok true
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::OnlyOuterOnlyCorrVisitor}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 384:4-395:5
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::OnlyOuterOnlyCorrVisitor}::visit]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 384:4-395:5
     Visibility: public -/
 def
-  logical.rewrite_subqueries.in_simplify.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
-  (self : logical.rewrite_subqueries.in_simplify.OnlyOuterOnlyCorrVisitor)
+  logical.rewrite_subqueries.in_predicate.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
+  (self : logical.rewrite_subqueries.in_predicate.OnlyOuterOnlyCorrVisitor)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.RelationId)
   (relation : sail_plan_core.graph.relation.Relation) :
   RustM ((core.result.Result sail_plan_core.rewrite.expression.WalkControl
     sail_plan_core.error.PlanError) ×
-    logical.rewrite_subqueries.in_simplify.OnlyOuterOnlyCorrVisitor)
+    logical.rewrite_subqueries.in_predicate.OnlyOuterOnlyCorrVisitor)
   := do
   let b ←
-    logical.rewrite_subqueries.in_simplify.relation_has_only_outer_only_corr
+    logical.rewrite_subqueries.in_predicate.relation_has_only_outer_only_corr
       graph1 relation
   if b
   then
@@ -33391,21 +33394,21 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Stop,
       { all_outer_only := false })
 
-/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::OnlyOuterOnlyCorrVisitor}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 383:0-396:1 -/
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::OnlyOuterOnlyCorrVisitor}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 383:0-396:1 -/
 @[reducible]
 def
-  logical.rewrite_subqueries.in_simplify.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
+  logical.rewrite_subqueries.in_predicate.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
   : sail_plan_core.rewrite.relation.RelationVisitor
-  logical.rewrite_subqueries.in_simplify.OnlyOuterOnlyCorrVisitor := {
+  logical.rewrite_subqueries.in_predicate.OnlyOuterOnlyCorrVisitor := {
   visit :=
-    logical.rewrite_subqueries.in_simplify.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
+    logical.rewrite_subqueries.in_predicate.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
 }
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::subquery_has_only_outer_only_corr_filters]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 398:0-404:1 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::subquery_has_only_outer_only_corr_filters]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 398:0-404:1 -/
 def
-  logical.rewrite_subqueries.in_simplify.subquery_has_only_outer_only_corr_filters
+  logical.rewrite_subqueries.in_predicate.subquery_has_only_outer_only_corr_filters
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId) :
   RustM Bool
@@ -33413,22 +33416,24 @@ def
   let s ← core.array.Array.as_slice (Array.make 1#usize [ root ])
   let (_, visitor) ←
     sail_plan_core.rewrite.relation.walk_relations_unique
-      logical.rewrite_subqueries.in_simplify.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
+      logical.rewrite_subqueries.in_predicate.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
       graph1 s { all_outer_only := true }
   ok visitor.all_outer_only
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::step_expr_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 664:0-776:1 -/
-def logical.rewrite_subqueries.in_simplify.step_expr_equiv
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::step_expr_equiv]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 664:0-776:1 -/
+def logical.rewrite_subqueries.in_predicate.step_expr_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a_id : sail_plan_core.graph.id.ExpressionId)
   (b_id : sail_plan_core.graph.id.ExpressionId) (inside_subquery : Bool)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask) :
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask) :
   RustM (Bool × (alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
-  let a ← logical.rewrite_subqueries.in_simplify.strip_alias_expr graph1 a_id
-  let b ← logical.rewrite_subqueries.in_simplify.strip_alias_expr graph1 b_id
+  let a ←
+    logical.rewrite_subqueries.in_predicate.strip_alias_expr graph1 a_id
+  let b ←
+    logical.rewrite_subqueries.in_predicate.strip_alias_expr graph1 b_id
   if a = b
   then ok (true, stack)
   else
@@ -33454,7 +33459,7 @@ def logical.rewrite_subqueries.in_simplify.step_expr_equiv
             if b1
             then
               let b2 ←
-                logical.rewrite_subqueries.in_simplify.literal_values_equal
+                logical.rewrite_subqueries.in_predicate.literal_values_equal
                   graph1 la.value lb.value
               ok (b2, stack)
             else ok (false, stack)
@@ -33519,7 +33524,7 @@ def logical.rewrite_subqueries.in_simplify.step_expr_equiv
             then
               let stack1 ←
                 alloc.vec.Vec.push stack
-                  (logical.rewrite_subqueries.in_simplify.EquivTask.Expr xa xb
+                  (logical.rewrite_subqueries.in_predicate.EquivTask.Expr xa xb
                   inside_subquery)
               ok (true, stack1)
             else ok (false, stack)
@@ -33538,11 +33543,11 @@ def logical.rewrite_subqueries.in_simplify.step_expr_equiv
             then
               let stack1 ←
                 alloc.vec.Vec.push stack
-                  (logical.rewrite_subqueries.in_simplify.EquivTask.Expr la lb
+                  (logical.rewrite_subqueries.in_predicate.EquivTask.Expr la lb
                   inside_subquery)
               let stack2 ←
                 alloc.vec.Vec.push stack1
-                  (logical.rewrite_subqueries.in_simplify.EquivTask.Expr ra rb
+                  (logical.rewrite_subqueries.in_predicate.EquivTask.Expr ra rb
                   inside_subquery)
               ok (true, stack2)
             else ok (false, stack)
@@ -33561,7 +33566,7 @@ def logical.rewrite_subqueries.in_simplify.step_expr_equiv
               then
                 let stack1 ←
                   alloc.vec.Vec.push stack
-                    (logical.rewrite_subqueries.in_simplify.EquivTask.Expr
+                    (logical.rewrite_subqueries.in_predicate.EquivTask.Expr
                     ca.expression cb.expression inside_subquery)
                 ok (true, stack1)
               else ok (false, stack)
@@ -33603,22 +33608,22 @@ def logical.rewrite_subqueries.in_simplify.step_expr_equiv
             if na = nb
             then
               let b1 ←
-                logical.rewrite_subqueries.in_simplify.subquery_has_only_outer_only_corr_filters
+                logical.rewrite_subqueries.in_predicate.subquery_has_only_outer_only_corr_filters
                   graph1 sa
               if b1
               then
                 let b2 ←
-                  logical.rewrite_subqueries.in_simplify.subquery_has_only_outer_only_corr_filters
+                  logical.rewrite_subqueries.in_predicate.subquery_has_only_outer_only_corr_filters
                     graph1 sb
                 if b2
                 then
                   let stack1 ←
                     alloc.vec.Vec.push stack
-                      (logical.rewrite_subqueries.in_simplify.EquivTask.Expr la
-                      lb inside_subquery)
+                      (logical.rewrite_subqueries.in_predicate.EquivTask.Expr
+                      la lb inside_subquery)
                   let stack2 ←
                     alloc.vec.Vec.push stack1
-                      (logical.rewrite_subqueries.in_simplify.EquivTask.Rel sa
+                      (logical.rewrite_subqueries.in_predicate.EquivTask.Rel sa
                       sb)
                   ok (true, stack2)
                 else ok (false, stack)
@@ -33652,17 +33657,18 @@ def logical.rewrite_subqueries.in_simplify.step_expr_equiv
         | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
           ok (false, stack)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_join_cond_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 526:12-536:13 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_join_cond_pairs]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 526:12-536:13 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.push_join_cond_pairs_loop.body
+def logical.rewrite_subqueries.in_predicate.push_join_cond_pairs_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
   (v1 : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (ok1 : Bool) (i : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask) × Bool × Std.Usize)
-    ((alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask) × Bool))
+    logical.rewrite_subqueries.in_predicate.EquivTask) × Bool × Std.Usize)
+    ((alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask) ×
+    Bool))
   := do
   let i1 ← alloc.vec.Vec.len v
   if i < i1
@@ -33684,11 +33690,11 @@ def logical.rewrite_subqueries.in_simplify.push_join_cond_pairs_loop.body
           do
           let stack2 ←
             alloc.vec.Vec.push stack
-              (logical.rewrite_subqueries.in_simplify.EquivTask.Expr 
+              (logical.rewrite_subqueries.in_predicate.EquivTask.Expr 
               ka.left kb.left true)
           let stack3 ←
             alloc.vec.Vec.push stack2
-              (logical.rewrite_subqueries.in_simplify.EquivTask.Expr 
+              (logical.rewrite_subqueries.in_predicate.EquivTask.Expr 
               ka.right kb.right true)
           ok (stack3, ok1)
       let i2 ← i + 1#usize
@@ -33696,35 +33702,35 @@ def logical.rewrite_subqueries.in_simplify.push_join_cond_pairs_loop.body
     else ok (done (stack, ok1))
   else ok (done (stack, ok1))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_join_cond_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 526:12-536:13 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_join_cond_pairs]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 526:12-536:13 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.push_join_cond_pairs_loop
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+def logical.rewrite_subqueries.in_predicate.push_join_cond_pairs_loop
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (v : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
   (v1 : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
   (ok1 : Bool) (i : Std.Usize) :
-  RustM ((alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask) ×
+  RustM ((alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask) ×
     Bool)
   := do
   loop
     (fun (stack1, ok2, i1) =>
-      logical.rewrite_subqueries.in_simplify.push_join_cond_pairs_loop.body v
+      logical.rewrite_subqueries.in_predicate.push_join_cond_pairs_loop.body v
       v1 stack1 ok2 i1)
     (stack, ok1, i)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_join_cond_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 514:0-551:1 -/
-def logical.rewrite_subqueries.in_simplify.push_join_cond_pairs
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_join_cond_pairs]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 514:0-551:1 -/
+def logical.rewrite_subqueries.in_predicate.push_join_cond_pairs
   (a : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.relation.join.JoinCondition
   sail_plan_core.graph.relation.join.JoinCriteriaSyntax)
   (b : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.relation.join.JoinCondition
   sail_plan_core.graph.relation.join.JoinCriteriaSyntax)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask) :
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask) :
   RustM (Bool × (alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
   match a with
   | sail_plan_core.graph.deferred.Deferred.Pending _ => ok (false, stack)
@@ -33741,7 +33747,7 @@ def logical.rewrite_subqueries.in_simplify.push_join_cond_pairs
         then ok (false, stack)
         else
           let (stack1, ok1) ←
-            logical.rewrite_subqueries.in_simplify.push_join_cond_pairs_loop
+            logical.rewrite_subqueries.in_predicate.push_join_cond_pairs_loop
               stack ca.equi_keys cb.equi_keys true 0#usize
           if ok1
           then
@@ -33756,19 +33762,19 @@ def logical.rewrite_subqueries.in_simplify.push_join_cond_pairs
               | core.option.Option.Some fb =>
                 let stack2 ←
                   alloc.vec.Vec.push stack1
-                    (logical.rewrite_subqueries.in_simplify.EquivTask.Expr fa
+                    (logical.rewrite_subqueries.in_predicate.EquivTask.Expr fa
                     fb true)
                 ok (true, stack2)
           else ok (false, stack1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_select_item_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 486:0-497:1 -/
-def logical.rewrite_subqueries.in_simplify.push_select_item_pair
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_select_item_pair]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 486:0-497:1 -/
+def logical.rewrite_subqueries.in_predicate.push_select_item_pair
   (a : sail_plan_core.graph.expression.SelectItem)
   (b : sail_plan_core.graph.expression.SelectItem)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask) :
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask) :
   RustM (Bool × (alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
   match a with
   | sail_plan_core.graph.expression.SelectItem.Expression ea _ _ =>
@@ -33776,7 +33782,7 @@ def logical.rewrite_subqueries.in_simplify.push_select_item_pair
     | sail_plan_core.graph.expression.SelectItem.Expression eb _ _ =>
       let stack1 ←
         alloc.vec.Vec.push stack
-          (logical.rewrite_subqueries.in_simplify.EquivTask.Expr ea eb true)
+          (logical.rewrite_subqueries.in_predicate.EquivTask.Expr ea eb true)
       ok (true, stack1)
     | sail_plan_core.graph.expression.SelectItem.Wildcard _ _ _ =>
       ok (false, stack)
@@ -33785,17 +33791,18 @@ def logical.rewrite_subqueries.in_simplify.push_select_item_pair
     ok (false, stack)
   | sail_plan_core.graph.expression.SelectItem.Regex _ _ => ok (false, stack)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_select_item_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 505:4-510:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_select_item_pairs]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 505:4-510:5 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.push_select_item_pairs_loop.body
+def logical.rewrite_subqueries.in_predicate.push_select_item_pairs_loop.body
   (a : Slice sail_plan_core.graph.expression.SelectItem)
   (b : Slice sail_plan_core.graph.expression.SelectItem)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (ok1 : Bool) (i : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask) × Bool × Std.Usize)
-    (Bool × (alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)))
+    logical.rewrite_subqueries.in_predicate.EquivTask) × Bool × Std.Usize)
+    (Bool × (alloc.vec.Vec
+    logical.rewrite_subqueries.in_predicate.EquivTask)))
   := do
   let i1 ← core.slice.Slice.len a
   if i < i1
@@ -33805,7 +33812,7 @@ def logical.rewrite_subqueries.in_simplify.push_select_item_pairs_loop.body
       let si ← Slice.index_usize a i
       let si1 ← Slice.index_usize b i
       let (b1, stack1) ←
-        logical.rewrite_subqueries.in_simplify.push_select_item_pair si si1
+        logical.rewrite_subqueries.in_predicate.push_select_item_pair si si1
           stack
       let ok2 ← if b1
                   then ok ok1
@@ -33815,51 +33822,51 @@ def logical.rewrite_subqueries.in_simplify.push_select_item_pairs_loop.body
     else ok (done (ok1, stack))
   else ok (done (ok1, stack))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_select_item_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 505:4-510:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_select_item_pairs]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 505:4-510:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.push_select_item_pairs_loop
+def logical.rewrite_subqueries.in_predicate.push_select_item_pairs_loop
   (a : Slice sail_plan_core.graph.expression.SelectItem)
   (b : Slice sail_plan_core.graph.expression.SelectItem)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (ok1 : Bool) (i : Std.Usize) :
   RustM (Bool × (alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
   loop
     (fun (stack1, ok2, i1) =>
-      logical.rewrite_subqueries.in_simplify.push_select_item_pairs_loop.body a
-      b stack1 ok2 i1)
+      logical.rewrite_subqueries.in_predicate.push_select_item_pairs_loop.body
+      a b stack1 ok2 i1)
     (stack, ok1, i)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_select_item_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 499:0-512:1 -/
-def logical.rewrite_subqueries.in_simplify.push_select_item_pairs
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_select_item_pairs]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 499:0-512:1 -/
+def logical.rewrite_subqueries.in_predicate.push_select_item_pairs
   (a : Slice sail_plan_core.graph.expression.SelectItem)
   (b : Slice sail_plan_core.graph.expression.SelectItem)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask) :
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask) :
   RustM (Bool × (alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
   let i ← core.slice.Slice.len a
   let i1 ← core.slice.Slice.len b
   if i != i1
   then ok (false, stack)
   else
-    logical.rewrite_subqueries.in_simplify.push_select_item_pairs_loop a b
+    logical.rewrite_subqueries.in_predicate.push_select_item_pairs_loop a b
       stack true 0#usize
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_expr_slice_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 460:4-463:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_expr_slice_pairs]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 460:4-463:5 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs_loop.body
+def logical.rewrite_subqueries.in_predicate.push_expr_slice_pairs_loop.body
   (a : Slice sail_plan_core.graph.id.ExpressionId)
   (b : Slice sail_plan_core.graph.id.ExpressionId) (inside_subquery : Bool)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (i : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask) × Std.Usize)
-    (alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask) × Std.Usize)
+    (alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
   let i1 ← core.slice.Slice.len a
   if i < i1
@@ -33868,36 +33875,36 @@ def logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs_loop.body
     let ei1 ← Slice.index_usize b i
     let stack1 ←
       alloc.vec.Vec.push stack
-        (logical.rewrite_subqueries.in_simplify.EquivTask.Expr ei ei1
+        (logical.rewrite_subqueries.in_predicate.EquivTask.Expr ei ei1
         inside_subquery)
     let i2 ← i + 1#usize
     ok (cont (stack1, i2))
   else ok (done stack)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_expr_slice_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 460:4-463:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_expr_slice_pairs]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 460:4-463:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs_loop
+def logical.rewrite_subqueries.in_predicate.push_expr_slice_pairs_loop
   (a : Slice sail_plan_core.graph.id.ExpressionId)
   (b : Slice sail_plan_core.graph.id.ExpressionId) (inside_subquery : Bool)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (i : Std.Usize) :
-  RustM (alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  RustM (alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   := do
   loop
     (fun (stack1, i1) =>
-      logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs_loop.body a
+      logical.rewrite_subqueries.in_predicate.push_expr_slice_pairs_loop.body a
       b inside_subquery stack1 i1)
     (stack, i)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_expr_slice_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 450:0-465:1 -/
-def logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_expr_slice_pairs]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 450:0-465:1 -/
+def logical.rewrite_subqueries.in_predicate.push_expr_slice_pairs
   (a : Slice sail_plan_core.graph.id.ExpressionId)
   (b : Slice sail_plan_core.graph.id.ExpressionId) (inside_subquery : Bool)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask) :
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask) :
   RustM (Bool × (alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
   let i ← core.slice.Slice.len a
   let i1 ← core.slice.Slice.len b
@@ -33905,21 +33912,22 @@ def logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs
   then ok (false, stack)
   else
     let stack1 ←
-      logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs_loop a b
+      logical.rewrite_subqueries.in_predicate.push_expr_slice_pairs_loop a b
         inside_subquery stack 0#usize
     ok (true, stack1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_values_row_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 477:4-482:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_values_row_pairs]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 477:4-482:5 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.push_values_row_pairs_loop.body
+def logical.rewrite_subqueries.in_predicate.push_values_row_pairs_loop.body
   (a : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (b : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (ok1 : Bool) (i : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask) × Bool × Std.Usize)
-    (Bool × (alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)))
+    logical.rewrite_subqueries.in_predicate.EquivTask) × Bool × Std.Usize)
+    (Bool × (alloc.vec.Vec
+    logical.rewrite_subqueries.in_predicate.EquivTask)))
   := do
   let i1 ← core.slice.Slice.len a
   if i < i1
@@ -33931,7 +33939,7 @@ def logical.rewrite_subqueries.in_simplify.push_values_row_pairs_loop.body
       let v1 ← Slice.index_usize b i
       let s1 ← alloc.vec.Vec.as_slice v1
       let (b1, stack1) ←
-        logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs s s1 true
+        logical.rewrite_subqueries.in_predicate.push_expr_slice_pairs s s1 true
           stack
       let ok2 ← if b1
                   then ok ok1
@@ -33941,49 +33949,49 @@ def logical.rewrite_subqueries.in_simplify.push_values_row_pairs_loop.body
     else ok (done (ok1, stack))
   else ok (done (ok1, stack))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_values_row_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 477:4-482:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_values_row_pairs]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 477:4-482:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.push_values_row_pairs_loop
+def logical.rewrite_subqueries.in_predicate.push_values_row_pairs_loop
   (a : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (b : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (ok1 : Bool) (i : Std.Usize) :
   RustM (Bool × (alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
   loop
     (fun (stack1, ok2, i1) =>
-      logical.rewrite_subqueries.in_simplify.push_values_row_pairs_loop.body a
+      logical.rewrite_subqueries.in_predicate.push_values_row_pairs_loop.body a
       b stack1 ok2 i1)
     (stack, ok1, i)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_values_row_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 467:0-484:1 -/
-def logical.rewrite_subqueries.in_simplify.push_values_row_pairs
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_values_row_pairs]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 467:0-484:1 -/
+def logical.rewrite_subqueries.in_predicate.push_values_row_pairs
   (a : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (b : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask) :
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask) :
   RustM (Bool × (alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
   let i ← core.slice.Slice.len a
   let i1 ← core.slice.Slice.len b
   if i != i1
   then ok (false, stack)
   else
-    logical.rewrite_subqueries.in_simplify.push_values_row_pairs_loop a b stack
-      true 0#usize
+    logical.rewrite_subqueries.in_predicate.push_values_row_pairs_loop a b
+      stack true 0#usize
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::step_rel_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 553:0-662:1 -/
-def logical.rewrite_subqueries.in_simplify.step_rel_equiv
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::step_rel_equiv]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 553:0-662:1 -/
+def logical.rewrite_subqueries.in_predicate.step_rel_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : sail_plan_core.graph.id.RelationId)
   (b : sail_plan_core.graph.id.RelationId)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask) :
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask) :
   RustM (Bool × (alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask))
+    logical.rewrite_subqueries.in_predicate.EquivTask))
   := do
   if a = b
   then ok (true, stack)
@@ -34028,12 +34036,12 @@ def logical.rewrite_subqueries.in_simplify.step_rel_equiv
               | core.option.Option.Some pb =>
                 let stack1 ←
                   alloc.vec.Vec.push stack
-                    (logical.rewrite_subqueries.in_simplify.EquivTask.Rel
+                    (logical.rewrite_subqueries.in_predicate.EquivTask.Rel
                     pa.input pb.input)
                 let s ← alloc.vec.Vec.as_slice pa.items
                 let s1 ← alloc.vec.Vec.as_slice pb.items
-                logical.rewrite_subqueries.in_simplify.push_select_item_pairs s
-                  s1 stack1
+                logical.rewrite_subqueries.in_predicate.push_select_item_pairs
+                  s s1 stack1
             | sail_plan_core.graph.relation.RelationKind.Filter fa =>
               let o4 ←
                 sail_plan_core.graph.relation.ops.RelationKind.as_filter
@@ -34043,11 +34051,11 @@ def logical.rewrite_subqueries.in_simplify.step_rel_equiv
               | core.option.Option.Some fb =>
                 let stack1 ←
                   alloc.vec.Vec.push stack
-                    (logical.rewrite_subqueries.in_simplify.EquivTask.Rel
+                    (logical.rewrite_subqueries.in_predicate.EquivTask.Rel
                     fa.input fb.input)
                 let stack2 ←
                   alloc.vec.Vec.push stack1
-                    (logical.rewrite_subqueries.in_simplify.EquivTask.Expr
+                    (logical.rewrite_subqueries.in_predicate.EquivTask.Expr
                     fa.predicate fb.predicate true)
                 ok (true, stack2)
             | sail_plan_core.graph.relation.RelationKind.Join ja =>
@@ -34065,13 +34073,13 @@ def logical.rewrite_subqueries.in_simplify.step_rel_equiv
                 else
                   let stack1 ←
                     alloc.vec.Vec.push stack
-                      (logical.rewrite_subqueries.in_simplify.EquivTask.Rel
+                      (logical.rewrite_subqueries.in_predicate.EquivTask.Rel
                       ja.left jb.left)
                   let stack2 ←
                     alloc.vec.Vec.push stack1
-                      (logical.rewrite_subqueries.in_simplify.EquivTask.Rel
+                      (logical.rewrite_subqueries.in_predicate.EquivTask.Rel
                       ja.right jb.right)
-                  logical.rewrite_subqueries.in_simplify.push_join_cond_pairs
+                  logical.rewrite_subqueries.in_predicate.push_join_cond_pairs
                     ja.condition jb.condition stack2
             | sail_plan_core.graph.relation.RelationKind.Aggregate aa =>
               let o4 ←
@@ -34093,18 +34101,18 @@ def logical.rewrite_subqueries.in_simplify.step_rel_equiv
                     else
                       let stack1 ←
                         alloc.vec.Vec.push stack
-                          (logical.rewrite_subqueries.in_simplify.EquivTask.Rel
+                          (logical.rewrite_subqueries.in_predicate.EquivTask.Rel
                           aa.input ab.input)
                       let s ← alloc.vec.Vec.as_slice aa.grouping
                       let s1 ← alloc.vec.Vec.as_slice ab.grouping
                       let (b3, stack2) ←
-                        logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs
+                        logical.rewrite_subqueries.in_predicate.push_expr_slice_pairs
                           s s1 true stack1
                       if b3
                       then
                         let s2 ← alloc.vec.Vec.as_slice aa.aggregates
                         let s3 ← alloc.vec.Vec.as_slice ab.aggregates
-                        logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs
+                        logical.rewrite_subqueries.in_predicate.push_expr_slice_pairs
                           s2 s3 true stack2
                       else ok (false, stack2)
             | sail_plan_core.graph.relation.RelationKind.Window _ =>
@@ -34122,7 +34130,7 @@ def logical.rewrite_subqueries.in_simplify.step_rel_equiv
               | core.option.Option.Some db =>
                 let stack1 ←
                   alloc.vec.Vec.push stack
-                    (logical.rewrite_subqueries.in_simplify.EquivTask.Rel
+                    (logical.rewrite_subqueries.in_predicate.EquivTask.Rel
                     da.input db.input)
                 match da.on_expressions with
                 | core.option.Option.None =>
@@ -34135,7 +34143,7 @@ def logical.rewrite_subqueries.in_simplify.step_rel_equiv
                   | core.option.Option.Some eb =>
                     let s ← alloc.vec.Vec.as_slice ea
                     let s1 ← alloc.vec.Vec.as_slice eb
-                    logical.rewrite_subqueries.in_simplify.push_expr_slice_pairs
+                    logical.rewrite_subqueries.in_predicate.push_expr_slice_pairs
                       s s1 true stack1
             | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
               ok (false, stack)
@@ -34148,7 +34156,7 @@ def logical.rewrite_subqueries.in_simplify.step_rel_equiv
               | core.option.Option.Some vb =>
                 let s ← alloc.vec.Vec.as_slice va.rows
                 let s1 ← alloc.vec.Vec.as_slice vb.rows
-                logical.rewrite_subqueries.in_simplify.push_values_row_pairs s
+                logical.rewrite_subqueries.in_predicate.push_values_row_pairs s
                   s1 stack
             | sail_plan_core.graph.relation.RelationKind.Range _ =>
               ok (false, stack)
@@ -34206,7 +34214,7 @@ def logical.rewrite_subqueries.in_simplify.step_rel_equiv
           | core.option.Option.Some sb =>
             let stack1 ←
               alloc.vec.Vec.push stack
-                (logical.rewrite_subqueries.in_simplify.EquivTask.Rel a
+                (logical.rewrite_subqueries.in_predicate.EquivTask.Rel a
                 sb.input)
             ok (true, stack1)
         | core.option.Option.Some sa =>
@@ -34214,26 +34222,26 @@ def logical.rewrite_subqueries.in_simplify.step_rel_equiv
           | core.option.Option.None =>
             let stack1 ←
               alloc.vec.Vec.push stack
-                (logical.rewrite_subqueries.in_simplify.EquivTask.Rel 
+                (logical.rewrite_subqueries.in_predicate.EquivTask.Rel 
                 sa.input b)
             ok (true, stack1)
           | core.option.Option.Some sb =>
             let stack1 ←
               alloc.vec.Vec.push stack
-                (logical.rewrite_subqueries.in_simplify.EquivTask.Rel 
+                (logical.rewrite_subqueries.in_predicate.EquivTask.Rel 
                 sa.input sb.input)
             ok (true, stack1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::exprs_membership_equiv]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 783:4-825:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::exprs_membership_equiv]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 783:4-825:5 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop.body
+def logical.rewrite_subqueries.in_predicate.exprs_membership_equiv_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (active_exprs : alloc.vec.Vec Bool) (active_relations : alloc.vec.Vec Bool)
   (matched : Bool) :
   RustM (ControlFlow ((alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.EquivTask) × (alloc.vec.Vec Bool)
+    logical.rewrite_subqueries.in_predicate.EquivTask) × (alloc.vec.Vec Bool)
     × (alloc.vec.Vec Bool) × Bool) Bool)
   := do
   if matched
@@ -34243,7 +34251,7 @@ def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop.body
     | core.option.Option.None => ok (done matched)
     | core.option.Option.Some et =>
       match et with
-      | logical.rewrite_subqueries.in_simplify.EquivTask.Expr ea eb inside =>
+      | logical.rewrite_subqueries.in_predicate.EquivTask.Expr ea eb inside =>
         let idx ← lift (UScalar.cast .Usize ea)
         let i ← alloc.vec.Vec.len active_exprs
         if idx >= i
@@ -34262,9 +34270,9 @@ def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop.body
                 active_exprs idx
             let stack2 ←
               alloc.vec.Vec.push stack1
-                (logical.rewrite_subqueries.in_simplify.EquivTask.ExitExpr ea)
+                (logical.rewrite_subqueries.in_predicate.EquivTask.ExitExpr ea)
             let (b1, stack3) ←
-              logical.rewrite_subqueries.in_simplify.step_expr_equiv graph1 ea
+              logical.rewrite_subqueries.in_predicate.step_expr_equiv graph1 ea
                 eb inside stack2
             if b1
             then
@@ -34273,7 +34281,7 @@ def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop.body
             else
               let active_exprs1 := index_mut_back true
               ok (cont (stack3, active_exprs1, active_relations, false))
-      | logical.rewrite_subqueries.in_simplify.EquivTask.ExitExpr ea =>
+      | logical.rewrite_subqueries.in_predicate.EquivTask.ExitExpr ea =>
         let idx ← lift (UScalar.cast .Usize ea)
         let i ← alloc.vec.Vec.len active_exprs
         if idx < i
@@ -34285,7 +34293,7 @@ def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop.body
           let active_exprs1 := index_mut_back false
           ok (cont (stack1, active_exprs1, active_relations, matched))
         else ok (cont (stack1, active_exprs, active_relations, matched))
-      | logical.rewrite_subqueries.in_simplify.EquivTask.Rel ra rb =>
+      | logical.rewrite_subqueries.in_predicate.EquivTask.Rel ra rb =>
         let idx ← lift (UScalar.cast .Usize ra)
         let i ← alloc.vec.Vec.len active_relations
         if idx >= i
@@ -34304,9 +34312,9 @@ def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop.body
                 active_relations idx
             let stack2 ←
               alloc.vec.Vec.push stack1
-                (logical.rewrite_subqueries.in_simplify.EquivTask.ExitRel ra)
+                (logical.rewrite_subqueries.in_predicate.EquivTask.ExitRel ra)
             let (b1, stack3) ←
-              logical.rewrite_subqueries.in_simplify.step_rel_equiv graph1 ra
+              logical.rewrite_subqueries.in_predicate.step_rel_equiv graph1 ra
                 rb stack2
             if b1
             then
@@ -34315,7 +34323,7 @@ def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop.body
             else
               let active_relations1 := index_mut_back true
               ok (cont (stack3, active_exprs, active_relations1, false))
-      | logical.rewrite_subqueries.in_simplify.EquivTask.ExitRel ra =>
+      | logical.rewrite_subqueries.in_predicate.EquivTask.ExitRel ra =>
         let idx ← lift (UScalar.cast .Usize ra)
         let i ← alloc.vec.Vec.len active_relations
         if idx < i
@@ -34329,25 +34337,25 @@ def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop.body
         else ok (cont (stack1, active_exprs, active_relations, matched))
   else ok (done matched)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::exprs_membership_equiv]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 783:4-825:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::exprs_membership_equiv]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 783:4-825:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop
+def logical.rewrite_subqueries.in_predicate.exprs_membership_equiv_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.EquivTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.EquivTask)
   (active_exprs : alloc.vec.Vec Bool) (active_relations : alloc.vec.Vec Bool)
   (matched : Bool) :
   RustM Bool
   := do
   loop
     (fun (stack1, active_exprs1, active_relations1, matched1) =>
-      logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop.body
+      logical.rewrite_subqueries.in_predicate.exprs_membership_equiv_loop.body
       graph1 stack1 active_exprs1 active_relations1 matched1)
     (stack, active_exprs, active_relations, matched)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::exprs_membership_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 778:0-827:1 -/
-def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::exprs_membership_equiv]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 778:0-827:1 -/
+def logical.rewrite_subqueries.in_predicate.exprs_membership_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a_id : sail_plan_core.graph.id.ExpressionId)
   (b_id : sail_plan_core.graph.id.ExpressionId) :
@@ -34356,8 +34364,8 @@ def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv
   let y ←
     lift (Std.Array.to_slice
       (Array.make 1#usize [
-         logical.rewrite_subqueries.in_simplify.EquivTask.Expr a_id b_id false
-         ] : Array logical.rewrite_subqueries.in_simplify.EquivTask 1#usize))
+         logical.rewrite_subqueries.in_predicate.EquivTask.Expr a_id b_id false
+         ] : Array logical.rewrite_subqueries.in_predicate.EquivTask 1#usize))
   let ret ← alloc.slice.Slice.into_vec y
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
@@ -34367,12 +34375,12 @@ def logical.rewrite_subqueries.in_simplify.exprs_membership_equiv
   let i1 ← core.slice.Slice.len s1
   let active_relations ←
     alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i1
-  logical.rewrite_subqueries.in_simplify.exprs_membership_equiv_loop graph1 ret
-    active_exprs active_relations true
+  logical.rewrite_subqueries.in_predicate.exprs_membership_equiv_loop graph1
+    ret active_exprs active_relations true
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::expr_is_non_volatile]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 433:0-441:1 -/
-def logical.rewrite_subqueries.in_simplify.expr_is_non_volatile
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::expr_is_non_volatile]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 433:0-441:1 -/
+def logical.rewrite_subqueries.in_predicate.expr_is_non_volatile
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
   RustM Bool
@@ -34385,10 +34393,10 @@ def logical.rewrite_subqueries.in_simplify.expr_is_non_volatile
     | sail_plan_core.graph.deferred.Deferred.Pending _ => ok true
     | sail_plan_core.graph.deferred.Deferred.Ready p => ok (¬ p.volatile)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::all_case_branches_equiv]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 850:4-856:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::all_case_branches_equiv]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 850:4-856:5 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.all_case_branches_equiv_loop.body
+def logical.rewrite_subqueries.in_predicate.all_case_branches_equiv_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branches : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -34405,13 +34413,14 @@ def logical.rewrite_subqueries.in_simplify.all_case_branches_equiv_loop.body
       let (cond, _) := p
       let (_, val) := p
       let b ←
-        logical.rewrite_subqueries.in_simplify.expr_is_non_volatile graph1 cond
+        logical.rewrite_subqueries.in_predicate.expr_is_non_volatile graph1
+          cond
       let ok2 ←
         if b
         then
           do
           let b1 ←
-            logical.rewrite_subqueries.in_simplify.exprs_membership_equiv
+            logical.rewrite_subqueries.in_predicate.exprs_membership_equiv
               graph1 val fallback
           if b1
           then ok ok1
@@ -34422,10 +34431,10 @@ def logical.rewrite_subqueries.in_simplify.all_case_branches_equiv_loop.body
     else ok (done ok1)
   else ok (done ok1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::all_case_branches_equiv]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 850:4-856:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::all_case_branches_equiv]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 850:4-856:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.all_case_branches_equiv_loop
+def logical.rewrite_subqueries.in_predicate.all_case_branches_equiv_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branches : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -34435,13 +34444,13 @@ def logical.rewrite_subqueries.in_simplify.all_case_branches_equiv_loop
   := do
   loop
     (fun (ok2, i1) =>
-      logical.rewrite_subqueries.in_simplify.all_case_branches_equiv_loop.body
+      logical.rewrite_subqueries.in_predicate.all_case_branches_equiv_loop.body
       graph1 branches fallback ok2 i1)
     (ok1, i)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::all_case_branches_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 840:0-858:1 -/
-def logical.rewrite_subqueries.in_simplify.all_case_branches_equiv
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::all_case_branches_equiv]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 840:0-858:1 -/
+def logical.rewrite_subqueries.in_predicate.all_case_branches_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branches : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -34450,17 +34459,17 @@ def logical.rewrite_subqueries.in_simplify.all_case_branches_equiv
   := do
   let s ← core.array.Array.as_slice (Array.make 1#usize [ fallback ])
   let b ←
-    logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+    logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
       graph1 s
   if b
   then
-    logical.rewrite_subqueries.in_simplify.all_case_branches_equiv_loop graph1
+    logical.rewrite_subqueries.in_predicate.all_case_branches_equiv_loop graph1
       branches fallback true 0#usize
   else ok false
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::is_expr_boolean]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 124:0-129:1 -/
-def logical.rewrite_subqueries.in_simplify.is_expr_boolean
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::is_expr_boolean]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 124:0-129:1 -/
+def logical.rewrite_subqueries.in_predicate.is_expr_boolean
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
   RustM Bool
@@ -34473,10 +34482,10 @@ def logical.rewrite_subqueries.in_simplify.is_expr_boolean
     logical.rewrite_subqueries.in_subquery.is_boolean_data_type graph1
       field.data_type
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::simplify_case_in_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 872:4-890:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::simplify_case_in_expr]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 872:4-890:5 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr_loop.body
+def logical.rewrite_subqueries.in_predicate.simplify_case_in_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -34501,10 +34510,10 @@ def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr_loop.body
       let (cond, _) := p
       let (_, val) := p
       let fc ←
-        logical.rewrite_subqueries.in_simplify.fold_simple_const graph1 cond
+        logical.rewrite_subqueries.in_predicate.fold_simple_const graph1 cond
       let (branches1, fallback1, stopped1) ←
         match fc with
-        | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool b =>
+        | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool b =>
           if b
           then
             do
@@ -34518,9 +34527,9 @@ def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr_loop.body
                 ok (branches2, core.option.Option.None)
             ok (v, o, true)
           else ok (branches, fallback, stopped)
-        | logical.rewrite_subqueries.in_simplify.FoldedConst.Null =>
+        | logical.rewrite_subqueries.in_predicate.FoldedConst.Null =>
           ok (branches, fallback, stopped)
-        | logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown =>
+        | logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown =>
           do
           let branches2 ← alloc.vec.Vec.push branches (cond, val)
           ok (branches2, fallback, stopped)
@@ -34528,10 +34537,10 @@ def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr_loop.body
       ok (cont (branches1, fallback1, i2, stopped1))
   else ok (done (branches, fallback))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::simplify_case_in_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 872:4-890:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::simplify_case_in_expr]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 872:4-890:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr_loop
+def logical.rewrite_subqueries.in_predicate.simplify_case_in_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -34545,13 +34554,13 @@ def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr_loop
   := do
   loop
     (fun (branches1, fallback1, i1, stopped1) =>
-      logical.rewrite_subqueries.in_simplify.simplify_case_in_expr_loop.body
+      logical.rewrite_subqueries.in_predicate.simplify_case_in_expr_loop.body
       graph1 when_then branches1 fallback1 i1 stopped1)
     (branches, fallback, i, stopped)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::simplify_case_in_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 860:0-911:1 -/
-def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::simplify_case_in_expr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 860:0-911:1 -/
+def logical.rewrite_subqueries.in_predicate.simplify_case_in_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -34567,7 +34576,7 @@ def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr
     alloc.vec.Vec.new (sail_plan_core.graph.id.ExpressionId ×
       sail_plan_core.graph.id.ExpressionId)
   let (branches1, fallback) ←
-    logical.rewrite_subqueries.in_simplify.simplify_case_in_expr_loop graph1
+    logical.rewrite_subqueries.in_predicate.simplify_case_in_expr_loop graph1
       when_then branches else_expression 0#usize false
   match fallback with
   | core.option.Option.None =>
@@ -34585,7 +34594,8 @@ def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr
         origin
       }
   | core.option.Option.Some val =>
-    let b ← logical.rewrite_subqueries.in_simplify.is_expr_boolean graph1 val
+    let b ←
+      logical.rewrite_subqueries.in_predicate.is_expr_boolean graph1 val
     if b
     then
       let b1 ← alloc.vec.Vec.is_empty branches1
@@ -34594,8 +34604,8 @@ def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr
       else
         let s ← alloc.vec.Vec.as_slice branches1
         let b2 ←
-          logical.rewrite_subqueries.in_simplify.all_case_branches_equiv graph1
-            s val
+          logical.rewrite_subqueries.in_predicate.all_case_branches_equiv
+            graph1 s val
         if b2
         then ok (core.result.Result.Ok val, graph1)
         else
@@ -34627,9 +34637,9 @@ def logical.rewrite_subqueries.in_simplify.simplify_case_in_expr
           origin
         }
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::is_if_function_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 305:0-316:1 -/
-def logical.rewrite_subqueries.in_simplify.is_if_function_call
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::is_if_function_call]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 305:0-316:1 -/
+def logical.rewrite_subqueries.in_predicate.is_if_function_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fn_ref : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.id.FunctionId
@@ -34653,9 +34663,9 @@ def logical.rewrite_subqueries.in_simplify.is_if_function_call
       | core.option.Option.Some «name» =>
         core.str.Str.eq_ignore_ascii_case «name» (toStr "if")
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::is_coalesce_function_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 289:0-303:1 -/
-def logical.rewrite_subqueries.in_simplify.is_coalesce_function_call
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::is_coalesce_function_call]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 289:0-303:1 -/
+def logical.rewrite_subqueries.in_predicate.is_coalesce_function_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fn_ref : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.id.FunctionId
@@ -34679,9 +34689,9 @@ def logical.rewrite_subqueries.in_simplify.is_coalesce_function_call
       | core.option.Option.Some «name» =>
         core.str.Str.eq_ignore_ascii_case «name» (toStr "coalesce")
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::simplify_in_function_call_arm]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1009:0-1055:1 -/
-def logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::simplify_in_function_call_arm]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1009:0-1055:1 -/
+def logical.rewrite_subqueries.in_predicate.simplify_in_function_call_arm
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -34694,12 +34704,12 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
   := do
   let s ← alloc.vec.Vec.as_slice call.arguments
   let r ←
-    logical.rewrite_subqueries.in_simplify.map_call_arguments s mapped origin
+    logical.rewrite_subqueries.in_predicate.map_call_arguments s mapped origin
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let b ←
-      logical.rewrite_subqueries.in_simplify.is_if_function_call graph1
+      logical.rewrite_subqueries.in_predicate.is_if_function_call graph1
         call.function
     if b
     then
@@ -34722,24 +34732,24 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
           core.array.Array.as_slice
             (Array.make 2#usize [ ca1.expression, ca2.expression ])
         let b1 ←
-          logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+          logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
             graph1 s1
         if b1
         then
           let s2 ←
             core.array.Array.as_slice
               (Array.make 1#usize [ (ca.expression, ca1.expression) ])
-          logical.rewrite_subqueries.in_simplify.simplify_case_in_expr graph1
+          logical.rewrite_subqueries.in_predicate.simplify_case_in_expr graph1
             s2 (core.option.Option.Some ca2.expression) field properties origin
         else
           let b2 ←
-            logical.rewrite_subqueries.in_simplify.is_coalesce_function_call
+            logical.rewrite_subqueries.in_predicate.is_coalesce_function_call
               graph1 call.function
           if b2
           then
             let s2 ← alloc.vec.Vec.as_slice val
             let o ←
-              logical.rewrite_subqueries.in_simplify.find_single_non_null_coalesce_arg
+              logical.rewrite_subqueries.in_predicate.find_single_non_null_coalesce_arg
                 graph1 s2
             match o with
             | core.option.Option.None =>
@@ -34754,14 +34764,14 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
                 }
             | core.option.Option.Some val1 =>
               let b3 ←
-                logical.rewrite_subqueries.in_simplify.is_expr_boolean graph1
+                logical.rewrite_subqueries.in_predicate.is_expr_boolean graph1
                   val1
               if b3
               then
                 let s3 ←
                   core.array.Array.as_slice (Array.make 1#usize [ val1 ])
                 let b4 ←
-                  logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+                  logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
                     graph1 s3
                 if b4
                 then ok (core.result.Result.Ok val1, graph1)
@@ -34799,13 +34809,13 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
               }
       else
         let b1 ←
-          logical.rewrite_subqueries.in_simplify.is_coalesce_function_call
+          logical.rewrite_subqueries.in_predicate.is_coalesce_function_call
             graph1 call.function
         if b1
         then
           let s1 ← alloc.vec.Vec.as_slice val
           let o ←
-            logical.rewrite_subqueries.in_simplify.find_single_non_null_coalesce_arg
+            logical.rewrite_subqueries.in_predicate.find_single_non_null_coalesce_arg
               graph1 s1
           match o with
           | core.option.Option.None =>
@@ -34820,14 +34830,14 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
               }
           | core.option.Option.Some val1 =>
             let b2 ←
-              logical.rewrite_subqueries.in_simplify.is_expr_boolean graph1
+              logical.rewrite_subqueries.in_predicate.is_expr_boolean graph1
                 val1
             if b2
             then
               let s2 ←
                 core.array.Array.as_slice (Array.make 1#usize [ val1 ])
               let b3 ←
-                logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+                logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
                   graph1 s2
               if b3
               then ok (core.result.Result.Ok val1, graph1)
@@ -34864,13 +34874,13 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
             }
     else
       let b1 ←
-        logical.rewrite_subqueries.in_simplify.is_coalesce_function_call graph1
-          call.function
+        logical.rewrite_subqueries.in_predicate.is_coalesce_function_call
+          graph1 call.function
       if b1
       then
         let s1 ← alloc.vec.Vec.as_slice val
         let o ←
-          logical.rewrite_subqueries.in_simplify.find_single_non_null_coalesce_arg
+          logical.rewrite_subqueries.in_predicate.find_single_non_null_coalesce_arg
             graph1 s1
         match o with
         | core.option.Option.None =>
@@ -34885,12 +34895,12 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
             }
         | core.option.Option.Some val1 =>
           let b2 ←
-            logical.rewrite_subqueries.in_simplify.is_expr_boolean graph1 val1
+            logical.rewrite_subqueries.in_predicate.is_expr_boolean graph1 val1
           if b2
           then
             let s2 ← core.array.Array.as_slice (Array.make 1#usize [ val1 ])
             let b3 ←
-              logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+              logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
                 graph1 s2
             if b3
             then ok (core.result.Result.Ok val1, graph1)
@@ -34931,11 +34941,11 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
         sail_plan_core.error.PlanError) residual
     ok (r1, graph1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::expressions_contain_in_subquery_case]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1171:4-1174:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::expressions_contain_in_subquery_case]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1171:4-1174:5 -/
 @[rust_loop_body]
 def
-  logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery_case_loop.body
+  logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery_case_loop.body
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (roots : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (i : Std.Usize)
@@ -34952,11 +34962,11 @@ def
     ok (cont (roots1, i2))
   else ok (done roots)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::expressions_contain_in_subquery_case]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1171:4-1174:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::expressions_contain_in_subquery_case]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1171:4-1174:5 -/
 @[rust_loop]
 def
-  logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery_case_loop
+  logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery_case_loop
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (roots : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (i : Std.Usize)
@@ -34965,13 +34975,14 @@ def
   := do
   loop
     (fun (roots1, i1) =>
-      logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery_case_loop.body
+      logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery_case_loop.body
       when_then roots1 i1)
     (roots, i)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::expressions_contain_in_subquery_case]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1164:0-1179:1 -/
-def logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery_case
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::expressions_contain_in_subquery_case]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1164:0-1179:1 -/
+def
+  logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery_case
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (else_expression : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -34983,20 +34994,20 @@ def logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery_case
   let roots ←
     alloc.vec.Vec.with_capacity sail_plan_core.graph.id.ExpressionId i1
   let roots1 ←
-    logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery_case_loop
+    logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery_case_loop
       when_then roots 0#usize
   let roots2 ←
     match else_expression with
     | core.option.Option.None => ok roots1
     | core.option.Option.Some e => alloc.vec.Vec.push roots1 e
   let s ← alloc.vec.Vec.as_slice roots2
-  logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery graph1
-    s
+  logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
+    graph1 s
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::map_case_when_then]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 924:4-932:1 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::map_case_when_then]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 924:4-932:1 -/
 @[rust_loop_body]
-def logical.rewrite_subqueries.in_simplify.map_case_when_then_loop.body
+def logical.rewrite_subqueries.in_predicate.map_case_when_then_loop.body
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -35045,10 +35056,10 @@ def logical.rewrite_subqueries.in_simplify.map_case_when_then_loop.body
       ok (done r1)
   else ok (done (core.result.Result.Ok out))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::map_case_when_then]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 924:4-932:1 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::map_case_when_then]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 924:4-932:1 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.map_case_when_then_loop
+def logical.rewrite_subqueries.in_predicate.map_case_when_then_loop
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -35061,13 +35072,13 @@ def logical.rewrite_subqueries.in_simplify.map_case_when_then_loop
   := do
   loop
     (fun (out1, i1) =>
-      logical.rewrite_subqueries.in_simplify.map_case_when_then_loop.body
+      logical.rewrite_subqueries.in_predicate.map_case_when_then_loop.body
       when_then mapped origin out1 i1)
     (out, i)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::map_case_when_then]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 917:0-932:1 -/
-def logical.rewrite_subqueries.in_simplify.map_case_when_then
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::map_case_when_then]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 917:0-932:1 -/
+def logical.rewrite_subqueries.in_predicate.map_case_when_then
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -35080,12 +35091,12 @@ def logical.rewrite_subqueries.in_simplify.map_case_when_then
   let out ←
     alloc.vec.Vec.with_capacity (sail_plan_core.graph.id.ExpressionId ×
       sail_plan_core.graph.id.ExpressionId) i
-  logical.rewrite_subqueries.in_simplify.map_case_when_then_loop when_then
+  logical.rewrite_subqueries.in_predicate.map_case_when_then_loop when_then
     mapped origin out 0#usize
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::simplify_in_case_arm]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 973:0-1007:1 -/
-def logical.rewrite_subqueries.in_simplify.simplify_in_case_arm
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::simplify_in_case_arm]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 973:0-1007:1 -/
+def logical.rewrite_subqueries.in_predicate.simplify_in_case_arm
   (graph1 : sail_plan_core.graph.PlanGraph)
   (case : sail_plan_core.graph.expression.CaseExpression)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -35098,7 +35109,7 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_case_arm
   := do
   let s ← alloc.vec.Vec.as_slice case.when_then
   let r ←
-    logical.rewrite_subqueries.in_simplify.map_case_when_then s mapped origin
+    logical.rewrite_subqueries.in_predicate.map_case_when_then s mapped origin
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -35106,11 +35117,11 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_case_arm
     | core.option.Option.None =>
       let s1 ← alloc.vec.Vec.as_slice val
       let b ←
-        logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery_case
+        logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery_case
           s1 core.option.Option.None graph1
       if b
       then
-        logical.rewrite_subqueries.in_simplify.simplify_case_in_expr graph1 s1
+        logical.rewrite_subqueries.in_predicate.simplify_case_in_expr graph1 s1
           core.option.Option.None field properties origin
       else
         sail_plan_core.graph.builder.PlanGraph.add_expression graph1
@@ -35135,11 +35146,11 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_case_arm
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let s1 ← alloc.vec.Vec.as_slice val
         let b ←
-          logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery_case
+          logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery_case
             s1 (core.option.Option.Some val1) graph1
         if b
         then
-          logical.rewrite_subqueries.in_simplify.simplify_case_in_expr graph1
+          logical.rewrite_subqueries.in_predicate.simplify_case_in_expr graph1
             s1 (core.option.Option.Some val1) field properties origin
         else
           sail_plan_core.graph.builder.PlanGraph.add_expression graph1
@@ -35168,19 +35179,19 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_case_arm
         sail_plan_core.error.PlanError) residual
     ok (r1, graph1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::SimplifyInPredicateRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1058:4-1161:5
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::SimplifyInPredicateRewriter}::rewrite]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1058:4-1161:5
     Visibility: public -/
 def
-  logical.rewrite_subqueries.in_simplify.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
-  (self : logical.rewrite_subqueries.in_simplify.SimplifyInPredicateRewriter)
+  logical.rewrite_subqueries.in_predicate.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+  (self : logical.rewrite_subqueries.in_predicate.SimplifyInPredicateRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
   (expression : sail_plan_core.graph.expression.Expression)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) ×
-    logical.rewrite_subqueries.in_simplify.SimplifyInPredicateRewriter ×
+    logical.rewrite_subqueries.in_predicate.SimplifyInPredicateRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   match expression.field with
@@ -35298,52 +35309,52 @@ def
             let s ←
               core.array.Array.as_slice (Array.make 2#usize [ val, val1 ])
             let b1 ←
-              logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+              logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
                 graph1 s
             if b1
             then
               let b2 ←
-                logical.rewrite_subqueries.in_simplify.is_expr_boolean graph1
+                logical.rewrite_subqueries.in_predicate.is_expr_boolean graph1
                   val
               if b2
               then
                 let fc ←
-                  logical.rewrite_subqueries.in_simplify.fold_simple_const
+                  logical.rewrite_subqueries.in_predicate.fold_simple_const
                     graph1 val1
                 match fc with
-                | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool val2
+                | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool val2
                   =>
                   let b3 ←
                     graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
                       operator
                       sail_plan_core.graph.expression.BinaryOperator.NotEqual
                   let (r2, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 val (val2 = b3) self.boolean_type
                       expression.origin
                   ok (r2, self, graph2)
-                | logical.rewrite_subqueries.in_simplify.FoldedConst.Null =>
+                | logical.rewrite_subqueries.in_predicate.FoldedConst.Null =>
                   let b3 ←
-                    logical.rewrite_subqueries.in_simplify.is_expr_boolean
+                    logical.rewrite_subqueries.in_predicate.is_expr_boolean
                       graph1 val1
                   if b3
                   then
                     let fc1 ←
-                      logical.rewrite_subqueries.in_simplify.fold_simple_const
+                      logical.rewrite_subqueries.in_predicate.fold_simple_const
                         graph1 val
                     match fc1 with
-                    | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool
+                    | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool
                       val2 =>
                       let b4 ←
                         graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
                           operator
                           sail_plan_core.graph.expression.BinaryOperator.NotEqual
                       let (r2, graph2) ←
-                        logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                        logical.rewrite_subqueries.in_predicate.wrap_optional_not
                           graph1 val1 (val2 = b4) self.boolean_type
                           expression.origin
                       ok (r2, self, graph2)
-                    | logical.rewrite_subqueries.in_simplify.FoldedConst.Null
+                    | logical.rewrite_subqueries.in_predicate.FoldedConst.Null
                       =>
                       let (r2, graph2) ←
                         sail_plan_core.graph.builder.PlanGraph.add_expression
@@ -35362,7 +35373,7 @@ def
                           }
                       ok (r2, self, graph2)
                     |
-                      logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown
+                      logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown
                       =>
                       let (r2, graph2) ←
                         sail_plan_core.graph.builder.PlanGraph.add_expression
@@ -35397,28 +35408,29 @@ def
                                 field)
                         }
                     ok (r2, self, graph2)
-                | logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown =>
+                | logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown
+                  =>
                   let b3 ←
-                    logical.rewrite_subqueries.in_simplify.is_expr_boolean
+                    logical.rewrite_subqueries.in_predicate.is_expr_boolean
                       graph1 val1
                   if b3
                   then
                     let fc1 ←
-                      logical.rewrite_subqueries.in_simplify.fold_simple_const
+                      logical.rewrite_subqueries.in_predicate.fold_simple_const
                         graph1 val
                     match fc1 with
-                    | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool
+                    | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool
                       val2 =>
                       let b4 ←
                         graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
                           operator
                           sail_plan_core.graph.expression.BinaryOperator.NotEqual
                       let (r2, graph2) ←
-                        logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                        logical.rewrite_subqueries.in_predicate.wrap_optional_not
                           graph1 val1 (val2 = b4) self.boolean_type
                           expression.origin
                       ok (r2, self, graph2)
-                    | logical.rewrite_subqueries.in_simplify.FoldedConst.Null
+                    | logical.rewrite_subqueries.in_predicate.FoldedConst.Null
                       =>
                       let (r2, graph2) ←
                         sail_plan_core.graph.builder.PlanGraph.add_expression
@@ -35437,7 +35449,7 @@ def
                           }
                       ok (r2, self, graph2)
                     |
-                      logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown
+                      logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown
                       =>
                       let (r2, graph2) ←
                         sail_plan_core.graph.builder.PlanGraph.add_expression
@@ -35474,26 +35486,26 @@ def
                     ok (r2, self, graph2)
               else
                 let b3 ←
-                  logical.rewrite_subqueries.in_simplify.is_expr_boolean graph1
-                    val1
+                  logical.rewrite_subqueries.in_predicate.is_expr_boolean
+                    graph1 val1
                 if b3
                 then
                   let fc ←
-                    logical.rewrite_subqueries.in_simplify.fold_simple_const
+                    logical.rewrite_subqueries.in_predicate.fold_simple_const
                       graph1 val
                   match fc with
-                  | logical.rewrite_subqueries.in_simplify.FoldedConst.Bool
+                  | logical.rewrite_subqueries.in_predicate.FoldedConst.Bool
                     val2 =>
                     let b4 ←
                       graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
                         operator
                         sail_plan_core.graph.expression.BinaryOperator.NotEqual
                     let (r2, graph2) ←
-                      logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                      logical.rewrite_subqueries.in_predicate.wrap_optional_not
                         graph1 val1 (val2 = b4) self.boolean_type
                         expression.origin
                     ok (r2, self, graph2)
-                  | logical.rewrite_subqueries.in_simplify.FoldedConst.Null =>
+                  | logical.rewrite_subqueries.in_predicate.FoldedConst.Null =>
                     let (r2, graph2) ←
                       sail_plan_core.graph.builder.PlanGraph.add_expression
                         graph1
@@ -35510,7 +35522,7 @@ def
                                 field)
                         }
                     ok (r2, self, graph2)
-                  | logical.rewrite_subqueries.in_simplify.FoldedConst.Unknown
+                  | logical.rewrite_subqueries.in_predicate.FoldedConst.Unknown
                     =>
                     let (r2, graph2) ←
                       sail_plan_core.graph.builder.PlanGraph.add_expression
@@ -35600,12 +35612,12 @@ def
         if b
         then
           let b1 ←
-            logical.rewrite_subqueries.in_simplify.is_expr_boolean graph1 val
+            logical.rewrite_subqueries.in_predicate.is_expr_boolean graph1 val
           if b1
           then
             let s ← core.array.Array.as_slice (Array.make 1#usize [ val ])
             let b2 ←
-              logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+              logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
                 graph1 s
             if b2
             then ok (core.result.Result.Ok val, self, graph1)
@@ -35658,7 +35670,7 @@ def
       if b
       then
         let (r, graph2) ←
-          logical.rewrite_subqueries.in_simplify.simplify_in_case_arm graph1
+          logical.rewrite_subqueries.in_predicate.simplify_in_case_arm graph1
             case mapped field expression.properties expression.origin
         ok (r, self, graph2)
       else
@@ -35718,7 +35730,7 @@ def
       ok (r, self, graph2)
     | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
       let (r, graph2) ←
-        logical.rewrite_subqueries.in_simplify.simplify_in_function_call_arm
+        logical.rewrite_subqueries.in_predicate.simplify_in_function_call_arm
           graph1 call mapped field expression.properties expression.origin
       ok (r, self, graph2)
     | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
@@ -35819,7 +35831,7 @@ def
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         let b ←
-          logical.rewrite_subqueries.in_simplify.is_expr_boolean graph1 val
+          logical.rewrite_subqueries.in_predicate.is_expr_boolean graph1 val
         if b
         then ok (core.result.Result.Ok val, self, graph1)
         else
@@ -35920,20 +35932,20 @@ def
           } mapped
       ok (r, self, graph2)
 
-/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::SimplifyInPredicateRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1057:0-1162:1 -/
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::SimplifyInPredicateRewriter}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1057:0-1162:1 -/
 @[reducible]
 def
-  logical.rewrite_subqueries.in_simplify.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+  logical.rewrite_subqueries.in_predicate.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
   : sail_plan_core.rewrite.expression.ExpressionRewriter
-  logical.rewrite_subqueries.in_simplify.SimplifyInPredicateRewriter := {
+  logical.rewrite_subqueries.in_predicate.SimplifyInPredicateRewriter := {
   rewrite :=
-    logical.rewrite_subqueries.in_simplify.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+    logical.rewrite_subqueries.in_predicate.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
 }
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::simplify_in_predicate_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 31:0-38:1 -/
-def logical.rewrite_subqueries.in_simplify.simplify_in_predicate_expr
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::simplify_in_predicate_expr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 31:0-38:1 -/
+def logical.rewrite_subqueries.in_predicate.simplify_in_predicate_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
   (boolean_type : sail_plan_core.graph.id.DataTypeId) :
@@ -35942,24 +35954,24 @@ def logical.rewrite_subqueries.in_simplify.simplify_in_predicate_expr
   := do
   let (r, graph2, _) ←
     sail_plan_core.rewrite.expression.rewrite_expression
-      logical.rewrite_subqueries.in_simplify.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+      logical.rewrite_subqueries.in_predicate.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
       graph1 root false { boolean_type }
   ok (r, graph2)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::step_push_not_eval]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 1228:0-1373:1 -/
-def logical.rewrite_subqueries.in_simplify.step_push_not_eval
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::step_push_not_eval]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 1228:0-1373:1 -/
+def logical.rewrite_subqueries.in_predicate.step_push_not_eval
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) (negate : Bool)
   (ctx : logical.rewrite_subqueries.helpers.SubqueryRewriteContext)
-  (state : logical.rewrite_subqueries.in_simplify.PushNotState) :
+  (state : logical.rewrite_subqueries.in_predicate.PushNotState) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph ×
-    logical.rewrite_subqueries.in_simplify.PushNotState)
+    logical.rewrite_subqueries.in_predicate.PushNotState)
   := do
   let s ← core.array.Array.as_slice (Array.make 1#usize [ id ])
   let b ←
-    logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+    logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
       graph1 s
   if b
   then
@@ -35970,7 +35982,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
       if negate
       then
         let (r, graph2) ←
-          logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1 id
+          logical.rewrite_subqueries.in_predicate.wrap_optional_not graph1 id
             true ctx.boolean_type ctx.origin
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
@@ -35993,7 +36005,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
         if negate
         then
           let (r, graph2) ←
-            logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1 id
+            logical.rewrite_subqueries.in_predicate.wrap_optional_not graph1 id
               true ctx.boolean_type ctx.origin
           let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
           match cf with
@@ -36013,7 +36025,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
         let (_, index_mut_back) ← Slice.index_mut_usize state.active idx
         let v ←
           alloc.vec.Vec.push state.stack
-            (logical.rewrite_subqueries.in_simplify.PushNotTask.Exit id)
+            (logical.rewrite_subqueries.in_predicate.PushNotTask.Exit id)
         let r ←
           sail_plan_core.graph.access.PlanGraph.require_expression graph1 id
             ctx.origin
@@ -36028,8 +36040,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -36054,8 +36066,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -36080,8 +36092,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -36107,7 +36119,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             | sail_plan_core.graph.expression.UnaryOperator.Not =>
               let v1 ←
                 alloc.vec.Vec.push v
-                  (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                  (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                   inner_id (¬ negate))
               let s1 := index_mut_back true
               ok (core.result.Result.Ok (), graph1,
@@ -36116,7 +36128,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36142,7 +36154,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36168,7 +36180,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36194,7 +36206,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36220,7 +36232,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36246,7 +36258,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36272,7 +36284,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36298,7 +36310,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36324,7 +36336,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36350,7 +36362,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               if negate
               then
                 let (r1, graph2) ←
-                  logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                  logical.rewrite_subqueries.in_predicate.wrap_optional_not
                     graph1 id true ctx.boolean_type ctx.origin
                 let cf1 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36381,7 +36393,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36406,17 +36418,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.Equal
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36427,7 +36439,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36452,17 +36464,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.NotEqual
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36473,7 +36485,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36498,17 +36510,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.LessThan
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36519,7 +36531,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36544,17 +36556,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36565,7 +36577,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36590,17 +36602,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.GreaterThan
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36612,7 +36624,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36637,17 +36649,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36658,7 +36670,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36683,17 +36695,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.Add
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36704,7 +36716,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36729,17 +36741,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.Subtract
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36750,7 +36762,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36775,17 +36787,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.Multiply
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36796,7 +36808,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36821,17 +36833,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.Divide
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36842,7 +36854,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36867,17 +36879,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.Modulo
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -36899,7 +36911,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                     sail_plan_core.graph.expression.ExpressionProperties.pure_total
                   let v1 ←
                     alloc.vec.Vec.push v
-                      (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                      (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                       id left right
                       sail_plan_core.graph.expression.BinaryOperator.Or
                       (sail_plan_core.graph.deferred.Deferred.Ready f)
@@ -36907,11 +36919,11 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                       ctx.origin true)
                   let v2 ←
                     alloc.vec.Vec.push v1
-                      (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                      (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                       right true)
                   let v3 ←
                     alloc.vec.Vec.push v2
-                      (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                      (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                       left true)
                   let s1 := index_mut_back true
                   ok (core.result.Result.Ok (), graph2,
@@ -36929,7 +36941,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                   if negate
                   then
                     let (r1, graph2) ←
-                      logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                      logical.rewrite_subqueries.in_predicate.wrap_optional_not
                         graph1 id true ctx.boolean_type ctx.origin
                     let cf1 ←
                       core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -36954,17 +36966,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 else
                   let v1 ←
                     alloc.vec.Vec.push v
-                      (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                      (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                       id left right
                       sail_plan_core.graph.expression.BinaryOperator.And
                       expr.field expr.properties expr.origin false)
                   let v2 ←
                     alloc.vec.Vec.push v1
-                      (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                      (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                       right false)
                   let v3 ←
                     alloc.vec.Vec.push v2
-                      (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                      (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                       left false)
                   let s1 := index_mut_back true
                   ok (core.result.Result.Ok (), graph1,
@@ -36979,7 +36991,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                   sail_plan_core.graph.expression.ExpressionProperties.pure_total
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.And
                     (sail_plan_core.graph.deferred.Deferred.Ready f)
@@ -36987,11 +36999,11 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                     ctx.origin true)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right true)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left true)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37002,7 +37014,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                   if negate
                   then
                     let (r1, graph2) ←
-                      logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                      logical.rewrite_subqueries.in_predicate.wrap_optional_not
                         graph1 id true ctx.boolean_type ctx.origin
                     let cf1 ←
                       core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37027,17 +37039,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 else
                   let v1 ←
                     alloc.vec.Vec.push v
-                      (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                      (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                       id left right
                       sail_plan_core.graph.expression.BinaryOperator.Or
                       expr.field expr.properties expr.origin false)
                   let v2 ←
                     alloc.vec.Vec.push v1
-                      (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                      (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                       right false)
                   let v3 ←
                     alloc.vec.Vec.push v2
-                      (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                      (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                       left false)
                   let s1 := index_mut_back true
                   ok (core.result.Result.Ok (), graph1,
@@ -37048,7 +37060,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37073,17 +37085,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37095,7 +37107,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37120,17 +37132,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37141,7 +37153,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37166,17 +37178,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.BitwiseAnd
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37187,7 +37199,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37212,17 +37224,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.BitwiseOr
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37233,7 +37245,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37258,17 +37270,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.BitwiseXor
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37280,7 +37292,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37305,17 +37317,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftLeft
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37327,7 +37339,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37352,17 +37364,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftRight
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37373,7 +37385,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37398,17 +37410,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.StringConcat
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37419,7 +37431,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37444,17 +37456,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.RegexMatch
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37465,7 +37477,7 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
                 if negate
                 then
                   let (r1, graph2) ←
-                    logical.rewrite_subqueries.in_simplify.wrap_optional_not
+                    logical.rewrite_subqueries.in_predicate.wrap_optional_not
                       graph1 id true ctx.boolean_type ctx.origin
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
@@ -37490,17 +37502,17 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
               else
                 let v1 ←
                   alloc.vec.Vec.push v
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary
                     id left right
                     sail_plan_core.graph.expression.BinaryOperator.RegexNotMatch
                     expr.field expr.properties expr.origin false)
                 let v2 ←
                   alloc.vec.Vec.push v1
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     right false)
                 let v3 ←
                   alloc.vec.Vec.push v2
-                    (logical.rewrite_subqueries.in_simplify.PushNotTask.Eval
+                    (logical.rewrite_subqueries.in_predicate.PushNotTask.Eval
                     left false)
                 let s1 := index_mut_back true
                 ok (core.result.Result.Ok (), graph1,
@@ -37509,8 +37521,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37535,8 +37547,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37561,8 +37573,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37587,8 +37599,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37613,8 +37625,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37639,8 +37651,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37665,8 +37677,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37691,8 +37703,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37717,8 +37729,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37743,8 +37755,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37770,8 +37782,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37796,8 +37808,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37822,8 +37834,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37848,8 +37860,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37910,8 +37922,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37936,8 +37948,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37962,8 +37974,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -37988,8 +38000,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38014,8 +38026,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38040,8 +38052,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38067,8 +38079,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38094,8 +38106,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38120,8 +38132,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38147,8 +38159,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38174,8 +38186,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38201,8 +38213,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38227,8 +38239,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
             if negate
             then
               let (r1, graph2) ←
-                logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1
-                  id true ctx.boolean_type ctx.origin
+                logical.rewrite_subqueries.in_predicate.wrap_optional_not
+                  graph1 id true ctx.boolean_type ctx.origin
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -38260,8 +38272,8 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
     if negate
     then
       let (r, graph2) ←
-        logical.rewrite_subqueries.in_simplify.wrap_optional_not graph1 id true
-          ctx.boolean_type ctx.origin
+        logical.rewrite_subqueries.in_predicate.wrap_optional_not graph1 id
+          true ctx.boolean_type ctx.origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -38277,22 +38289,22 @@ def logical.rewrite_subqueries.in_simplify.step_push_not_eval
       let v ← alloc.vec.Vec.push state.results id
       ok (core.result.Result.Ok (), graph1, { state with results := v })
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_not_into_in_subquery_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 52:4-103:1 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_not_into_in_subquery_expr]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 52:4-103:1 -/
 @[rust_loop_body]
 def
-  logical.rewrite_subqueries.in_simplify.push_not_into_in_subquery_expr_loop.body
+  logical.rewrite_subqueries.in_predicate.push_not_into_in_subquery_expr_loop.body
   (dti : sail_plan_core.graph.id.DataTypeId)
   (si : sail_plan_core.graph.id.SymbolId)
   (psf : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (origin : sail_plan_core.graph.origin.Origin)
   (origin1 : sail_plan_core.graph.origin.Origin)
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.PushNotTask)
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.PushNotTask)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (results : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (active : alloc.vec.Vec Bool) :
   RustM (ControlFlow ((alloc.vec.Vec
-    logical.rewrite_subqueries.in_simplify.PushNotTask) ×
+    logical.rewrite_subqueries.in_predicate.PushNotTask) ×
     sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec Bool))
     ((core.result.Result sail_plan_core.graph.id.ExpressionId
@@ -38308,10 +38320,10 @@ def
     ok (done (r, graph1))
   | core.option.Option.Some task =>
     match task with
-    | logical.rewrite_subqueries.in_simplify.PushNotTask.Eval id negate =>
+    | logical.rewrite_subqueries.in_predicate.PushNotTask.Eval id negate =>
       let (s, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice active
       let (r, graph2, pns) ←
-        logical.rewrite_subqueries.in_simplify.step_push_not_eval graph1 id
+        logical.rewrite_subqueries.in_predicate.step_push_not_eval graph1 id
           negate
           { boolean_type := dti, and_name := si, prepared := psf, origin }
           { active := s, stack := stack1, results }
@@ -38326,7 +38338,7 @@ def
             sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
             sail_plan_core.error.PlanError) residual
         ok (done (r1, graph2))
-    | logical.rewrite_subqueries.in_simplify.PushNotTask.Exit id =>
+    | logical.rewrite_subqueries.in_predicate.PushNotTask.Exit id =>
       let idx ← lift (UScalar.cast .Usize id)
       let i ← alloc.vec.Vec.len active
       if idx < i
@@ -38337,7 +38349,7 @@ def
         let active1 := index_mut_back false
         ok (cont (stack1, graph1, results, active1))
       else ok (cont (stack1, graph1, results, active))
-    | logical.rewrite_subqueries.in_simplify.PushNotTask.BuildBinary orig_id
+    | logical.rewrite_subqueries.in_predicate.PushNotTask.BuildBinary orig_id
       orig_left orig_right operator field properties expr_origin force_new =>
       let (o1, results1) ← alloc.vec.Vec.pop results
       match o1 with
@@ -38436,11 +38448,11 @@ def
                     residual
                 ok (done (r1, graph2))
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_not_into_in_subquery_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 52:4-103:1 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_not_into_in_subquery_expr]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 52:4-103:1 -/
 @[rust_loop]
-def logical.rewrite_subqueries.in_simplify.push_not_into_in_subquery_expr_loop
-  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_simplify.PushNotTask)
+def logical.rewrite_subqueries.in_predicate.push_not_into_in_subquery_expr_loop
+  (stack : alloc.vec.Vec logical.rewrite_subqueries.in_predicate.PushNotTask)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dti : sail_plan_core.graph.id.DataTypeId)
   (si : sail_plan_core.graph.id.SymbolId)
@@ -38454,13 +38466,13 @@ def logical.rewrite_subqueries.in_simplify.push_not_into_in_subquery_expr_loop
   := do
   loop
     (fun (stack1, graph2, results1, active1) =>
-      logical.rewrite_subqueries.in_simplify.push_not_into_in_subquery_expr_loop.body
+      logical.rewrite_subqueries.in_predicate.push_not_into_in_subquery_expr_loop.body
       dti si psf origin origin1 stack1 graph2 results1 active1)
     (stack, graph1, results, active)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_simplify::push_not_into_in_subquery_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_simplify.rs', lines 40:0-103:1 -/
-def logical.rewrite_subqueries.in_simplify.push_not_into_in_subquery_expr
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::in_predicate::push_not_into_in_subquery_expr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/in_predicate.rs', lines 40:0-103:1 -/
+def logical.rewrite_subqueries.in_predicate.push_not_into_in_subquery_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
   (ctx : logical.rewrite_subqueries.helpers.SubqueryRewriteContext) :
@@ -38470,15 +38482,16 @@ def logical.rewrite_subqueries.in_simplify.push_not_into_in_subquery_expr
   let y ←
     lift (Std.Array.to_slice
       (Array.make 1#usize [
-         logical.rewrite_subqueries.in_simplify.PushNotTask.Eval root false
-         ] : Array logical.rewrite_subqueries.in_simplify.PushNotTask 1#usize))
+         logical.rewrite_subqueries.in_predicate.PushNotTask.Eval root false
+         ] : Array logical.rewrite_subqueries.in_predicate.PushNotTask
+      1#usize))
   let ret ← alloc.slice.Slice.into_vec y
   let results ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
   let active ←
     alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
-  logical.rewrite_subqueries.in_simplify.push_not_into_in_subquery_expr_loop
+  logical.rewrite_subqueries.in_predicate.push_not_into_in_subquery_expr_loop
     ret graph1 ctx.boolean_type ctx.and_name ctx.prepared ctx.origin 
     ctx.origin results active
 
@@ -42300,18 +42313,18 @@ def
       if b
       then
         let b1 ←
-          logical.rewrite_subqueries.in_simplify.expressions_contain_in_subquery
+          logical.rewrite_subqueries.in_predicate.expressions_contain_in_subquery
             graph1 s
         if b1
         then
           let (r1, graph2) ←
-            logical.rewrite_subqueries.in_simplify.simplify_in_predicate_expr
+            logical.rewrite_subqueries.in_predicate.simplify_in_predicate_expr
               graph1 filter.predicate self.boolean_type
           let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
             let (r2, graph3) ←
-              logical.rewrite_subqueries.in_simplify.push_not_into_in_subquery_expr
+              logical.rewrite_subqueries.in_predicate.push_not_into_in_subquery_expr
                 graph2 val1
                 {
                   boolean_type := self.boolean_type,

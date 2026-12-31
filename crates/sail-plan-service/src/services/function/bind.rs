@@ -21,9 +21,9 @@ use sail_plan_backend::registry::{
     BoundFunctionImplementation, FunctionBindInput, FunctionBindOutput, FunctionKernels,
     FunctionLookupStep, ResourceRegistry, leased_udaf_primitive_name, leased_udf_primitive_name,
 };
-use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::graph::{
-    ExpressionProperties, FunctionKind, FunctionOptions, SymbolTable, TypedValue, ValueStore,
+    ExpressionProperties, FunctionKind, FunctionOptions, FunctionPrimitiveKey, SymbolTable,
+    TypedValue, ValueStore,
 };
 use sail_plan_engine::runtime::FunctionBindLookupRequest;
 use sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload;
@@ -666,7 +666,7 @@ fn pin_and_encode_dynamic_udf(
                 id,
                 leased_udf_primitive_name(id),
                 FunctionKind::Scalar,
-                BUILTIN_PRIMITIVE_VERSION,
+                FunctionPrimitiveKey::DEFAULT_VERSION,
                 field,
             )
         }
@@ -689,7 +689,10 @@ fn pin_and_encode_dynamic_udf(
             let (kind, key_version) = if pin_ctx.is_window {
                 (FunctionKind::Window, 3)
             } else {
-                (FunctionKind::Aggregate, BUILTIN_PRIMITIVE_VERSION)
+                (
+                    FunctionKind::Aggregate,
+                    FunctionPrimitiveKey::DEFAULT_VERSION,
+                )
             };
             (id, leased_udaf_primitive_name(id), kind, key_version, field)
         }
@@ -716,7 +719,7 @@ fn pin_and_encode_dynamic_udf(
         key_name,
         key_version,
         primitive_name: primitive_symbol,
-        primitive_version: BUILTIN_PRIMITIVE_VERSION,
+        primitive_version: FunctionPrimitiveKey::DEFAULT_VERSION,
         kind,
         options,
         coercions,

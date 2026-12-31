@@ -13,7 +13,7 @@ use sail_function::scalar::json::{
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, call_udf, cast, lit, udf_fn, when};
+use crate::kernel::{BoundExpr, builtin, call_udf, cast, lit, when};
 
 fn parse_json_path(path: &str) -> Option<Vec<BoundExpr>> {
     json_path_parser().parse(path).into_result().ok()
@@ -64,7 +64,7 @@ fn get_json_object(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> 
         keys
     } else {
         vec![
-            when(path.clone().like(lit("$.%")), udf_fn::substr(path, lit(3)))
+            when(path.clone().like(lit("$.%")), builtin::substr(path, lit(3)))
                 .when(lit(true), lit(""))
                 .end()?,
         ]
@@ -136,7 +136,7 @@ pub(crate) fn json_tuple(input: ScalarFunctionInput) -> PlanFunctionResult<Bound
         }
     }
 
-    let json_tuple_expr = udf_fn::spark_json_tuple(arguments);
+    let json_tuple_expr = builtin::spark_json_tuple(arguments);
     let array_expr = call_udf(
         ScalarUDF::from(ArrayFromValues::new()),
         vec![json_tuple_expr],

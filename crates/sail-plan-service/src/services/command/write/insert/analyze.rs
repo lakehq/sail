@@ -38,14 +38,14 @@ use crate::services::command::write::insert::sink::{
 use crate::services::command::write::partition::{
     ResolvedInsertPartitions, evaluate_analyzed_insert_partitions, resolve_insert_partition_clause,
 };
+use crate::services::command::write::replace::{
+    ReplaceMatchingContext, capture_replace_using_source_keys_aligned,
+    prepare_replace_matching_input,
+};
 use crate::services::command::write::{
     PreAnalyzedWriteMetadata, is_lakehouse_format, lake_write_capabilities,
 };
 use crate::services::command::{optional_symbol_string, symbol_strings};
-use crate::services::replace_matching::{
-    ReplaceMatchingContext, capture_replace_using_source_keys_aligned,
-    prepare_replace_matching_input,
-};
 
 /// Scheduled post-input semantic analysis for `Insert`: disambiguates `REPLACE ON` against the
 /// resolved input and target schemas inside the authoritative `PlanGraph`, evaluates static

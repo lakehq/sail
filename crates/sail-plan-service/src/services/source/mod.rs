@@ -2,10 +2,10 @@
 
 mod catalog;
 mod extension;
+mod function;
 mod helpers;
 mod path;
 mod table;
-mod table_function;
 mod view;
 
 use std::io::Cursor;
@@ -45,9 +45,9 @@ use crate::services::command;
 use crate::services::command::write::lake_source_for_format;
 use crate::services::source::catalog::NamedTableRequest;
 use crate::services::source::extension::resolve_relation_extension;
+use crate::services::source::function::resolve_table_function_source;
 use crate::services::source::helpers::{option_pairs, selector_tag};
 use crate::services::source::path::looks_like_url;
-use crate::services::source::table_function::resolve_table_function_source;
 
 /// Resolves one self-contained `SourceLookupRequest`, pinning providers, local relations, or
 /// command builders inside `op.registry` under `scope_id`, and returns the portable

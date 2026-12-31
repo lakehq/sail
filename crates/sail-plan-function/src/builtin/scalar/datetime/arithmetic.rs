@@ -14,7 +14,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::datetime::last_day::LastDay;
 
 use crate::builtin::common::{FunctionContextInput, ScalarFunctionInput};
-use crate::builtin::datetime_utils::{
+use crate::builtin::scalar::datetime::utils::{
     add_interval_in_session_timezone, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
     has_constant_offset,
 };
@@ -23,7 +23,7 @@ use crate::builtin::scalar::datetime::{
     timestamp_time_micros,
 };
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, binary, call_udf, cast, lit, private_cast, udf_fn, when};
+use crate::kernel::{BoundExpr, binary, builtin, call_udf, cast, lit, private_cast, when};
 
 pub(super) fn interval_arithmetic(
     input: ScalarFunctionInput,
@@ -229,7 +229,7 @@ pub(super) fn months_between(input: ScalarFunctionInput) -> PlanFunctionResult<B
 
     when(
         round_off,
-        udf_fn::round(vec![months_between.clone(), lit(8)]),
+        builtin::round(vec![months_between.clone(), lit(8)]),
     )
     .when(lit(true), months_between)
     .end()

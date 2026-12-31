@@ -8,7 +8,7 @@ use sail_function::scalar::predicate::rlike::RLike;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, call_udf, in_list, like, lit, not, udf_fn};
+use crate::kernel::{BoundExpr, builtin, call_udf, in_list, like, lit, not};
 
 fn extract_escape_char(escape_expr: &BoundExpr) -> PlanFunctionResult<Option<char>> {
     match escape_expr.as_literal() {
@@ -85,7 +85,7 @@ pub(super) fn list_built_in_predicate_functions() -> Vec<(&'static str, ScalarFu
         ("and", F::binary_op(Operator::And)),
         ("ilike", F::custom(|input| build_like_expr(input, true))),
         ("in", F::custom(is_in_list)),
-        ("isnan", F::unary(udf_fn::isnan)),
+        ("isnan", F::unary(builtin::isnan)),
         ("isnotnull", F::unary(|x| x.is_not_null())),
         ("isnull", F::unary(|x| x.is_null())),
         ("like", F::custom(|input| build_like_expr(input, false))),

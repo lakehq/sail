@@ -14,16 +14,16 @@ use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
-use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::graph::{
-    Aggregate, AggregateOutputSlot, Deferred, ExpressionId, ExpressionKind, FunctionKind, PlanGraph,
+    Aggregate, AggregateOutputSlot, Deferred, ExpressionId, ExpressionKind, FunctionKind,
+    FunctionPrimitiveKey, PlanGraph,
 };
 
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::kernel::input_file::stage_input_file_metadata;
-use crate::kernel::seeded_random::stage_seeded_random_calls;
+use crate::kernel::random::stage_seeded_random_calls;
 use crate::kernel::sort::{build_physical_sort_exprs, pin_input_sort};
 use crate::registry::{
     AggregateFunctionKernelContext, BoundFunctionImplementation, BoundFunctionLookup,
@@ -137,7 +137,7 @@ pub fn build_aggregate_execution_plan(
             )));
         }
         let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
-        if definition.primitive.version != BUILTIN_PRIMITIVE_VERSION {
+        if definition.primitive.version != FunctionPrimitiveKey::DEFAULT_VERSION {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name,
                 version: definition.primitive.version,

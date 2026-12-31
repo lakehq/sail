@@ -22,12 +22,12 @@ use crate::services::command::write::insert::sink::{
     PlannedInsertMode, StreamingWriterRequest, build_streaming_writer,
 };
 use crate::services::command::write::partition::ResolvedInsertPartitions;
-use crate::services::command::write::target::infer_lake_path_metadata;
-use crate::services::command::write::{PreAnalyzedWriteMetadata, lake_write_capabilities};
-use crate::services::replace_matching::{
+use crate::services::command::write::replace::{
     ReplaceMatchingContext, capture_replace_using_source_keys_aligned,
     prepare_replace_matching_input,
 };
+use crate::services::command::write::target::infer_lake_path_metadata;
+use crate::services::command::write::{PreAnalyzedWriteMetadata, lake_write_capabilities};
 
 pub(crate) struct FormatPathWriteRequest {
     pub input: Arc<dyn ExecutionPlan>,

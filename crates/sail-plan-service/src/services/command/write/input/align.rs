@@ -18,7 +18,7 @@ use sail_physical_plan::identity_generate::{IdentityGenerateColumn, IdentityGene
 use sail_plan_backend::kernel::build_physical_cast;
 
 use crate::config::ServicePlanConfig;
-use crate::services::command::write::input::default_slots::is_column_omittable;
+use crate::services::command::write::input::default::is_column_omittable;
 use crate::services::command::write::input::generated::{
     apply_generated_columns_if_needed, eval_omitted_column_physical_expr,
 };
