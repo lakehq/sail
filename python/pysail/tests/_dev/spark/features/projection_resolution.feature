@@ -413,3 +413,120 @@ Feature: Projection and alias resolution
     Then query result collected
       | a | b |
       | 1 | 2 |
+
+  Scenario Outline: Qualified EXCEPT resolves only columns of the selected alias
+    When query
+      """
+      SELECT l.* EXCEPT (ID), r.* EXCEPT (id)
+      FROM VALUES (1, 'a') AS l(id, left_value)
+      JOIN VALUES (1, 'b') AS r(id, right_value) <condition>
+      """
+    Then query result collected
+      | left_value | right_value |
+      | a          | b           |
+
+    Examples:
+      | condition    |
+      | ON l.id=r.id |
+      | USING (id)   |
+
+  Scenario: Qualified EXCEPT on an outer relation excludes the outer column
+    When query
+      """
+      SELECT x.*
+      FROM (SELECT 1 AS id, 2 AS n) AS outer_row
+      CROSS JOIN LATERAL (
+        SELECT outer_row.* EXCEPT (id) FROM (SELECT 3 AS id) AS u
+      ) AS x
+      """
+    Then query result collected
+      | n |
+      | 2 |
+
+  Scenario Outline: A matching local struct takes precedence over an outer relation in qualified EXCEPT
+    Given config spark.sql.caseSensitive = <case_sensitive>
+    When query
+      """
+      SELECT x.*
+      FROM (SELECT 1 AS id, 2 AS n) AS outer_row
+      CROSS JOIN LATERAL (
+        SELECT outer_row.* EXCEPT (id)
+        FROM (SELECT named_struct('v', 9, 'id', 4) AS OUTER_ROW) AS u
+      ) AS x
+      """
+    Then query result collected
+      | <column> |
+      | <value>  |
+
+    Examples:
+      | case_sensitive | column | value |
+      | false          | v      | 9     |
+      | true           | n      | 2     |
+
+  Scenario Outline: Qualified EXCEPT requires distinct unambiguous columns of the target
+    When query
+      """
+      SELECT t.* EXCEPT (<exclusions>)
+      FROM (SELECT 1 AS id, 2 AS <second>) AS t CROSS JOIN (SELECT 3 AS z) AS u
+      """
+    Then query error <error>
+
+    Examples:
+      | second | exclusions | error                      |
+      | n      | z          | UNRESOLVED_COLUMN          |
+      | n      | id, id     | EXCEPT_OVERLAPPING_COLUMNS |
+      | id     | id         | AMBIGUOUS_REFERENCE        |
+
+  Scenario: Qualified EXCEPT excludes temporary bindings for earlier USING keys
+    When query
+      """
+      SELECT l.id, l.* EXCEPT (id), struct(l.* EXCEPT (a)) AS s
+      FROM VALUES (1, 2) l(id, a) JOIN VALUES (1, 3) r(id, b) USING (id)
+      """
+    Then query result collected
+      | id | a | s         |
+      | 1  | 2 | Row(id=1) |
+
+  Scenario: Qualified EXCEPT expands function arguments in place
+    When query
+      """
+      SELECT array(t.* EXCEPT (id)) AS xs, abs(t.* EXCEPT (id, b)) AS v,
+             array(5, t.* EXCEPT (id, a, b)) AS ys
+      FROM VALUES (1, 2, 3) AS t(id, a, b)
+      """
+    Then query result collected
+      | xs     | v | ys  |
+      | [2, 3] | 2 | [5] |
+
+  Scenario: Qualified EXCEPT supplies multiple columns to aggregate functions
+    When query
+      """
+      SELECT count(t.* EXCEPT (id)) AS n, count(DISTINCT t.* EXCEPT (id)) AS d
+      FROM VALUES (1, 2, 3), (2, 2, 3), (3, NULL, 4) AS t(id, a, b)
+      """
+    Then query result collected
+      | n | d |
+      | 2 | 1 |
+
+  Scenario: Qualified EXCEPT expands inputs before binding lambda parameters
+    When query
+      """
+      SELECT zip_with(t.* EXCEPT (id), (x, y) -> x + y) AS v
+      FROM (SELECT 1 AS id, array(1) AS a, array(3) AS b) AS t
+      """
+    Then query result collected
+      | v   |
+      | [4] |
+
+  Scenario: A local scalar cannot supply a star and allows expansion against the outer relation
+    When query
+      """
+      SELECT x.*
+      FROM (SELECT 1 AS id, 2 AS n) AS t
+      CROSS JOIN LATERAL (
+        SELECT t.* EXCEPT (id) FROM (SELECT 5 AS t) AS u
+      ) AS x
+      """
+    Then query result collected
+      | n |
+      | 2 |

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-
-// [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/main/scala/org/apache/spark/sql/delta/DeltaTableValueFunctions.scala#L89-L183
+// SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/main/scala/org/apache/spark/sql/delta/DeltaTableValueFunctions.scala#L89-L183
 
 use std::path::Path;
 use std::sync::Arc;

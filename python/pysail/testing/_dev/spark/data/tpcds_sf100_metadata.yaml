@@ -47,34 +47,34 @@ tables:
       rows: 30
       columns:
         cc_call_center_sk: {compressed: 119, uncompressed: 174, dict_bytes: 71, nulls: 0, min: 1, max: 30}
-        cc_call_center_id: {compressed: 134, uncompressed: 351, dict_bytes: 90, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAOAAAAAAA}
+        cc_call_center_id: {compressed: 134, uncompressed: 351, unencoded_bytes: 480, dict_bytes: 90, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAOAAAAAAA}
         cc_rec_start_date: {compressed: 81, uncompressed: 63, dict_bytes: 39, nulls: 0, min: '1998-01-01', max: '2002-01-01'}
         cc_rec_end_date: {compressed: 76, uncompressed: 58, dict_bytes: 35, nulls: 15, min: '2000-01-01', max: '2001-12-31'}
         cc_closed_date_sk: {compressed: 56, uncompressed: 38, dict_bytes: 23, nulls: 30, min: null, max: null}
         cc_open_date_sk: {compressed: 134, uncompressed: 116, dict_bytes: 84, nulls: 0, min: 2450794, max: 2451146}
-        cc_name: {compressed: 202, uncompressed: 314, dict_bytes: 152, nulls: 0, min: California, max: Pacific Northwest_1}
-        cc_class: {compressed: 93, uncompressed: 75, dict_bytes: 51, nulls: 0, min: large, max: small}
+        cc_name: {compressed: 202, uncompressed: 314, unencoded_bytes: 401, dict_bytes: 152, nulls: 0, min: California, max: Pacific Northwest_1}
+        cc_class: {compressed: 93, uncompressed: 75, unencoded_bytes: 166, dict_bytes: 51, nulls: 0, min: large, max: small}
         cc_employees: {compressed: 159, uncompressed: 149, dict_bytes: 105, nulls: 0, min: 2935, max: 69020}
         cc_sq_ft: {compressed: 167, uncompressed: 149, dict_bytes: 113, nulls: 0, min: 1670015, max: 31896816}
-        cc_hours: {compressed: 93, uncompressed: 82, dict_bytes: 50, nulls: 0, min: 8AM-12AM, max: 8AM-8AM}
-        cc_manager: {compressed: 342, uncompressed: 422, dict_bytes: 288, nulls: 0, min: Alden Snyder, max: Wayne Ray}
+        cc_hours: {compressed: 93, uncompressed: 82, unencoded_bytes: 214, dict_bytes: 50, nulls: 0, min: 8AM-12AM, max: 8AM-8AM}
+        cc_manager: {compressed: 342, uncompressed: 422, unencoded_bytes: 368, dict_bytes: 288, nulls: 0, min: Alden Snyder, max: Wayne Ray}
         cc_mkt_id: {compressed: 93, uncompressed: 75, dict_bytes: 47, nulls: 0, min: 1, max: 6}
-        cc_mkt_class: {compressed: 666, uncompressed: 993, dict_bytes: 612, nulls: 0, min: A bit narrow forms matter animals. Consist, max: Yesterday new men can make moreov}
-        cc_mkt_desc: {compressed: 857, uncompressed: 1368, dict_bytes: 803, nulls: 0, min: 'As existing eyebrows miss as the matters. Realistic stories may ', max: 'Young tests could buy comfortable, local users; o'}
-        cc_market_manager: {compressed: 363, uncompressed: 456, dict_bytes: 309, nulls: 0, min: Charles Corbett, max: Tom Root}
+        cc_mkt_class: {compressed: 666, uncompressed: 993, unencoded_bytes: 1033, dict_bytes: 612, nulls: 0, min: A bit narrow forms matter animals. Consist, max: Yesterday new men can make moreov}
+        cc_mkt_desc: {compressed: 857, uncompressed: 1368, unencoded_bytes: 1766, dict_bytes: 803, nulls: 0, min: 'As existing eyebrows miss as the matters. Realistic stories may ', max: 'Young tests could buy comfortable, local users; o', min_exact: false}
+        cc_market_manager: {compressed: 363, uncompressed: 456, unencoded_bytes: 373, dict_bytes: 309, nulls: 0, min: Charles Corbett, max: Tom Root}
         cc_division: {compressed: 93, uncompressed: 75, dict_bytes: 47, nulls: 0, min: 1, max: 6}
-        cc_division_name: {compressed: 117, uncompressed: 99, dict_bytes: 71, nulls: 0, min: able, max: pri}
+        cc_division_name: {compressed: 117, uncompressed: 99, unencoded_bytes: 123, dict_bytes: 71, nulls: 0, min: able, max: pri}
         cc_company: {compressed: 93, uncompressed: 75, dict_bytes: 47, nulls: 0, min: 1, max: 6}
-        cc_company_name: {compressed: 117, uncompressed: 99, dict_bytes: 71, nulls: 0, min: able, max: pri}
-        cc_street_number: {compressed: 159, uncompressed: 161, dict_bytes: 109, nulls: 0, min: '406', max: '984'}
-        cc_street_name: {compressed: 211, uncompressed: 243, dict_bytes: 161, nulls: 0, min: '1st ', max: 'View '}
-        cc_street_type: {compressed: 140, uncompressed: 133, dict_bytes: 90, nulls: 0, min: Avenue, max: Way}
-        cc_suite_number: {compressed: 145, uncompressed: 226, dict_bytes: 95, nulls: 0, min: Suite 0, max: Suite W}
-        cc_city: {compressed: 196, uncompressed: 216, dict_bytes: 146, nulls: 0, min: Bethel, max: Shady Grove}
-        cc_county: {compressed: 174, uncompressed: 199, dict_bytes: 128, nulls: 0, min: Barrow County, max: Ziebach County}
-        cc_state: {compressed: 117, uncompressed: 99, dict_bytes: 71, nulls: 0, min: AL, max: TN}
-        cc_zip: {compressed: 145, uncompressed: 183, dict_bytes: 95, nulls: 0, min: '20059', max: '75281'}
-        cc_country: {compressed: 74, uncompressed: 56, dict_bytes: 40, nulls: 0, min: United States, max: United States}
+        cc_company_name: {compressed: 117, uncompressed: 99, unencoded_bytes: 110, dict_bytes: 71, nulls: 0, min: able, max: pri}
+        cc_street_number: {compressed: 159, uncompressed: 161, unencoded_bytes: 88, dict_bytes: 109, nulls: 0, min: '406', max: '984'}
+        cc_street_name: {compressed: 211, uncompressed: 243, unencoded_bytes: 240, dict_bytes: 161, nulls: 0, min: '1st ', max: 'View '}
+        cc_street_type: {compressed: 140, uncompressed: 133, unencoded_bytes: 140, dict_bytes: 90, nulls: 0, min: Avenue, max: Way}
+        cc_suite_number: {compressed: 145, uncompressed: 226, unencoded_bytes: 234, dict_bytes: 95, nulls: 0, min: Suite 0, max: Suite W}
+        cc_city: {compressed: 196, uncompressed: 216, unencoded_bytes: 282, dict_bytes: 146, nulls: 0, min: Bethel, max: Shady Grove}
+        cc_county: {compressed: 174, uncompressed: 199, unencoded_bytes: 423, dict_bytes: 128, nulls: 0, min: Barrow County, max: Ziebach County}
+        cc_state: {compressed: 117, uncompressed: 99, unencoded_bytes: 60, dict_bytes: 71, nulls: 0, min: AL, max: TN}
+        cc_zip: {compressed: 145, uncompressed: 183, unencoded_bytes: 150, dict_bytes: 95, nulls: 0, min: '20059', max: '75281'}
+        cc_country: {compressed: 74, uncompressed: 56, unencoded_bytes: 390, dict_bytes: 40, nulls: 0, min: United States, max: United States}
         cc_gmt_offset: {compressed: 70, uncompressed: 52, dict_bytes: 31, nulls: 0, min: '-6.00', max: '-5.00'}
         cc_tax_percentage: {compressed: 113, uncompressed: 95, dict_bytes: 63, nulls: 0, min: '0.00', max: '0.12'}
   catalog_page:
@@ -95,14 +95,14 @@ tables:
       rows: 20400
       columns:
         cp_catalog_page_sk: {compressed: 86390, uncompressed: 119956, dict_bytes: 48990, nulls: 0, min: 1, max: 20400}
-        cp_catalog_page_id: {compressed: 50605, uncompressed: 446356, dict_bytes: 13205, nulls: 0, min: AAAAAAAAAAABAAAA, max: AAAAAAAAPPPDAAAA}
+        cp_catalog_page_id: {compressed: 50605, uncompressed: 446356, unencoded_bytes: 326400, dict_bytes: 13205, nulls: 0, min: AAAAAAAAAAABAAAA, max: AAAAAAAAPPPDAAAA}
         cp_start_date_sk: {compressed: 1101, uncompressed: 1576, dict_bytes: 290, nulls: 196, min: 2450815, max: 2453005}
         cp_end_date_sk: {compressed: 1139, uncompressed: 1611, dict_bytes: 306, nulls: 206, min: 2450844, max: 2453186}
-        cp_department: {compressed: 592, uncompressed: 910, dict_bytes: 37, nulls: 205, min: DEPARTMENT, max: DEPARTMENT}
+        cp_department: {compressed: 592, uncompressed: 910, unencoded_bytes: 201950, dict_bytes: 37, nulls: 205, min: DEPARTMENT, max: DEPARTMENT}
         cp_catalog_number: {compressed: 1008, uncompressed: 1633, dict_bytes: 204, nulls: 197, min: 1, max: 109}
         cp_catalog_page_number: {compressed: 2437, uncompressed: 21930, dict_bytes: 343, nulls: 208, min: 1, max: 188}
-        cp_description: {compressed: 689555, uncompressed: 1612520, dict_bytes: 438988, nulls: 190, min: A bit asleep rooms cannot feel short dry secondary leads. Ab, max: 'Youngsters should get very. Bad, necessary years must pick teled'}
-        cp_type: {compressed: 662, uncompressed: 972, dict_bytes: 60, nulls: 197, min: bi-annual, max: quarterly}
+        cp_description: {compressed: 689555, uncompressed: 1612520, unencoded_bytes: 1507423, dict_bytes: 438988, nulls: 190, min: A bit asleep rooms cannot feel short dry secondary leads. Ab, max: 'Youngsters should get very. Bad, necessary years must pick teled', max_exact: false}
+        cp_type: {compressed: 662, uncompressed: 972, unencoded_bytes: 155039, dict_bytes: 60, nulls: 197, min: bi-annual, max: quarterly}
   catalog_returns:
     rows: 14403466
     row_groups: 8
@@ -469,43 +469,43 @@ tables:
       rows: 1000000
       columns:
         c_customer_sk: {compressed: 3186963, uncompressed: 4565973, dict_bytes: 677614, nulls: 0, min: 1, max: 1000000}
-        c_customer_id: {compressed: 736899, uncompressed: 20103629, dict_bytes: 33468, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPOAAA}
+        c_customer_id: {compressed: 736899, uncompressed: 20103629, unencoded_bytes: 16000000, dict_bytes: 33468, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPOAAA}
         c_current_cdemo_sk: {compressed: 3732553, uncompressed: 4490931, dict_bytes: 848326, nulls: 34724, min: 2, max: 1920798}
         c_current_hdemo_sk: {compressed: 1684477, uncompressed: 1696982, dict_bytes: 16367, nulls: 34878, min: 1, max: 7200}
         c_current_addr_sk: {compressed: 3660015, uncompressed: 4496175, dict_bytes: 823077, nulls: 0, min: 1, max: 1000000}
         c_first_shipto_date_sk: {compressed: 1552864, uncompressed: 1562279, dict_bytes: 8992, nulls: 35100, min: 2449028, max: 2452678}
         c_first_sales_date_sk: {compressed: 1552484, uncompressed: 1562831, dict_bytes: 8988, nulls: 35091, min: 2448998, max: 2452648}
-        c_salutation: {compressed: 409642, uncompressed: 461645, dict_bytes: 67, nulls: 34768, min: Dr., max: Sir}
-        c_first_name: {compressed: 1543642, uncompressed: 1710122, dict_bytes: 23196, nulls: 34848, min: Aaron, max: Zulma}
-        c_last_name: {compressed: 1617798, uncompressed: 1717383, dict_bytes: 24183, nulls: 35101, min: Aaron, max: Zuniga}
-        c_preferred_cust_flag: {compressed: 188205, uncompressed: 221934, dict_bytes: 33, nulls: 34889, min: N, max: Y}
+        c_salutation: {compressed: 409642, uncompressed: 461645, unencoded_bytes: 3129368, dict_bytes: 67, nulls: 34768, min: Dr., max: Sir}
+        c_first_name: {compressed: 1543642, uncompressed: 1710122, unencoded_bytes: 5636803, dict_bytes: 23196, nulls: 34848, min: Aaron, max: Zulma}
+        c_last_name: {compressed: 1617798, uncompressed: 1717383, unencoded_bytes: 5914758, dict_bytes: 24183, nulls: 35101, min: Aaron, max: Zuniga}
+        c_preferred_cust_flag: {compressed: 188205, uncompressed: 221934, unencoded_bytes: 965111, dict_bytes: 33, nulls: 34889, min: N, max: Y}
         c_birth_day: {compressed: 677219, uncompressed: 703496, dict_bytes: 71, nulls: 35252, min: 1, max: 31}
         c_birth_month: {compressed: 513466, uncompressed: 582732, dict_bytes: 71, nulls: 34989, min: 1, max: 12}
         c_birth_year: {compressed: 906704, uncompressed: 944891, dict_bytes: 181, nulls: 34794, min: 1924, max: 1992}
-        c_birth_country: {compressed: 1018201, uncompressed: 1067842, dict_bytes: 1436, nulls: 34868, min: AFGHANISTAN, max: ZIMBABWE}
-        c_login: {compressed: 1577, uncompressed: 1190, dict_bytes: 23, nulls: 1000000, min: null, max: null}
-        c_email_address: {compressed: 16744018, uncompressed: 30528543, dict_bytes: 571212, nulls: 35116, min: Aaron.Aaron@imee5iHArPCAQ.org, max: Zulma.Wright@AqokXsju9f2yj.org}
+        c_birth_country: {compressed: 1018201, uncompressed: 1067842, unencoded_bytes: 8394361, dict_bytes: 1436, nulls: 34868, min: AFGHANISTAN, max: ZIMBABWE}
+        c_login: {compressed: 1577, uncompressed: 1190, unencoded_bytes: 0, dict_bytes: 23, nulls: 1000000, min: null, max: null}
+        c_email_address: {compressed: 16744018, uncompressed: 30528543, unencoded_bytes: 26506561, dict_bytes: 571212, nulls: 35116, min: Aaron.Aaron@imee5iHArPCAQ.org, max: Zulma.Wright@AqokXsju9f2yj.org}
         c_last_review_date_sk: {compressed: 1165643, uncompressed: 1187476, dict_bytes: 911, nulls: 35123, min: 2452283, max: 2452648}
     - chunk_index: 1
       rows: 1000000
       columns:
         c_customer_sk: {compressed: 3207705, uncompressed: 4565973, dict_bytes: 698174, nulls: 0, min: 1000001, max: 2000000}
-        c_customer_id: {compressed: 736983, uncompressed: 20103629, dict_bytes: 33321, nulls: 0, min: AAAAAAAAAAAAABAA, max: AAAAAAAAPPPPPAAA}
+        c_customer_id: {compressed: 736983, uncompressed: 20103629, unencoded_bytes: 16000000, dict_bytes: 33321, nulls: 0, min: AAAAAAAAAAAAABAA, max: AAAAAAAAPPPPPAAA}
         c_current_cdemo_sk: {compressed: 3731484, uncompressed: 4489889, dict_bytes: 848203, nulls: 35219, min: 1, max: 1920795}
         c_current_hdemo_sk: {compressed: 1685249, uncompressed: 1697211, dict_bytes: 16367, nulls: 34779, min: 1, max: 7200}
         c_current_addr_sk: {compressed: 3660307, uncompressed: 4496851, dict_bytes: 823749, nulls: 0, min: 1, max: 1000000}
         c_first_shipto_date_sk: {compressed: 1555063, uncompressed: 1562269, dict_bytes: 8992, nulls: 34980, min: 2449028, max: 2452678}
         c_first_sales_date_sk: {compressed: 1553026, uncompressed: 1562309, dict_bytes: 8989, nulls: 34859, min: 2448998, max: 2452648}
-        c_salutation: {compressed: 401476, uncompressed: 462156, dict_bytes: 67, nulls: 35072, min: Dr., max: Sir}
-        c_first_name: {compressed: 1532099, uncompressed: 1710146, dict_bytes: 23204, nulls: 34921, min: Aaron, max: Zulma}
-        c_last_name: {compressed: 1619266, uncompressed: 1717008, dict_bytes: 24291, nulls: 34997, min: Aaron, max: Zuniga}
-        c_preferred_cust_flag: {compressed: 188319, uncompressed: 221587, dict_bytes: 33, nulls: 34889, min: N, max: Y}
+        c_salutation: {compressed: 401476, uncompressed: 462156, unencoded_bytes: 3128514, dict_bytes: 67, nulls: 35072, min: Dr., max: Sir}
+        c_first_name: {compressed: 1532099, uncompressed: 1710146, unencoded_bytes: 5631193, dict_bytes: 23204, nulls: 34921, min: Aaron, max: Zulma}
+        c_last_name: {compressed: 1619266, uncompressed: 1717008, unencoded_bytes: 5918956, dict_bytes: 24291, nulls: 34997, min: Aaron, max: Zuniga}
+        c_preferred_cust_flag: {compressed: 188319, uncompressed: 221587, unencoded_bytes: 965111, dict_bytes: 33, nulls: 34889, min: N, max: Y}
         c_birth_day: {compressed: 676788, uncompressed: 702849, dict_bytes: 71, nulls: 34914, min: 1, max: 31}
         c_birth_month: {compressed: 513296, uncompressed: 582279, dict_bytes: 71, nulls: 34907, min: 1, max: 12}
         c_birth_year: {compressed: 906845, uncompressed: 944976, dict_bytes: 181, nulls: 35192, min: 1924, max: 1992}
-        c_birth_country: {compressed: 1018264, uncompressed: 1067714, dict_bytes: 1440, nulls: 34758, min: AFGHANISTAN, max: ZIMBABWE}
-        c_login: {compressed: 1577, uncompressed: 1190, dict_bytes: 23, nulls: 1000000, min: null, max: null}
-        c_email_address: {compressed: 16746678, uncompressed: 30530310, dict_bytes: 577883, nulls: 35084, min: Aaron.Abbott@4t.org, max: Zulma.Wagner@ELjyECBGmQV.com}
+        c_birth_country: {compressed: 1018264, uncompressed: 1067714, unencoded_bytes: 8393539, dict_bytes: 1440, nulls: 34758, min: AFGHANISTAN, max: ZIMBABWE}
+        c_login: {compressed: 1577, uncompressed: 1190, unencoded_bytes: 0, dict_bytes: 23, nulls: 1000000, min: null, max: null}
+        c_email_address: {compressed: 16746678, uncompressed: 30530310, unencoded_bytes: 26507586, dict_bytes: 577883, nulls: 35084, min: Aaron.Abbott@4t.org, max: Zulma.Wagner@ELjyECBGmQV.com}
         c_last_review_date_sk: {compressed: 1165356, uncompressed: 1187201, dict_bytes: 912, nulls: 34979, min: 2452283, max: 2452648}
   customer_address:
     rows: 1000000
@@ -529,18 +529,18 @@ tables:
       rows: 1000000
       columns:
         ca_address_sk: {compressed: 3186963, uncompressed: 4565973, dict_bytes: 677614, nulls: 0, min: 1, max: 1000000}
-        ca_address_id: {compressed: 736899, uncompressed: 20103629, dict_bytes: 33468, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPOAAA}
-        ca_street_number: {compressed: 1293269, uncompressed: 1311274, dict_bytes: 2200, nulls: 30226, min: '1', max: '999'}
-        ca_street_name: {compressed: 1602843, uncompressed: 1799740, dict_bytes: 39163, nulls: 30178, min: '10th ', max: Woodland Woodland}
-        ca_street_type: {compressed: 653986, uncompressed: 698261, dict_bytes: 145, nulls: 30124, min: Ave, max: Wy}
-        ca_suite_number: {compressed: 902748, uncompressed: 941375, dict_bytes: 237, nulls: 30047, min: Suite 0, max: Suite Y}
-        ca_city: {compressed: 1187135, uncompressed: 1316228, dict_bytes: 5595, nulls: 30183, min: Aberdeen, max: Zion}
-        ca_county: {compressed: 1432047, uncompressed: 1458975, dict_bytes: 12512, nulls: 30028, min: Abbeville County, max: Ziebach County}
-        ca_state: {compressed: 774911, uncompressed: 819461, dict_bytes: 182, nulls: 30124, min: AK, max: WY}
-        ca_zip: {compressed: 1602142, uncompressed: 1730650, dict_bytes: 20393, nulls: 30370, min: '00601', max: '99981'}
-        ca_country: {compressed: 51101, uncompressed: 90145, dict_bytes: 40, nulls: 30097, min: United States, max: United States}
+        ca_address_id: {compressed: 736899, uncompressed: 20103629, unencoded_bytes: 16000000, dict_bytes: 33468, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPOAAA}
+        ca_street_number: {compressed: 1293269, uncompressed: 1311274, unencoded_bytes: 2805540, dict_bytes: 2200, nulls: 30226, min: '1', max: '999'}
+        ca_street_name: {compressed: 1602843, uncompressed: 1799740, unencoded_bytes: 8445649, dict_bytes: 39163, nulls: 30178, min: '10th ', max: Woodland Woodland}
+        ca_street_type: {compressed: 653986, uncompressed: 698261, unencoded_bytes: 4073296, dict_bytes: 145, nulls: 30124, min: Ave, max: Wy}
+        ca_suite_number: {compressed: 902748, uncompressed: 941375, unencoded_bytes: 7652799, dict_bytes: 237, nulls: 30047, min: Suite 0, max: Suite Y}
+        ca_city: {compressed: 1187135, uncompressed: 1316228, unencoded_bytes: 8681993, dict_bytes: 5595, nulls: 30183, min: Aberdeen, max: Zion}
+        ca_county: {compressed: 1432047, uncompressed: 1458975, unencoded_bytes: 13540273, dict_bytes: 12512, nulls: 30028, min: Abbeville County, max: Ziebach County}
+        ca_state: {compressed: 774911, uncompressed: 819461, unencoded_bytes: 1939752, dict_bytes: 182, nulls: 30124, min: AK, max: WY}
+        ca_zip: {compressed: 1602142, uncompressed: 1730650, unencoded_bytes: 4848150, dict_bytes: 20393, nulls: 30370, min: '00601', max: '99981'}
+        ca_country: {compressed: 51101, uncompressed: 90145, unencoded_bytes: 12608739, dict_bytes: 40, nulls: 30097, min: United States, max: United States}
         ca_gmt_offset: {compressed: 337591, uncompressed: 455106, dict_bytes: 47, nulls: 30131, min: '-10.00', max: '-5.00'}
-        ca_location_type: {compressed: 263402, uncompressed: 334446, dict_bytes: 62, nulls: 30172, min: apartment, max: single family}
+        ca_location_type: {compressed: 263402, uncompressed: 334446, unencoded_bytes: 8728128, dict_bytes: 62, nulls: 30172, min: apartment, max: single family}
   customer_demographics:
     rows: 1920800
     row_groups: 1
@@ -559,11 +559,11 @@ tables:
       rows: 1920800
       columns:
         cd_demo_sk: {compressed: 5656918, uncompressed: 8250208, dict_bytes: 677614, nulls: 0, min: 1, max: 1920800}
-        cd_gender: {compressed: 13979, uncompressed: 246784, dict_bytes: 33, nulls: 0, min: F, max: M}
-        cd_marital_status: {compressed: 9822, uncompressed: 726999, dict_bytes: 48, nulls: 0, min: D, max: W}
-        cd_education_status: {compressed: 6576, uncompressed: 387355, dict_bytes: 100, nulls: 0, min: 2 yr Degree, max: Unknown}
+        cd_gender: {compressed: 13979, uncompressed: 246784, unencoded_bytes: 1920800, dict_bytes: 33, nulls: 0, min: F, max: M}
+        cd_marital_status: {compressed: 9822, uncompressed: 726999, unencoded_bytes: 1920800, dict_bytes: 48, nulls: 0, min: D, max: W}
+        cd_education_status: {compressed: 6576, uncompressed: 387355, unencoded_bytes: 18384800, dict_bytes: 100, nulls: 0, min: 2 yr Degree, max: Unknown}
         cd_purchase_estimate: {compressed: 9176, uncompressed: 85377, dict_bytes: 100, nulls: 0, min: 500, max: 10000}
-        cd_credit_rating: {compressed: 5673, uncompressed: 7075, dict_bytes: 67, nulls: 0, min: Good, max: Unknown}
+        cd_credit_rating: {compressed: 5673, uncompressed: 7075, unencoded_bytes: 13445600, dict_bytes: 67, nulls: 0, min: Good, max: Unknown}
         cd_dep_count: {compressed: 4833, uncompressed: 3978, dict_bytes: 51, nulls: 0, min: 0, max: 6}
         cd_dep_employed_count: {compressed: 4054, uncompressed: 3199, dict_bytes: 51, nulls: 0, min: 0, max: 6}
         cd_dep_college_count: {compressed: 3907, uncompressed: 3052, dict_bytes: 51, nulls: 0, min: 0, max: 6}
@@ -604,7 +604,7 @@ tables:
       rows: 73049
       columns:
         d_date_sk: {compressed: 339072, uncompressed: 437550, dict_bytes: 199196, nulls: 0, min: 2415022, max: 2488070}
-        d_date_id: {compressed: 144859, uncompressed: 1563572, dict_bytes: 33268, nulls: 0, min: AAAAAAAAAAAAFCAA, max: AAAAAAAAPPPPECAA}
+        d_date_id: {compressed: 144859, uncompressed: 1563572, unencoded_bytes: 1168784, dict_bytes: 33268, nulls: 0, min: AAAAAAAAAAAAFCAA, max: AAAAAAAAPPPPECAA}
         d_date: {compressed: 324124, uncompressed: 437582, dict_bytes: 184215, nulls: 0, min: '1900-01-02', max: '2100-01-01'}
         d_month_seq: {compressed: 10051, uncompressed: 16963, dict_bytes: 4994, nulls: 0, min: 0, max: 2400}
         d_week_seq: {compressed: 82853, uncompressed: 162246, dict_bytes: 24227, nulls: 0, min: 1, max: 10436}
@@ -617,20 +617,20 @@ tables:
         d_fy_year: {compressed: 1126, uncompressed: 1551, dict_bytes: 486, nulls: 0, min: 1900, max: 2100}
         d_fy_quarter_seq: {compressed: 3519, uncompressed: 6329, dict_bytes: 1507, nulls: 0, min: 1, max: 801}
         d_fy_week_seq: {compressed: 82853, uncompressed: 162246, dict_bytes: 24227, nulls: 0, min: 1, max: 10436}
-        d_day_name: {compressed: 424, uncompressed: 27753, dict_bytes: 96, nulls: 0, min: Friday, max: Wednesday}
-        d_quarter_name: {compressed: 2532, uncompressed: 11137, dict_bytes: 576, nulls: 0, min: 1900Q1, max: 2100Q1}
-        d_holiday: {compressed: 589, uncompressed: 2150, dict_bytes: 33, nulls: 0, min: N, max: Y}
-        d_weekend: {compressed: 286, uncompressed: 9418, dict_bytes: 33, nulls: 0, min: N, max: Y}
-        d_following_holiday: {compressed: 598, uncompressed: 2152, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_day_name: {compressed: 424, uncompressed: 27753, unencoded_bytes: 521779, dict_bytes: 96, nulls: 0, min: Friday, max: Wednesday}
+        d_quarter_name: {compressed: 2532, uncompressed: 11137, unencoded_bytes: 438294, dict_bytes: 576, nulls: 0, min: 1900Q1, max: 2100Q1}
+        d_holiday: {compressed: 589, uncompressed: 2150, unencoded_bytes: 73049, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_weekend: {compressed: 286, uncompressed: 9418, unencoded_bytes: 73049, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_following_holiday: {compressed: 598, uncompressed: 2152, unencoded_bytes: 73049, dict_bytes: 33, nulls: 0, min: N, max: Y}
         d_first_dom: {compressed: 11860, uncompressed: 16963, dict_bytes: 6803, nulls: 0, min: 2415021, max: 2488070}
         d_last_dom: {compressed: 11864, uncompressed: 16963, dict_bytes: 6807, nulls: 0, min: 2415020, max: 2488372}
         d_same_day_ly: {compressed: 341114, uncompressed: 437386, dict_bytes: 199115, nulls: 0, min: 2414657, max: 2487705}
         d_same_day_lq: {compressed: 341125, uncompressed: 436178, dict_bytes: 199148, nulls: 0, min: 2414930, max: 2487978}
-        d_current_day: {compressed: 188, uncompressed: 143, dict_bytes: 28, nulls: 0, min: N, max: N}
-        d_current_week: {compressed: 188, uncompressed: 143, dict_bytes: 28, nulls: 0, min: N, max: N}
-        d_current_month: {compressed: 201, uncompressed: 156, dict_bytes: 33, nulls: 0, min: N, max: Y}
-        d_current_quarter: {compressed: 202, uncompressed: 157, dict_bytes: 33, nulls: 0, min: N, max: Y}
-        d_current_year: {compressed: 202, uncompressed: 157, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_current_day: {compressed: 188, uncompressed: 143, unencoded_bytes: 73049, dict_bytes: 28, nulls: 0, min: N, max: N}
+        d_current_week: {compressed: 188, uncompressed: 143, unencoded_bytes: 73049, dict_bytes: 28, nulls: 0, min: N, max: N}
+        d_current_month: {compressed: 201, uncompressed: 156, unencoded_bytes: 73049, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_current_quarter: {compressed: 202, uncompressed: 157, unencoded_bytes: 73049, dict_bytes: 33, nulls: 0, min: N, max: Y}
+        d_current_year: {compressed: 202, uncompressed: 157, unencoded_bytes: 73049, dict_bytes: 33, nulls: 0, min: N, max: Y}
   dbgen_version:
     rows: 1
     row_groups: 1
@@ -643,10 +643,10 @@ tables:
     - chunk_index: 0
       rows: 1
       columns:
-        dv_version: {compressed: 66, uncompressed: 48, dict_bytes: 32, nulls: 0, min: 2.0.0, max: 2.0.0}
+        dv_version: {compressed: 66, uncompressed: 48, unencoded_bytes: 5, dict_bytes: 32, nulls: 0, min: 2.0.0, max: 2.0.0}
         dv_create_date: {compressed: 61, uncompressed: 43, dict_bytes: 27, nulls: 0, min: '2026-12-02', max: '2026-12-02'}
         dv_create_time: {compressed: 61, uncompressed: 43, dict_bytes: 27, nulls: 0, min: 51218, max: 51218}
-        dv_cmdline_args: {compressed: 61, uncompressed: 43, dict_bytes: 27, nulls: 0, min: '', max: ''}
+        dv_cmdline_args: {compressed: 61, uncompressed: 43, unencoded_bytes: 0, dict_bytes: 27, nulls: 0, min: '', max: ''}
   household_demographics:
     rows: 7200
     row_groups: 1
@@ -662,7 +662,7 @@ tables:
       columns:
         hd_demo_sk: {compressed: 27911, uncompressed: 40557, dict_bytes: 16371, nulls: 0, min: 1, max: 7200}
         hd_income_band_sk: {compressed: 167, uncompressed: 4638, dict_bytes: 59, nulls: 0, min: 1, max: 20}
-        hd_buy_potential: {compressed: 153, uncompressed: 834, dict_bytes: 94, nulls: 0, min: 0-500, max: Unknown}
+        hd_buy_potential: {compressed: 153, uncompressed: 834, unencoded_bytes: 54000, dict_bytes: 94, nulls: 0, min: 0-500, max: Unknown}
         hd_dep_count: {compressed: 141, uncompressed: 263, dict_bytes: 63, nulls: 0, min: 0, max: 9}
         hd_vehicle_count: {compressed: 102, uncompressed: 84, dict_bytes: 47, nulls: 0, min: -1, max: 4}
   income_band:
@@ -747,27 +747,27 @@ tables:
       rows: 204000
       columns:
         i_item_sk: {compressed: 938487, uncompressed: 1250132, dict_bytes: 527281, nulls: 0, min: 1, max: 204000}
-        i_item_id: {compressed: 283816, uncompressed: 3230143, dict_bytes: 38338, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPBAAA}
+        i_item_id: {compressed: 283816, uncompressed: 3230143, unencoded_bytes: 3264000, dict_bytes: 38338, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPBAAA}
         i_rec_start_date: {compressed: 5695, uncompressed: 54026, dict_bytes: 39, nulls: 522, min: '1997-10-27', max: '2001-10-27'}
         i_rec_end_date: {compressed: 700, uncompressed: 51888, dict_bytes: 35, nulls: 102000, min: '1999-10-27', max: '2001-10-26'}
-        i_item_desc: {compressed: 6912289, uncompressed: 20966875, dict_bytes: 440313, nulls: 508, min: A, max: Youngsters used to save quite colour}
+        i_item_desc: {compressed: 6912289, uncompressed: 20966875, unencoded_bytes: 20471814, dict_bytes: 440313, nulls: 508, min: A, max: Youngsters used to save quite colour}
         i_current_price: {compressed: 347142, uncompressed: 377894, dict_bytes: 21023, nulls: 518, min: '0.09', max: '99.99'}
         i_wholesale_cost: {compressed: 322905, uncompressed: 352585, dict_bytes: 15088, nulls: 489, min: '0.02', max: '88.91'}
         i_brand_id: {compressed: 249897, uncompressed: 261371, dict_bytes: 2927, nulls: 516, min: 1001001, max: 10016017}
-        i_brand: {compressed: 248469, uncompressed: 271975, dict_bytes: 3421, nulls: 510, min: 'amalgamalg #1', max: 'univunivamalg #9'}
+        i_brand: {compressed: 248469, uncompressed: 271975, unencoded_bytes: 3287671, dict_bytes: 3421, nulls: 510, min: 'amalgamalg #1', max: 'univunivamalg #9'}
         i_class_id: {compressed: 90025, uncompressed: 104858, dict_bytes: 51, nulls: 491, min: 1, max: 16}
-        i_class: {compressed: 177033, uncompressed: 182343, dict_bytes: 683, nulls: 499, min: accent, max: womens watch}
+        i_class: {compressed: 177033, uncompressed: 182343, unencoded_bytes: 1585937, dict_bytes: 683, nulls: 499, min: accent, max: womens watch}
         i_category_id: {compressed: 89386, uncompressed: 104964, dict_bytes: 63, nulls: 515, min: 1, max: 10}
-        i_category: {compressed: 89340, uncompressed: 104900, dict_bytes: 108, nulls: 482, min: Books, max: Women}
+        i_category: {compressed: 89340, uncompressed: 104900, unencoded_bytes: 1201703, dict_bytes: 108, nulls: 482, min: Books, max: Women}
         i_manufact_id: {compressed: 259523, uncompressed: 261522, dict_bytes: 1918, nulls: 498, min: 1, max: 1000}
-        i_manufact: {compressed: 261896, uncompressed: 273361, dict_bytes: 4134, nulls: 544, min: able, max: pripripri}
-        i_size: {compressed: 55666, uncompressed: 78959, dict_bytes: 89, nulls: 515, min: N/A, max: small}
-        i_formulation: {compressed: 1881576, uncompressed: 4646528, dict_bytes: 490000, nulls: 530, min: 00000822816917sky894, max: yellow98911509228741}
-        i_color: {compressed: 176613, uncompressed: 182171, dict_bytes: 545, nulls: 524, min: almond, max: yellow}
-        i_units: {compressed: 126827, uncompressed: 130501, dict_bytes: 152, nulls: 503, min: Box, max: Unknown}
-        i_container: {compressed: 2100, uncompressed: 2712, dict_bytes: 34, nulls: 510, min: Unknown, max: Unknown}
+        i_manufact: {compressed: 261896, uncompressed: 273361, unencoded_bytes: 2298787, dict_bytes: 4134, nulls: 544, min: able, max: pripripri}
+        i_size: {compressed: 55666, uncompressed: 78959, unencoded_bytes: 880961, dict_bytes: 89, nulls: 515, min: N/A, max: small}
+        i_formulation: {compressed: 1881576, uncompressed: 4646528, unencoded_bytes: 4069400, dict_bytes: 490000, nulls: 530, min: 00000822816917sky894, max: yellow98911509228741}
+        i_color: {compressed: 176613, uncompressed: 182171, unencoded_bytes: 1094247, dict_bytes: 545, nulls: 524, min: almond, max: yellow}
+        i_units: {compressed: 126827, uncompressed: 130501, unencoded_bytes: 852562, dict_bytes: 152, nulls: 503, min: Box, max: Unknown}
+        i_container: {compressed: 2100, uncompressed: 2712, unencoded_bytes: 1424430, dict_bytes: 34, nulls: 510, min: Unknown, max: Unknown}
         i_manager_id: {compressed: 181480, uncompressed: 181606, dict_bytes: 191, nulls: 506, min: 1, max: 100}
-        i_product_name: {compressed: 517955, uncompressed: 5452111, dict_bytes: 92425, nulls: 514, min: able, max: pripripripripriought}
+        i_product_name: {compressed: 517955, uncompressed: 5452111, unencoded_bytes: 4546148, dict_bytes: 92425, nulls: 514, min: able, max: pripripripripriought}
   promotion:
     rows: 1000
     row_groups: 1
@@ -796,24 +796,24 @@ tables:
       rows: 1000
       columns:
         p_promo_sk: {compressed: 3205, uncompressed: 5290, dict_bytes: 1922, nulls: 0, min: 1, max: 1000}
-        p_promo_id: {compressed: 2026, uncompressed: 21291, dict_bytes: 743, nulls: 0, min: AAAAAAAAAABAAAAA, max: AAAAAAAAPPCAAAAA}
+        p_promo_id: {compressed: 2026, uncompressed: 21291, unencoded_bytes: 16000, dict_bytes: 743, nulls: 0, min: AAAAAAAAAABAAAAA, max: AAAAAAAAPPCAAAAA}
         p_start_date_sk: {compressed: 2682, uncompressed: 3628, dict_bytes: 1353, nulls: 17, min: 2450100, max: 2450915}
         p_end_date_sk: {compressed: 2663, uncompressed: 3593, dict_bytes: 1345, nulls: 12, min: 2450116, max: 2450967}
         p_item_sk: {compressed: 4172, uncompressed: 5248, dict_bytes: 2843, nulls: 14, min: 280, max: 203966}
         p_cost: {compressed: 121, uncompressed: 103, dict_bytes: 31, nulls: 14, min: '1000.00', max: '1000.00'}
         p_response_target: {compressed: 122, uncompressed: 108, dict_bytes: 27, nulls: 19, min: 1, max: 1}
-        p_promo_name: {compressed: 279, uncompressed: 684, dict_bytes: 88, nulls: 18, min: able, max: pri}
-        p_channel_dmail: {compressed: 249, uncompressed: 231, dict_bytes: 33, nulls: 13, min: N, max: Y}
-        p_channel_email: {compressed: 107, uncompressed: 89, dict_bytes: 28, nulls: 13, min: N, max: N}
-        p_channel_catalog: {compressed: 107, uncompressed: 89, dict_bytes: 28, nulls: 14, min: N, max: N}
-        p_channel_tv: {compressed: 117, uncompressed: 99, dict_bytes: 28, nulls: 14, min: N, max: N}
-        p_channel_radio: {compressed: 113, uncompressed: 95, dict_bytes: 28, nulls: 13, min: N, max: N}
-        p_channel_press: {compressed: 119, uncompressed: 101, dict_bytes: 28, nulls: 15, min: N, max: N}
-        p_channel_event: {compressed: 115, uncompressed: 97, dict_bytes: 28, nulls: 14, min: N, max: N}
-        p_channel_demo: {compressed: 124, uncompressed: 106, dict_bytes: 28, nulls: 16, min: N, max: N}
-        p_channel_details: {compressed: 21608, uncompressed: 44592, dict_bytes: 20289, nulls: 10, min: Able ambitions set anyway principles. Extra forests ju, max: 'Young, valuable companies watch walls. Payments can flour'}
-        p_purpose: {compressed: 119, uncompressed: 101, dict_bytes: 34, nulls: 13, min: Unknown, max: Unknown}
-        p_discount_active: {compressed: 131, uncompressed: 120, dict_bytes: 28, nulls: 19, min: N, max: N}
+        p_promo_name: {compressed: 279, uncompressed: 684, unencoded_bytes: 3924, dict_bytes: 88, nulls: 18, min: able, max: pri}
+        p_channel_dmail: {compressed: 249, uncompressed: 231, unencoded_bytes: 987, dict_bytes: 33, nulls: 13, min: N, max: Y}
+        p_channel_email: {compressed: 107, uncompressed: 89, unencoded_bytes: 987, dict_bytes: 28, nulls: 13, min: N, max: N}
+        p_channel_catalog: {compressed: 107, uncompressed: 89, unencoded_bytes: 986, dict_bytes: 28, nulls: 14, min: N, max: N}
+        p_channel_tv: {compressed: 117, uncompressed: 99, unencoded_bytes: 986, dict_bytes: 28, nulls: 14, min: N, max: N}
+        p_channel_radio: {compressed: 113, uncompressed: 95, unencoded_bytes: 987, dict_bytes: 28, nulls: 13, min: N, max: N}
+        p_channel_press: {compressed: 119, uncompressed: 101, unencoded_bytes: 985, dict_bytes: 28, nulls: 15, min: N, max: N}
+        p_channel_event: {compressed: 115, uncompressed: 97, unencoded_bytes: 986, dict_bytes: 28, nulls: 14, min: N, max: N}
+        p_channel_demo: {compressed: 124, uncompressed: 106, unencoded_bytes: 984, dict_bytes: 28, nulls: 16, min: N, max: N}
+        p_channel_details: {compressed: 21608, uncompressed: 44592, unencoded_bytes: 39304, dict_bytes: 20289, nulls: 10, min: Able ambitions set anyway principles. Extra forests ju, max: 'Young, valuable companies watch walls. Payments can flour'}
+        p_purpose: {compressed: 119, uncompressed: 101, unencoded_bytes: 6909, dict_bytes: 34, nulls: 13, min: Unknown, max: Unknown}
+        p_discount_active: {compressed: 131, uncompressed: 120, unencoded_bytes: 981, dict_bytes: 28, nulls: 19, min: N, max: N}
   reason:
     rows: 75
     row_groups: 1
@@ -826,8 +826,8 @@ tables:
       rows: 75
       columns:
         r_reason_sk: {compressed: 252, uncompressed: 409, dict_bytes: 151, nulls: 0, min: 1, max: 75}
-        r_reason_id: {compressed: 224, uncompressed: 1609, dict_bytes: 123, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAPDAAAAAA}
-        r_reason_desc: {compressed: 546, uncompressed: 1354, dict_bytes: 438, nulls: 0, min: Did not fit, max: unauthoized purchase}
+        r_reason_id: {compressed: 224, uncompressed: 1609, unencoded_bytes: 1200, dict_bytes: 123, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAPDAAAAAA}
+        r_reason_desc: {compressed: 546, uncompressed: 1354, unencoded_bytes: 938, dict_bytes: 438, nulls: 0, min: Did not fit, max: unauthoized purchase}
   ship_mode:
     rows: 20
     row_groups: 1
@@ -843,11 +843,11 @@ tables:
       rows: 20
       columns:
         sm_ship_mode_sk: {compressed: 102, uncompressed: 129, dict_bytes: 59, nulls: 0, min: 1, max: 20}
-        sm_ship_mode_id: {compressed: 148, uncompressed: 450, dict_bytes: 105, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAPAAAAAAA}
-        sm_type: {compressed: 129, uncompressed: 119, dict_bytes: 86, nulls: 0, min: EXPRESS, max: TWO DAY}
-        sm_code: {compressed: 96, uncompressed: 78, dict_bytes: 56, nulls: 0, min: AIR, max: SURFACE}
-        sm_carrier: {compressed: 220, uncompressed: 269, dict_bytes: 171, nulls: 0, min: AIRBORNE, max: ZOUROS}
-        sm_contract: {compressed: 358, uncompressed: 388, dict_bytes: 309, nulls: 0, min: 2mM8l, max: yVfotg7Tio3MVhBg6Bkn}
+        sm_ship_mode_id: {compressed: 148, uncompressed: 450, unencoded_bytes: 320, dict_bytes: 105, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAPAAAAAAA}
+        sm_type: {compressed: 129, uncompressed: 119, unencoded_bytes: 150, dict_bytes: 86, nulls: 0, min: EXPRESS, max: TWO DAY}
+        sm_code: {compressed: 96, uncompressed: 78, unencoded_bytes: 87, dict_bytes: 56, nulls: 0, min: AIR, max: SURFACE}
+        sm_carrier: {compressed: 220, uncompressed: 269, unencoded_bytes: 133, dict_bytes: 171, nulls: 0, min: AIRBORNE, max: ZOUROS}
+        sm_contract: {compressed: 358, uncompressed: 388, unencoded_bytes: 252, dict_bytes: 309, nulls: 0, min: 2mM8l, max: yVfotg7Tio3MVhBg6Bkn}
   store:
     rows: 402
     row_groups: 1
@@ -886,32 +886,32 @@ tables:
       rows: 402
       columns:
         s_store_sk: {compressed: 1273, uncompressed: 2106, dict_bytes: 782, nulls: 0, min: 1, max: 402}
-        s_store_id: {compressed: 669, uncompressed: 4467, dict_bytes: 229, nulls: 0, min: AAAAAAAAAABAAAAA, max: AAAAAAAAPNAAAAAA}
+        s_store_id: {compressed: 669, uncompressed: 4467, unencoded_bytes: 6432, dict_bytes: 229, nulls: 0, min: AAAAAAAAAABAAAAA, max: AAAAAAAAPNAAAAAA}
         s_rec_start_date: {compressed: 120, uncompressed: 174, dict_bytes: 39, nulls: 4, min: '1997-03-13', max: '2001-03-13'}
         s_rec_end_date: {compressed: 87, uncompressed: 155, dict_bytes: 35, nulls: 201, min: '1999-03-13', max: '2001-03-12'}
         s_closed_date_sk: {compressed: 412, uncompressed: 476, dict_bytes: 220, nulls: 296, min: 2450823, max: 2451313}
-        s_store_name: {compressed: 282, uncompressed: 334, dict_bytes: 88, nulls: 2, min: able, max: pri}
+        s_store_name: {compressed: 282, uncompressed: 334, unencoded_bytes: 1575, dict_bytes: 88, nulls: 2, min: able, max: pri}
         s_number_employees: {compressed: 631, uncompressed: 801, dict_bytes: 225, nulls: 5, min: 200, max: 300}
         s_floor_space: {compressed: 1584, uncompressed: 1713, dict_bytes: 1082, nulls: 3, min: 5004767, max: 9997773}
-        s_hours: {compressed: 196, uncompressed: 194, dict_bytes: 57, nulls: 4, min: 8AM-12AM, max: 8AM-8AM}
-        s_manager: {compressed: 3000, uncompressed: 5537, dict_bytes: 2494, nulls: 5, min: Alan Elam, max: Zachary Price}
+        s_hours: {compressed: 196, uncompressed: 194, unencoded_bytes: 2848, dict_bytes: 57, nulls: 4, min: 8AM-12AM, max: 8AM-8AM}
+        s_manager: {compressed: 3000, uncompressed: 5537, unencoded_bytes: 5075, dict_bytes: 2494, nulls: 5, min: Alan Elam, max: Zachary Price}
         s_market_id: {compressed: 322, uncompressed: 304, dict_bytes: 63, nulls: 6, min: 1, max: 10}
-        s_geography_class: {compressed: 83, uncompressed: 65, dict_bytes: 34, nulls: 3, min: Unknown, max: Unknown}
-        s_market_desc: {compressed: 9925, uncompressed: 19812, dict_bytes: 9420, nulls: 5, min: 'Able, early horses help much strong minutes. Equally empty homes', max: Years get acute years. Right likely players mus}
-        s_market_manager: {compressed: 2928, uncompressed: 5341, dict_bytes: 2418, nulls: 7, min: Aaron Trent, max: Zane Perez}
+        s_geography_class: {compressed: 83, uncompressed: 65, unencoded_bytes: 2793, dict_bytes: 34, nulls: 3, min: Unknown, max: Unknown}
+        s_market_desc: {compressed: 9925, uncompressed: 19812, unencoded_bytes: 23261, dict_bytes: 9420, nulls: 5, min: 'Able, early horses help much strong minutes. Equally empty homes', max: Years get acute years. Right likely players mus, min_exact: false}
+        s_market_manager: {compressed: 2928, uncompressed: 5341, unencoded_bytes: 5129, dict_bytes: 2418, nulls: 7, min: Aaron Trent, max: Zane Perez}
         s_division_id: {compressed: 73, uncompressed: 55, dict_bytes: 27, nulls: 2, min: 1, max: 1}
-        s_division_name: {compressed: 87, uncompressed: 69, dict_bytes: 34, nulls: 5, min: Unknown, max: Unknown}
+        s_division_name: {compressed: 87, uncompressed: 69, unencoded_bytes: 2779, dict_bytes: 34, nulls: 5, min: Unknown, max: Unknown}
         s_company_id: {compressed: 80, uncompressed: 62, dict_bytes: 27, nulls: 4, min: 1, max: 1}
-        s_company_name: {compressed: 84, uncompressed: 66, dict_bytes: 34, nulls: 3, min: Unknown, max: Unknown}
-        s_street_number: {compressed: 1151, uncompressed: 2346, dict_bytes: 645, nulls: 5, min: '100', max: '986'}
-        s_street_name: {compressed: 1995, uncompressed: 3989, dict_bytes: 1539, nulls: 6, min: '10th ', max: 'Woodland '}
-        s_street_type: {compressed: 455, uncompressed: 480, dict_bytes: 145, nulls: 6, min: Ave, max: Wy}
-        s_suite_number: {compressed: 631, uncompressed: 1306, dict_bytes: 233, nulls: 2, min: Suite 0, max: Suite Y}
-        s_city: {compressed: 499, uncompressed: 556, dict_bytes: 189, nulls: 5, min: Bethel, max: Union}
-        s_county: {compressed: 399, uncompressed: 426, dict_bytes: 144, nulls: 4, min: Barrow County, max: Ziebach County}
-        s_state: {compressed: 322, uncompressed: 304, dict_bytes: 77, nulls: 2, min: AL, max: TN}
-        s_zip: {compressed: 679, uncompressed: 1325, dict_bytes: 270, nulls: 6, min: '20059', max: '79431'}
-        s_country: {compressed: 94, uncompressed: 76, dict_bytes: 40, nulls: 4, min: United States, max: United States}
+        s_company_name: {compressed: 84, uncompressed: 66, unencoded_bytes: 2793, dict_bytes: 34, nulls: 3, min: Unknown, max: Unknown}
+        s_street_number: {compressed: 1151, uncompressed: 2346, unencoded_bytes: 1150, dict_bytes: 645, nulls: 5, min: '100', max: '986'}
+        s_street_name: {compressed: 1995, uncompressed: 3989, unencoded_bytes: 3384, dict_bytes: 1539, nulls: 6, min: '10th ', max: 'Woodland '}
+        s_street_type: {compressed: 455, uncompressed: 480, unencoded_bytes: 1657, dict_bytes: 145, nulls: 6, min: Ave, max: Wy}
+        s_suite_number: {compressed: 631, uncompressed: 1306, unencoded_bytes: 3140, dict_bytes: 233, nulls: 2, min: Suite 0, max: Suite Y}
+        s_city: {compressed: 499, uncompressed: 556, unencoded_bytes: 3669, dict_bytes: 189, nulls: 5, min: Bethel, max: Union}
+        s_county: {compressed: 399, uncompressed: 426, unencoded_bytes: 5693, dict_bytes: 144, nulls: 4, min: Barrow County, max: Ziebach County}
+        s_state: {compressed: 322, uncompressed: 304, unencoded_bytes: 800, dict_bytes: 77, nulls: 2, min: AL, max: TN}
+        s_zip: {compressed: 679, uncompressed: 1325, unencoded_bytes: 1980, dict_bytes: 270, nulls: 6, min: '20059', max: '79431'}
+        s_country: {compressed: 94, uncompressed: 76, unencoded_bytes: 5174, dict_bytes: 40, nulls: 4, min: United States, max: United States}
         s_gmt_offset: {compressed: 137, uncompressed: 119, dict_bytes: 31, nulls: 4, min: '-6.00', max: '-5.00'}
         s_tax_precentage: {compressed: 327, uncompressed: 309, dict_bytes: 71, nulls: 5, min: '0.00', max: '0.11'}
   store_returns:
@@ -1182,15 +1182,15 @@ tables:
       rows: 86400
       columns:
         t_time_sk: {compressed: 381023, uncompressed: 519360, dict_bytes: 214192, nulls: 0, min: 0, max: 86399}
-        t_time_id: {compressed: 153609, uncompressed: 1830596, dict_bytes: 33468, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPAAAA}
+        t_time_id: {compressed: 153609, uncompressed: 1830596, unencoded_bytes: 1382400, dict_bytes: 33468, nulls: 0, min: AAAAAAAAAAAABAAA, max: AAAAAAAAPPPPAAAA}
         t_time: {compressed: 381066, uncompressed: 519399, dict_bytes: 214192, nulls: 0, min: 0, max: 86399}
         t_hour: {compressed: 331, uncompressed: 333, dict_bytes: 64, nulls: 0, min: 0, max: 23}
         t_minute: {compressed: 873, uncompressed: 3297, dict_bytes: 114, nulls: 0, min: 0, max: 59}
         t_second: {compressed: 771, uncompressed: 65381, dict_bytes: 114, nulls: 0, min: 0, max: 59}
-        t_am_pm: {compressed: 238, uncompressed: 184, dict_bytes: 35, nulls: 0, min: AM, max: PM}
-        t_shift: {compressed: 261, uncompressed: 207, dict_bytes: 51, nulls: 0, min: first, max: third}
-        t_sub_shift: {compressed: 277, uncompressed: 223, dict_bytes: 67, nulls: 0, min: afternoon, max: night}
-        t_meal_time: {compressed: 233, uncompressed: 188, dict_bytes: 55, nulls: 50400, min: breakfast, max: lunch}
+        t_am_pm: {compressed: 238, uncompressed: 184, unencoded_bytes: 172800, dict_bytes: 35, nulls: 0, min: AM, max: PM}
+        t_shift: {compressed: 261, uncompressed: 207, unencoded_bytes: 460800, dict_bytes: 51, nulls: 0, min: first, max: third}
+        t_sub_shift: {compressed: 277, uncompressed: 223, unencoded_bytes: 597600, dict_bytes: 67, nulls: 0, min: afternoon, max: night}
+        t_meal_time: {compressed: 233, uncompressed: 188, unencoded_bytes: 248400, dict_bytes: 55, nulls: 50400, min: breakfast, max: lunch}
   warehouse:
     rows: 15
     row_groups: 1
@@ -1214,18 +1214,18 @@ tables:
       rows: 15
       columns:
         w_warehouse_sk: {compressed: 120, uncompressed: 102, dict_bytes: 84, nulls: 0, min: 1, max: 15}
-        w_warehouse_id: {compressed: 125, uncompressed: 343, dict_bytes: 89, nulls: 0, min: AAAAAAAABAAAAAAA, max: AAAAAAAAPAAAAAAA}
-        w_warehouse_name: {compressed: 269, uncompressed: 336, dict_bytes: 226, nulls: 1, min: Bad cards must make., max: 'Rooms cook '}
+        w_warehouse_id: {compressed: 125, uncompressed: 343, unencoded_bytes: 240, dict_bytes: 89, nulls: 0, min: AAAAAAAABAAAAAAA, max: AAAAAAAAPAAAAAAA}
+        w_warehouse_name: {compressed: 269, uncompressed: 336, unencoded_bytes: 230, dict_bytes: 226, nulls: 1, min: Bad cards must make., max: 'Rooms cook '}
         w_warehouse_sq_ft: {compressed: 123, uncompressed: 105, dict_bytes: 80, nulls: 1, min: 73065, max: 977787}
-        w_street_number: {compressed: 127, uncompressed: 146, dict_bytes: 84, nulls: 1, min: '15', max: '957'}
-        w_street_name: {compressed: 211, uncompressed: 234, dict_bytes: 168, nulls: 1, min: '3rd ', max: Wilson Elm}
-        w_street_type: {compressed: 142, uncompressed: 129, dict_bytes: 99, nulls: 1, min: Ave, max: Wy}
-        w_suite_number: {compressed: 133, uncompressed: 205, dict_bytes: 90, nulls: 1, min: Suite 0, max: Suite X}
-        w_city: {compressed: 176, uncompressed: 181, dict_bytes: 134, nulls: 0, min: Bethel, max: Union}
-        w_county: {compressed: 171, uncompressed: 190, dict_bytes: 131, nulls: 0, min: Barrow County, max: Ziebach County}
-        w_state: {compressed: 102, uncompressed: 93, dict_bytes: 62, nulls: 0, min: AL, max: SD}
-        w_zip: {compressed: 137, uncompressed: 184, dict_bytes: 95, nulls: 0, min: '28721', max: '78721'}
-        w_country: {compressed: 74, uncompressed: 56, dict_bytes: 40, nulls: 0, min: United States, max: United States}
+        w_street_number: {compressed: 127, uncompressed: 146, unencoded_bytes: 40, dict_bytes: 84, nulls: 1, min: '15', max: '957'}
+        w_street_name: {compressed: 211, uncompressed: 234, unencoded_bytes: 128, dict_bytes: 168, nulls: 1, min: '3rd ', max: Wilson Elm}
+        w_street_type: {compressed: 142, uncompressed: 129, unencoded_bytes: 58, dict_bytes: 99, nulls: 1, min: Ave, max: Wy}
+        w_suite_number: {compressed: 133, uncompressed: 205, unencoded_bytes: 111, dict_bytes: 90, nulls: 1, min: Suite 0, max: Suite X}
+        w_city: {compressed: 176, uncompressed: 181, unencoded_bytes: 111, dict_bytes: 134, nulls: 0, min: Bethel, max: Union}
+        w_county: {compressed: 171, uncompressed: 190, unencoded_bytes: 207, dict_bytes: 131, nulls: 0, min: Barrow County, max: Ziebach County}
+        w_state: {compressed: 102, uncompressed: 93, unencoded_bytes: 30, dict_bytes: 62, nulls: 0, min: AL, max: SD}
+        w_zip: {compressed: 137, uncompressed: 184, unencoded_bytes: 75, dict_bytes: 95, nulls: 0, min: '28721', max: '78721'}
+        w_country: {compressed: 74, uncompressed: 56, unencoded_bytes: 195, dict_bytes: 40, nulls: 0, min: United States, max: United States}
         w_gmt_offset: {compressed: 68, uncompressed: 50, dict_bytes: 31, nulls: 1, min: '-6.00', max: '-5.00'}
   web_page:
     rows: 2040
@@ -1250,15 +1250,15 @@ tables:
       rows: 2040
       columns:
         wp_web_page_sk: {compressed: 7038, uncompressed: 11008, dict_bytes: 4197, nulls: 0, min: 1, max: 2040}
-        wp_web_page_id: {compressed: 3437, uncompressed: 22994, dict_bytes: 851, nulls: 0, min: AAAAAAAAAABAAAAA, max: AAAAAAAAPPEAAAAA}
+        wp_web_page_id: {compressed: 3437, uncompressed: 22994, unencoded_bytes: 32640, dict_bytes: 851, nulls: 0, min: AAAAAAAAAABAAAAA, max: AAAAAAAAPPEAAAAA}
         wp_rec_start_date: {compressed: 251, uncompressed: 656, dict_bytes: 39, nulls: 21, min: '1997-09-03', max: '2001-09-03'}
         wp_rec_end_date: {compressed: 102, uncompressed: 569, dict_bytes: 35, nulls: 1020, min: '1999-09-03', max: '2001-09-02'}
         wp_creation_date_sk: {compressed: 2229, uncompressed: 2685, dict_bytes: 360, nulls: 20, min: 2450672, max: 2450815}
         wp_access_date_sk: {compressed: 2155, uncompressed: 2302, dict_bytes: 264, nulls: 19, min: 2452548, max: 2452648}
-        wp_autogen_flag: {compressed: 454, uncompressed: 447, dict_bytes: 33, nulls: 25, min: N, max: Y}
+        wp_autogen_flag: {compressed: 454, uncompressed: 447, unencoded_bytes: 2015, dict_bytes: 33, nulls: 25, min: N, max: Y}
         wp_customer_sk: {compressed: 2600, uncompressed: 2889, dict_bytes: 1618, nulls: 1471, min: 711, max: 1996257}
-        wp_url: {compressed: 158, uncompressed: 159, dict_bytes: 45, nulls: 25, min: 'http://www.foo.com', max: 'http://www.foo.com'}
-        wp_type: {compressed: 957, uncompressed: 950, dict_bytes: 86, nulls: 19, min: ad, max: welcome}
+        wp_url: {compressed: 158, uncompressed: 159, unencoded_bytes: 36270, dict_bytes: 45, nulls: 25, min: 'http://www.foo.com', max: 'http://www.foo.com'}
+        wp_type: {compressed: 957, uncompressed: 950, unencoded_bytes: 12856, dict_bytes: 86, nulls: 19, min: ad, max: welcome}
         wp_char_count: {compressed: 6101, uncompressed: 8358, dict_bytes: 3186, nulls: 25, min: 303, max: 8523}
         wp_link_count: {compressed: 1446, uncompressed: 1482, dict_bytes: 65, nulls: 16, min: 2, max: 25}
         wp_image_count: {compressed: 936, uncompressed: 917, dict_bytes: 51, nulls: 20, min: 1, max: 7}
@@ -1622,28 +1622,28 @@ tables:
       rows: 24
       columns:
         web_site_sk: {compressed: 108, uncompressed: 145, dict_bytes: 65, nulls: 0, min: 1, max: 24}
-        web_site_id: {compressed: 120, uncompressed: 287, dict_bytes: 80, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAOAAAAAAA}
+        web_site_id: {compressed: 120, uncompressed: 287, unencoded_bytes: 384, dict_bytes: 80, nulls: 0, min: AAAAAAAAABAAAAAA, max: AAAAAAAAOAAAAAAA}
         web_rec_start_date: {compressed: 79, uncompressed: 61, dict_bytes: 39, nulls: 0, min: '1997-08-16', max: '2001-08-16'}
         web_rec_end_date: {compressed: 75, uncompressed: 57, dict_bytes: 35, nulls: 12, min: '1999-08-16', max: '2001-08-15'}
-        web_name: {compressed: 93, uncompressed: 85, dict_bytes: 53, nulls: 0, min: site_0, max: site_3}
+        web_name: {compressed: 93, uncompressed: 85, unencoded_bytes: 144, dict_bytes: 53, nulls: 0, min: site_0, max: site_3}
         web_open_date_sk: {compressed: 117, uncompressed: 99, dict_bytes: 71, nulls: 0, min: 2450628, max: 2450807}
         web_close_date_sk: {compressed: 100, uncompressed: 82, dict_bytes: 55, nulls: 4, min: 2443328, max: 2447131}
-        web_class: {compressed: 68, uncompressed: 50, dict_bytes: 34, nulls: 0, min: Unknown, max: Unknown}
-        web_manager: {compressed: 302, uncompressed: 364, dict_bytes: 253, nulls: 0, min: Adam Stonge, max: Tommy Jones}
+        web_class: {compressed: 68, uncompressed: 50, unencoded_bytes: 168, dict_bytes: 34, nulls: 0, min: Unknown, max: Unknown}
+        web_manager: {compressed: 302, uncompressed: 364, unencoded_bytes: 297, dict_bytes: 253, nulls: 0, min: Adam Stonge, max: Tommy Jones}
         web_mkt_id: {compressed: 90, uncompressed: 72, dict_bytes: 47, nulls: 0, min: 1, max: 6}
-        web_mkt_class: {compressed: 503, uncompressed: 718, dict_bytes: 454, nulls: 0, min: About rural reasons shall no, max: 'Wide, final representat'}
-        web_mkt_desc: {compressed: 696, uncompressed: 1068, dict_bytes: 650, nulls: 0, min: Acres see else children. Mutual too, max: 'Well similar decisions used to keep hardly democratic, personal!'}
-        web_market_manager: {compressed: 322, uncompressed: 399, dict_bytes: 273, nulls: 0, min: Albert Leung, max: Zachery Oneil}
+        web_mkt_class: {compressed: 503, uncompressed: 718, unencoded_bytes: 758, dict_bytes: 454, nulls: 0, min: About rural reasons shall no, max: 'Wide, final representat'}
+        web_mkt_desc: {compressed: 696, uncompressed: 1068, unencoded_bytes: 1561, dict_bytes: 650, nulls: 0, min: Acres see else children. Mutual too, max: 'Well similar decisions used to keep hardly democratic, personal!', max_exact: false}
+        web_market_manager: {compressed: 322, uncompressed: 399, unencoded_bytes: 294, dict_bytes: 273, nulls: 0, min: Albert Leung, max: Zachery Oneil}
         web_company_id: {compressed: 90, uncompressed: 72, dict_bytes: 47, nulls: 0, min: 1, max: 6}
-        web_company_name: {compressed: 114, uncompressed: 96, dict_bytes: 71, nulls: 0, min: able, max: pri}
-        web_street_number: {compressed: 130, uncompressed: 149, dict_bytes: 84, nulls: 0, min: '184', max: '973'}
-        web_street_name: {compressed: 295, uncompressed: 371, dict_bytes: 246, nulls: 0, min: '11th ', max: Wilson Ridge}
-        web_street_type: {compressed: 169, uncompressed: 176, dict_bytes: 123, nulls: 0, min: Avenue, max: Wy}
-        web_suite_number: {compressed: 165, uncompressed: 304, dict_bytes: 116, nulls: 0, min: Suite 130, max: Suite U}
-        web_city: {compressed: 182, uncompressed: 206, dict_bytes: 136, nulls: 0, min: Centerville, max: Salem}
-        web_county: {compressed: 183, uncompressed: 217, dict_bytes: 137, nulls: 0, min: Barrow County, max: Ziebach County}
-        web_state: {compressed: 123, uncompressed: 105, dict_bytes: 77, nulls: 0, min: AL, max: TN}
-        web_zip: {compressed: 139, uncompressed: 179, dict_bytes: 93, nulls: 0, min: '28828', max: '78828'}
-        web_country: {compressed: 74, uncompressed: 56, dict_bytes: 40, nulls: 0, min: United States, max: United States}
+        web_company_name: {compressed: 114, uncompressed: 96, unencoded_bytes: 97, dict_bytes: 71, nulls: 0, min: able, max: pri}
+        web_street_number: {compressed: 130, uncompressed: 149, unencoded_bytes: 70, dict_bytes: 84, nulls: 0, min: '184', max: '973'}
+        web_street_name: {compressed: 295, uncompressed: 371, unencoded_bytes: 219, dict_bytes: 246, nulls: 0, min: '11th ', max: Wilson Ridge}
+        web_street_type: {compressed: 169, uncompressed: 176, unencoded_bytes: 96, dict_bytes: 123, nulls: 0, min: Avenue, max: Wy}
+        web_suite_number: {compressed: 165, uncompressed: 304, unencoded_bytes: 196, dict_bytes: 116, nulls: 0, min: Suite 130, max: Suite U}
+        web_city: {compressed: 182, uncompressed: 206, unencoded_bytes: 232, dict_bytes: 136, nulls: 0, min: Centerville, max: Salem}
+        web_county: {compressed: 183, uncompressed: 217, unencoded_bytes: 331, dict_bytes: 137, nulls: 0, min: Barrow County, max: Ziebach County}
+        web_state: {compressed: 123, uncompressed: 105, unencoded_bytes: 48, dict_bytes: 77, nulls: 0, min: AL, max: TN}
+        web_zip: {compressed: 139, uncompressed: 179, unencoded_bytes: 120, dict_bytes: 93, nulls: 0, min: '28828', max: '78828'}
+        web_country: {compressed: 74, uncompressed: 56, unencoded_bytes: 312, dict_bytes: 40, nulls: 0, min: United States, max: United States}
         web_gmt_offset: {compressed: 68, uncompressed: 50, dict_bytes: 31, nulls: 0, min: '-6.00', max: '-5.00'}
         web_tax_percentage: {compressed: 98, uncompressed: 80, dict_bytes: 55, nulls: 0, min: '0.00', max: '0.12'}

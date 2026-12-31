@@ -372,97 +372,6 @@ impl LakeProcedureCall {
     }
 }
 
-#[cfg(test)]
-#[expect(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    fn catalog_procedure() -> LakeProcedure {
-        LakeProcedure {
-            name: "inspect".to_string(),
-            parameters: vec![LakeProcedureParameter::required(
-                "snapshot_id",
-                LakeProcedureDataType::Int64,
-            )],
-            output: vec![LakeProcedureField::new(
-                "snapshot_id",
-                LakeProcedureDataType::Int64,
-                false,
-            )],
-            access: LakeProcedureAccess::MetadataRead,
-            target: LakeProcedureTarget::Catalog,
-        }
-    }
-
-    fn catalog_call(
-        procedure: LakeProcedure,
-        arguments: Vec<LakeProcedureValue>,
-    ) -> LakeProcedureCall {
-        LakeProcedureCall {
-            invocation_id: LakeProcedureInvocationId("invocation-1".to_string()),
-            catalog: "test".to_string(),
-            namespace: vec!["system".to_string()],
-            lake_source: "iceberg".to_string(),
-            target: None,
-            invocation: LakeProcedureInvocation {
-                procedure,
-                arguments,
-            },
-        }
-    }
-
-    #[test]
-    fn procedure_descriptor_rejects_case_insensitive_duplicate_names() {
-        let mut procedure = catalog_procedure();
-        procedure.parameters.push(LakeProcedureParameter::optional(
-            "SNAPSHOT_ID",
-            LakeProcedureDataType::Int64,
-        ));
-
-        let error = procedure.validate().unwrap_err().to_string();
-
-        assert!(error.contains("duplicate parameter 'SNAPSHOT_ID'"));
-    }
-
-    #[test]
-    fn procedure_descriptor_requires_a_declared_string_table_target() {
-        let mut procedure = catalog_procedure();
-        procedure.target = LakeProcedureTarget::table("table");
-
-        let error = procedure.validate().unwrap_err().to_string();
-
-        assert!(error.contains("target parameter 'table' is not declared"));
-    }
-
-    #[test]
-    fn procedure_call_rejects_argument_type_mismatch() {
-        let call = catalog_call(
-            catalog_procedure(),
-            vec![LakeProcedureValue::Utf8("not-a-snapshot".to_string())],
-        );
-
-        let error = call.validate().unwrap_err().to_string();
-
-        assert!(error.contains("argument 'snapshot_id' does not match"));
-    }
-
-    #[test]
-    fn procedure_call_accepts_a_null_value_for_optional_arguments() {
-        let mut procedure = catalog_procedure();
-        procedure.parameters[0].required = false;
-        let call = catalog_call(procedure, vec![LakeProcedureValue::Null]);
-
-        call.validate().unwrap();
-    }
-
-    #[test]
-    fn procedure_call_accepts_an_explicit_null_for_a_required_argument() {
-        let call = catalog_call(catalog_procedure(), vec![LakeProcedureValue::Null]);
-
-        call.validate().unwrap();
-    }
-}
-
 /// Catalog object prepared for a format-owned procedure during logical planning.
 ///
 /// A table target contains the access context and source metadata needed to build scans, writes,
@@ -576,4 +485,95 @@ pub trait LakeProcedureProvider: Send + Sync {
         target: LakeProcedurePlanningTarget,
         call: &LakeProcedureCall,
     ) -> Result<LakeProcedurePlan>;
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn catalog_procedure() -> LakeProcedure {
+        LakeProcedure {
+            name: "inspect".to_string(),
+            parameters: vec![LakeProcedureParameter::required(
+                "snapshot_id",
+                LakeProcedureDataType::Int64,
+            )],
+            output: vec![LakeProcedureField::new(
+                "snapshot_id",
+                LakeProcedureDataType::Int64,
+                false,
+            )],
+            access: LakeProcedureAccess::MetadataRead,
+            target: LakeProcedureTarget::Catalog,
+        }
+    }
+
+    fn catalog_call(
+        procedure: LakeProcedure,
+        arguments: Vec<LakeProcedureValue>,
+    ) -> LakeProcedureCall {
+        LakeProcedureCall {
+            invocation_id: LakeProcedureInvocationId("invocation-1".to_string()),
+            catalog: "test".to_string(),
+            namespace: vec!["system".to_string()],
+            lake_source: "iceberg".to_string(),
+            target: None,
+            invocation: LakeProcedureInvocation {
+                procedure,
+                arguments,
+            },
+        }
+    }
+
+    #[test]
+    fn procedure_descriptor_rejects_case_insensitive_duplicate_names() {
+        let mut procedure = catalog_procedure();
+        procedure.parameters.push(LakeProcedureParameter::optional(
+            "SNAPSHOT_ID",
+            LakeProcedureDataType::Int64,
+        ));
+
+        let error = procedure.validate().unwrap_err().to_string();
+
+        assert!(error.contains("duplicate parameter 'SNAPSHOT_ID'"));
+    }
+
+    #[test]
+    fn procedure_descriptor_requires_a_declared_string_table_target() {
+        let mut procedure = catalog_procedure();
+        procedure.target = LakeProcedureTarget::table("table");
+
+        let error = procedure.validate().unwrap_err().to_string();
+
+        assert!(error.contains("target parameter 'table' is not declared"));
+    }
+
+    #[test]
+    fn procedure_call_rejects_argument_type_mismatch() {
+        let call = catalog_call(
+            catalog_procedure(),
+            vec![LakeProcedureValue::Utf8("not-a-snapshot".to_string())],
+        );
+
+        let error = call.validate().unwrap_err().to_string();
+
+        assert!(error.contains("argument 'snapshot_id' does not match"));
+    }
+
+    #[test]
+    fn procedure_call_accepts_a_null_value_for_optional_arguments() {
+        let mut procedure = catalog_procedure();
+        procedure.parameters[0].required = false;
+        let call = catalog_call(procedure, vec![LakeProcedureValue::Null]);
+
+        call.validate().unwrap();
+    }
+
+    #[test]
+    fn procedure_call_accepts_an_explicit_null_for_a_required_argument() {
+        let call = catalog_call(catalog_procedure(), vec![LakeProcedureValue::Null]);
+
+        call.validate().unwrap();
+    }
 }

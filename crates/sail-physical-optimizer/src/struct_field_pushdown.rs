@@ -7,17 +7,22 @@ use datafusion::arrow::datatypes::{DataType, Schema, SchemaBuilder};
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::physical_plan::ParquetSource;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::physical_expr::expressions::{Column, LambdaExpr, LambdaVariable, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning, replace_children_if_necessary};
+use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
+use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
 
-/// Moves struct field accesses (`get_field` over a column) below filters, unions,
+/// Moves struct and array-of-struct field accesses below filters, unions,
 /// round-robin repartitions and column-only projections.
 ///
 /// DataFusion only pushes a projection through these operators when it narrows the
@@ -40,6 +45,10 @@ impl PhysicalOptimizerRule for PushDownStructFieldAccess {
             let mut transformed = false;
             while let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
                 let Some(rewritten) = push_down_field_access(projection)? else {
+                    if let Some(projected) = project_array_fields(projection)? {
+                        plan = projected;
+                        transformed = true;
+                    }
                     break;
                 };
                 plan = rewritten;
@@ -57,6 +66,45 @@ impl PhysicalOptimizerRule for PushDownStructFieldAccess {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// DataFusion skips the per-file expression adapter when the schemas
+/// match and there is no predicate. Put the narrowing cast in the scan
+/// projection itself so the reader can build a leaf mask in that case too.
+fn project_array_fields(projection: &ProjectionExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let input = projection.input();
+    let Some(scan) = input.downcast_ref::<DataSourceExec>() else {
+        return Ok(None);
+    };
+    if scan.downcast_to_file_source::<ParquetSource>().is_none() {
+        return Ok(None);
+    }
+    let mut indices = Vec::new();
+    for (index, expr) in projection.expr().iter().enumerate() {
+        if expr.expr.exists(|e| {
+            Ok(ScalarFunctionExpr::try_downcast_func::<ArrayStructField>(e.as_ref()).is_some())
+        })? && !contains_lambda(&expr.expr)
+        {
+            indices.push(index);
+        }
+    }
+    if indices.is_empty() {
+        return Ok(None);
+    }
+    let adapter =
+        SchemaEvolutionPhysicalExprAdapterFactory {}.create(input.schema(), input.schema())?;
+    let mut exprs = projection.expr().to_vec();
+    for index in indices {
+        let expr = &mut exprs[index];
+        expr.expr = adapter.rewrite(Arc::clone(&expr.expr))?;
+    }
+    Ok(Some(Arc::new(
+        ProjectionExec::try_new_with_schema_metadata(
+            exprs,
+            Arc::clone(input),
+            projection.schema().as_ref(),
+        )?,
+    )))
 }
 
 fn push_down_field_access(projection: &ProjectionExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -96,8 +144,17 @@ fn push_down_field_access(projection: &ProjectionExec) -> Result<Option<Arc<dyn 
     )))
 }
 
-/// The root column of a `get_field` chain with literal field names over a struct column.
+/// The root column of a chain of struct and array-of-struct field accesses.
 fn field_access_root(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Option<usize>> {
+    if let Some(function) = ScalarFunctionExpr::try_downcast_func::<ArrayStructField>(expr.as_ref())
+        && let [base, name] = function.args()
+        && name.is::<Literal>()
+    {
+        return match base.downcast_ref::<Column>() {
+            Some(column) => Ok(Some(column.index())),
+            None => field_access_root(base, schema),
+        };
+    }
     let Some(function) = ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(expr.as_ref())
     else {
         return Ok(None);

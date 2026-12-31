@@ -890,6 +890,71 @@ impl DeltaSnapshot {
         })
     }
 
+    pub(crate) fn files_batch_for_indices(&self, indices: &[usize]) -> DeltaResult<RecordBatch> {
+        let batch = self.files_batch()?;
+        if indices.len() == batch.num_rows()
+            && indices.iter().enumerate().all(|(pos, &idx)| pos == idx)
+        {
+            return Ok(batch.clone());
+        }
+        let take_indices: datafusion::arrow::array::UInt32Array = indices
+            .iter()
+            .map(|&idx| {
+                u32::try_from(idx)
+                    .map_err(|_| DeltaTableError::generic("file batch index overflow"))
+            })
+            .collect::<DeltaResult<Vec<_>>>()?
+            .into();
+        Ok(datafusion::arrow::compute::take_record_batch(
+            batch,
+            &take_indices,
+        )?)
+    }
+
+    pub(crate) fn add_indices_for_slice(&self, adds: &[Add]) -> Option<Vec<usize>> {
+        if !self.files_loaded {
+            return None;
+        }
+        let all = self.adds();
+        if adds.is_empty() {
+            return Some(Vec::new());
+        }
+        if std::ptr::eq(adds.as_ptr(), all.as_ptr()) && adds.len() == all.len() {
+            return Some((0..all.len()).collect());
+        }
+        if adds.len() > all.len() {
+            return None;
+        }
+        if all.len() <= 64 {
+            let mut indices = Vec::with_capacity(adds.len());
+            for add in adds {
+                let idx = all.iter().position(|candidate| candidate == add)?;
+                indices.push(idx);
+            }
+            return Some(indices);
+        }
+        let by_key: HashMap<crate::spec::LogicalFileKey, usize> = all
+            .iter()
+            .enumerate()
+            .map(|(idx, add)| {
+                (
+                    crate::spec::logical_file_key(&add.path, add.deletion_vector.as_ref()),
+                    idx,
+                )
+            })
+            .collect();
+        let mut indices = Vec::with_capacity(adds.len());
+        for add in adds {
+            let key = crate::spec::logical_file_key(&add.path, add.deletion_vector.as_ref());
+            let &idx = by_key.get(&key)?;
+            if all.get(idx)? != add {
+                return None;
+            }
+            indices.push(idx);
+        }
+        Some(indices)
+    }
+
     pub fn pruning_stats(&self) -> DeltaResult<SnapshotPruningStats<'_>> {
         SnapshotPruningStats::try_new(self.files_batch()?, self)
     }
@@ -1258,7 +1323,7 @@ mod tests {
     }
 
     #[expect(clippy::unwrap_used)]
-    fn test_snapshot_with_adds(
+    pub(super) fn test_snapshot_with_adds(
         protocol: Protocol,
         metadata: Metadata,
         domain_metadata: Vec<DomainMetadata>,
@@ -2237,10 +2302,26 @@ mod tests {
         assert!(authoritative.validated_version_checksum().is_some());
         assert_eq!(authoritative.num_files_if_known(), Some(2));
 
-        // Non-empty CRC without allFiles reports byte size without fabricating row counts.
+        // Non-empty CRC without allFiles estimates row count from tableSizeBytes and schema width
+        // so large Replay tables avoid falling back to a 1000-row CBO default.
         let crc_stats = authoritative.datafusion_table_statistics().unwrap();
-        assert_eq!(crc_stats.num_rows, Precision::Absent);
+        assert_eq!(crc_stats.num_rows, Precision::Inexact(1));
         assert_eq!(crc_stats.total_byte_size, Precision::Inexact(20));
+
+        // Large tableSizeBytes without allFiles scales row estimate proportionally and subtracts
+        // deleted records when present.
+        let mut large_crc = authoritative.validated_version_checksum().unwrap().clone();
+        large_crc.table_size_bytes = 100_000_000;
+        large_crc.all_files = None;
+        large_crc.num_deleted_records_opt = Some(100_000);
+        let large_stats = authoritative
+            .datafusion_table_statistics_from_checksum(&large_crc)
+            .unwrap();
+        assert!(
+            matches!(large_stats.num_rows, Precision::Inexact(rows) if rows > 1_000_000),
+            "expected Inexact(>1M) row estimate, got {:?}",
+            large_stats.num_rows
+        );
 
         // CRC with allFiles (Delta-Spark format) provides a logical row estimate.
         let all_files_stats = authoritative

@@ -208,7 +208,7 @@ fn variant_decimal(json: &str) -> Option<VariantDecimal16> {
         None => (json, 0),
     };
     let negative = mantissa.starts_with('-');
-    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
+    let unsigned = mantissa.trim_prefix('-');
     let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     let digits = format!("{integer}{fraction}");
     let significant = digits.trim_start_matches('0');

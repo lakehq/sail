@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::common::{Result, plan_datafusion_err};
@@ -18,7 +18,8 @@ use sail_catalog_glue::{GlueCatalogConfig, GlueCatalogProvider};
 use sail_catalog_hms::{HmsCatalogConfig, HmsCatalogProvider};
 use sail_catalog_iceberg::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, OAuthCatalogCredentials, OAuthOptions,
-    SigV4Options, resolve_oauth_token_url,
+    REST_CATALOG_PROP_HEADER_PREFIX, REST_CATALOG_PROP_PAGE_SIZE, SigV4Options,
+    resolve_oauth_token_url, same_http_origin, validate_custom_headers,
 };
 use sail_catalog_memory::MemoryCatalogProvider;
 use sail_catalog_onelake::{OneLakeApiKind, OneLakeCatalogProvider};
@@ -57,6 +58,7 @@ pub fn create_catalog_manager(
                     warehouse,
                     prefix,
                     namespace_separator,
+                    rest_page_size,
                     access_delegation,
                     bearer_access_token,
                     bearer_access_token_file,
@@ -66,9 +68,11 @@ pub fn create_catalog_manager(
                     sigv4_enabled,
                     signing_region,
                     signing_name,
+                    headers,
                     vended_credentials,
                     cache,
                 } => {
+                    validate_custom_headers(headers)?;
                     let mut properties = HashMap::new();
                     properties.insert("uri".to_string(), uri.to_string());
                     if let Some(warehouse) = warehouse {
@@ -83,10 +87,22 @@ pub fn create_catalog_manager(
                             namespace_separator.to_string(),
                         );
                     }
+                    if let Some(rest_page_size) = rest_page_size {
+                        properties.insert(
+                            REST_CATALOG_PROP_PAGE_SIZE.to_string(),
+                            rest_page_size.to_string(),
+                        );
+                    }
                     if let Some(access_delegation) = access_delegation {
                         properties.insert(
                             "access-delegation".to_string(),
                             access_delegation.to_string(),
+                        );
+                    }
+                    for (header_name, header_value) in headers {
+                        properties.insert(
+                            format!("{REST_CATALOG_PROP_HEADER_PREFIX}{header_name}"),
+                            header_value.expose_secret().to_string(),
                         );
                     }
                     let sigv4 = sigv4_enabled.unwrap_or(false).then(|| SigV4Options {
@@ -115,6 +131,7 @@ pub fn create_catalog_manager(
                                     oauth_resource: oauth.oauth_resource.as_ref(),
                                     username: username.as_ref(),
                                     password: password.as_ref(),
+                                    headers: Some(headers),
                                 },
                             )?;
                             IcebergRestCatalogProvider::new(
@@ -369,6 +386,7 @@ struct IcebergRestAuthConfig<'a> {
     oauth_resource: Option<&'a String>,
     username: Option<&'a String>,
     password: Option<&'a SecretString>,
+    headers: Option<&'a BTreeMap<String, SecretString>>,
 }
 
 /// Credentials for an Iceberg REST catalog. A token file takes precedence over
@@ -422,6 +440,11 @@ fn iceberg_rest_credentials(
             }
             let token_url =
                 resolve_oauth_token_url(uri, auth.oauth_server_uri.map(String::as_str))?;
+            let oauth_headers = auth
+                .headers
+                .filter(|_| same_http_origin(uri, &token_url))
+                .cloned()
+                .unwrap_or_default();
             let credentials = OAuthCatalogCredentials::try_new(OAuthOptions {
                 token_url,
                 client_id: client_id.cloned(),
@@ -429,6 +452,7 @@ fn iceberg_rest_credentials(
                 scope: auth.oauth_scope.cloned(),
                 audience: auth.oauth_audience.cloned(),
                 resource: auth.oauth_resource.cloned(),
+                headers: oauth_headers,
             })?;
             return Ok(Arc::new(credentials));
         }
@@ -790,5 +814,44 @@ mod tests {
             matches!(&secret_only_with_basic, CatalogError::InvalidArgument(msg) if msg.contains("cannot be combined")),
             "unexpected error: {secret_only_with_basic:?}"
         );
+    }
+
+    #[test]
+    fn test_iceberg_rest_oauth_headers_only_forwarded_to_same_origin_token_endpoint() {
+        let client_id = "cid".to_string();
+        let client_secret = SecretString::from("csec".to_string());
+        let headers = BTreeMap::from([(
+            "Polaris-Realm".to_string(),
+            SecretString::from("REALM_B".to_string()),
+        )]);
+
+        let same_origin = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_client_id: Some(&client_id),
+                oauth_client_secret: Some(&client_secret),
+                headers: Some(&headers),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let same_debug = format!("{same_origin:?}");
+        assert!(same_debug.contains("Polaris-Realm"), "{same_debug}");
+        assert!(!same_debug.contains("REALM_B"), "{same_debug}");
+
+        let external_idp = "https://idp.other-domain.example/oauth2/token".to_string();
+        let cross_origin = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_client_id: Some(&client_id),
+                oauth_client_secret: Some(&client_secret),
+                oauth_server_uri: Some(&external_idp),
+                headers: Some(&headers),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cross_debug = format!("{cross_origin:?}");
+        assert!(!cross_debug.contains("Polaris-Realm"), "{cross_debug}");
     }
 }

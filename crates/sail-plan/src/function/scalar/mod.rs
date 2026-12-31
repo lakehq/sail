@@ -5,6 +5,7 @@ pub(crate) use lambda::{get_lambda_parameters, is_higher_order_function};
 use crate::function::common::ScalarFunction;
 
 mod array;
+mod avro;
 mod bitwise;
 mod collection;
 mod conditional;
@@ -30,6 +31,7 @@ mod xml;
 pub(super) fn list_built_in_scalar_functions() -> Vec<(&'static str, ScalarFunction)> {
     let mut output = Vec::new();
     output.extend(array::list_built_in_array_functions());
+    output.extend(avro::list_built_in_avro_functions());
     output.extend(bitwise::list_built_in_bitwise_functions());
     output.extend(collection::list_built_in_collection_functions());
     output.extend(conditional::list_built_in_conditional_functions());

@@ -35,7 +35,7 @@ jobs:
       - name: Install Hatch
         uses: pypa/hatch@install
 
-      - name: Get Version
+      - name: Get version
         id: version
         shell: bash
         run: |
@@ -44,7 +44,7 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "is_pre_release=${is_pre_release}" >> "$GITHUB_OUTPUT"
 
-      - name: Get Previous Version
+      - name: Get previous version
         id: previous
         uses: actions/github-script@v9
         with:
@@ -52,7 +52,7 @@ jobs:
             const script = require('./.github/workflows/release/get-previous-version.cjs');
             await script({ github, context, core });
 
-      - name: Verify Version
+      - name: Verify version
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         shell: bash
@@ -67,7 +67,7 @@ jobs:
             echo "Please ignore the pip error messages above."
           fi
 
-      - name: Verify Tag
+      - name: Verify tag
         if: ${{ github.event_name == 'push' }}
         env:
           RELEASE_TAG: ${{ github.ref }}
@@ -81,7 +81,7 @@ jobs:
             exit 1
           fi
 
-      - name: Generate Release Notes
+      - name: Generate release notes
         id: notes
         uses: actions/github-script@v9
         env:
@@ -92,7 +92,7 @@ jobs:
             const script = require('./.github/workflows/release/generate-release-notes.cjs');
             await script({ github, context, core });
 
-      - name: Write Release Notes
+      - name: Write release notes
         env:
           RELEASE_NOTES: ${{ steps.notes.outputs.content }}
         run: |
@@ -101,7 +101,7 @@ jobs:
           printf '%s' "${RELEASE_NOTES}" > "$output"
           cat "$output" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Release Notes
+      - name: Upload release notes
         uses: actions/upload-artifact@v7
         with:
           name: release-notes
@@ -182,7 +182,7 @@ jobs:
       - uses: $/.github/actions/adjust-swap-space
         if: runner.os == 'Linux'
 
-      - name: Build Wheels
+      - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           command: build
@@ -223,7 +223,7 @@ jobs:
             rm /tmp/protoc.zip
             protoc --version
 
-      - name: Upload Wheels
+      - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
           name: package-wheel-${{ matrix.platform.os }}-${{ matrix.platform.target }}
@@ -283,7 +283,7 @@ jobs:
       - uses: $/.github/actions/adjust-swap-space
         if: runner.os == 'Linux'
 
-      - name: Install Package
+      - name: Install package
         shell: bash
         env:
           # Make the build faster and less memory-intensive by using thin local
@@ -306,13 +306,13 @@ jobs:
           fi
           pip install 'pysail[test]=='"${RELEASE_VERSION}" -v -f dist --no-binary pysail
 
-      - name: Verify Package
+      - name: Verify package
         shell: python
         run: |
           import os, pysail
           assert pysail.__version__ == os.environ["RELEASE_VERSION"]
 
-      - name: Run Tests
+      - name: Run tests
         shell: bash
         run: pytest --pyargs pysail --reruns 5 --reruns-delay 2
 
@@ -344,18 +344,18 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install Package
+      - name: Install package
         shell: bash
         run: |
           pip install 'pysail[test]=='"${RELEASE_VERSION}" -v -f dist --only-binary pysail
 
-      - name: Verify Package
+      - name: Verify package
         shell: python
         run: |
           import os, pysail
           assert pysail.__version__ == os.environ["RELEASE_VERSION"]
 
-      - name: Run Tests
+      - name: Run tests
         shell: bash
         run: pytest --pyargs pysail --reruns 5 --reruns-delay 2
 
@@ -378,7 +378,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Show Release Artifacts
+      - name: Show release artifacts
         shell: bash
         run: scripts/release/review_packages.py --path dist >> "$GITHUB_STEP_SUMMARY"
 
@@ -420,13 +420,13 @@ jobs:
       - review
       - release-pypi
     steps:
-      - name: Download Release Notes
+      - name: Download release notes
         uses: actions/download-artifact@v7
         with:
           name: release-notes
           path: /tmp/release-notes
 
-      - name: Create GitHub Release
+      - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           body_path: /tmp/release-notes/content.md

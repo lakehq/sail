@@ -986,7 +986,7 @@ pub(crate) fn is_immutable_metadata_file_name(path: &str) -> bool {
     let stem = if let Some(stem) = file_name.strip_suffix(".metadata.json.gz") {
         stem
     } else if let Some(stem) = file_name.strip_suffix(".metadata.json") {
-        stem.strip_suffix(".gz").unwrap_or(stem)
+        stem.trim_suffix(".gz")
     } else {
         return false;
     };

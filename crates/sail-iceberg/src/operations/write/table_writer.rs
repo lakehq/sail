@@ -24,6 +24,7 @@ use crate::operations::write::variant_shredding::{
     VariantShreddingPlan, apply_variant_shredding_plan, build_variant_shredding_plan,
     unshred_shredded_variants_for_write,
 };
+use crate::procedure::stats::table::WriteTableStatsAccumulator;
 use crate::spec::DataFile;
 use crate::spec::schema::Schema as IcebergSchema;
 use crate::spec::types::values::Literal;
@@ -54,6 +55,7 @@ pub struct IcebergTableWriter {
     writers: HashMap<Vec<Option<Literal>>, PartitionWriter>,
     written: Vec<DataFile>,
     pub partition_spec_id: i32,
+    stats_accumulator: Option<WriteTableStatsAccumulator>,
 }
 
 impl IcebergTableWriter {
@@ -72,7 +74,16 @@ impl IcebergTableWriter {
             writers: HashMap::new(),
             written: Vec::new(),
             partition_spec_id,
+            stats_accumulator: None,
         }
+    }
+
+    pub(crate) fn with_stats_accumulator(
+        mut self,
+        stats_accumulator: Option<WriteTableStatsAccumulator>,
+    ) -> Self {
+        self.stats_accumulator = stats_accumulator;
+        self
     }
 
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<(), String> {
@@ -98,6 +109,9 @@ impl IcebergTableWriter {
             .map_err(|e| e.to_string())?;
         let aligned = RecordBatch::try_new(self.config.table_schema.clone(), columns)
             .map_err(|e| e.to_string())?;
+        if let Some(accumulator) = self.stats_accumulator.as_mut() {
+            accumulator.update_batch(Some(&padded), &aligned);
+        }
         let parts = split_record_batch_by_partition(&aligned, spec, iceberg_schema)?;
         for p in parts {
             self.write_aligned_batch(p.partition_values, p.partition_dir, p.record_batch)
@@ -311,14 +325,26 @@ impl IcebergTableWriter {
         Ok(())
     }
 
-    pub async fn close(mut self) -> Result<Vec<DataFile>, String> {
+    pub async fn close(self) -> Result<Vec<DataFile>, String> {
+        let (files, _) = self.close_with_stats().await?;
+        Ok(files)
+    }
+
+    pub(crate) async fn close_with_stats(
+        mut self,
+    ) -> Result<(Vec<DataFile>, Vec<(i32, Option<Vec<u8>>)>), String> {
         // FIXME: Retain ownership of uploaded files across partial close failures and task cancellation.
         // Cleanup must wait for the job outcome so retries can safely reuse successful task output.
         for (partition_values, writer) in std::mem::take(&mut self.writers) {
             self.flush_partition(writer.state, &writer.partition_dir, partition_values)
                 .await?;
         }
-        Ok(self.written)
+        let stats = self
+            .stats_accumulator
+            .take()
+            .map(WriteTableStatsAccumulator::finish)
+            .unwrap_or_default();
+        Ok((self.written, stats))
     }
 
     fn align_batch_with_table_schema(

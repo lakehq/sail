@@ -13,7 +13,8 @@ use sail_catalog::provider::{
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
     LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat, PartitionTransform,
-    StageTableOptions, TablePublication, plain_lakehouse_create_table_metadata_requirement,
+    StageTableOptions, TablePublication, pack_replacement_columns,
+    plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_common_datafusion::catalog::managed::{
     METADATA_LOCATION_UNDERSCORE_KEY, is_metadata_location_key,
@@ -707,6 +708,18 @@ impl HmsCatalogProvider {
         self.get_table(database, &table_name_owned).await
     }
 
+    async fn list_partition_names(
+        &self,
+        database: &str,
+        table: &str,
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Vec<String>> {
+        self.with_failover(|session| async move {
+            version::get_partition_names(&session.client, database, table, partition_values).await
+        })
+        .await
+    }
+
     pub(crate) async fn fetch_hms_table(
         &self,
         database: &Namespace,
@@ -764,48 +777,6 @@ impl HmsCatalogProvider {
         })
         .await
     }
-}
-
-fn pack_replacement_columns(
-    columns: Vec<CreateTableColumnOptions>,
-) -> Vec<(
-    String,
-    arrow::datatypes::DataType,
-    bool,
-    std::collections::BTreeMap<String, String>,
-)> {
-    use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeaturesBuilder};
-    columns
-        .into_iter()
-        .map(|mut column| {
-            if let Some(comment) = column.comment {
-                column.metadata.entry("comment".into()).or_insert(comment);
-            }
-            if let Some(default) = column.default {
-                column
-                    .metadata
-                    .entry(ColumnFeatureKey::CurrentDefault.as_str().into())
-                    .or_insert(default);
-            }
-            if let Some(expr) = column.generated_always_as {
-                column
-                    .metadata
-                    .entry(ColumnFeatureKey::GenerationExpression.as_str().into())
-                    .or_insert(expr);
-            }
-            if let Some(identity) = &column.identity {
-                for (k, v) in ColumnFeaturesBuilder::new().with_identity(identity).build() {
-                    column.metadata.entry(k).or_insert(v);
-                }
-            }
-            (
-                column.name,
-                column.data_type,
-                column.nullable,
-                column.metadata,
-            )
-        })
-        .collect()
 }
 
 pub(crate) fn unpack_replacement_columns(
@@ -1660,6 +1631,24 @@ impl CatalogProvider for HmsCatalogProvider {
         }
     }
 
+    async fn list_file_partition_values(
+        &self,
+        database: &Namespace,
+        table: &str,
+        _partition_columns: &[arrow::datatypes::Field],
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        let database = validate_namespace(database)?;
+        let names = self
+            .list_partition_names(&database, table, partition_values)
+            .await?;
+        names
+            .into_iter()
+            .map(|name| sail_catalog::hive_format::partition_values_from_name(&name))
+            .collect::<CatalogResult<_>>()
+            .map(Some)
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -1682,18 +1671,7 @@ impl CatalogProvider for HmsCatalogProvider {
         }
         let database = validate_namespace(database)?;
         let names = self
-            .with_failover(|session| {
-                let database = database.clone();
-                async move {
-                    version::get_partition_names(
-                        &session.client,
-                        &database,
-                        table,
-                        partition_values,
-                    )
-                    .await
-                }
-            })
+            .list_partition_names(&database, table, partition_values)
             .await?;
         // HMS name listing has no cursor. Fetch full storage descriptors in bounded batches.
         const BATCH_SIZE: usize = 100;

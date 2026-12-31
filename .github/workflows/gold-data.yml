@@ -24,7 +24,7 @@ jobs:
           path: tmp/baseline
           ref: ${{ steps.baseline.outputs.sha }}
 
-      - name: Generate Gold Data Report
+      - name: Generate gold data report
         env:
           REPORT_GIT_REF_BEFORE: ${{ steps.baseline.outputs.ref }}
           REPORT_GIT_REF_AFTER: ${{ github.ref }}

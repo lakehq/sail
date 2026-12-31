@@ -21,7 +21,8 @@ use parquet_variant::{ObjectBuilder, VariantBuilder};
 
 use crate::conversion::ScalarExt;
 use crate::conversion::scalar::{
-    canonicalize_nan_f32, canonicalize_nan_f64, format_delta_non_finite_float,
+    canonicalize_f32, canonicalize_f64, canonicalize_nan_f32, canonicalize_nan_f64,
+    format_delta_non_finite_float,
 };
 use crate::deletion_vector::z85;
 use crate::spec::utils::encode_path;
@@ -612,6 +613,141 @@ fn insert_variant_stats_field(object: &mut ObjectBuilder<'_, ()>, path: &str, va
         | StatsScalar::Decimal { .. }
         | StatsScalar::Bytes(_)
         | StatsScalar::Uuid(_) => {}
+    }
+}
+
+/// Normalize a Spark variant path expression (e.g. `"$"`, `"$.a.b"`, `"$['a']['b']"`)
+/// to the canonical JSON-path key stored inside Delta's Z85-encoded shredded variant stats object.
+///
+/// Returns `None` if the path is invalid or traverses an array index (array elements are not
+/// indexed in shredded variant file statistics).
+pub(crate) fn normalize_spark_variant_path(path: &str) -> Option<String> {
+    use parquet_variant::VariantPathElement;
+    use sail_function::scalar::variant::variant_get::spark_path_to_variant_path;
+
+    let parsed = spark_path_to_variant_path(path, "variant_get").ok()?;
+    let mut result = String::from("$");
+    for element in parsed.iter() {
+        match element {
+            VariantPathElement::Field { name } => {
+                result.push_str("['");
+                result.push_str(&escape_variant_stats_path_field(name));
+                result.push_str("']");
+            }
+            VariantPathElement::Index { .. } | VariantPathElement::ListElement => return None,
+        }
+    }
+    Some(result)
+}
+
+/// Decode a Z85-encoded Delta shredded Variant statistics object and extract the bound for
+/// `normalized_path` as a [`ScalarValue`] matching `target_type`.
+///
+/// Returns `None` if decoding fails, the path is absent, or the stored Variant value type does
+/// not safely match `target_type` (preserving conservative file retention when implicit casts
+/// such as string-to-int could change ordering).
+pub(crate) fn decode_variant_stats_bound(
+    encoded_z85: &str,
+    normalized_path: &str,
+    target_type: &datafusion::arrow::datatypes::DataType,
+) -> Option<ScalarValue> {
+    use parquet_variant::{Variant, VariantMetadata};
+
+    let decoded = z85::z85_decode(encoded_z85).ok()?;
+    let metadata = VariantMetadata::try_new(&decoded).ok()?;
+    let value_bytes = decoded.get(metadata.size()..)?;
+    let root = Variant::try_new_with_metadata(metadata, value_bytes).ok()?;
+    let Variant::Object(object) = root else {
+        return None;
+    };
+    let bound = object.get(normalized_path)?;
+    variant_bound_to_scalar(bound, target_type)
+}
+
+fn variant_bound_to_scalar(
+    bound: parquet_variant::Variant<'_, '_>,
+    target_type: &datafusion::arrow::datatypes::DataType,
+) -> Option<ScalarValue> {
+    use chrono::Datelike;
+    use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
+    use parquet_variant::Variant;
+
+    let unix_epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?;
+    match (bound, target_type) {
+        (Variant::Int8(v), ArrowDataType::Int8) => Some(ScalarValue::Int8(Some(v))),
+        (Variant::Int8(v), ArrowDataType::Int16) => Some(ScalarValue::Int16(Some(i16::from(v)))),
+        (Variant::Int8(v), ArrowDataType::Int32) => Some(ScalarValue::Int32(Some(i32::from(v)))),
+        (Variant::Int8(v), ArrowDataType::Int64) => Some(ScalarValue::Int64(Some(i64::from(v)))),
+        (Variant::Int16(v), ArrowDataType::Int8) => {
+            i8::try_from(v).ok().map(|v| ScalarValue::Int8(Some(v)))
+        }
+        (Variant::Int16(v), ArrowDataType::Int16) => Some(ScalarValue::Int16(Some(v))),
+        (Variant::Int16(v), ArrowDataType::Int32) => Some(ScalarValue::Int32(Some(i32::from(v)))),
+        (Variant::Int16(v), ArrowDataType::Int64) => Some(ScalarValue::Int64(Some(i64::from(v)))),
+        (Variant::Int32(v), ArrowDataType::Int8) => {
+            i8::try_from(v).ok().map(|v| ScalarValue::Int8(Some(v)))
+        }
+        (Variant::Int32(v), ArrowDataType::Int16) => {
+            i16::try_from(v).ok().map(|v| ScalarValue::Int16(Some(v)))
+        }
+        (Variant::Int32(v), ArrowDataType::Int32) => Some(ScalarValue::Int32(Some(v))),
+        (Variant::Int32(v), ArrowDataType::Int64) => Some(ScalarValue::Int64(Some(i64::from(v)))),
+        (Variant::Int64(v), ArrowDataType::Int8) => {
+            i8::try_from(v).ok().map(|v| ScalarValue::Int8(Some(v)))
+        }
+        (Variant::Int64(v), ArrowDataType::Int16) => {
+            i16::try_from(v).ok().map(|v| ScalarValue::Int16(Some(v)))
+        }
+        (Variant::Int64(v), ArrowDataType::Int32) => {
+            i32::try_from(v).ok().map(|v| ScalarValue::Int32(Some(v)))
+        }
+        (Variant::Int64(v), ArrowDataType::Int64) => Some(ScalarValue::Int64(Some(v))),
+        (Variant::Float(v), ArrowDataType::Float32) => {
+            Some(ScalarValue::Float32(Some(canonicalize_f32(v))))
+        }
+        (Variant::Float(v), ArrowDataType::Float64) => {
+            Some(ScalarValue::Float64(Some(canonicalize_f64(f64::from(v)))))
+        }
+        (Variant::Double(v), ArrowDataType::Float64) => {
+            Some(ScalarValue::Float64(Some(canonicalize_f64(v))))
+        }
+        (Variant::String(v), ArrowDataType::Utf8) => Some(ScalarValue::Utf8(Some(v.to_string()))),
+        (Variant::String(v), ArrowDataType::LargeUtf8) => {
+            Some(ScalarValue::LargeUtf8(Some(v.to_string())))
+        }
+        (Variant::String(v), ArrowDataType::Utf8View) => {
+            Some(ScalarValue::Utf8View(Some(v.to_string())))
+        }
+        (Variant::ShortString(v), ArrowDataType::Utf8) => {
+            Some(ScalarValue::Utf8(Some(v.as_str().to_string())))
+        }
+        (Variant::ShortString(v), ArrowDataType::LargeUtf8) => {
+            Some(ScalarValue::LargeUtf8(Some(v.as_str().to_string())))
+        }
+        (Variant::ShortString(v), ArrowDataType::Utf8View) => {
+            Some(ScalarValue::Utf8View(Some(v.as_str().to_string())))
+        }
+        (Variant::Date(v), ArrowDataType::Date32) => {
+            let days = v
+                .num_days_from_ce()
+                .checked_sub(unix_epoch.num_days_from_ce())?;
+            Some(ScalarValue::Date32(Some(days)))
+        }
+        (
+            Variant::TimestampNtzMicros(v),
+            ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, None),
+        ) => Some(ScalarValue::TimestampMicrosecond(
+            Some(v.and_utc().timestamp_micros()),
+            None,
+        )),
+        (
+            Variant::TimestampMicros(v),
+            ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, Some(tz)),
+        ) if tz.as_ref().eq_ignore_ascii_case("UTC") => Some(ScalarValue::TimestampMicrosecond(
+            Some(v.timestamp_micros()),
+            Some(Arc::clone(tz)),
+        )),
+        _ => None,
     }
 }
 
@@ -1253,5 +1389,57 @@ mod tests {
         );
         assert!(StatsScalar::try_from_stats(&empty, Some(&decimal_type), true).is_err());
         assert!(StatsScalar::try_from_stats(&empty, Some(&decimal_type), false).is_err());
+    }
+
+    #[test]
+    fn variant_stats_z85_roundtrip_and_path_normalization() {
+        use datafusion::arrow::datatypes::DataType as ArrowDataType;
+
+        assert_eq!(normalize_spark_variant_path("$").as_deref(), Some("$"));
+        assert_eq!(
+            normalize_spark_variant_path("$.a.b").as_deref(),
+            Some("$['a']['b']")
+        );
+        assert_eq!(
+            normalize_spark_variant_path("$['a.b']['c\\'d']").as_deref(),
+            Some("$['a.b']['c\\'d']")
+        );
+        assert_eq!(normalize_spark_variant_path("$.arr[0]"), None);
+
+        let mut map = BTreeMap::new();
+        map.insert("$['id']".to_string(), StatsScalar::Int32(42));
+        map.insert(
+            "$['name']".to_string(),
+            StatsScalar::String("delta".to_string()),
+        );
+        map.insert("$['score']".to_string(), StatsScalar::Float64(-0.0));
+        let encoded = encode_variant_stats_object(map).unwrap().unwrap();
+
+        assert_eq!(
+            decode_variant_stats_bound(&encoded, "$['id']", &ArrowDataType::Int32),
+            Some(ScalarValue::Int32(Some(42)))
+        );
+        assert_eq!(
+            decode_variant_stats_bound(&encoded, "$['id']", &ArrowDataType::Int64),
+            Some(ScalarValue::Int64(Some(42)))
+        );
+        // Type mismatch (Int32 stat queried as Utf8) must conservatively return None.
+        assert_eq!(
+            decode_variant_stats_bound(&encoded, "$['id']", &ArrowDataType::Utf8),
+            None
+        );
+        assert_eq!(
+            decode_variant_stats_bound(&encoded, "$['name']", &ArrowDataType::Utf8),
+            Some(ScalarValue::Utf8(Some("delta".to_string())))
+        );
+        // -0.0 is canonicalized to +0.0.
+        assert_eq!(
+            decode_variant_stats_bound(&encoded, "$['score']", &ArrowDataType::Float64),
+            Some(ScalarValue::Float64(Some(0.0)))
+        );
+        assert_eq!(
+            decode_variant_stats_bound(&encoded, "$['missing']", &ArrowDataType::Int32),
+            None
+        );
     }
 }

@@ -754,11 +754,7 @@ impl<'a> CheckpointManager<'a> {
         let total_size_in_bytes = checkpoint_size
             .checked_add(sidecar_size)
             .ok_or_else(|| DeltaTableError::generic("checkpoint size overflow"))?;
-        let checkpoint_name = cp_path
-            .as_ref()
-            .strip_prefix("_delta_log/")
-            .unwrap_or(cp_path.as_ref())
-            .to_string();
+        let checkpoint_name = cp_path.as_ref().trim_prefix("_delta_log/").to_string();
 
         // Step 3: Write _last_checkpoint hint pointing to the UUID-named checkpoint.
         let last_checkpoint_path = last_checkpoint_path();
@@ -2482,7 +2478,14 @@ mod tests {
             vec!["part-001.parquet", "part-002.parquet"]
         );
 
-        let segment = list_log_segment_files(&log_store, 2, None).await?;
+        // Only commits after the checkpoint contribute to the planning budget.
+        let tail = serde_json::to_vec(&Action::Add(second_add))?;
+        for version in 2..=3 {
+            let path = Path::from(format!("_delta_log/{version:020}.json"));
+            store.put(&path, tail.clone().into()).await?;
+        }
+        let segment = list_log_segment_files(&log_store, 3, None).await?;
+        assert_eq!(segment.tail_commit_bytes, tail.len() as u64);
         assert_eq!(
             segment.checkpoint_files,
             vec![

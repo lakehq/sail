@@ -148,8 +148,7 @@ impl ToXmlOptions {
 
     #[inline]
     fn strip_prefix<'a>(&self, name: &'a str) -> &'a str {
-        name.strip_prefix(self.attribute_prefix.as_str())
-            .unwrap_or(name)
+        name.trim_prefix(self.attribute_prefix.as_str())
     }
 }
 
@@ -317,7 +316,7 @@ fn spark_to_xml_inner(array: &StructArray, options: &ToXmlOptions) -> Result<Arr
             // Strip the initial indentation newline from the root element.
             let xml = std::str::from_utf8(buf.get_ref())
                 .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-            builder.append_value(xml.strip_prefix('\n').unwrap_or(xml));
+            builder.append_value(xml.trim_prefix('\n'));
         }
     }
 

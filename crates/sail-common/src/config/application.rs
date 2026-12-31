@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
@@ -14,7 +15,7 @@ use crate::config::loader::{
     ConfigDefinition, deserialize_non_empty_string, deserialize_non_zero, deserialize_unknown_unit,
 };
 use crate::config::observer::{
-    serialize_non_empty_string, serialize_non_zero, serialize_optional_secret,
+    serialize_non_empty_string, serialize_non_zero, serialize_optional_secret, serialize_secret_map,
 };
 use crate::error::{CommonError, CommonResult};
 
@@ -658,6 +659,10 @@ pub struct IcebergStatisticsConfig {
     pub puffin_ndv_max_row_drift: f64,
     pub puffin_ndv_fallback_operations: Vec<IcebergFallbackOperation>,
     pub rewrite_data_files_mode: IcebergRewriteStatisticsMode,
+    pub collect_on_write: bool,
+    pub collect_on_write_min_rows: u64,
+    pub collect_on_write_max_columns: usize,
+    pub collect_on_write_max_value_bytes: usize,
 }
 
 impl Default for IcebergStatisticsConfig {
@@ -670,6 +675,10 @@ impl Default for IcebergStatisticsConfig {
                 IcebergFallbackOperation::Delete,
             ],
             rewrite_data_files_mode: IcebergRewriteStatisticsMode::Auto,
+            collect_on_write: false,
+            collect_on_write_min_rows: 10_000,
+            collect_on_write_max_columns: 64,
+            collect_on_write_max_value_bytes: 16_384,
         }
     }
 }
@@ -1039,6 +1048,10 @@ pub enum CatalogType {
         prefix: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         namespace_separator: Option<String>,
+        /// Maximum number of items requested per page for paginated Iceberg REST list
+        /// endpoints (equivalent to Iceberg `rest-page-size`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rest_page_size: Option<i32>,
         /// The value of the `X-Iceberg-Access-Delegation` header sent when loading a table
         /// (and when creating or staging a table if `vended_credentials` is `true`). When
         /// `vended_credentials` is `true`, defaults to `vended-credentials` unless overridden
@@ -1089,6 +1102,15 @@ pub enum CatalogType {
         /// The SigV4 signing name, such as `s3tables` or `s3`. Defaults to `execute-api`.
         #[serde(skip_serializing_if = "Option::is_none")]
         signing_name: Option<String>,
+        /// Custom HTTP headers sent on Iceberg REST catalog requests, including
+        /// `/v1/config` and same-origin OAuth 2.0 token requests (for example
+        /// `Polaris-Realm` for Apache Polaris).
+        #[serde(
+            default,
+            skip_serializing_if = "BTreeMap::is_empty",
+            serialize_with = "serialize_secret_map"
+        )]
+        headers: BTreeMap<String, SecretString>,
         #[serde(default)]
         vended_credentials: bool,
         #[serde(flatten)]
@@ -1440,6 +1462,20 @@ mod tests {
     }
 
     #[test]
+    fn parquet_metadata_cache_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let defaults =
+            Figment::from(ConfigDefinition::new(APP_CONFIG)).merge(InternalConfigPlaceholder);
+        let config: AppConfig = defaults.extract()?;
+        assert_eq!(config.parquet.file_metadata_cache.size_limit, Some(1 << 30));
+
+        let config: AppConfig = defaults
+            .merge(("parquet.file_metadata_cache.size_limit", 0))
+            .extract()?;
+        assert_eq!(config.parquet.file_metadata_cache.size_limit, None);
+        Ok(())
+    }
+
+    #[test]
     fn loads_iceberg_statistics_defaults_and_validates_values()
     -> Result<(), Box<dyn std::error::Error>> {
         let config: AppConfig = Figment::from(ConfigDefinition::new(APP_CONFIG))
@@ -1449,12 +1485,17 @@ mod tests {
             config.execution.iceberg_statistics,
             IcebergStatisticsConfig::default()
         );
+        assert!(!config.execution.iceberg_statistics.collect_on_write);
 
         let invalid = toml::from_str::<IcebergStatisticsConfig>(
             r#"
             puffin_ndv_max_row_drift = -0.1
             puffin_ndv_fallback_operations = ["append"]
             rewrite_data_files_mode = "auto"
+            collect_on_write = true
+            collect_on_write_min_rows = 10000
+            collect_on_write_max_columns = 64
+            collect_on_write_max_value_bytes = 16384
             "#,
         );
         assert!(invalid.is_err());
@@ -1464,6 +1505,10 @@ mod tests {
             puffin_ndv_max_row_drift = 0.25
             puffin_ndv_fallback_operations = ["append", "replace", "overwrite"]
             rewrite_data_files_mode = "refresh"
+            collect_on_write = true
+            collect_on_write_min_rows = 500
+            collect_on_write_max_columns = 32
+            collect_on_write_max_value_bytes = 4096
             "#,
         )?;
         assert_eq!(parsed.puffin_ndv_max_row_drift, 0.25);
@@ -1479,6 +1524,10 @@ mod tests {
             parsed.rewrite_data_files_mode,
             IcebergRewriteStatisticsMode::Refresh
         );
+        assert!(parsed.collect_on_write);
+        assert_eq!(parsed.collect_on_write_min_rows, 500);
+        assert_eq!(parsed.collect_on_write_max_columns, 32);
+        assert_eq!(parsed.collect_on_write_max_value_bytes, 4096);
         Ok(())
     }
 }

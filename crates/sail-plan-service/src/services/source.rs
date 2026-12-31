@@ -293,7 +293,7 @@ impl PinnedScanProvider for TableSourceScanAdapter {
             .build()?;
         let planner = DefaultPhysicalPlanner::default();
         let planning_context = PhysicalPlanningContext::default();
-        let plan = ListingPhysicalPlanner
+        let plan = ListingPhysicalPlanner::default()
             .plan_table_scan(&planner, &scan, state, &planning_context)
             .await?
             .ok_or_else(|| {

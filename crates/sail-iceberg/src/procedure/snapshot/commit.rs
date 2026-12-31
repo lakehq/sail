@@ -4,6 +4,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use object_store::path::Path;
+use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
@@ -454,15 +455,22 @@ pub(crate) async fn commit_snapshot_operation(
             let result = IcebergCatalogCommitCoordinator::new(ctx, table)
                 .commit(context, requirements, updates)
                 .await;
-            if let Err(DataFusionError::External(error)) = &result
-                && matches!(
-                    error.downcast_ref::<sail_catalog::error::CatalogError>(),
-                    Some(sail_catalog::error::CatalogError::CommitRejected(_))
-                )
-            {
-                cleanup.cleanup().await;
-            }
-            match result? {
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(DataFusionError::External(error))
+                    if matches!(
+                        error.downcast_ref::<sail_catalog::error::CatalogError>(),
+                        Some(sail_catalog::error::CatalogError::CommitRejected(_))
+                    ) =>
+                {
+                    cleanup.cleanup().await;
+                    // A task retry would resolve the procedure arguments again
+                    // and could publish a different snapshot for the same WAP ID.
+                    return Err(NonRetryableError::wrap(DataFusionError::External(error)));
+                }
+                Err(error) => return Err(error),
+            };
+            match outcome {
                 CatalogCommitOutcome::Committed(committed) => {
                     if is_expiration {
                         validate_expiration_response(

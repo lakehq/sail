@@ -164,17 +164,25 @@ def marker_group(item: pytest.Item, marker_name: str) -> str | None:
     return min(groups) if groups else None
 
 
+SUITE_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
+INTEGRATION_SUITE_PATTERN = re.compile(r"integration-[a-z0-9][a-z0-9-]*")
+
+
 def validate_suite_name(name: str) -> None:
-    if not isinstance(name, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) is None:
+    if not isinstance(name, str) or SUITE_NAME_PATTERN.fullmatch(name) is None:
         msg = f"Invalid suite name: {name!r}"
         raise pytest.UsageError(msg)
 
 
-def infer_suite(item: pytest.Item, path: Path) -> str:
+def ensure_integration_marker(item: pytest.Item, path: Path) -> None:
     if item.get_closest_marker("integration") is None and any(
         path.is_relative_to(prefix) for prefix in INTEGRATION_PATHS
     ):
         item.add_marker(pytest.mark.integration)
+
+
+def infer_suite(item: pytest.Item, path: Path) -> str:
+    ensure_integration_marker(item, path)
     if item.get_closest_marker("integration") is not None:
         return "integration-" + (marker_group(item, "integration") or path_group(path, INTEGRATION_GROUPS, "other"))
     if item.get_closest_marker("function") is not None:
@@ -187,6 +195,8 @@ def infer_suite(item: pytest.Item, path: Path) -> str:
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]):
     # The pre-yield phase runs before the pytest -m and -k selection hooks.
     for item in items:
+        path = relative_test_path(item.path.resolve())
+        ensure_integration_marker(item, path)
         names = set()
         for marker in item.iter_markers("suite"):
             name = marker.kwargs.get("name")
@@ -195,8 +205,17 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if len(names) > 1:
             msg = f"{item.nodeid}: conflicting suite markers: {', '.join(sorted(names))}"
             raise pytest.UsageError(msg)
-        if not names:
-            name = infer_suite(item, relative_test_path(item.path.resolve()))
+        if names:
+            name = next(iter(names))
+            is_integration = item.get_closest_marker("integration") is not None
+            if is_integration and INTEGRATION_SUITE_PATTERN.fullmatch(name) is None:
+                msg = f"{item.nodeid}: integration test must use an 'integration-' suite, got {name!r}"
+                raise pytest.UsageError(msg)
+            if not is_integration and name.startswith("integration-"):
+                msg = f"{item.nodeid}: non-integration test cannot use an 'integration-' suite, got {name!r}"
+                raise pytest.UsageError(msg)
+        else:
+            name = infer_suite(item, path)
             validate_suite_name(name)
             item.add_marker(pytest.mark.suite(name=name))
 

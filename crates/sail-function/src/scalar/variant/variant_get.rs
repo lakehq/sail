@@ -92,7 +92,9 @@ fn return_field_for_variant_get(name: &str, args: &ReturnFieldArgs) -> Result<Fi
     Ok(Arc::new(field))
 }
 
-// [CREDIT]: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/common/variant/src/main/java/org/apache/spark/types/variant/Variant.java#L266-L346
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/common/variant/src/main/java/org/apache/spark/types/variant/Variant.java#L266-L346
 pub(super) fn write_variant_json(
     value: Variant,
     timezone: &SparkZone,
@@ -149,6 +151,7 @@ pub(super) fn write_variant_json(
     }
     Ok(())
 }
+// SPDX-SnippetEnd
 
 fn write_json_float(out: &mut Vec<u8>, value: String, finite: bool) -> Result<()> {
     if finite {
@@ -500,7 +503,7 @@ impl ScalarUDFImpl for VariantGet {
 ///
 /// Supports Spark-compatible names first, then falls back to Arrow's `DataType::parse()`
 /// for full type coverage (e.g. `"Int64"`, `"Decimal128(10,2)"`).
-fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
+pub fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
     let lower = raw.to_lowercase();
     let trimmed = lower.trim();
 
@@ -558,7 +561,7 @@ fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
     }
 }
 
-fn spark_path_to_variant_path(path: &str, name: &str) -> Result<VariantPath<'static>> {
+pub fn spark_path_to_variant_path(path: &str, name: &str) -> Result<VariantPath<'static>> {
     spark_variant_path_parser()
         .parse(path)
         .into_result()
