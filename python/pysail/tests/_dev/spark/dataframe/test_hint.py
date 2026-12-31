@@ -545,6 +545,47 @@ def test_set_operation_propagates_left_hint_and_drops_right_hint(spark, hint_con
         assert "SortMergeJoinExec: join_type=LeftAnti" not in plan
 
 
+@pytest.mark.parametrize("case_sensitive", [False, True])
+def test_join_hint_matches_unicode_alias(spark, hint_config, case_sensitive):  # noqa: ARG001
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    try:
+        spark.conf.set(key, str(case_sensitive).lower())
+        query = "SELECT {} * FROM range(3) `ü` JOIN range(4) r ON `ü`.id = r.id"
+        result = spark.sql(query.format("/*+ MERGE(`Ü`) */"))
+        assert sorted(result.collect()) == [(0, 0), (1, 1), (2, 2)]
+        if not is_jvm_spark():
+            exact = spark.sql(query.format("/*+ MERGE(`ü`) */"))
+            unhinted = spark.sql(query.format(""))
+            expected = unhinted if case_sensitive else exact
+            assert normalize_plan_text(result._explain_string()) == normalize_plan_text(expected._explain_string())  # noqa: SLF001
+            assert normalize_plan_text(exact._explain_string()) != normalize_plan_text(unhinted._explain_string())  # noqa: SLF001
+    finally:
+        spark.conf.set(key, previous)
+
+
+@pytest.mark.parametrize(
+    ("inner", "condition"),
+    [("WHERE s.id = l.id", ""), ("", "ON l.id = r.id")],
+    ids=["correlated", "uncorrelated"],
+)
+@pytest.mark.yamlsnapshot(group="plan")
+def test_lateral_join_hint_scope(spark, hint_config, snapshot, inner, condition):  # noqa: ARG001
+    # Spark resolves the right input in a separate scope. The hint on l
+    # reaches the next join and the subquery supplies its own broadcast hint.
+    result = spark.sql(
+        f"""
+        SELECT /*+ MERGE(l, r) */ l.id AS a, r.id AS b, t.id AS c
+        FROM range(5) l
+        LEFT JOIN LATERAL (SELECT /*+ BROADCAST */ id FROM range(3) s {inner}) r {condition}
+        JOIN range(4) t ON l.id = t.id
+        """  # noqa: S608
+    )
+    assert sorted(result.collect()) == [(0, 0, 0), (1, 1, 1), (2, 2, 2), (3, None, 3)]
+    if not is_jvm_spark():
+        assert normalize_plan_text(result._explain_string()) == snapshot  # noqa: SLF001
+
+
 @pytest.mark.skipif(is_jvm_spark(), reason="Sail physical plans")
 def test_join_hint_scope_stops_at_unaliased_derived_table(spark, hint_tables):  # noqa: ARG001
     unaliased = spark.sql(

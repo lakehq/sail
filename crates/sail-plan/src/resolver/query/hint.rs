@@ -7,12 +7,13 @@ use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{Expr, Extension, LogicalPlan};
 use log::warn;
 use sail_common::spec;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_logical_plan::join_hint::{JoinHintNode, JoinStrategy};
 use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitionNode};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::{PlanResolverState, SetOpHintBarrier};
+use crate::resolver::state::PlanResolverState;
 use crate::streaming::rewriter::is_streaming_plan;
 
 impl PlanResolver<'_> {
@@ -164,23 +165,8 @@ impl PlanResolver<'_> {
             let inner = JoinHintNode::from_plan(&input)
                 .map(|hint| hint.input.as_ref())
                 .unwrap_or(&input);
-            let set_op_join = match inner {
-                LogicalPlan::Join(join) => Some(join),
-                LogicalPlan::Projection(projection) => {
-                    let child = JoinHintNode::from_plan(projection.input.as_ref())
-                        .map(|hint| hint.input.as_ref())
-                        .unwrap_or(projection.input.as_ref());
-                    match child {
-                        LogicalPlan::Join(join) => Some(join),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            if let Some(join) = set_op_join
-                && state.is_synthetic_set_op_join(join)
-            {
-                state.set_set_op_hint_barrier(join, SetOpHintBarrier::Both);
+            if let Some(join) = output_join(inner) {
+                state.block_join_hints(join);
             }
             return Ok(wrap(input, strategy));
         }
@@ -213,7 +199,7 @@ impl PlanResolver<'_> {
                             if self.config.case_sensitive {
                                 a.as_ref() == *b
                             } else {
-                                a.as_ref().eq_ignore_ascii_case(b)
+                                spark_case_insensitive_name_eq(a.as_ref(), b)
                             }
                         })
                 {
@@ -236,39 +222,14 @@ impl PlanResolver<'_> {
         ) -> datafusion_common::Result<LogicalPlan> {
             Ok(plan
                 .transform_down(|plan| {
-                    // Keep `LogicalPlan::Subquery` (used by correlated LATERAL) as the direct join
-                    // child so decorrelation still sees it, while only matching its outer alias.
-                    if let LogicalPlan::Subquery(mut query) = plan {
-                        let inner = Arc::unwrap_or_clone(query.subquery);
-                        let target = JoinHintNode::from_plan(&inner)
-                            .map(|hint| hint.input.as_ref())
-                            .unwrap_or(&inner);
-                        let found = match target {
-                            LogicalPlan::SubqueryAlias(alias) => {
-                                match_reference(state, &alias.alias, matched)
-                            }
-                            _ => false,
-                        };
-                        query.subquery =
-                            Arc::new(if found { wrap(inner, strategy) } else { inner });
-                        return Ok(Transformed::new(
-                            LogicalPlan::Subquery(query),
-                            found,
-                            TreeNodeRecursion::Jump,
-                        ));
-                    }
                     let outer_hint = JoinHintNode::from_plan(&plan);
                     let target = outer_hint.map(|hint| hint.input.as_ref()).unwrap_or(&plan);
-                    // INTERSECT / EXCEPT lower to a synthetic semi/anti join during resolution.
-                    // Match inside eligible branches so hints on deeper user joins still apply,
-                    // while lifting any top-level left-branch hint past the synthetic join and
-                    // discarding any top-level right-branch hint (matching Spark's
-                    // `EliminateResolvedHint`).
+                    // Spark propagates only the left input's strategy past set operations
+                    // and lateral joins. A lateral subquery resolves its own hints.
                     if let LogicalPlan::Join(join) = target
-                        && state.is_synthetic_set_op_join(join)
+                        && let Some(barrier) = state.join_hint_barrier(join)
                     {
-                        let barrier = state.set_op_hint_barrier(join);
-                        if barrier == SetOpHintBarrier::Both {
+                        if barrier.left && barrier.right {
                             return Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump));
                         }
                         let existing_strategy = outer_hint.map(|hint| hint.strategy);
@@ -279,7 +240,7 @@ impl PlanResolver<'_> {
                         let LogicalPlan::Join(mut join) = inner else {
                             unreachable!();
                         };
-                        let (left, left_hint) = if barrier == SetOpHintBarrier::LeftOnly {
+                        let (left, left_hint) = if barrier.left {
                             (Arc::unwrap_or_clone(join.left), None)
                         } else {
                             let left = apply_join_hint(
@@ -291,21 +252,23 @@ impl PlanResolver<'_> {
                             )?;
                             JoinHintNode::take_from_input(left)?
                         };
-                        let right = apply_join_hint(
-                            Arc::unwrap_or_clone(join.right),
-                            strategy,
-                            state,
-                            match_reference,
-                            matched,
-                        )?;
-                        let (right, right_hint) = JoinHintNode::take_from_input(right)?;
-                        if let Some(discarded) = right_hint {
-                            warn!(
-                                "Join hint {discarded:?} has no enclosing join in set operation input"
-                            );
-                        }
                         join.left = Arc::new(left);
-                        join.right = Arc::new(right);
+                        if !barrier.right {
+                            let right = apply_join_hint(
+                                Arc::unwrap_or_clone(join.right),
+                                strategy,
+                                state,
+                                match_reference,
+                                matched,
+                            )?;
+                            let (right, right_hint) = JoinHintNode::take_from_input(right)?;
+                            if let Some(discarded) = right_hint {
+                                warn!(
+                                    "Join hint {discarded:?} has no enclosing join in set operation input"
+                                );
+                            }
+                            join.right = Arc::new(right);
+                        }
                         let plan = LogicalPlan::Join(join);
                         let plan = match existing_strategy {
                             Some(existing) => JoinHintNode::wrap(plan, existing),
@@ -479,5 +442,46 @@ fn literal_partition_count(hint_name: &str, expr: &Expr) -> PlanResult<usize> {
         _ => Err(PlanError::analysis(format!(
             "{hint_name} hint partition count must be an integer"
         ))),
+    }
+}
+
+/// INTERSECT ALL, EXCEPT ALL and correlated lateral joins project their
+/// visible columns above the join that carries the hint.
+fn output_join(plan: &LogicalPlan) -> Option<&datafusion_expr::Join> {
+    let plan = if let LogicalPlan::Projection(projection) = plan {
+        JoinHintNode::from_plan(&projection.input)
+            .map(|hint| hint.input.as_ref())
+            .unwrap_or(&projection.input)
+    } else {
+        plan
+    };
+    match plan {
+        LogicalPlan::Join(join) => Some(join),
+        _ => None,
+    }
+}
+
+/// A hint on a relation can be overridden by name. A hint on an intervening
+/// operator (e.g. a filter) hides the relation below it from outer hints.
+pub(super) fn blocks_left_hint(plan: &LogicalPlan, state: &PlanResolverState) -> bool {
+    let mut current = plan;
+    loop {
+        if let Some(hint) = JoinHintNode::from_plan(current) {
+            let inner = hint.input.as_ref();
+            let is_relation = matches!(
+                inner,
+                LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_)
+            ) || state.hint_relation(inner).is_some();
+            if is_relation {
+                return false;
+            }
+            return output_join(inner)
+                .and_then(|join| state.join_hint_barrier(join))
+                .is_none();
+        }
+        match current.inputs().as_slice() {
+            [child] => current = child,
+            _ => return false,
+        }
     }
 }
