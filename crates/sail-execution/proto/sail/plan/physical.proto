@@ -102,7 +102,12 @@ message ExtendedPhysicalPlanNode {
     AvroSinkExecNode avro_sink = 85;
     IcebergStatisticsExecNode iceberg_statistics = 86;
     IcebergTableStatsExecNode iceberg_table_stats = 87;
+    SpillableHashJoinExecNode spillable_hash_join = 88;
   }
+}
+
+message SpillableHashJoinExecNode {
+  bytes inner = 1;
 }
 
 // The child is the native aggregate. Its flattened group masks lose the number of empty sets.

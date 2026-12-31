@@ -18,6 +18,7 @@ use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use sail_physical_plan::barrier::BarrierExec;
+use sail_physical_plan::spillable_hash_join::SpillableHashJoinExec;
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::plan::StageInputExec;
@@ -453,6 +454,7 @@ impl JobGraph {
 fn reads_inputs_in_fixed_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
     let children = plan.children();
     let known = plan.is::<HashJoinExec>()
+        || plan.is::<SpillableHashJoinExec>()
         || plan.is::<NestedLoopJoinExec>()
         || plan.is::<CrossJoinExec>()
         || plan.is::<PiecewiseMergeJoinExec>()

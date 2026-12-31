@@ -22,6 +22,7 @@ pub mod seeded_random;
 pub mod shared_cte;
 pub mod show_string;
 pub mod spark_partition_id;
+pub mod spillable_hash_join;
 pub mod streaming;
 pub mod tail;
 pub mod writer_input;
