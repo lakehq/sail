@@ -623,10 +623,14 @@ fn null_target_session_cast_types(to: &DataType, timezone: &str) -> Option<Neste
                     *sorted,
                 )
             };
+            let unmasked_out = build_map(kt.unmasked_out, vt.unmasked_out);
+            if !kt.timestamp_is_target && requires_nested_struct_cast(&unmasked_out, to) {
+                return None;
+            }
             Some(NestedSessionCastTypes {
                 pre_cast: build_map(kt.pre_cast, vt.pre_cast),
                 masked_ntz: build_map(kt.masked_ntz, vt.masked_ntz),
-                unmasked_out: build_map(kt.unmasked_out, vt.unmasked_out),
+                unmasked_out,
                 converted: false,
                 has_date: false,
                 has_int64_mask: kt.has_int64_mask || vt.has_int64_mask,

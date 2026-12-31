@@ -3073,3 +3073,266 @@ def test_map_zip_with_encoded_and_large_string_temporal_keys(spark, tmp_path):
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+def test_nested_constant_unblocking_and_time_precision_udf_harmonization(spark):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Havana")
+        for ansi in ("false", "true"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+
+            eq_unblock = [
+                r.id
+                for r in spark.sql(
+                    """
+                    SELECT id
+                    FROM (
+                        SELECT
+                            id,
+                            named_struct('x', CASE WHEN id = 0 THEN CAST(TIME '01:02:03' AS TIME) END) AS s_col
+                        FROM RANGE(3)
+                    )
+                    WHERE named_struct(
+                        'x',
+                        CAST(
+                            CASE
+                                WHEN named_struct('a', CASE WHEN 1 = 1 THEN 1 END)
+                                    = named_struct('a', CAST(NULL AS INT))
+                                THEN '09:09:09'
+                                ELSE '01:02:03'
+                            END AS TIME
+                        )
+                    ) = s_col
+                    ORDER BY id
+                    """
+                ).collect()
+            ]
+            assert eq_unblock == [0]
+
+            indf_unblock = [
+                r.id
+                for r in spark.sql(
+                    """
+                    SELECT id
+                    FROM (
+                        SELECT
+                            id,
+                            named_struct(
+                                'x',
+                                CASE
+                                    WHEN id = 0 THEN CAST(TIME '01:02:03.12' AS TIME(2))
+                                    WHEN id = 1 THEN CAST(NULL AS TIME(2))
+                                    ELSE CAST(TIME '04:05:06.78' AS TIME(2))
+                                END
+                            ) AS s_col
+                        FROM RANGE(3)
+                    )
+                    WHERE named_struct(
+                        'x',
+                        CAST(
+                            CASE
+                                WHEN named_struct('a', TRY_CAST('1' AS INT))
+                                    IS NOT DISTINCT FROM named_struct('a', CAST(NULL AS INT))
+                                THEN '09:09:09.99'
+                                ELSE '01:02:03.12'
+                            END AS TIME(2)
+                        )
+                    ) IS NOT DISTINCT FROM s_col
+                    ORDER BY id
+                    """
+                ).collect()
+            ]
+            assert indf_unblock == [0]
+
+            aliased_folded_proj = spark.sql(
+                """
+                SELECT
+                    typeof(s_proj) AS ty,
+                    CAST(s_proj AS STRING) AS val,
+                    transform(
+                        array(1, 2),
+                        ox -> array_contains(
+                            array(named_struct('a', TRY_CAST('1' AS INT), 'x', ox)),
+                            named_struct('a', CASE WHEN ox = 1 THEN 1 END, 'x', ox)
+                        )
+                    ) AS hof_ac
+                FROM (
+                    SELECT
+                        named_struct(
+                            'x',
+                            CAST(
+                                CASE
+                                    WHEN named_struct('a', CASE WHEN 1 = 1 THEN 1 END)
+                                        = named_struct('a', CAST(NULL AS INT))
+                                    THEN '09:09:09.99'
+                                    ELSE '01:02:03.12'
+                                END AS TIME(2)
+                            )
+                        ) AS s_proj
+                )
+                """
+            ).collect()[0]
+            assert tuple(aliased_folded_proj) == ("struct<x:time(2)>", "{01:02:03.12}", [True, False])
+
+            udf_rows = [
+                tuple(r)
+                for r in spark.sql(
+                    """
+                    WITH base_rows AS (
+                        SELECT
+                            id,
+                            CASE WHEN id = 0 THEN 1 WHEN id = 1 THEN 2 END AS nul_i,
+                            CASE
+                                WHEN id = 0 THEN CAST(TIME '09:15:30.12' AS TIME(2))
+                                WHEN id = 1 THEN CAST(TIME '09:15:30.45' AS TIME(2))
+                            END AS nul_t2
+                        FROM RANGE(3)
+                    ),
+                    computed AS (
+                        SELECT
+                            id,
+                            GREATEST(
+                                named_struct('a', TRY_CAST('1' AS INT), 't', TRY_CAST('09:15:30.12' AS TIME(2))),
+                                named_struct('a', COALESCE(nul_i, 0), 't', CAST(TIME '09:15:30.12' AS TIME(2)))
+                            ) AS gr,
+                            LEAST(
+                                named_struct('a', CASE WHEN 1 = 1 THEN 1 END, 't', TRY_CAST('09:15:30.12' AS TIME(2))),
+                                named_struct('a', COALESCE(nul_i, 0), 't', CAST(TIME '09:15:30.12' AS TIME(2)))
+                            ) AS ls,
+                            array_union(
+                                array(named_struct('a', TRY_CAST('1' AS INT), 't', TRY_CAST('09:15:30.12' AS TIME(2)))),
+                                array(named_struct('a', nul_i, 't', nul_t2))
+                            ) AS au,
+                            array_except(
+                                array(named_struct('a', TRY_CAST('1' AS INT), 't', TRY_CAST('09:15:30.12' AS TIME(2)))),
+                                array(named_struct('a', nul_i, 't', nul_t2))
+                            ) AS ae,
+                            concat(
+                                array(named_struct('a', CASE WHEN 1 = 1 THEN 1 END, 't', TRY_CAST('09:15:30.12' AS TIME(2)))),
+                                array(named_struct('a', nul_i, 't', nul_t2))
+                            ) AS cc,
+                            array_contains(
+                                array(named_struct('a', nul_i, 't', nul_t2)),
+                                named_struct('a', CASE WHEN 1 = 1 THEN 1 END, 't', TRY_CAST('09:15:30.12' AS TIME(2)))
+                            ) AS ac,
+                            array_append(
+                                array(named_struct('a', nul_i, 't', nul_t2)),
+                                named_struct('a', TRY_CAST('1' AS INT), 't', TRY_CAST('09:15:30.12' AS TIME(2)))
+                            ) AS aa,
+                            array_prepend(
+                                array(named_struct('a', nul_i, 't', nul_t2)),
+                                named_struct('a', CASE WHEN 1 = 1 THEN 1 END, 't', TRY_CAST('09:15:30.12' AS TIME(2)))
+                            ) AS ap,
+                            array_remove(
+                                array(array(nul_t2)),
+                                array(TRY_CAST('09:15:30.12' AS TIME(2)))
+                            ) AS ar,
+                            array_intersect(
+                                array(named_struct('a', CASE WHEN 1 = 1 THEN 1 END, 't', TRY_CAST('09:15:30.12' AS TIME(2)))),
+                                array(named_struct('a', nul_i, 't', nul_t2))
+                            ) AS ai,
+                            array_position(
+                                array(named_struct('a', nul_i, 't', nul_t2)),
+                                named_struct('a', TRY_CAST('1' AS INT), 't', TRY_CAST('09:15:30.12' AS TIME(2)))
+                            ) AS apos
+                        FROM base_rows
+                    )
+                    SELECT
+                        id,
+                        typeof(gr) AS gr_ty,
+                        CAST(gr AS STRING) AS gr_s,
+                        typeof(ls) AS ls_ty,
+                        CAST(ls AS STRING) AS ls_s,
+                        typeof(au) AS au_ty,
+                        size(au) AS au_sz,
+                        typeof(ae) AS ae_ty,
+                        size(ae) AS ae_sz,
+                        typeof(cc) AS cc_ty,
+                        CAST(cc AS STRING) AS cc_s,
+                        ac,
+                        typeof(aa) AS aa_ty,
+                        CAST(aa AS STRING) AS aa_s,
+                        size(ap) AS ap_sz,
+                        typeof(ar) AS ar_ty,
+                        size(ar) AS ar_sz,
+                        typeof(ai) AS ai_ty,
+                        size(ai) AS ai_sz,
+                        apos
+                    FROM computed
+                    ORDER BY id
+                    """
+                ).collect()
+            ]
+            assert udf_rows == [
+                (
+                    0,
+                    "struct<a:int,t:time(2)>",
+                    "{1, 09:15:30.12}",
+                    "struct<a:int,t:time(2)>",
+                    "{1, 09:15:30.12}",
+                    "array<struct<a:int,t:time(2)>>",
+                    1,
+                    "array<struct<a:int,t:time(2)>>",
+                    0,
+                    "array<struct<a:int,t:time(2)>>",
+                    "[{1, 09:15:30.12}, {1, 09:15:30.12}]",
+                    True,
+                    "array<struct<a:int,t:time(2)>>",
+                    "[{1, 09:15:30.12}, {1, 09:15:30.12}]",
+                    2,
+                    "array<array<time(2)>>",
+                    0,
+                    "array<struct<a:int,t:time(2)>>",
+                    1,
+                    1,
+                ),
+                (
+                    1,
+                    "struct<a:int,t:time(2)>",
+                    "{2, 09:15:30.12}",
+                    "struct<a:int,t:time(2)>",
+                    "{1, 09:15:30.12}",
+                    "array<struct<a:int,t:time(2)>>",
+                    2,
+                    "array<struct<a:int,t:time(2)>>",
+                    1,
+                    "array<struct<a:int,t:time(2)>>",
+                    "[{1, 09:15:30.12}, {2, 09:15:30.45}]",
+                    False,
+                    "array<struct<a:int,t:time(2)>>",
+                    "[{2, 09:15:30.45}, {1, 09:15:30.12}]",
+                    2,
+                    "array<array<time(2)>>",
+                    1,
+                    "array<struct<a:int,t:time(2)>>",
+                    0,
+                    0,
+                ),
+                (
+                    2,
+                    "struct<a:int,t:time(2)>",
+                    "{1, 09:15:30.12}",
+                    "struct<a:int,t:time(2)>",
+                    "{0, 09:15:30.12}",
+                    "array<struct<a:int,t:time(2)>>",
+                    2,
+                    "array<struct<a:int,t:time(2)>>",
+                    1,
+                    "array<struct<a:int,t:time(2)>>",
+                    "[{1, 09:15:30.12}, {null, null}]",
+                    False,
+                    "array<struct<a:int,t:time(2)>>",
+                    "[{null, null}, {1, 09:15:30.12}]",
+                    2,
+                    "array<array<time(2)>>",
+                    1,
+                    "array<struct<a:int,t:time(2)>>",
+                    0,
+                    0,
+                ),
+            ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
