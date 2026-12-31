@@ -63,7 +63,7 @@ The following environment variables are supported:
 
   The tenant ID used in OAuth flows.
 
-- `AZURE_STORAGE_AUTHORITY_HOST`, `AZURE_AUTHORITY_HOST`
+- `AZURE_STORAGE_AUTHORITY_HOST`, `AZURE_AUTHORITY_HOST` (HTTPS only)
 
   The authority host used in OAuth flows.
 

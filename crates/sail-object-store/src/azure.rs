@@ -393,6 +393,30 @@ fn parse_env_bool(value: &str) -> bool {
     )
 }
 
+fn validate_token_endpoint(endpoint: &str, authority: bool) -> object_store::Result<()> {
+    let valid = Url::parse(endpoint).is_ok_and(|url| {
+        // Only the in-process HTTP fixtures run without TLS. IMDS and MSI use
+        // their own endpoint configuration, independent of OAuth authorities.
+        let test_server = cfg!(test)
+            && url.scheme() == "http"
+            && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback());
+        (url.scheme() == "https" || test_server)
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && (!authority || url.query().is_none())
+    });
+    if !valid {
+        return Err(object_store::Error::Generic {
+            store: "MicrosoftAzure",
+            source: "OneLake OAuth authority or Fabric token service must be a valid HTTPS URL"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
 fn is_host_local_endpoint(endpoint: &str) -> bool {
     let Ok(url) = Url::parse(endpoint) else {
         return false;
@@ -853,6 +877,16 @@ impl OneLakeCredentialProvider {
             }
         };
 
+        match &source {
+            OneLakeTokenSource::ClientSecret { authority_host, .. }
+            | OneLakeTokenSource::WorkloadIdentity { authority_host, .. } => {
+                validate_token_endpoint(authority_host, true)?;
+            }
+            OneLakeTokenSource::FabricWorkload { service_url, .. } => {
+                validate_token_endpoint(service_url, false)?;
+            }
+            _ => {}
+        }
         let http_client =
             build_http_client(EXPLICIT_TOKEN_REQUEST_TIMEOUT, None, Some(env), false)?;
         Ok(Self {
@@ -1958,6 +1992,30 @@ mod tests {
             let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
             assert!(matches!(provider.source, OneLakeTokenSource::AzureCli(_)));
         }
+    }
+
+    #[test]
+    fn oauth_flows_validate_the_selected_authority_before_acquisition() {
+        for (kind, setting) in [
+            ("client_secret", "AZURE_CLIENT_SECRET"),
+            ("workload_identity", "AZURE_FEDERATED_TOKEN_FILE"),
+        ] {
+            for key in ["AZURE_STORAGE_AUTHORITY_HOST", "AZURE_AUTHORITY_HOST"] {
+                let mut env = HashMap::from([
+                    ("AZURE_CLIENT_ID".into(), "client".into()),
+                    ("AZURE_TENANT_ID".into(), "tenant".into()),
+                    (setting.into(), "fixture".into()),
+                    (key.into(), "http://example.org".into()),
+                ]);
+                assert!(OneLakeCredentialProvider::from_env_map(&env).is_err());
+                env.insert("AZURE_CREDENTIAL_TYPE".into(), kind.into());
+                assert!(OneLakeCredentialProvider::from_env_map(&env).is_err());
+                env.insert(key.into(), "https://example.org/".into());
+                assert!(OneLakeCredentialProvider::from_env_map(&env).is_ok());
+            }
+        }
+        assert!(validate_token_endpoint("http://example.org/token", false).is_err());
+        assert!(validate_token_endpoint("https://example.org/token", false).is_ok());
     }
 
     #[tokio::test]
