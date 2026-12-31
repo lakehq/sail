@@ -19,7 +19,7 @@ use url::Url;
 use super::arguments::{optional_bool, optional_i32, optional_string, optional_string_map};
 use super::expire_snapshots::{
     MAX_DELETE_CONCURRENCY, MAX_PATHS, OrphanPrefixes, checked_metadata_pointer, checked_path,
-    gc_enabled, onelake_orphan_path, referenced_table_paths,
+    gc_enabled, referenced_table_paths,
 };
 use super::table::ProcedureTable;
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
@@ -201,8 +201,6 @@ async fn view_candidates(
 struct MetadataPointer {
     raw: Option<String>,
     path: Path,
-    // HTTPS includes the workspace in the key, while ABFS and WASB bind it in the client.
-    alias_read_path: Option<Path>,
 }
 
 impl MetadataPointer {
@@ -213,7 +211,7 @@ impl MetadataPointer {
             &ctx.runtime_env(),
             &store.base,
             self.raw.as_deref(),
-            self.alias_read_path.as_ref().unwrap_or(&self.path).as_ref(),
+            self.path.as_ref(),
         )
         .await
     }
@@ -246,29 +244,16 @@ async fn current_pointer(
         Ok(MetadataPointer {
             raw: None,
             path: Path::parse(path)?,
-            alias_read_path: None,
         })
     } else {
         let pointer = metadata_location_from_properties(&fresh.status.display_properties)
             .ok_or_else(|| {
                 DataFusionError::Plan("Missing authoritative Iceberg metadata pointer".into())
             })?;
-        let file = crate::utils::parse_absolute_url(&pointer);
-        let (path, alias_read_path) = if let Some(file) = file
-            && let Some(path) = onelake_orphan_path(store, url, &file, &pointer)?
-        {
-            // Validate literal and registered keys in the pointer's original namespace.
-            (
-                path,
-                Some(checked_metadata_pointer(store, &file, &pointer)?),
-            )
-        } else {
-            (checked_metadata_pointer(store, url, &pointer)?, None)
-        };
+        let path = checked_metadata_pointer(store, url, &pointer)?;
         Ok(MetadataPointer {
             raw: Some(pointer),
             path,
-            alias_read_path,
         })
     }
 }
@@ -410,8 +395,7 @@ pub(super) async fn execute(
     // ObjectStore::list already performs flat prefix listing rather than hierarchical walks.
     let _prefix_listing = optional_bool(invocation, "prefix_listing")?;
     let stream_results = optional_bool(invocation, "stream_results")?.unwrap_or(false);
-    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?
-        .with_registry(Arc::clone(&ctx.runtime_env().object_store_registry));
+    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?;
     let prefix = match optional_string(invocation, "location")? {
         Some(location) => listing_path(&prefixes, &store, url, &location)?,
         None => store.prefix_path.clone(),
@@ -461,20 +445,14 @@ pub(super) async fn execute(
             .map(|entry| &entry.metadata_file),
     ) {
         let location = crate::utils::parse_absolute_url(raw);
-        if let Some(location) = &location
-            && let Some(path) = onelake_orphan_path(&store, url, location, raw)?
+        let path = checked_path(&store, location.as_ref().unwrap_or(url), raw)?;
+        if location
+            .as_ref()
+            .is_none_or(|location| prefixes.matches(url, raw, location))
         {
             reachable.insert(path);
         } else {
-            let path = checked_path(&store, location.as_ref().unwrap_or(url), raw)?;
-            if location
-                .as_ref()
-                .is_none_or(|location| prefixes.matches(url, raw, location))
-            {
-                reachable.insert(path);
-            } else {
-                conflicts.insert(path);
-            }
+            conflicts.insert(path);
         }
         if reachable.len() + conflicts.len() > MAX_PATHS {
             return plan_err!("Orphan file inventory exceeds {MAX_PATHS} physical paths");
@@ -630,6 +608,11 @@ async fn listed_candidates(
         .map(|field| field.name.as_str())
         .collect();
 
+    let authority = if url.scheme() == "file" && url.host_str().is_none() {
+        "file:"
+    } else {
+        &url[..url::Position::BeforePath]
+    };
     let mut candidates = vec![];
     let mut listing = store.base.list(Some(prefix));
     while let Some(object) = listing.try_next().await? {
@@ -654,14 +637,9 @@ async fn listed_candidates(
                     "Orphan file scan exceeds the coordinator limit of {MAX_PATHS} candidates"
                 );
             }
-            let location = if url.scheme() == "file" && url.host_str().is_none() {
-                format!("file:/{}", object.location)
-            } else {
-                crate::io::listed_file_uri(url, &object.location)?
-            };
             candidates.push(Candidate {
                 path: object.location.clone(),
-                location,
+                location: format!("{authority}/{}", object.location),
                 listed: Some(object),
             });
         }
@@ -1327,12 +1305,7 @@ mod tests {
         }
     }
 
-    const S3_TABLE: &str = "s3://bucket/table";
-
     async fn setup_pointer_orphan_fixture(
-        table_location: &str,
-        pointer_location: &str,
-        reference_location: &str,
         marker: &'static str,
         advance_on_get: Option<String>,
     ) -> (
@@ -1345,10 +1318,8 @@ mod tests {
         use datafusion::prelude::{SessionConfig, SessionContext};
         use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
 
-        let url = Url::parse(&format!("{table_location}/")).expect("url");
-        let table_location = table_location.to_string();
-        let prefix = crate::utils::url_to_object_path(&url).expect("prefix");
-        let key = |rel: &str| Path::parse(format!("{prefix}/{rel}")).expect("key");
+        let url = Url::parse("s3://bucket/table/").expect("url");
+        let table_location = "s3://bucket/table".to_string();
         let now = chrono::Utc::now();
         let old_ts = now - chrono::Duration::days(5);
         let recent_ts = now - chrono::Duration::hours(2);
@@ -1357,15 +1328,21 @@ mod tests {
         let aged = Arc::new(AgedObjectStore {
             inner: InMemory::new(),
             timestamps: std::sync::Mutex::new(std::collections::HashMap::from([
-                (key("data/live.parquet"), old_ts),
-                (key("data/orphan.parquet"), old_ts),
-                (key("data/recent-orphan.parquet"), recent_ts),
-                (key("metadata/m1.avro"), old_ts),
-                (key("metadata/list-1.avro"), old_ts),
-                (key("metadata/00000-prev.metadata.json"), old_ts),
-                (key("metadata/00001-curr.metadata.json"), old_ts),
-                (key("metadata/orphan.metadata.json"), old_ts),
-                (key("metadata/v9.metadata.json"), old_ts),
+                (Path::from("table/data/live.parquet"), old_ts),
+                (Path::from("table/data/orphan.parquet"), old_ts),
+                (Path::from("table/data/recent-orphan.parquet"), recent_ts),
+                (Path::from("table/metadata/m1.avro"), old_ts),
+                (Path::from("table/metadata/list-1.avro"), old_ts),
+                (
+                    Path::from("table/metadata/00000-prev.metadata.json"),
+                    old_ts,
+                ),
+                (
+                    Path::from("table/metadata/00001-curr.metadata.json"),
+                    old_ts,
+                ),
+                (Path::from("table/metadata/orphan.metadata.json"), old_ts),
+                (Path::from("table/metadata/v9.metadata.json"), old_ts),
             ])),
         });
         let base: Arc<dyn ObjectStore> = aged.clone();
@@ -1385,11 +1362,11 @@ mod tests {
             ),
         );
         let mut manifest_entry = entry(1, FormatVersion::V2);
-        manifest_entry.data_file.file_path = format!("{reference_location}/data/live.parquet");
+        manifest_entry.data_file.file_path = "s3://bucket/table/data/live.parquet".into();
         writer.add_entry(manifest_entry);
         let manifest_bytes = writer.to_avro_bytes_v2().expect("manifest");
         let mut descriptor = writer
-            .into_manifest_file(format!("{reference_location}/metadata/m1.avro"), 0, 10)
+            .into_manifest_file("s3://bucket/table/metadata/m1.avro".into(), 0, 10)
             .expect("descriptor");
         descriptor.manifest_length = manifest_bytes.len() as i64;
         store
@@ -1433,7 +1410,7 @@ mod tests {
         let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
             "format-version": 2,
             "table-uuid": "00000000-0000-0000-0000-000000000099",
-            "location": table_location,
+            "location": "s3://bucket/table",
             "last-sequence-number": 1,
             "last-updated-ms": 1000,
             "last-column-id": 0,
@@ -1449,16 +1426,16 @@ mod tests {
                 "snapshot-id": 10,
                 "sequence-number": 1,
                 "timestamp-ms": 100,
-                "manifest-list": format!("{reference_location}/metadata/list-1.avro"),
+                "manifest-list": "s3://bucket/table/metadata/list-1.avro",
                 "summary": {"operation": "append"}
             }],
             "metadata-log": [{
                 "timestamp-ms": 500,
-                "metadata-file": format!("{reference_location}/metadata/00000-prev.metadata.json")
+                "metadata-file": "s3://bucket/table/metadata/00000-prev.metadata.json"
             }]
         }))
         .expect("metadata");
-        let pointer = format!("{pointer_location}/metadata/00001-curr.metadata.json");
+        let pointer = "s3://bucket/table/metadata/00001-curr.metadata.json".to_string();
         store
             .prefixed
             .put(
@@ -1538,386 +1515,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_orphan_files_reads_configured_aliases_from_the_table_store() {
-        for references in [
-            "s3://alias/table",
-            "s3a://alias/table",
-            "custom://bucket/table",
-        ] {
-            let (store, ctx, table, url, cutoff_us) =
-                setup_pointer_orphan_fixture(S3_TABLE, S3_TABLE, references, "table_type", None)
-                    .await;
-            // Only the table store contains the manifest list and manifest.
-            let mut invocation = orphan_invocation(cutoff_us, false);
-            invocation.arguments[6] =
-                LakeProcedureValue::StringMap(BTreeMap::from([("custom".into(), "s3".into())]));
-            invocation.arguments[7] =
-                LakeProcedureValue::StringMap(BTreeMap::from([("alias".into(), "bucket".into())]));
-            let deleted = execute(&ctx, &table, &url, &invocation, None)
-                .await
-                .expect("remove only orphans");
-            assert_eq!(
-                orphan_paths(&deleted),
-                vec![
-                    "s3://bucket/table/data/orphan.parquet",
-                    "s3://bucket/table/metadata/orphan.metadata.json",
-                    "s3://bucket/table/metadata/v9.metadata.json",
-                ]
-            );
-            for rel in [
-                "data/live.parquet",
-                "metadata/list-1.avro",
-                "metadata/m1.avro",
-            ] {
-                store
-                    .inner
-                    .head(&Path::from(format!("table/{rel}")))
-                    .await
-                    .expect("live file");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_orphan_files_preserves_mixed_onelake_references() {
-        let abfs = "abfss://My%20Workspace%2520@onelake.dfs.fabric.microsoft.com/lake/table";
-        let https = "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/table";
-        let wasb = "wasbs://My%20Workspace%2520@onelake.blob.fabric.microsoft.com/lake/table";
-        let azure_prefix = "lake/table";
-        let https_prefix = "My Workspace%20/lake/table";
-        let id = "00000000-0000-0000-0000-000000000001";
-        let dfs = format!("https://onelake.dfs.fabric.microsoft.com/{id}/lake/table");
-        let blob = format!("https://onelake.blob.fabric.microsoft.com/{id}/lake/table");
-        let guid_prefix = format!("{id}/lake/table");
-        for (root, references, prefix, read_prefix) in [
-            (
-                dfs.as_str(),
-                blob.as_str(),
-                guid_prefix.as_str(),
-                guid_prefix.as_str(),
-            ),
-            (abfs, https, azure_prefix, https_prefix),
-            (https, abfs, https_prefix, azure_prefix),
-            (abfs, wasb, azure_prefix, azure_prefix),
-        ] {
-            let (store, ctx, table, url, cutoff_us) =
-                setup_pointer_orphan_fixture(root, references, references, "table_type", None)
-                    .await;
-            // The listing and reference clients see the same files under their own keys.
-            let reader = Arc::new(crate::io::test_store::TestStore::new(Arc::new(
-                InMemory::new(),
-            )));
-            for rel in [
-                "metadata/00001-curr.metadata.json",
-                "metadata/list-1.avro",
-                "metadata/m1.avro",
-            ] {
-                let listed = Path::parse(format!("{prefix}/{rel}")).expect("listed key");
-                let referenced = Path::parse(format!("{read_prefix}/{rel}")).expect("read key");
-                let bytes = store
-                    .inner
-                    .get(&listed)
-                    .await
-                    .expect("get")
-                    .bytes()
-                    .await
-                    .expect("bytes");
-                reader.put(&referenced, bytes.into()).await.expect("put");
-            }
-            ctx.runtime_env().register_object_store(
-                &Url::parse(references).expect("reference URL"),
-                reader.clone(),
-            );
-            let deleted = execute(
-                &ctx,
-                &table,
-                &url,
-                &orphan_invocation(cutoff_us, false),
-                None,
-            )
-            .await
-            .expect("remove only orphans");
-            assert_eq!(
-                *reader.gets.lock().expect("read counts"),
-                std::collections::HashMap::from([
-                    (
-                        format!("{read_prefix}/metadata/00001-curr.metadata.json"),
-                        2
-                    ),
-                    (format!("{read_prefix}/metadata/list-1.avro"), 1),
-                    (format!("{read_prefix}/metadata/m1.avro"), 1),
-                ])
-            );
-            assert_eq!(
-                orphan_paths(&deleted),
-                vec![
-                    format!("{root}/data/orphan.parquet"),
-                    format!("{root}/metadata/orphan.metadata.json"),
-                    format!("{root}/metadata/v9.metadata.json"),
-                ]
-            );
-            for rel in [
-                "data/live.parquet",
-                "metadata/m1.avro",
-                "metadata/list-1.avro",
-                "metadata/00000-prev.metadata.json",
-                "metadata/00001-curr.metadata.json",
-            ] {
-                let key = Path::parse(format!("{prefix}/{rel}")).expect("live key");
-                store.inner.head(&key).await.expect("live file");
-            }
-            let orphan = Path::parse(format!("{prefix}/data/orphan.parquet")).expect("orphan key");
-            assert!(matches!(
-                store.inner.head(&orphan).await,
-                Err(object_store::Error::NotFound { .. })
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_orphan_files_https_onelake_handles_sibling_and_explicit_locations() {
-        let root = "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/table";
-        let (store, ctx, table, url, cutoff_us) =
-            setup_pointer_orphan_fixture(root, root, root, "table_type", None).await;
-        let old_ts = chrono::Utc::now() - chrono::Duration::days(5);
-        let decoded_ws = "My Workspace%20";
-        let store_ctx =
-            StoreContext::new(Arc::clone(&store) as Arc<dyn ObjectStore>, &url).expect("store");
-        let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
-            "format-version": 2,
-            "table-uuid": "00000000-0000-0000-0000-000000000099",
-            "location": root,
-            "last-sequence-number": 0,
-            "last-updated-ms": 1000,
-            "last-column-id": 0,
-            "current-schema-id": 0,
-            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
-            "default-spec-id": 0,
-            "partition-specs": [{"spec-id": 0, "fields": []}],
-            "last-partition-id": 999,
-            "default-sort-order-id": 0,
-            "sort-orders": [{"order-id": 0, "fields": []}]
-        }))
-        .expect("metadata");
-
-        // Populate sibling directory (`other_data`), prefix-colliding sibling (`table_data`),
-        // and a workspace-prefix-colliding directory (`My Workspace%20_other`).
-        for rel in [
-            "lake/other_data/live.parquet",
-            "lake/other_data/orphan.parquet",
-            "lake/table_data/live.parquet",
-            "lake/table_data/orphan.parquet",
-        ] {
-            let key = Path::parse(format!("{decoded_ws}/{rel}")).expect("sibling key");
-            store
-                .timestamps
-                .lock()
-                .expect("timestamps")
-                .insert(key.clone(), old_ts);
-            store
-                .inner
-                .put(&key, b"payload".to_vec().into())
-                .await
-                .expect("put sibling");
-        }
-        let other_ws_key =
-            Path::parse("My Workspace%20_other/lake/table/orphan.parquet").expect("other ws key");
-        store
-            .timestamps
-            .lock()
-            .expect("timestamps")
-            .insert(other_ws_key.clone(), old_ts);
-        store
-            .inner
-            .put(&other_ws_key, b"payload".to_vec().into())
-            .await
-            .expect("put other ws");
-
-        let cutoff_ms = cutoff_us.div_euclid(1000);
-        for (dir, expected_uri) in [
-            (
-                "lake/other_data",
-                "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/other_data/orphan.parquet",
-            ),
-            (
-                "lake/table_data",
-                "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/table_data/orphan.parquet",
-            ),
-        ] {
-            let prefix = Path::parse(format!("{decoded_ws}/{dir}")).expect("prefix");
-            let reachable =
-                HashSet::from([
-                    Path::parse(format!("{decoded_ws}/{dir}/live.parquet")).expect("live")
-                ]);
-            let candidates =
-                listed_candidates(&url, &store_ctx, &metadata, &prefix, &reachable, cutoff_ms)
-                    .await
-                    .expect("sibling listing");
-            let locations: Vec<&str> = candidates.iter().map(|c| c.location.as_str()).collect();
-            assert_eq!(locations, vec![expected_uri]);
-        }
-
-        // Segment-boundary check rejects workspace-prefix collisions.
-        let colliding_ws_prefix =
-            Path::parse("My Workspace%20_other/lake/table").expect("colliding prefix");
-        let err = listed_candidates(
-            &url,
-            &store_ctx,
-            &metadata,
-            &colliding_ws_prefix,
-            &HashSet::new(),
-            cutoff_ms,
-        )
-        .await
-        .err()
-        .expect("workspace prefix collision must fail");
-        assert!(
-            matches!(err, DataFusionError::Plan(ref msg) if msg.contains("workspace")),
-            "{err}"
-        );
-
-        // Explicit `location` inside the table directory deletes only matching orphans,
-        // preserves original workspace encoding, and leaves live files and other dirs intact.
-        let mut invocation = orphan_invocation(cutoff_us, false);
-        invocation.arguments[2] = LakeProcedureValue::Utf8(format!("{root}/data"));
-        let deleted = execute(&ctx, &table, &url, &invocation, None)
-            .await
-            .expect("explicit location orphan cleanup");
-        assert_eq!(
-            orphan_paths(&deleted),
-            vec![format!("{root}/data/orphan.parquet")]
-        );
-        assert!(matches!(
-            store
-                .inner
-                .head(
-                    &Path::parse(format!("{decoded_ws}/lake/table/data/orphan.parquet"))
-                        .expect("orphan key")
-                )
-                .await,
-            Err(object_store::Error::NotFound { .. })
-        ));
-        for kept in [
-            "lake/table/data/live.parquet",
-            "lake/table/metadata/orphan.metadata.json",
-            "lake/other_data/live.parquet",
-            "lake/table_data/live.parquet",
-        ] {
-            store
-                .inner
-                .head(&Path::parse(format!("{decoded_ws}/{kept}")).expect("kept key"))
-                .await
-                .expect("kept file");
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_orphan_files_rejects_same_host_onelake_workspace_aliases() {
-        let root = "https://onelake.blob.fabric.microsoft.com/My%20Workspace/lake/table";
-        let id = "00000000-0000-0000-0000-000000000001";
-        let references = format!("https://onelake.blob.fabric.microsoft.com/{id}/lake/table");
-        let (store, ctx, table, url, cutoff_us) =
-            setup_pointer_orphan_fixture(root, root, &references, "table_type", None).await;
-        // Both spellings can be readable even though listing uses only the friendly name.
-        for rel in [
-            "metadata/list-1.avro",
-            "metadata/m1.avro",
-            "data/live.parquet",
-        ] {
-            let source = Path::parse(format!("My Workspace/lake/table/{rel}")).expect("source");
-            let alias = Path::parse(format!("{id}/lake/table/{rel}")).expect("alias");
-            store.inner.copy(&source, &alias).await.expect("copy");
-        }
-        let error = execute(
-            &ctx,
-            &table,
-            &url,
-            &orphan_invocation(cutoff_us, false),
-            None,
-        )
-        .await
-        .expect_err("workspace equivalence is unknown");
-        assert!(
-            matches!(error, DataFusionError::Plan(ref msg) if msg.contains("workspace")),
-            "{error}"
-        );
-        for rel in [
-            "metadata/list-1.avro",
-            "metadata/m1.avro",
-            "data/live.parquet",
-            "data/orphan.parquet",
-        ] {
-            let key = Path::parse(format!("My Workspace/lake/table/{rel}")).expect("key");
-            store.inner.head(&key).await.expect("no files removed");
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_orphan_files_rejects_ambiguous_onelake_pointers() {
-        let root = "abfss://ws@onelake.dfs.fabric.microsoft.com/lake/table";
-        for pointer in [
-            "abfss://ws@onelake.dfs.fabric.microsoft.com/00000000-0000-0000-0000-000000000002/table",
-            "https://onelake.blob.fabric.microsoft.com/ws/00000000-0000-0000-0000-000000000002/table",
-            "abfss://00000000-0000-0000-0000-000000000001@onelake.dfs.fabric.microsoft.com/lake/table",
-            "https://onelake.blob.fabric.microsoft.com/other/lake/table",
-            "https://onelake.blob.fabric.microsoft.com/ws/lake/new metadata",
-        ] {
-            let (store, ctx, table, url, cutoff_us) =
-                setup_pointer_orphan_fixture(root, pointer, root, "table_type", None).await;
-            let error = execute(
-                &ctx,
-                &table,
-                &url,
-                &orphan_invocation(cutoff_us, false),
-                None,
-            )
-            .await
-            .expect_err("reject ambiguous pointer before reading");
-            assert!(
-                matches!(error, DataFusionError::Plan(ref message)
-                    if message.contains("workspace") || message.contains("Ambiguous Iceberg metadata pointer")),
-                "{error}"
-            );
-            store
-                .inner
-                .head(&Path::from("lake/table/data/orphan.parquet"))
-                .await
-                .expect("no files removed");
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_orphan_files_aborts_on_ambiguous_onelake_workspace() {
-        let root = "abfss://ws@onelake.dfs.fabric.microsoft.com/lake/table";
-        for references in [
-            "abfss://ws@onelake.dfs.fabric.microsoft.com/00000000-0000-0000-0000-000000000002/table",
-            "https://onelake.blob.fabric.microsoft.com/ws/00000000-0000-0000-0000-000000000002/table",
-            "https://onelake.blob.fabric.microsoft.com/other/lake/table",
-            "https://other.blob.fabric.microsoft.com/ws/lake/table",
-        ] {
-            let (store, ctx, table, url, cutoff_us) =
-                setup_pointer_orphan_fixture(root, root, references, "table_type", None).await;
-            let error = execute(
-                &ctx,
-                &table,
-                &url,
-                &orphan_invocation(cutoff_us, false),
-                None,
-            )
-            .await
-            .expect_err("ambiguous workspace must abort cleanup");
-            assert!(matches!(error, DataFusionError::Plan(_)));
-            for rel in ["live.parquet", "orphan.parquet"] {
-                let key = Path::from(format!("lake/table/data/{rel}"));
-                store.inner.head(&key).await.expect("no files removed");
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn remove_orphan_files_succeeds_on_pointer_authoritative_catalog() {
         let (store, ctx, table, url, cutoff_us) =
-            setup_pointer_orphan_fixture(S3_TABLE, S3_TABLE, S3_TABLE, "table_type", None).await;
+            setup_pointer_orphan_fixture("table_type", None).await;
         assert_eq!(
             table.lakehouse_table().expect("ctx").commit,
             CommitAuthority::IcebergMetadataLocationCas
@@ -2041,9 +1641,6 @@ mod tests {
     #[tokio::test]
     async fn remove_orphan_files_aborts_on_concurrent_pointer_update() {
         let (store, ctx, table, url, cutoff_us) = setup_pointer_orphan_fixture(
-            S3_TABLE,
-            S3_TABLE,
-            S3_TABLE,
             "table_type",
             Some("s3://bucket/table/metadata/00002-concurrent.metadata.json".into()),
         )
@@ -2083,8 +1680,7 @@ mod tests {
     #[tokio::test]
     async fn remove_orphan_files_rejects_classification_only_registration() {
         let (store, ctx, table, url, cutoff_us) =
-            setup_pointer_orphan_fixture(S3_TABLE, S3_TABLE, S3_TABLE, "classification", None)
-                .await;
+            setup_pointer_orphan_fixture("classification", None).await;
         let error = execute(
             &ctx,
             &table,

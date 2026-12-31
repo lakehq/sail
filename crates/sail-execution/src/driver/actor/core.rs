@@ -180,9 +180,6 @@ impl Actor for DriverActor {
                 access_cleanups,
                 result,
             } => self.handle_execute_job(ctx, plan, context, access_cleanups, result),
-            DriverMessage::ConditionalTableCreated { job_id } => {
-                self.handle_conditional_table_created(ctx, job_id)
-            }
             DriverMessage::CleanUpJob { job_id, outcome } => {
                 self.handle_clean_up_job(ctx, job_id, outcome)
             }

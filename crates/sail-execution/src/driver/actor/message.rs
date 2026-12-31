@@ -76,9 +76,6 @@ pub enum DriverMessage {
         access_cleanups: Vec<TableAccessCleanup>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     },
-    ConditionalTableCreated {
-        job_id: JobId,
-    },
     CleanUpJob {
         job_id: JobId,
         outcome: JobOutputOutcome,
@@ -180,7 +177,6 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::ProbeIdleWorker { .. } => "ProbeIdleWorker",
             DriverMessage::ProbeLostWorker { .. } => "ProbeLostWorker",
             DriverMessage::ExecuteJob { .. } => "ExecuteJob",
-            DriverMessage::ConditionalTableCreated { .. } => "ConditionalTableCreated",
             DriverMessage::CleanUpJob { .. } => "CleanUpJob",
             DriverMessage::UpdateTask { .. } => "UpdateTask",
             DriverMessage::ProbePendingTask { .. } => "ProbePendingTask",
@@ -242,8 +238,7 @@ impl SpanAssociation for DriverMessage {
                 access_cleanups: _,
                 result: _,
             } => {}
-            DriverMessage::ConditionalTableCreated { job_id }
-            | DriverMessage::CleanUpJob { job_id, .. } => {
+            DriverMessage::CleanUpJob { job_id, .. } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
             }
             DriverMessage::UpdateTask {

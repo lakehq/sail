@@ -182,7 +182,7 @@ pub(super) async fn execute(
     }
 
     let snapshots = resolve_changelog_snapshots(&metadata, &options)?;
-    let root = crate::table::metadata_root_override(table_url, &metadata.location);
+    let root = crate::table::metadata_root_on_other_authority(table_url, &metadata.location);
     let scan = IcebergChangelogScan::try_new(
         root.as_ref().unwrap_or(table_url).as_str(),
         &metadata,

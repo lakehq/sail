@@ -597,7 +597,11 @@ impl AddFiles {
                             }
                             Err(error) => return Err(error),
                         };
-                        let file_path = crate::io::listed_file_uri(&source_url, &object.location)?;
+                        let file_path = format!(
+                            "{}/{}",
+                            &source_url[..url::Position::BeforePath],
+                            object.location
+                        );
                         Ok::<_, DataFusionError>(Some(DataFile {
                             content: DataContentType::Data,
                             file_path,

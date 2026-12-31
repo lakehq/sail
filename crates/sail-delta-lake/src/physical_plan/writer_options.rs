@@ -33,9 +33,6 @@ pub struct DeltaWriterExecOptions {
     pub session_parquet_writer_version: Option<String>,
     #[serde(default)]
     pub session_string_prefix_length: Option<String>,
-    /// Check for a concurrent version-zero commit before writing any data files.
-    #[serde(default)]
-    pub discover_existing: bool,
     pub merge_schema: bool,
     pub change_data: bool,
     /// The planner added row-level operation tags or source counts to the input.
@@ -116,7 +113,6 @@ impl DeltaWriterExecOptions {
             session_string_prefix_length: include_session_parquet_settings
                 .then_some(options.session_string_prefix_length)
                 .flatten(),
-            discover_existing: false,
             merge_schema: options.merge_schema,
             change_data: false,
             row_level_command: None,
@@ -239,7 +235,6 @@ mod tests {
             parquet_writer_version: None,
             session_parquet_writer_version: None,
             session_string_prefix_length: None,
-            discover_existing: true,
             merge_schema: false,
             change_data: false,
             row_level_command: None,
@@ -274,7 +269,6 @@ mod tests {
                 opts.max_records_per_file = limit;
                 let encoded = serde_json::to_string(&opts).unwrap();
                 let decoded: DeltaWriterExecOptions = serde_json::from_str(&encoded).unwrap();
-                assert!(decoded.discover_existing);
                 assert_eq!(decoded.compression, codec);
                 assert_eq!(decoded.max_records_per_file, limit);
             }
@@ -289,7 +283,6 @@ mod tests {
             "replace_where": null
         });
         let decoded: DeltaWriterExecOptions = serde_json::from_value(minimal).unwrap();
-        assert!(!decoded.discover_existing);
         assert_eq!(decoded.compression, DeltaCompressionCodec::Snappy);
         assert_eq!(decoded.max_records_per_file, None);
     }

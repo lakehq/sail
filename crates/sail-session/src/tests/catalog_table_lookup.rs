@@ -70,8 +70,6 @@ struct SnapshotCatalogProvider {
     /// Whether the catalog ratifies the commits of its managed Delta Lake tables, as Unity
     /// Catalog does.
     ratifies_delta_commits: AtomicBool,
-    /// The catalog accepts REST commits without supporting staged creation.
-    iceberg_rest_commits: bool,
     /// The latest version of each table that the catalog ratified, which is 0 by default.
     ratified_version: AtomicI64,
     /// The requests for the commits that the catalog ratified.
@@ -110,7 +108,6 @@ impl SnapshotCatalogProvider {
             session_local: false,
             on_request: Mutex::new(vec![]),
             ratifies_delta_commits: AtomicBool::new(false),
-            iceberg_rest_commits: false,
             ratified_version: AtomicI64::new(0),
             ratified_commit_requests: AtomicUsize::new(0),
             database_lookups: AtomicUsize::new(0),
@@ -142,8 +139,6 @@ impl CatalogProvider for SnapshotCatalogProvider {
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         if self.ratifies_delta_commits.load(Ordering::SeqCst) {
             vec![LakehouseCapability::DeltaRatifiedCommits]
-        } else if self.iceberg_rest_commits {
-            vec![LakehouseCapability::IcebergRestCommit]
         } else {
             vec![]
         }
@@ -207,19 +202,7 @@ impl CatalogProvider for SnapshotCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        let write = options.is_write_precondition;
-        let mut status = self.inner.create_table(database, table, options).await?;
-        if self.iceberg_rest_commits
-            && write
-            && let TableKind::Table { properties, .. } = &mut status.kind
-        {
-            // The caller sees the UUID the catalog assigned at creation.
-            properties.push((
-                "metadata.table-uuid".into(),
-                "11111111-2222-3333-4444-555555555555".into(),
-            ));
-        }
-        Ok(status)
+        self.inner.create_table(database, table, options).await
     }
 
     async fn stage_table_replacement(
@@ -228,9 +211,6 @@ impl CatalogProvider for SnapshotCatalogProvider {
         table: &str,
         options: sail_catalog::provider::StageTableOptions,
     ) -> CatalogResult<Option<sail_catalog::lakehouse::StagedTableReplacement>> {
-        if self.iceberg_rest_commits {
-            return Ok(None);
-        }
         self.inner
             .stage_table_replacement(database, table, options)
             .await
@@ -297,12 +277,6 @@ impl CatalogProvider for SnapshotCatalogProvider {
         } = &mut status.kind
         {
             properties.push((SNAPSHOT.to_string(), load.to_string()));
-            if self.iceberg_rest_commits && format.eq_ignore_ascii_case("iceberg") {
-                properties.push((
-                    "metadata-location".into(),
-                    format!("memory:///{table}/metadata/v1.metadata.json"),
-                ));
-            }
             is_delta = format.eq_ignore_ascii_case("delta");
         }
         // The ID of the table in the catalog that ratifies its commits.

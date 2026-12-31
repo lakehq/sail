@@ -834,52 +834,6 @@ def test_external_delta_sync_preserves_newer_metadata(
         unity_fault_proxy.reset()
 
 
-def test_legacy_disjoint_deletes_refresh_stale_version_after_conflict(
-    spark: SparkSession,
-    remote: str,
-    unity_fault_proxy: UnityFaultProxy,
-    unity_uses_delta_api: bool,  # noqa: FBT001
-    database: str,
-) -> None:
-    """A preview GET immediately after a real 409 can still describe the previous version."""
-    _require_legacy(unity_uses_delta_api)
-    table = f"{database}.disjoint_deletes"
-    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING delta PARTITIONED BY (p)")
-    spark.sql(f"INSERT INTO {table} VALUES (1, 1), (2, 2), (3, 3)")
-    location = _location_to_path(_table_location(spark, table))
-
-    def commits(path: str) -> bool:
-        return urlsplit(path).path == "/delta/preview/commits"
-
-    unity_fault_proxy.reset()
-    try:
-        with spark_session_factory(remote) as sessions:
-            other = sessions.create()
-
-            def competing_delete() -> None:
-                other.sql(f"DELETE FROM {table} WHERE p = 1").collect()
-                unity_fault_proxy.add_rule(
-                    FaultRule(
-                        "main",
-                        "GET",
-                        commits,
-                        "respond",
-                        status=200,
-                        body=b'{"latest_table_version":1,"commits":[]}',
-                    )
-                )
-
-            unity_fault_proxy.add_rule(FaultRule("main", "POST", commits, "before_forward", callback=competing_delete))
-            spark.sql(f"DELETE FROM {table} WHERE p = 2").collect()
-
-        posts = [r.status for r in unity_fault_proxy.records("main") if r.method == "POST" and commits(r.rel_path)]
-        assert posts.count(409) == 1
-        assert _rows(spark, f"SELECT id, p FROM {table}") == [(3, 3)]
-        assert _published_versions(location) == [0, 1, 2, 3]
-    finally:
-        unity_fault_proxy.reset()
-
-
 def test_concurrent_commit_409_rebase_for_blind_append_vs_self_read_and_dml(
     spark: SparkSession,
     remote: str,

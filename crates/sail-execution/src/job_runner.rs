@@ -18,7 +18,6 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{
     AccessCleanupStream, JobRunner, QueryCancellation, extract_access_cleanups,
 };
-use sail_physical_plan::barrier::ConditionalCreate;
 use sail_physical_plan::range_repartition::{RangeRepartitionExec, resolve_range_partitions};
 use sail_telemetry::telemetry::global_metrics;
 use sail_telemetry::{TracingExecOptions, trace_execution_plan};
@@ -93,17 +92,12 @@ impl JobRunner for LocalJobRunner {
             attempt: None,
             operator_id: None,
         };
-        let mut context = ctx.task_ctx();
-        let (plan, create) = ConditionalCreate::extract(plan, &mut context)?;
+        let context = ctx.task_ctx();
         let has_range_repartition = plan.exists(|node| Ok(node.is::<RangeRepartitionExec>()))?;
-        let input: SendableRecordBatchStream = if has_range_repartition || create.is_some() {
+        let input: SendableRecordBatchStream = if has_range_repartition {
             // Resolve partitions on first poll so dropping the stream also stops the sample.
             let schema = plan.schema();
             let stream = stream::once(async move {
-                let plan = match create {
-                    Some(create) => create.resolve(plan, context.clone()).await?,
-                    None => plan,
-                };
                 let plan = resolve_range_partitions(plan, Arc::clone(&context)).await?;
                 execute_stream(trace_execution_plan(plan, options)?, context)
             })
@@ -213,8 +207,7 @@ impl JobRunner for ClusterJobRunner {
     ) -> Result<SendableRecordBatchStream> {
         let (plan, cleanups) = extract_access_cleanups(plan)?;
         let mut cleanup_guard = TableAccessCleanupGuard::new(cleanups.clone());
-        let context = ctx.task_ctx();
-        let stream = execute_job(&self.driver, plan, context, cleanups).await?;
+        let stream = execute_job(&self.driver, plan, ctx.task_ctx(), cleanups).await?;
         let stream = QueryCancellation::cancel_stream_on_shutdown(ctx, stream);
         Ok(AccessCleanupStream::wrap(stream, cleanup_guard.take()))
     }
@@ -347,14 +340,11 @@ mod tests {
         use datafusion::physical_expr::expressions::col;
         use datafusion::physical_plan::ExecutionPlan;
         use datafusion::physical_plan::repartition::RepartitionExec;
-        use datafusion::physical_plan::streaming::StreamingTableExec;
         use datafusion::prelude::{SessionConfig, SessionContext};
         use datafusion_proto::protobuf::PhysicalPlanNode;
         use futures::future::BoxFuture;
         use futures::{StreamExt, TryStreamExt};
         use prost::Message;
-        use sail_catalog::command::CatalogCommand;
-        use sail_catalog::provider::{CreateTableMode, CreateTableOptions};
         use sail_common::actor::{ActorHandle, ActorSystem};
         use sail_common::config::{AppConfig, GRPC_MAX_MESSAGE_LENGTH_DEFAULT, SystemCatalogStore};
         use sail_common::runtime::RuntimeHandle;
@@ -363,8 +353,6 @@ mod tests {
         use sail_common_datafusion::session::job::JobRunner;
         use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
         use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
-        use sail_physical_plan::barrier::BarrierExec;
-        use sail_physical_plan::catalog_command::CatalogCommandExec;
         use tokio::net::TcpListener;
         use tokio::sync::{Notify, oneshot};
         use tonic::codec::CompressionEncoding;
@@ -1026,86 +1014,6 @@ mod tests {
             runner.driver().activate().await?;
             let session = cluster_session(config);
             Ok((system, gateway, runner, session))
-        }
-
-        #[test]
-        fn cluster_conditional_create_obeys_driver_admission_and_shutdown() -> Result<(), TestError>
-        {
-            run_cluster_test(1, || async {
-                let config = cluster_config(1, 1, 1, 1)?;
-                let workers = Box::new(LocalWorkerManager::new(
-                    RuntimeHandle::current(),
-                    cluster_session(&config),
-                ));
-                let (_system, mut gateway, runner, session) =
-                    start_cluster(&config, "conditional-create", workers).await?;
-
-                // Block at the entrance to the catalog precondition so its lifetime is observable.
-                let open = Arc::new(AtomicUsize::new(0));
-                let source = Arc::new(super::Pending {
-                    schema: int_schema(),
-                    open: Arc::clone(&open),
-                });
-                let gate = Arc::new(StreamingTableExec::try_new(
-                    int_schema(),
-                    vec![source],
-                    None,
-                    vec![],
-                    false,
-                    None,
-                )?);
-                let command = CatalogCommand::CreateTableForConditionalWrite {
-                    table: vec!["target".into()],
-                    options: CreateTableOptions {
-                        columns: vec![],
-                        comment: None,
-                        constraints: vec![],
-                        location: None,
-                        format: "iceberg".into(),
-                        partition_by: vec![],
-                        sort_by: vec![],
-                        bucket_by: None,
-                        cluster_by: None,
-                        mode: CreateTableMode::CreateIfNotExists,
-                        properties: vec![],
-                        is_external: false,
-                        is_write_precondition: true,
-                    },
-                };
-                let schema = Arc::new(Schema::new(vec![Field::new(
-                    "created",
-                    DataType::Boolean,
-                    false,
-                )]));
-                let create = Arc::new(BarrierExec::new(
-                    vec![gate],
-                    Arc::new(CatalogCommandExec::new(command, schema)),
-                ));
-                let plan = Arc::new(BarrierExec::new(vec![create], memory_plan(&[vec![1]])?));
-                let mut stream = runner.execute(&session, plan.clone()).await?;
-                assert_eq!(open.load(Ordering::SeqCst), 0);
-                tokio::select! {
-                    batch = stream.next() => {
-                        return Err(format!("write ran before table creation: {batch:?}").into());
-                    }
-                    () = async {
-                        while open.load(Ordering::SeqCst) == 0 {
-                            tokio::task::yield_now().await;
-                        }
-                    } => {}
-                }
-                runner.stop().await;
-                assert!(matches!(stream.next().await, Some(Err(_))));
-                while open.load(Ordering::SeqCst) != 0 {
-                    tokio::task::yield_now().await;
-                }
-
-                // A stopped driver must reject the plan without entering the blocked create.
-                assert!(runner.execute(&session, plan).await.is_err());
-                assert_eq!(open.load(Ordering::SeqCst), 0);
-                gateway.stop().await;
-                Ok(())
-            })
         }
 
         #[test]

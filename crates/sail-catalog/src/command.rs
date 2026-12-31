@@ -9,13 +9,12 @@ use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
 use sail_common_datafusion::catalog::display::{
     PropertyRedaction, PropertyRedactor, TableListing, is_user_table_property,
 };
-use sail_common_datafusion::catalog::iceberg::CreatedIcebergTable;
 use sail_common_datafusion::catalog::managed::{
     PREVIOUS_METADATA_LOCATION_KEY, is_metadata_location_key,
 };
 use sail_common_datafusion::catalog::{
-    CommitAuthority, FunctionStatus, LakehouseExecutionContext, LakehouseOperation,
-    PartitionTransform, TableAccessCleanupGuard, TableKind,
+    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
+    TableAccessCleanupGuard, TableKind,
 };
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SourceInfo, is_lakehouse_format,
@@ -116,11 +115,6 @@ pub enum CatalogCommand {
         options: AlterDatabaseOptions,
     },
     CreateTable {
-        table: Vec<String>,
-        options: CreateTableOptions,
-    },
-    /// Deferred CTAS creation. Only the creator may run the following write.
-    CreateTableForConditionalWrite {
         table: Vec<String>,
         options: CreateTableOptions,
     },
@@ -293,9 +287,6 @@ impl CatalogCommand {
             CatalogCommand::DropDatabase { .. } => "DropDatabase",
             CatalogCommand::AlterDatabase { .. } => "AlterDatabase",
             CatalogCommand::CreateTable { .. } => "CreateTable",
-            CatalogCommand::CreateTableForConditionalWrite { .. } => {
-                "CreateTableForConditionalWrite"
-            }
             CatalogCommand::CloneTable { .. } => "CloneTable",
             CatalogCommand::ConvertToDelta { .. } => "ConvertToDelta",
             CatalogCommand::TableExists { .. } => "TableExists",
@@ -379,7 +370,6 @@ impl CatalogCommand {
             | CatalogCommand::FunctionExists { .. }
             | CatalogCommand::CreateDatabase { .. }
             | CatalogCommand::CreateTable { .. }
-            | CatalogCommand::CreateTableForConditionalWrite { .. }
             | CatalogCommand::CreateTemporaryView { .. }
             | CatalogCommand::CreateView { .. }
             | CatalogCommand::DropDatabase { .. }
@@ -404,7 +394,6 @@ impl CatalogCommand {
         // TODO: make sure we return the same schema as Spark for each command
         let service = ctx.extension::<PlanService>()?;
         let display = service.catalog_display();
-        let conditional_write = matches!(&self, Self::CreateTableForConditionalWrite { .. });
         let batch = match self {
             CatalogCommand::CurrentCatalog => {
                 let value = manager.default_catalog()?;
@@ -524,8 +513,7 @@ impl CatalogCommand {
                 manager.alter_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CreateTable { table, mut options }
-            | CatalogCommand::CreateTableForConditionalWrite { table, mut options } => {
+            CatalogCommand::CreateTable { table, mut options } => {
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
                     // A path has no catalog entry to replace. Create or verify the log only.
@@ -742,24 +730,23 @@ impl CatalogCommand {
                 } else {
                     false
                 };
-                let prepared = prepare_create_table_storage_metadata(
+                let Some(PreparedTableCreate {
+                    options,
+                    create_plan,
+                    created_metadata,
+                    iceberg_publication,
+                    post_commit,
+                    mut cleanup_guard,
+                }) = prepare_create_table_storage_metadata(
                     ctx,
                     manager,
                     &table,
                     options,
                     existed_before,
                 )
-                .await;
-                let Some(PreparedTableCreate {
-                    mut options,
-                    create_plan,
-                    created_metadata,
-                    iceberg_publication,
-                    post_commit,
-                    mut cleanup_guard,
-                }) = resolve_create_conflict(manager, &table, conditional_write, prepared).await?
+                .await?
                 else {
-                    return Ok(display.bools().to_record_batch(vec![!conditional_write])?);
+                    return Ok(display.bools().to_record_batch(vec![true])?);
                 };
                 if let Some((metadata_location, table_display)) = iceberg_publication
                     && manager.has_lakehouse_capability(
@@ -785,8 +772,6 @@ impl CatalogCommand {
                     cleanup_guard.run_now();
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
-                let bind_created_table = options.is_write_precondition
-                    && create_plan.table.execution.commit == CommitAuthority::IcebergRestCommit;
                 let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
                     let staging_table_id = create_plan
                         .staged
@@ -828,32 +813,14 @@ impl CatalogCommand {
                         .await;
                     (registered?, TableStorageCredentialsUpdate::NotLoaded)
                 } else {
-                    if conditional_write {
-                        // A provider may return the winner's status for IF NOT EXISTS.
-                        // Require an actual create so success grants permission to write.
-                        options.mode = CreateTableMode::Create;
-                    }
-                    let created = manager.create_table_with_credentials(&table, options).await;
-                    let Some(result) = resolve_create_conflict(
-                        manager,
-                        &table,
-                        conditional_write,
-                        created.map(Some),
-                    )
-                    .await?
-                    else {
-                        return Ok(display.bools().to_record_batch(vec![false])?);
-                    };
-                    result
+                    manager
+                        .create_table_with_credentials(&table, options)
+                        .await?
                 };
                 if let Some(post_commit) = post_commit {
                     post_commit.await;
                 }
                 cleanup_guard.run_now();
-                if bind_created_table {
-                    ctx.extension::<CreatedIcebergTable>()?
-                        .record(&table, status.kind.properties())?;
-                }
                 let location = match &status.kind {
                     TableKind::Table { location, .. } => location.as_deref(),
                     _ => None,
@@ -2149,26 +2116,6 @@ async fn managed_location_is_occupied(ctx: &TaskContext, location: &str) -> Cata
         Ok(result) => Ok(!result.objects.is_empty() || !result.common_prefixes.is_empty()),
         Err(object_store::Error::NotFound { .. }) => Ok(false),
         Err(err) => Err(CatalogError::External(err.to_string())),
-    }
-}
-
-/// A competing create may become visible during either planning or registration.
-/// Only skip a conditional write after confirming the winner in the catalog.
-async fn resolve_create_conflict<T>(
-    manager: &CatalogManager,
-    table: &[String],
-    conditional_write: bool,
-    result: CatalogResult<Option<T>>,
-) -> CatalogResult<Option<T>> {
-    match result {
-        Err(err @ CatalogError::AlreadyExists(CatalogObject::Table, _)) if conditional_write => {
-            match manager.get_table(table).await {
-                Ok(_) => Ok(None),
-                Err(CatalogError::NotFound(_, _)) => Err(err),
-                Err(error) => Err(error),
-            }
-        }
-        result => result,
     }
 }
 
@@ -3826,36 +3773,6 @@ mod tests {
             .with_extension(registry)
             .with_extension(plan_service);
         SessionContext::new_with_config(config)
-    }
-
-    #[tokio::test]
-    async fn deferred_create_only_skips_a_confirmed_winner_for_conditional_writes()
-    -> CatalogResult<()> {
-        let table = vec![
-            "test".to_string(),
-            "default".to_string(),
-            "items".to_string(),
-        ];
-        let conflict = || {
-            Err::<Option<()>, _>(CatalogError::AlreadyExists(
-                CatalogObject::Table,
-                "items".into(),
-            ))
-        };
-        let winner = test_manager(None);
-        let missing = test_manager_with_catalog_behavior(None, false, false);
-        assert!(
-            resolve_create_conflict(&winner, &table, true, conflict())
-                .await?
-                .is_none()
-        );
-        for (manager, conditional) in [(&missing, true), (&winner, false)] {
-            assert!(matches!(
-                resolve_create_conflict(manager, &table, conditional, conflict()).await,
-                Err(CatalogError::AlreadyExists(CatalogObject::Table, _))
-            ));
-        }
-        Ok(())
     }
 
     fn test_manager(alter_error: Option<&str>) -> CatalogManager {

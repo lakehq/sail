@@ -14,7 +14,7 @@ pub use metadata_loader::find_latest_metadata_file;
 use url::Url;
 
 use crate::datasource::scan::IcebergScan;
-use crate::io::{StoreContext, allow_http_store_redirect, is_onelake_location};
+use crate::io::StoreContext;
 use crate::operations::Transaction;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::spec::snapshots::MAIN_BRANCH;
@@ -111,9 +111,8 @@ impl Table {
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
-            .with_registry(Arc::clone(&runtime.object_store_registry))
-            .with_cache(cache_ctx.clone());
+        let store_ctx =
+            StoreContext::new(object_store.clone(), &table_url)?.with_cache(cache_ctx.clone());
         let (metadata_file, metadata_location, fingerprint, listing_cache_valid) =
             match metadata_location {
                 Some(location) => {
@@ -216,10 +215,13 @@ impl Table {
             }
         };
 
-        let (table_url, store_ctx) = match metadata_root_override(&table_url, &metadata.location) {
+        let (table_url, store_ctx) = match metadata_root_on_other_authority(
+            &table_url,
+            &metadata.location,
+        ) {
             Some(metadata_url) => {
                 log::debug!(
-                    "Using Iceberg metadata root {} for catalog location {}",
+                    "Iceberg table location {} is on a different authority than {}; reading the table from its metadata location",
                     metadata_url,
                     table_url,
                 );
@@ -230,9 +232,7 @@ impl Table {
                 let rebound_cache = cache_ctx
                     .as_ref()
                     .and_then(|ctx| ctx.for_store_url(&metadata_url));
-                let store_ctx = StoreContext::new(store, &metadata_url)?
-                    .with_registry(Arc::clone(&runtime.object_store_registry))
-                    .with_cache(rebound_cache);
+                let store_ctx = StoreContext::new(store, &metadata_url)?.with_cache(rebound_cache);
                 (metadata_url, store_ctx)
             }
             None => (table_url, store_ctx),
@@ -531,23 +531,24 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Result<&Snapshot> {
         })
 }
 
-/// OneLake can replace friendly names with IDs in the authority or path.
-/// Other stores retain the catalog root for path-only and cross-scheme changes.
-pub(crate) fn metadata_root_override(table_url: &Url, metadata_location: &str) -> Option<Url> {
+/// Return the metadata's own table location when it names the same scheme as `table_url` but a
+/// different authority (bucket, container, or account).
+///
+/// Every path in Iceberg metadata is an absolute URI under the table's metadata `location`.
+/// `StoreContext` reads those paths through the store of `table_url`, keeping only their path
+/// component, so a catalog that reports the table under another authority than the one the files
+/// were written under would make Sail read paths of one authority from another. Microsoft
+/// OneLake does this: a table written through the GUID address
+/// (`abfss://<workspace-id>@onelake.../<item-id>/Tables/...`) is reported by the catalog under
+/// its friendly name (`abfss://<workspace>@onelake.../<item>.Lakehouse/Tables/...`).
+pub(crate) fn metadata_root_on_other_authority(
+    table_url: &Url,
+    metadata_location: &str,
+) -> Option<Url> {
     let metadata_url = sail_data_source::parse_absolute_directory_url(metadata_location)?;
-    if !allow_http_store_redirect(table_url, &metadata_url) {
-        return None;
-    }
-    let onelake = is_onelake_location(table_url) && is_onelake_location(&metadata_url);
-    if metadata_url.authority() != table_url.authority() {
-        return (onelake || metadata_url.scheme() == table_url.scheme()).then_some(metadata_url);
-    }
-    if !onelake {
-        return None;
-    }
-    let catalog_path = crate::utils::url_to_object_path(table_url).ok()?;
-    let metadata_path = crate::utils::url_to_object_path(&metadata_url).ok()?;
-    (catalog_path != metadata_path).then_some(metadata_url)
+    (metadata_url.scheme() == table_url.scheme()
+        && metadata_url.authority() != table_url.authority())
+    .then_some(metadata_url)
 }
 
 #[cfg(test)]
@@ -555,7 +556,7 @@ mod tests {
     use datafusion::common::{DataFusionError, Result};
     use url::Url;
 
-    use super::metadata_root_override;
+    use super::metadata_root_on_other_authority;
 
     fn url(raw: &str) -> Result<Url> {
         Url::parse(raw).map_err(|e| DataFusionError::External(Box::new(e)))
@@ -563,65 +564,18 @@ mod tests {
 
     #[test]
     fn metadata_location_on_another_authority_becomes_the_table_root() -> Result<()> {
-        let location = "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t";
-        for catalog in [
-            "abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/raw/t/",
-            "https://onelake.dfs.fabric.microsoft.com/workspace/item.Lakehouse/Tables/raw/t/",
-        ] {
-            assert_eq!(
-                metadata_root_override(&url(catalog)?, location),
-                Some(url(
-                    "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t/"
-                )?)
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn onelake_metadata_root_can_change_within_the_same_authority() -> Result<()> {
-        for (catalog, location) in [
-            (
-                "https://onelake.dfs.fabric.microsoft.com/workspace/item.Lakehouse/Tables/raw/t/",
-                "https://onelake.dfs.fabric.microsoft.com/8f0c/3a1d/Tables/raw/t",
-            ),
-            (
-                "https://onelake.dfs.fabric.microsoft.com/8f0c/item.Lakehouse/Tables/raw/t/",
-                "https://onelake.dfs.fabric.microsoft.com/8f0c/3a1d/Tables/raw/t",
-            ),
-            (
-                "abfss://8f0c@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/raw/t/",
-                "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t",
-            ),
-        ] {
-            assert_eq!(
-                metadata_root_override(&url(catalog)?, location),
-                Some(url(&format!("{location}/"))?)
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn equivalent_onelake_paths_keep_the_catalog_root() -> Result<()> {
-        let catalog = url("https://onelake.dfs.fabric.microsoft.com/%77orkspace/item/Tables/t")?;
-        let location = "https://onelake.dfs.fabric.microsoft.com/workspace/item/Tables/t/";
-        assert_eq!(metadata_root_override(&catalog, location), None);
-        Ok(())
-    }
-
-    #[test]
-    fn cross_scheme_metadata_root_requires_two_onelake_locations() -> Result<()> {
-        let https =
-            "https://onelake.dfs.fabric.microsoft.com/workspace/item.Lakehouse/Tables/raw/t/";
-        let abfss = "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t";
-        for (catalog, location) in [
-            (https, "abfss://container@account.dfs.core.windows.net/t"),
-            ("https://example.com/t/", abfss),
-            (https, "s3://onelake.blob.fabric.microsoft.com/t"),
-        ] {
-            assert_eq!(metadata_root_override(&url(catalog)?, location), None);
-        }
+        let table_url =
+            url("abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/raw/t/")?;
+        let root = metadata_root_on_other_authority(
+            &table_url,
+            "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t",
+        );
+        assert_eq!(
+            root,
+            Some(url(
+                "abfss://8f0c@onelake.dfs.fabric.microsoft.com/3a1d/Tables/raw/t/"
+            )?)
+        );
         Ok(())
     }
 
@@ -629,7 +583,7 @@ mod tests {
     fn metadata_location_on_the_same_authority_keeps_the_table_url() -> Result<()> {
         let table_url = url("s3://bucket/warehouse/db/t/")?;
         for location in ["s3://bucket/old/db/t", "s3://bucket/warehouse/db/t"] {
-            assert_eq!(metadata_root_override(&table_url, location), None);
+            assert_eq!(metadata_root_on_other_authority(&table_url, location), None);
         }
         Ok(())
     }
@@ -638,7 +592,7 @@ mod tests {
     fn metadata_location_with_another_scheme_keeps_the_table_url() -> Result<()> {
         let table_url = url("s3://bucket/db/t/")?;
         for location in ["s3a://other/db/t", "db/t"] {
-            assert_eq!(metadata_root_override(&table_url, location), None);
+            assert_eq!(metadata_root_on_other_authority(&table_url, location), None);
         }
         Ok(())
     }

@@ -36,8 +36,6 @@ pub struct JobDescriptor {
     /// The state of each range shuffle of the job graph.
     pub range_shuffles: Vec<RangeShuffleState>,
     pub state: JobState,
-    /// Hold all stages, including range sampling, until the catalog confirms creation.
-    pub waiting_for_create: bool,
     pub abort_cleanups: Vec<JobAbortCleanup>,
     pub access_cleanups: Vec<TableAccessCleanup>,
     pub aborted: bool,
@@ -117,7 +115,6 @@ impl JobDescriptor {
             regions,
             range_shuffles,
             state,
-            waiting_for_create: false,
             abort_cleanups: vec![],
             access_cleanups: vec![],
             aborted: false,

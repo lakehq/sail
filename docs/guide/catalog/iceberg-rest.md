@@ -124,4 +124,3 @@ See the [Iceberg DDL support matrix](./index.md#iceberg) for supported operation
 - View DDL supports `ALTER VIEW ... RENAME TO` (same- and cross-namespace) on servers that expose the view-rename endpoint.
 - Format upgrades require server support for the target version. Column defaults require Iceberg format version 3 and typed literals.
 - `DROP TABLE ... PURGE` requests deletion of the data for the table. Support and deletion behavior depend on the catalog server.
-- When the target of `CREATE OR REPLACE TABLE` is missing and the catalog reports that staged creation is unsupported, Sail uses ordinary table creation. With `AS SELECT`, the table becomes visible before the query writes its data. A failed query can leave an empty table. Replacing an existing table still requires an atomic replacement commit.

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
@@ -100,9 +98,8 @@ pub(crate) async fn load_commit_metadata(
         .object_store_registry
         .get_store(table_url)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let store_context = StoreContext::new(object_store.clone(), table_url)?
-        .with_registry(Arc::clone(&ctx.runtime_env().object_store_registry))
-        .with_runtime(ctx.try_runtime_handle());
+    let store_context =
+        StoreContext::new(object_store.clone(), table_url)?.with_runtime(ctx.try_runtime_handle());
     let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
     let catalog_info = match catalog_table.as_ref() {
         Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
@@ -151,13 +148,12 @@ fn procedure_metadata_root(
     table_url: &url::Url,
     metadata: &TableMetadata,
 ) -> Result<Option<(url::Url, StoreContext)>> {
-    let Some(root) = crate::table::metadata_root_override(table_url, &metadata.location) else {
+    let Some(root) = crate::table::metadata_root_on_other_authority(table_url, &metadata.location)
+    else {
         return Ok(None);
     };
     let store = ctx.runtime_env().object_store_registry.get_store(&root)?;
-    let context = StoreContext::new(store, &root)?
-        .with_registry(Arc::clone(&ctx.runtime_env().object_store_registry))
-        .with_runtime(ctx.try_runtime_handle());
+    let context = StoreContext::new(store, &root)?.with_runtime(ctx.try_runtime_handle());
     Ok(Some((root, context)))
 }
 
@@ -176,9 +172,8 @@ pub(crate) async fn commit_snapshot_operation(
         .object_store_registry
         .get_store(table_url)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let store_context = StoreContext::new(object_store.clone(), table_url)?
-        .with_registry(Arc::clone(&ctx.runtime_env().object_store_registry))
-        .with_runtime(ctx.try_runtime_handle());
+    let store_context =
+        StoreContext::new(object_store.clone(), table_url)?.with_runtime(ctx.try_runtime_handle());
     let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
 
     let mut initial_catalog = None;
