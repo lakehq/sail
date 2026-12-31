@@ -81,33 +81,37 @@ impl StatisticsProvider for WindowStatisticsProvider {
         let Some(&rows) = base.num_rows.get_value() else {
             return Ok(StatisticsResult::Delegate);
         };
-        let schema = plan.schema();
-        let input_cols = plan
-            .children()
-            .first()
-            .map_or(child_base.column_statistics.len(), |c| {
-                c.schema().fields().len()
-            });
-        let bytes = if schema_is_fixed_width(&schema) {
-            rows.saturating_mul(estimated_row_width(&schema))
-        } else if let Some(&in_bytes) = child_base.total_byte_size.get_value() {
-            let Some(extra_width) = schema
-                .fields()
-                .iter()
-                .skip(input_cols)
-                .try_fold(0usize, |acc, f| {
-                    fixed_data_type_width(f.data_type()).map(|w| acc.saturating_add(w))
-                })
-            else {
-                return Ok(StatisticsResult::Delegate);
-            };
-            in_bytes.saturating_add(rows.saturating_mul(extra_width))
-        } else {
+        let Some(bytes) = window_output_bytes(plan, child_base, rows) else {
             return Ok(StatisticsResult::Delegate);
         };
         base.total_byte_size = Precision::Inexact(bytes);
         Ok(StatisticsResult::Computed(ExtendedStatistics::new(base)))
     }
+}
+
+/// Windows preserve input rows and append their results. The registry and
+/// JoinSelection's pre-filter replay must charge the same payload.
+pub(crate) fn window_output_bytes(
+    plan: &dyn ExecutionPlan,
+    input: &Statistics,
+    rows: usize,
+) -> Option<usize> {
+    let schema = plan.schema();
+    if let Some(width) = fixed_row_width(&schema) {
+        return rows.checked_mul(width);
+    }
+    let input_cols = plan.children().first()?.schema().fields().len();
+    let extra_width = schema
+        .fields()
+        .iter()
+        .skip(input_cols)
+        .try_fold(0usize, |width, field| {
+            width.checked_add(fixed_data_type_width(field.data_type())?)
+        })?;
+    input
+        .total_byte_size
+        .get_value()?
+        .checked_add(rows.checked_mul(extra_width)?)
 }
 
 /// Estimates row count and byte size for `FilterExec` predicates that bound a
@@ -390,7 +394,14 @@ impl StatisticsProvider for HashJoinStatisticsProvider {
                 let ratio = (adjusted_rows as f64) / (rows as f64);
                 ((builtin_bytes as f64) * ratio).ceil() as usize
             } else {
-                estimate_join_byte_size(join, &input_bases, adjusted_rows, &schema)
+                estimate_join_byte_size(
+                    *join.join_type(),
+                    join.projection.as_deref(),
+                    [join.left().schema(), join.right().schema()],
+                    &input_bases,
+                    adjusted_rows,
+                    &schema,
+                )
             };
             base.total_byte_size = Precision::Inexact(estimated_bytes);
             modified = true;
@@ -673,8 +684,10 @@ fn scale_byte_size(child_stats: &Statistics, output_rows: usize, schema: &Schema
     schema_bytes
 }
 
-fn estimate_join_byte_size(
-    join: &HashJoinExec,
+pub(crate) fn estimate_join_byte_size(
+    join_type: JoinType,
+    projection: Option<&[usize]>,
+    [left_schema, right_schema]: [SchemaRef; 2],
     input_bases: &[Arc<Statistics>; 2],
     output_rows: usize,
     schema: &SchemaRef,
@@ -692,18 +705,19 @@ fn estimate_join_byte_size(
             return 0;
         }
         let mut fixed_sum = 0usize;
-        let mut has_var = false;
+        let mut uses = HashMap::new();
         for &idx in retained {
             if let Some(field) = side_schema.fields().get(idx) {
-                match fixed_data_type_width(field.data_type()) {
-                    Some(w) => fixed_sum = fixed_sum.saturating_add(w),
-                    None => has_var = true,
+                if let Some(w) = fixed_data_type_width(field.data_type()) {
+                    fixed_sum = fixed_sum.saturating_add(w);
+                } else {
+                    *uses.entry(idx).or_insert(0usize) += 1;
                 }
             }
         }
-        if !has_var {
+        let Some(copies) = uses.into_values().max() else {
             return fixed_sum;
-        }
+        };
         let fallback_width: usize = retained
             .iter()
             .filter_map(|&idx| side_schema.fields().get(idx))
@@ -727,35 +741,34 @@ fn estimate_join_byte_size(
         // When any variable-width column is retained, conservatively keep
         // the full per-row variable-width payload rather than dividing
         // evenly across variable-width columns, since one retained column
-        // may hold nearly all of the payload bytes.
+        // may hold nearly all of the payload bytes. An embedded projection
+        // can emit that column more than once, so use the largest copy count.
         let var_bytes_per_row = side_avg_width.saturating_sub(total_fixed_width);
         fixed_sum
-            .saturating_add(var_bytes_per_row)
+            .saturating_add(var_bytes_per_row.saturating_mul(copies))
             .max(fallback_width)
     };
 
-    let left_schema = join.left().schema();
-    let right_schema = join.right().schema();
     let left_len = left_schema.fields().len();
     let right_len = right_schema.fields().len();
 
-    let row_width = match join.join_type() {
+    let row_width = match join_type {
         JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
-            let retained: Vec<usize> = match join.projection.as_ref() {
+            let retained: Vec<usize> = match projection {
                 Some(proj) => proj.iter().copied().filter(|&i| i < left_len).collect(),
                 None => (0..left_len).collect(),
             };
             side_retained_width(&left_schema, &input_bases[0], &retained)
         }
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-            let retained: Vec<usize> = match join.projection.as_ref() {
+            let retained: Vec<usize> = match projection {
                 Some(proj) => proj.iter().copied().filter(|&i| i < right_len).collect(),
                 None => (0..right_len).collect(),
             };
             side_retained_width(&right_schema, &input_bases[1], &retained)
         }
         JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
-            let (left_ret, right_ret): (Vec<usize>, Vec<usize>) = match join.projection.as_ref() {
+            let (left_ret, right_ret): (Vec<usize>, Vec<usize>) = match projection {
                 Some(proj) => {
                     let mut l = Vec::new();
                     let mut r = Vec::new();
@@ -782,10 +795,13 @@ fn estimate_join_byte_size(
 }
 
 fn schema_is_fixed_width(schema: &SchemaRef) -> bool {
-    schema
-        .fields()
-        .iter()
-        .all(|f| fixed_data_type_width(f.data_type()).is_some())
+    fixed_row_width(schema).is_some()
+}
+
+pub(crate) fn fixed_row_width(schema: &SchemaRef) -> Option<usize> {
+    schema.fields().iter().try_fold(0usize, |width, field| {
+        width.checked_add(fixed_data_type_width(field.data_type())?)
+    })
 }
 
 fn estimated_row_width(schema: &SchemaRef) -> usize {
@@ -797,7 +813,7 @@ fn estimated_row_width(schema: &SchemaRef) -> usize {
         .max(1)
 }
 
-fn fixed_data_type_width(dt: &DataType) -> Option<usize> {
+pub(crate) fn fixed_data_type_width(dt: &DataType) -> Option<usize> {
     match dt {
         DataType::Null | DataType::Boolean | DataType::Int8 | DataType::UInt8 => Some(1),
         DataType::Int16 | DataType::UInt16 | DataType::Float16 => Some(2),

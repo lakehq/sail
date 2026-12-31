@@ -31,13 +31,14 @@ use sail_cache::scope::{
 };
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use sail_common_datafusion::scan::{
-    ParquetMetadataFetcher, load_parquet_scan_metadata, with_parquet_options,
+    ParquetMetadataFetcher, load_parquet_scan_metadata_with_validation, with_parquet_options,
 };
 use sail_common_datafusion::schema_evolution::{
     FIELD_ALIASES_METADATA_KEY, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
     StructFieldMatching,
 };
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
+use sail_data_source::formats::parquet::ParquetPayloadSizes;
 
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
@@ -643,7 +644,12 @@ pub async fn build_file_scan_config(
         }
     }
 
-    file_groups = load_parquet_scan_metadata(
+    let matching = match snapshot.effective_column_mapping_mode() {
+        crate::spec::ColumnMappingMode::None => StructFieldMatching::Name,
+        crate::spec::ColumnMappingMode::Name => StructFieldMatching::PhysicalName,
+        crate::spec::ColumnMappingMode::Id => StructFieldMatching::FieldId,
+    };
+    file_groups = load_parquet_scan_metadata_with_validation(
         file_groups,
         &store,
         &metadata_fetcher,
@@ -653,6 +659,11 @@ pub async fn build_file_scan_config(
             .execution
             .meta_fetch_concurrency
             .into(),
+        ParquetPayloadSizes::collector(
+            file_source.table_schema().file_schema(),
+            params.projection.map(Vec::as_slice),
+            matching,
+        ),
     )
     .await?;
 
@@ -709,13 +720,7 @@ pub async fn build_file_scan_config(
         .with_projection_indices(params.projection.cloned())?
         .with_limit(params.limit)
         .with_expr_adapter(Some(Arc::new(
-            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new_relaxed_timezone(
-                match snapshot.effective_column_mapping_mode() {
-                    crate::spec::ColumnMappingMode::None => StructFieldMatching::Name,
-                    crate::spec::ColumnMappingMode::Name => StructFieldMatching::PhysicalName,
-                    crate::spec::ColumnMappingMode::Id => StructFieldMatching::FieldId,
-                },
-            ),
+            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new_relaxed_timezone(matching),
         )))
         .build();
 

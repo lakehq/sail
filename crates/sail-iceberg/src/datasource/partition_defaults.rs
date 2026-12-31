@@ -17,15 +17,18 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_common::stats::Precision;
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err, plan_datafusion_err};
+use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::file::FileSource;
 use sail_cache::scope::ScopedParquetMetadataFetcher;
 use sail_common_datafusion::scan::{
-    ImmutableParquetFile, ParquetScanMetadata, load_parquet_scan_metadata, with_parquet_options,
+    ImmutableParquetFile, ParquetScanMetadata, load_parquet_scan_metadata_with_validation,
+    with_parquet_options,
 };
 use sail_common_datafusion::schema_evolution::{
     FIELD_DEFAULT_METADATA_KEY, SchemaEvolutionCastColumnExpr, StructFieldMatching,
     encode_field_default,
 };
+use sail_data_source::formats::parquet::ParquetPayloadSizes;
 use serde::{Deserialize, Serialize};
 
 use crate::datasource::scan::IcebergScan;
@@ -131,7 +134,13 @@ pub(super) async fn create_data_scan(
                 .get_file_metadata_cache(),
         )
         .with_immutable_files(true);
-        config.file_groups = load_parquet_scan_metadata(
+        let projection = config.file_source.projection().map(|p| p.column_indices());
+        let collect = ParquetPayloadSizes::collector(
+            config.file_schema(),
+            projection.as_deref(),
+            StructFieldMatching::FieldId,
+        );
+        config.file_groups = load_parquet_scan_metadata_with_validation(
             config.file_groups,
             &store,
             &metadata_fetcher,
@@ -141,10 +150,27 @@ pub(super) async fn create_data_scan(
                 .execution
                 .meta_fetch_concurrency
                 .into(),
+            collect,
         )
         .await?;
     }
     create_data_scan_with_partition_defaults(config)
+}
+
+// Partition defaults have been consumed. Keep the planning metadata and
+// immutability marker on both the regrouped and unmodified scan paths.
+fn without_partition_defaults(mut file: PartitionedFile) -> PartitionedFile {
+    let extensions = std::mem::take(&mut file.extensions);
+    if let Some(metadata) = extensions.get_arc::<ParquetScanMetadata>() {
+        file.extensions.insert_arc(metadata);
+    }
+    if let Some(sizes) = extensions.get_arc::<ParquetPayloadSizes>() {
+        file.extensions.insert_arc(sizes);
+    }
+    if let Some(immutable) = extensions.get::<ImmutableParquetFile>() {
+        file.extensions.insert(*immutable);
+    }
+    file
 }
 
 pub(crate) fn create_data_scan_with_partition_defaults(
@@ -159,17 +185,7 @@ pub(crate) fn create_data_scan_with_partition_defaults(
                 .get::<IdentityPartitionDefaults>()
                 .cloned()
                 .unwrap_or_default();
-            let mut file = file.clone();
-            // Partition defaults are consumed here; retain row-group metadata and immutability marker.
-            let metadata = file.extensions.get_arc::<ParquetScanMetadata>();
-            let immutable = file.extensions.get::<ImmutableParquetFile>().copied();
-            file.extensions = Default::default();
-            if let Some(metadata) = metadata {
-                file.extensions.insert_arc(metadata);
-            }
-            if let Some(immutable) = immutable {
-                file.extensions.insert(immutable);
-            }
+            let file = without_partition_defaults(file.clone());
             files.entry(defaults).or_default().push(file);
         }
         for (defaults, files) in files {
@@ -207,18 +223,7 @@ pub(crate) fn create_data_scan_with_partition_defaults(
                     .files()
                     .iter()
                     .cloned()
-                    .map(|mut file| {
-                        let metadata = file.extensions.get_arc::<ParquetScanMetadata>();
-                        let immutable = file.extensions.get::<ImmutableParquetFile>().copied();
-                        file.extensions = Default::default();
-                        if let Some(metadata) = metadata {
-                            file.extensions.insert_arc(metadata);
-                        }
-                        if let Some(immutable) = immutable {
-                            file.extensions.insert(immutable);
-                        }
-                        file
-                    })
+                    .map(without_partition_defaults)
                     .collect::<Vec<_>>(),
             );
             if let Some(statistics) = statistics {
@@ -395,7 +400,6 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::collect;
     use datafusion::prelude::{SessionConfig, SessionContext};
-    use datafusion_datasource::PartitionedFile;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};

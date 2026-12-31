@@ -32,7 +32,7 @@ use crate::id::{
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter, TaskStreamAssignment};
-use crate::task_runner::{TaskBatchContext, TaskRunnerMessage};
+use crate::task_runner::{TaskBatchContext, TaskRunnerActor, TaskRunnerMessage};
 use crate::worker::WorkerTaskBatch;
 
 pub(super) struct TaskStatusUpdate {
@@ -172,13 +172,25 @@ impl DriverActor {
         ActorAction::Continue
     }
 
+    fn is_worker_idle(&self, worker_id: WorkerId) -> bool {
+        self.task_assigner.is_worker_idle(worker_id)
+            && !self.job_scheduler.has_pending_writes(worker_id)
+    }
+
+    // The last task, local stream or writer drain may outlive all earlier probes.
+    fn mark_worker_idle_if_ready(&mut self, ctx: &mut ActorContext<Self>, worker_id: WorkerId) {
+        if self.is_worker_idle(worker_id) {
+            self.worker_pool.mark_worker_idle(ctx, worker_id);
+        }
+    }
+
     pub(super) fn handle_probe_idle_worker(
         &mut self,
         ctx: &mut ActorContext<Self>,
         worker_id: WorkerId,
         instant: Instant,
     ) -> ActorAction {
-        if self.task_assigner.is_worker_idle(worker_id)
+        if self.is_worker_idle(worker_id)
             && self
                 .worker_pool
                 .get_worker_last_update(worker_id)
@@ -272,6 +284,104 @@ impl DriverActor {
         ActorAction::Continue
     }
 
+    fn wait_for_writer_worker(
+        &self,
+        ctx: &mut ActorContext<Self>,
+        job_id: JobId,
+        worker_id: WorkerId,
+        closed: Option<oneshot::Receiver<()>>,
+    ) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let driver = ctx.handle().clone();
+        let grace = self.options.worker_heartbeat_timeout;
+        ctx.spawn(async move {
+            let drained = if let Some(closed) = closed
+                && closed.await.is_ok()
+            {
+                Some(tx)
+            } else {
+                // Do not hold up the initial sweep. Allow in-flight reports
+                // and writes from a lost worker to arrive before another pass.
+                drop(tx);
+                tokio::time::sleep(grace).await;
+                None
+            };
+            let _ = driver
+                .send(DriverMessage::FinishWorkerWrites {
+                    job_id,
+                    worker_id,
+                    drained,
+                })
+                .await;
+        });
+        rx
+    }
+
+    pub(super) fn handle_finish_worker_writes(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        job_id: JobId,
+        worker_id: WorkerId,
+        drained: Option<oneshot::Sender<()>>,
+    ) -> ActorAction {
+        let Some(expiry) = self.job_scheduler.worker_write_expiry(job_id, worker_id) else {
+            // Terminal reports already accounted for every writer.
+            if let Some(tx) = drained {
+                let _ = tx.send(());
+            }
+            return ActorAction::Continue;
+        };
+        if drained.is_none() {
+            if self
+                .worker_pool
+                .get_worker_last_heartbeat(worker_id)
+                .is_some()
+            {
+                let closed = self.worker_pool.clean_up_job(ctx, worker_id, job_id, None);
+                drop(self.wait_for_writer_worker(ctx, job_id, worker_id, closed));
+                return ActorAction::Continue;
+            }
+            // Heartbeat loss does not fence writes. Allow another heartbeat window
+            // plus the status flush and retry delays before the final best-effort sweep.
+            let retention = self.options.rpc_retry_strategy.retries().fold(
+                self.options
+                    .worker_heartbeat_timeout
+                    .saturating_add(TaskRunnerActor::REPORT_STATUS_FLUSH_TIMEOUT),
+                |delay, step| delay.saturating_add(step.delay),
+            );
+            expiry.reset(
+                ctx,
+                DriverMessage::ExpireWorkerWrites { job_id, worker_id },
+                retention,
+            );
+        }
+        for cleanup in
+            self.job_scheduler
+                .worker_write_cleanups(job_id, worker_id, drained.is_some())
+        {
+            cleanup.schedule();
+        }
+        if let Some(tx) = drained {
+            self.mark_worker_idle_if_ready(ctx, worker_id);
+            let _ = tx.send(());
+        }
+        ActorAction::Continue
+    }
+
+    pub(super) fn handle_expire_worker_writes(
+        &mut self,
+        job_id: JobId,
+        worker_id: WorkerId,
+    ) -> ActorAction {
+        for cleanup in self
+            .job_scheduler
+            .worker_write_cleanups(job_id, worker_id, true)
+        {
+            cleanup.schedule();
+        }
+        ActorAction::Continue
+    }
+
     pub(super) fn handle_update_task(
         &mut self,
         ctx: &mut ActorContext<Self>,
@@ -284,17 +394,35 @@ impl DriverActor {
             cause,
             sequence,
         } = update;
+        let Some(attempt) = self.job_scheduler.task_attempt_mut(&key) else {
+            // CloseJob can race a final status update. Only aborted writes
+            // still need work, and only when a writer has stopped.
+            if !matches!(status, TaskStatus::Running) {
+                self.task_assigner.exclude_task(&key);
+                if self.unassign_task(ctx, &key).is_some() {
+                    self.run_tasks(ctx);
+                    self.reconcile_worker_demands(ctx);
+                }
+                let (finished, cleanups) = self.job_scheduler.late_abort_cleanups(&key, sequence);
+                for cleanup in cleanups {
+                    cleanup.schedule();
+                }
+                if let Some(worker_id) = finished {
+                    self.mark_worker_idle_if_ready(ctx, worker_id);
+                }
+            }
+            return ActorAction::Continue;
+        };
         if let Some(sequence) = sequence {
-            if self
-                .task_sequences
-                .get(&key)
-                .is_some_and(|s| sequence <= *s)
-            {
+            if attempt.sequence.is_some_and(|s| sequence <= s) {
                 // The task status update is outdated, so we skip the remaining logic.
                 warn!("{} sequence {sequence} is stale", TaskKeyDisplay(&key));
                 return ActorAction::Continue;
             }
-            self.task_sequences.insert(key.clone(), sequence);
+            attempt.sequence = Some(sequence);
+        }
+        if !matches!(status, TaskStatus::Running) {
+            self.job_scheduler.writer_finished(&key, sequence);
         }
         match status {
             TaskStatus::Running => {
@@ -315,6 +443,7 @@ impl DriverActor {
                 // but it is fine to handle them as failed tasks again.
                 self.job_scheduler
                     .update_task(&key, TaskState::Failed, message, cause);
+                self.task_assigner.exclude_task(&key);
                 self.unassign_task(ctx, &key);
                 self.refresh_job(ctx, key.job_id);
                 self.run_tasks(ctx);
@@ -327,14 +456,6 @@ impl DriverActor {
                     .update_task(&key, TaskState::Canceled, message, cause);
                 // Task cancellation must have been initiated by the driver itself,
                 // so it is a no-op to handle canceled tasks here.
-            }
-        }
-        if !matches!(status, TaskStatus::Running) {
-            for cleanup in self
-                .job_scheduler
-                .late_abort_cleanups(key.job_id, key.stage)
-            {
-                cleanup.schedule();
             }
         }
         ActorAction::Continue
@@ -366,7 +487,7 @@ impl DriverActor {
     ) -> ActorAction {
         if self
             .job_scheduler
-            .get_task_state(&key)
+            .running_job_task_state(&key)
             .is_some_and(|x| matches!(x, TaskState::Created))
         {
             // The task has not been assigned to a worker within the launch
@@ -388,17 +509,26 @@ impl DriverActor {
                     .options
                     .worker_launch_timeout
                     .min(self.options.task_launch_timeout);
-                ctx.send_with_delay(DriverMessage::ProbePendingTask { key }, delay);
+                if let Some(attempt) = self.job_scheduler.task_attempt_mut(&key) {
+                    attempt
+                        .launch_timer
+                        .reset(ctx, DriverMessage::ProbePendingTask { key }, delay);
+                }
             } else {
                 let message = "task scheduling timeout".to_string();
                 let cause = CommonErrorCause::Execution(message.clone());
-                ctx.send(DriverMessage::UpdateTask {
-                    key,
-                    status: TaskStatus::Failed,
-                    message: Some(message),
-                    cause: Some(cause),
-                    sequence: None,
-                })
+                // Retire the attempt before another mailbox message can free a slot
+                // and dispatch the timed-out region.
+                return self.handle_update_task(
+                    ctx,
+                    TaskStatusUpdate {
+                        key,
+                        status: TaskStatus::Failed,
+                        message: Some(message),
+                        cause: Some(cause),
+                        sequence: None,
+                    },
+                );
             }
         }
         ActorAction::Continue
@@ -492,12 +622,15 @@ impl DriverActor {
                 }
                 for (_, set) in &region.tasks {
                     for entry in &set.entries {
-                        ctx.send_with_delay(
-                            DriverMessage::ProbePendingTask {
-                                key: entry.key.clone(),
-                            },
-                            self.options.task_launch_timeout,
-                        );
+                        if let Some(attempt) = self.job_scheduler.task_attempt_mut(&entry.key) {
+                            attempt.launch_timer.reset(
+                                ctx,
+                                DriverMessage::ProbePendingTask {
+                                    key: entry.key.clone(),
+                                },
+                                self.options.task_launch_timeout,
+                            );
+                        }
                     }
                 }
             }
@@ -639,23 +772,34 @@ impl DriverActor {
                 // Job closure is a lifecycle operation, independent of shuffle ownership.
                 // Keep a closed-job record even on workers whose streams were cleaned earlier.
                 if stage.is_none() {
+                    for worker_id in self.task_assigner.forget_job_assignments(job_id) {
+                        self.mark_worker_idle_if_ready(ctx, worker_id);
+                    }
                     let driver_closed = self.task_runner.clone().map(|task_runner| {
                         let (tx, rx) = oneshot::channel();
                         ctx.spawn(async move {
                             let _ = task_runner
-                                .send(TaskRunnerMessage::CloseJob { job_id })
+                                .send(TaskRunnerMessage::CloseJob {
+                                    job_id,
+                                    drained: tx,
+                                })
                                 .await;
-                            let _ = tx.send(());
                         });
                         rx
                     });
                     let mut worker_closed = Vec::new();
+                    let mut writers = self.job_scheduler.pending_writer_workers(job_id);
                     for worker_id in self.task_assigner.active_worker_ids() {
-                        if let Some(rx) =
-                            self.worker_pool.clean_up_job(ctx, worker_id, job_id, None)
-                        {
+                        let closed = self.worker_pool.clean_up_job(ctx, worker_id, job_id, None);
+                        if writers.swap_remove(&worker_id) {
+                            worker_closed
+                                .push(self.wait_for_writer_worker(ctx, job_id, worker_id, closed));
+                        } else if let Some(rx) = closed {
                             worker_closed.push(rx);
                         }
+                    }
+                    for worker_id in writers {
+                        drop(self.wait_for_writer_worker(ctx, job_id, worker_id, None));
                     }
                     if !abort_cleanups.is_empty() {
                         tokio::spawn(async move {
@@ -724,11 +868,7 @@ impl DriverActor {
                             if stage.is_some() {
                                 self.worker_pool.clean_up_job(ctx, worker_id, job_id, stage);
                             }
-                            if self.task_assigner.is_worker_idle(worker_id) {
-                                // A worker holding local streams may outlive earlier idle probes.
-                                // Start a fresh idle window once its last streams are released.
-                                self.worker_pool.mark_worker_idle(ctx, worker_id);
-                            }
+                            self.mark_worker_idle_if_ready(ctx, worker_id);
                         }
                     }
                 }
@@ -742,12 +882,8 @@ impl DriverActor {
         key: &TaskKey,
     ) -> Option<TaskAssignment> {
         let assignment = self.task_assigner.unassign_task(key)?;
-        if let TaskAssignment::Worker { worker_id, .. } = &assignment
-            && self.task_assigner.is_worker_idle(*worker_id)
-        {
-            // A long-running task may outlive every previously scheduled idle probe.
-            // Start a fresh idle window when its worker has no remaining work or streams.
-            self.worker_pool.mark_worker_idle(ctx, *worker_id);
+        if let TaskAssignment::Worker { worker_id, .. } = &assignment {
+            self.mark_worker_idle_if_ready(ctx, *worker_id);
         }
         Some(assignment)
     }
@@ -755,7 +891,30 @@ impl DriverActor {
     /// Reserve complete regions before resolving any routing. Definitions are scoped to this
     /// scheduling snapshot; batches additionally preserve region and worker boundaries.
     fn run_tasks(&mut self, ctx: &mut ActorContext<Self>) {
-        let assignments = self.task_assigner.assign_tasks();
+        // Validate each region before reserving slots or tracking streams.
+        let assignments = self.task_assigner.assign_pending_tasks(|region| {
+            region.tasks.iter().all(|(_, set)| {
+                set.tasks().all(|key| {
+                    if !matches!(
+                        self.job_scheduler.running_job_task_state(key),
+                        Some(TaskState::Created)
+                    ) {
+                        return false;
+                    }
+                    if self.job_scheduler.task_region(key).is_none() {
+                        ctx.send(DriverMessage::UpdateTask {
+                            key: key.clone(),
+                            status: TaskStatus::Failed,
+                            message: Some("task region not found".into()),
+                            cause: None,
+                            sequence: None,
+                        });
+                        return false;
+                    }
+                    true
+                })
+            })
+        });
         self.task_assigner.track_streams(&assignments);
         let mut batches = indexmap::IndexMap::<_, Vec<TaskKey>>::new();
         for assignment in assignments {
@@ -765,6 +924,7 @@ impl DriverActor {
             };
             for entry in assignment.set.entries {
                 let Some(region) = self.job_scheduler.task_region(&entry.key) else {
+                    self.unassign_task(ctx, &entry.key);
                     ctx.send(DriverMessage::UpdateTask {
                         key: entry.key,
                         status: TaskStatus::Failed,
@@ -826,6 +986,7 @@ impl DriverActor {
             for key in &keys {
                 self.job_scheduler
                     .update_task(key, TaskState::Scheduled, None, None);
+                self.job_scheduler.track_writer(key, worker_id);
             }
             let tasks = keys
                 .into_iter()
@@ -980,10 +1141,193 @@ mod tests {
     use url::Url;
     use uuid::Uuid;
 
-    use crate::driver::job_scheduler::test_driver_args;
+    use crate::driver::job_scheduler::{test_driver_args, test_driver_args_with_config};
     use crate::driver::output::JobOutputOutcome;
     use crate::driver::{DriverActor, TaskStatus};
     use crate::id::TaskKey;
+
+    #[tokio::test]
+    async fn timeout_prevents_dispatch_before_job_cleanup_and_releases_slots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::id::WorkerId;
+        use crate::task::scheduling::TaskAssignmentGetter;
+
+        let mut system = ActorSystem::new();
+        let other = system.spawn::<DriverActor>(test_driver_args("driver-timeout-leak-sink")?);
+        let mut ctx = ActorContext::new(&other);
+        let args = test_driver_args_with_config("driver-timeout-leak", |config| {
+            config.cluster.worker_task_slots = 1;
+            config.cluster.worker_max_count = 1;
+            config.cluster.task_max_attempts = 1;
+        })?;
+        let mut actor = DriverActor::new(args);
+
+        let worker_id = WorkerId::from(1);
+        actor.task_assigner.activate_worker(worker_id);
+
+        let session = SessionContext::new();
+        let make_plan = || -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>, Box<dyn std::error::Error>> {
+            Ok(MemorySourceConfig::try_new_exec(
+                &[vec![]],
+                Arc::new(Schema::empty()),
+                None,
+            )?)
+        };
+
+        // Job 1 occupies the only slot on Worker 1.
+        let (job1, _out1) = actor.job_scheduler.accept_job(
+            &mut ctx,
+            make_plan()?,
+            session.task_ctx(),
+            Vec::new(),
+        )?;
+        actor.refresh_job(&mut ctx, job1);
+        actor.run_tasks(&mut ctx);
+        let job1_key = TaskKey {
+            job_id: job1,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        assert_eq!(
+            actor.task_assigner.find_worker_tasks(worker_id),
+            vec![job1_key.clone()]
+        );
+
+        // Two independent regions of Job 2 queue behind Job 1.
+        let (job2, _out2) = actor.job_scheduler.accept_job(
+            &mut ctx,
+            MemorySourceConfig::try_new_exec(&[vec![], vec![]], Arc::new(Schema::empty()), None)?,
+            session.task_ctx(),
+            Vec::new(),
+        )?;
+        actor.refresh_job(&mut ctx, job2);
+        actor.run_tasks(&mut ctx);
+        let job2_key = TaskKey {
+            job_id: job2,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        assert_eq!(
+            actor.task_assigner.find_worker_tasks(worker_id),
+            vec![job1_key.clone()]
+        );
+
+        // A slot becomes available immediately after the timeout probe, before
+        // the driver can receive any further messages about Job 2.
+        let _ = actor.handle_probe_pending_task(&mut ctx, job2_key.clone());
+        let _ = actor.handle_update_task(
+            &mut ctx,
+            super::TaskStatusUpdate {
+                key: job1_key,
+                status: TaskStatus::Succeeded,
+                message: None,
+                cause: None,
+                sequence: Some(1),
+            },
+        );
+        assert!(TaskAssignmentGetter::get(&actor.task_assigner, &job2_key).is_none());
+        assert!(actor.task_assigner.find_worker_tasks(worker_id).is_empty());
+        let _ = actor.handle_clean_up_job(&mut ctx, job2, JobOutputOutcome::Failed);
+        let _ = actor.handle_clean_up_job(&mut ctx, job1, JobOutputOutcome::Completed);
+
+        assert!(actor.task_assigner.find_worker_tasks(worker_id).is_empty());
+        assert!(actor.task_assigner.is_worker_idle(worker_id));
+        assert!(TaskAssignmentGetter::get(&actor.task_assigner, &job2_key).is_none());
+
+        // Job 3 must be scheduled cleanly on Worker 1 without slot leak or deadlock.
+        let (job3, _out3) = actor.job_scheduler.accept_job(
+            &mut ctx,
+            make_plan()?,
+            session.task_ctx(),
+            Vec::new(),
+        )?;
+        actor.refresh_job(&mut ctx, job3);
+        actor.run_tasks(&mut ctx);
+        let job3_key = TaskKey {
+            job_id: job3,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        assert_eq!(
+            actor.task_assigner.find_worker_tasks(worker_id),
+            vec![job3_key]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_tasks_drops_stale_queued_region_for_closed_job_without_leaking_slots_or_streams()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::id::{JobId, WorkerId};
+        use crate::job_graph::TaskPlacement;
+        use crate::task::scheduling::{
+            TaskAssignmentGetter, TaskOutputKind, TaskRegion, TaskSet, TaskSetEntry,
+        };
+
+        let mut system = ActorSystem::new();
+        let other = system.spawn::<DriverActor>(test_driver_args("driver-stale-region-sink")?);
+        let mut ctx = ActorContext::new(&other);
+        let args = test_driver_args_with_config("driver-stale-region", |config| {
+            config.cluster.worker_task_slots = 1;
+            config.cluster.worker_max_count = 1;
+        })?;
+        let mut actor = DriverActor::new(args);
+
+        let worker_id = WorkerId::from(1);
+        actor.task_assigner.activate_worker(worker_id);
+
+        // Place a stale region for an already-closed job at the front of `task_queue`.
+        let stale_job = JobId::from(999);
+        let stale_key = TaskKey {
+            job_id: stale_job,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        actor.task_assigner.enqueue_tasks(&TaskRegion {
+            tasks: vec![(
+                TaskPlacement::Worker,
+                TaskSet {
+                    entries: vec![TaskSetEntry {
+                        key: stale_key.clone(),
+                        output: TaskOutputKind::Local,
+                    }],
+                },
+            )],
+        })?;
+
+        // Queue a valid job behind the stale region and run scheduling.
+        let session = SessionContext::new();
+        let plan = MemorySourceConfig::try_new_exec(&[vec![]], Arc::new(Schema::empty()), None)?;
+        let (job_id, _out) =
+            actor
+                .job_scheduler
+                .accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
+        actor.refresh_job(&mut ctx, job_id);
+        actor.run_tasks(&mut ctx);
+
+        let valid_key = TaskKey {
+            job_id,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        assert_eq!(
+            actor.task_assigner.find_worker_tasks(worker_id),
+            vec![valid_key]
+        );
+        assert!(TaskAssignmentGetter::get(&actor.task_assigner, &stale_key).is_none());
+        assert!(
+            actor
+                .task_assigner
+                .untrack_local_streams(stale_job, None)
+                .is_empty()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn clean_up_job_and_late_terminal_tasks_sweep_staged_files_of_aborted_write()
@@ -993,9 +1337,12 @@ mod tests {
         let mut ctx = ActorContext::new(&other);
         let mut actor = DriverActor::new(test_driver_args("driver-abort-cleanup")?);
 
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = CountingListStore::new();
         let session = SessionContext::new();
-        session.register_object_store(&Url::parse("memory://test/")?, Arc::clone(&store));
+        session.register_object_store(
+            &Url::parse("memory://test/")?,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
         let store_url = ObjectStoreUrl::parse("memory://test/")?;
         let table_path = ObjectPath::from("tbl");
         let keep = ObjectPath::from("tbl/keep.parquet");
@@ -1014,10 +1361,17 @@ mod tests {
                 .job_scheduler
                 .accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
         actor.refresh_job(&mut ctx, job_id);
+        let key = TaskKey {
+            job_id,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
         assert!(
             actor
                 .job_scheduler
-                .late_abort_cleanups(job_id, 0)
+                .late_abort_cleanups(&key, None)
+                .1
                 .is_empty()
         );
 
@@ -1059,35 +1413,54 @@ mod tests {
             }
         };
 
+        let writer = |attempt| TaskKey {
+            attempt,
+            ..key.clone()
+        };
+        let worker = crate::id::WorkerId::from(1);
+        for attempt in 1..=3 {
+            actor
+                .job_scheduler
+                .track_writer(&writer(attempt), Some(worker));
+        }
+        actor.job_scheduler.track_writer(&key, None);
         let _staged_before_cancel = stage_object().await?;
         let _ = actor.handle_clean_up_job(&mut ctx, job_id, JobOutputOutcome::Canceled);
         wait_until_only_keep().await?;
 
-        // Any slow worker task finishing after the initial `CleanUpJob` sweep — whether with
-        // `Succeeded`, `Failed`, or `Canceled` — triggers a re-sweep of newly staged objects.
+        let update = |seq, status| super::TaskStatusUpdate {
+            key: writer(seq as usize),
+            status,
+            message: None,
+            cause: None,
+            sequence: Some(seq),
+        };
+        // A new terminal report sweeps files staged after cancellation.
         for (seq, status) in [
             (1, TaskStatus::Succeeded),
             (2, TaskStatus::Failed),
             (3, TaskStatus::Canceled),
         ] {
             let _staged_late = stage_object().await?;
-            let _ = actor.handle_update_task(
-                &mut ctx,
-                super::TaskStatusUpdate {
-                    key: TaskKey {
-                        job_id,
-                        stage: 0,
-                        partition: 0,
-                        attempt: 0,
-                    },
-                    status,
-                    message: None,
-                    cause: None,
-                    sequence: Some(seq),
-                },
-            );
+            let _ = actor.handle_update_task(&mut ctx, update(seq, status));
             wait_until_only_keep().await?;
         }
+        assert_eq!(store.list_count(), 4);
+
+        // Replaying the last report or an older one after the sweep must not list again.
+        let _ = actor.handle_update_task(&mut ctx, update(3, TaskStatus::Canceled));
+        let _ = actor.handle_update_task(&mut ctx, update(2, TaskStatus::Failed));
+        // Await one explicit pass so any sweeps queued by the replays have also finished.
+        let (_, cleanups) = actor.job_scheduler.late_abort_cleanups(&key, None);
+        assert_eq!(cleanups.len(), 1);
+        cleanups[0].run().await;
+        assert_eq!(store.list_count(), 5);
+        assert!(
+            actor
+                .job_scheduler
+                .pending_writer_workers(job_id)
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -1360,23 +1733,24 @@ mod tests {
             }
         };
 
+        let writer_stage = 1;
+        for partition in 0..100 {
+            actor.job_scheduler.track_writer(
+                &TaskKey {
+                    job_id,
+                    stage: writer_stage,
+                    partition,
+                    attempt: 0,
+                },
+                None,
+            );
+        }
+
         // Initial post-`CleanUpJob` sweep removes `initial` with exactly 1 LIST.
         stage_object("initial").await?;
         let _ = actor.handle_clean_up_job(&mut ctx, job_id, JobOutputOutcome::Canceled);
         wait_until_only_keep().await?;
         assert_eq!(store.list_count(), 1);
-
-        // Identify the writer stage vs. non-writer stages (scan + commit).
-        let writer_stages: Vec<usize> = (0..3)
-            .filter(|&s| {
-                !actor
-                    .job_scheduler
-                    .late_abort_cleanups(job_id, s)
-                    .is_empty()
-            })
-            .collect();
-        assert_eq!(writer_stages, vec![1]);
-        let writer_stage = writer_stages[0];
 
         // 20 late terminal task updates from non-writer stages (scan=0, commit=2) trigger 0 sweeps.
         let statuses = [
@@ -1417,7 +1791,7 @@ mod tests {
                     key: TaskKey {
                         job_id,
                         stage: writer_stage,
-                        partition: i % 2,
+                        partition: i,
                         attempt: 0,
                     },
                     status: statuses[i % statuses.len()],
@@ -1431,14 +1805,14 @@ mod tests {
 
         // Stage `late2` while Sweep 2 is blocked and fire 50 more writer-stage updates.
         stage_object("late2").await?;
-        for i in 0..50usize {
+        for i in 50..100usize {
             let _ = actor.handle_update_task(
                 &mut ctx,
                 super::TaskStatusUpdate {
                     key: TaskKey {
                         job_id,
                         stage: writer_stage,
-                        partition: i % 2,
+                        partition: i,
                         attempt: 0,
                     },
                     status: statuses[i % statuses.len()],
@@ -1508,6 +1882,12 @@ mod tests {
             config.cluster.worker_task_slots = 4;
             config.cluster.worker_max_idle_time_secs = worker_max_idle_time_secs;
             config.cluster.worker_heartbeat_timeout_secs = 3600;
+            config.cluster.rpc_retry_strategy = sail_common::config::RetryStrategy::Fixed(
+                sail_common::config::FixedRetryStrategy {
+                    max_count: 2,
+                    delay_secs: 10,
+                },
+            );
             config.cluster.worker_launch_timeout_secs = 3600;
             config.cluster.task_launch_timeout_secs = 3600;
 
@@ -1591,7 +1971,7 @@ mod tests {
             &self,
             worker_id: crate::id::WorkerId,
         ) -> Result<bool, Box<dyn std::error::Error>> {
-            self.inspect(move |actor, _| actor.task_assigner.is_worker_idle(worker_id))
+            self.inspect(move |actor, _| actor.is_worker_idle(worker_id))
                 .await
         }
 
@@ -1673,6 +2053,181 @@ mod tests {
             self.system.join().await;
             Ok(())
         }
+    }
+
+    async fn abort_worker_write(
+        driver: &IdleTimerTestDriver,
+        worker_id: crate::id::WorkerId,
+        lost: bool,
+    ) -> Result<(TaskKey, Arc<CountingListStore>, Uuid), Box<dyn std::error::Error>> {
+        let store = CountingListStore::new();
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory://test/")?, store.clone());
+        let write_id = Uuid::new_v4();
+        let input = MemorySourceConfig::try_new_exec(&[vec![]], Arc::new(Schema::empty()), None)?;
+        let plan = Arc::new(FileWriteCommitExec::new(
+            input,
+            ObjectStoreUrl::parse("memory://test/")?,
+            ObjectPath::from("tbl"),
+            write_id,
+        ));
+        let key = driver
+            .inspect(move |actor, ctx| {
+                let (job_id, _output) =
+                    actor
+                        .job_scheduler
+                        .accept_job(ctx, plan, session.task_ctx(), vec![])?;
+                actor.refresh_job(ctx, job_id);
+                let key = TaskKey {
+                    job_id,
+                    stage: 0,
+                    partition: 0,
+                    attempt: 0,
+                };
+                actor.job_scheduler.track_writer(&key, Some(worker_id));
+                if lost {
+                    actor.handle_probe_lost_worker(ctx, worker_id, tokio::time::Instant::now());
+                }
+                actor.handle_clean_up_job(ctx, job_id, JobOutputOutcome::Failed);
+                Ok::<_, crate::error::ExecutionError>(key)
+            })
+            .await??;
+        crate::test_utils::yield_tasks().await;
+        Ok((key, store, write_id))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_window_starts_after_the_last_writer_drain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for report_last in [false, true] {
+            let (driver, worker_id) = IdleTimerTestDriver::start("idle-writer", 10).await?;
+            let (first, _, _) = abort_worker_write(&driver, worker_id, false).await?;
+            let (second, _, _) = abort_worker_write(&driver, worker_id, false).await?;
+            assert!(!driver.is_worker_idle(worker_id).await?);
+            for (key, report) in [(first, !report_last), (second, report_last)] {
+                driver.advance(Duration::from_secs(12)).await;
+                assert!(driver.is_worker_running(worker_id).await?);
+                driver
+                    .inspect(move |actor, ctx| {
+                        if report {
+                            actor.handle_update_task(
+                                ctx,
+                                super::TaskStatusUpdate {
+                                    key,
+                                    status: TaskStatus::Canceled,
+                                    message: None,
+                                    cause: None,
+                                    sequence: Some(42),
+                                },
+                            );
+                        } else {
+                            actor.handle_finish_worker_writes(
+                                ctx,
+                                key.job_id,
+                                worker_id,
+                                Some(tokio::sync::oneshot::channel().0),
+                            );
+                        }
+                    })
+                    .await?;
+            }
+            driver.advance(Duration::from_secs(9)).await;
+            assert!(driver.is_worker_running(worker_id).await?);
+            driver.advance(Duration::from_secs(1)).await;
+            assert!(!driver.is_worker_running(worker_id).await?);
+            driver.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_writer_expires_with_a_final_sweep_without_a_report()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (driver, worker_id) = IdleTimerTestDriver::start("expired-writer", 7200).await?;
+        let (key, store, write_id) = abort_worker_write(&driver, worker_id, true).await?;
+        driver.advance(Duration::from_secs(3601)).await;
+        assert_eq!(store.list_count(), 2);
+        let staged = ObjectPath::from(format!("tbl/_staged-{write_id}-last"));
+        store.put(&staged, PutPayload::from_static(b"x")).await?;
+        // Another heartbeat window, 5s to flush status and two 10s retry delays.
+        driver.advance(Duration::from_secs(3624)).await;
+        assert_eq!(store.list_count(), 2);
+        driver.advance(Duration::from_secs(1)).await;
+        assert_eq!(store.list_count(), 3);
+        assert!(matches!(
+            store.head(&staged).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(
+            driver
+                .inspect(move |actor, _| actor
+                    .job_scheduler
+                    .pending_writer_workers(key.job_id)
+                    .is_empty())
+                .await?
+        );
+        assert_eq!(Arc::strong_count(&store), 1);
+        driver.shutdown().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_writer_remains_tracked_until_its_terminal_report()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (driver, worker_id) = IdleTimerTestDriver::start("lost-writer", 7200).await?;
+        let (key, store, write_id) = abort_worker_write(&driver, worker_id, true).await?;
+        let job_id = key.job_id;
+        assert_eq!(store.list_count(), 1);
+        let staged = ObjectPath::from(format!("tbl/_staged-{write_id}-late"));
+        store.put(&staged, PutPayload::from_static(b"x")).await?;
+        driver.advance(Duration::from_secs(3599)).await;
+        assert_eq!(store.list_count(), 1);
+        driver.advance(Duration::from_secs(2)).await;
+        assert_eq!(store.list_count(), 2);
+        assert!(matches!(
+            store.head(&staged).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(
+            driver
+                .inspect(move |actor, _| actor
+                    .job_scheduler
+                    .pending_writer_workers(job_id)
+                    .contains(&worker_id))
+                .await?
+        );
+
+        // A partitioned worker can still reach storage after the delayed sweep.
+        let later = ObjectPath::from(format!("tbl/_staged-{write_id}-after-timeout"));
+        store.put(&later, PutPayload::from_static(b"y")).await?;
+        driver
+            .inspect(move |actor, ctx| {
+                actor.handle_update_task(
+                    ctx,
+                    super::TaskStatusUpdate {
+                        key,
+                        status: TaskStatus::Canceled,
+                        message: None,
+                        cause: None,
+                        sequence: Some(42),
+                    },
+                );
+            })
+            .await?;
+        crate::test_utils::yield_tasks().await;
+        assert_eq!(store.list_count(), 3);
+        assert!(matches!(
+            store.head(&later).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(
+            driver
+                .inspect(move |actor, _| actor
+                    .job_scheduler
+                    .pending_writer_workers(job_id)
+                    .is_empty())
+                .await?
+        );
+        driver.shutdown().await
     }
 
     #[tokio::test(start_paused = true)]

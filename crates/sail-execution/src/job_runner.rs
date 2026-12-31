@@ -837,10 +837,14 @@ mod tests {
                 let job_id = job_id.into();
                 let stage = stage.map(|x| x as usize);
                 if stage.is_none() {
+                    let (drained, rx) = tokio::sync::oneshot::channel();
                     self.task_runner
-                        .send(TaskRunnerMessage::CloseJob { job_id })
+                        .send(TaskRunnerMessage::CloseJob { job_id, drained })
                         .await
                         .map_err(ExecutionError::from)?;
+                    rx.await.map_err(|_| {
+                        Status::unavailable("task runner stopped before job drained")
+                    })?;
                 }
                 self.task_runner
                     .send(TaskRunnerMessage::CleanUpLocalStreams { job_id, stage })
