@@ -1553,6 +1553,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_orphan_files_reads_configured_aliases_from_the_table_store() {
+        for references in [
+            "s3://alias/table",
+            "s3a://alias/table",
+            "custom://bucket/table",
+        ] {
+            let (store, ctx, table, url, cutoff_us) =
+                setup_pointer_orphan_fixture(S3_TABLE, references, "table_type", None).await;
+            // Only the table store contains the manifest list and manifest.
+            let mut invocation = orphan_invocation(cutoff_us, false);
+            invocation.arguments[6] =
+                LakeProcedureValue::StringMap(BTreeMap::from([("custom".into(), "s3".into())]));
+            invocation.arguments[7] =
+                LakeProcedureValue::StringMap(BTreeMap::from([("alias".into(), "bucket".into())]));
+            let deleted = execute(&ctx, &table, &url, &invocation, None)
+                .await
+                .expect("remove only orphans");
+            assert_eq!(
+                orphan_paths(&deleted),
+                vec![
+                    "s3://bucket/table/data/orphan.parquet",
+                    "s3://bucket/table/metadata/orphan.metadata.json",
+                    "s3://bucket/table/metadata/v9.metadata.json",
+                ]
+            );
+            for rel in [
+                "data/live.parquet",
+                "metadata/list-1.avro",
+                "metadata/m1.avro",
+            ] {
+                store
+                    .inner
+                    .head(&Path::from(format!("table/{rel}")))
+                    .await
+                    .expect("live file");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn remove_orphan_files_preserves_mixed_onelake_references() {
         let abfs = "abfss://My%20Workspace%2520@onelake.dfs.fabric.microsoft.com/lake/table";
         let https = "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/table";

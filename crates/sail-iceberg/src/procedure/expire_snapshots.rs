@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, plan_err};
@@ -19,13 +20,11 @@ use sail_object_store::onelake_workspace;
 use url::Url;
 
 use super::arguments::{optional_bool, optional_i32};
-use crate::io::{
-    DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext, is_onelake_location,
-    load_manifest_list_with_version,
-};
+use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext, is_onelake_location};
 use crate::spec::snapshots::{SnapshotReference, SnapshotRetention};
 use crate::spec::{
-    DataContentType, Manifest, ManifestStatus, TableMetadata, TableRequirement, TableUpdate,
+    DataContentType, Manifest, ManifestList, ManifestStatus, TableMetadata, TableRequirement,
+    TableUpdate,
 };
 
 // The coordinator holds path inventories, not file contents. Bound both inventory and fan-out.
@@ -55,6 +54,7 @@ pub(crate) struct Expiration {
 
 #[derive(Default)]
 struct Inventory {
+    workspace: Option<Path>,
     paths: HashMap<FileLocation, InventoryEntry>,
     // Specs referenced by unselected (retained) snapshots.
     specs: HashSet<i32>,
@@ -443,7 +443,18 @@ pub(crate) fn checked_path(store: &StoreContext, table: &Url, raw: &str) -> Resu
 /// Physical store identities for statistics files and authoritative metadata pointers.
 fn external_metadata_store(table: &Url, location: &Url) -> Result<Option<Url>> {
     if location.scheme() == table.scheme() && location.authority() == table.authority() {
+        if table.scheme() == "https"
+            && is_onelake_location(table)
+            && onelake_workspace(table)? != onelake_workspace(location)?
+        {
+            return plan_err!("Cannot establish a common OneLake workspace for Iceberg metadata");
+        }
         return Ok(None);
+    }
+    // A OneLake workspace name and GUID can address the same statistics file
+    // even when they appear in different ABFS authorities.
+    if is_onelake_location(location) {
+        return plan_err!("Cannot establish distinct OneLake stores for Iceberg metadata");
     }
     // Native bucket/container URIs in the same scheme have distinct physical namespaces.
     // Mixed schemes and endpoint aliases may refer to the same objects.
@@ -500,10 +511,10 @@ impl Inventory {
         raw: &str,
         entry: InventoryEntry,
         max_paths: usize,
-    ) -> Result<Path> {
-        let path = scope.metadata_path(store, url, raw)?;
-        self.record(path.clone().into(), entry, max_paths)?;
-        Ok(path)
+    ) -> Result<InventoryMetadata> {
+        let file = scope.metadata_file(store, url, raw)?;
+        self.record(file.path.clone().into(), entry, max_paths)?;
+        Ok(file)
     }
 
     fn record(
@@ -512,6 +523,15 @@ impl Inventory {
         entry: InventoryEntry,
         max_paths: usize,
     ) -> Result<()> {
+        // A workspace name and GUID may address the same files. Check retained
+        // references too, before deduplicating or discarding unselected entries.
+        if let Some(workspace) = &self.workspace
+            && !path.path.prefix_matches(workspace)
+        {
+            return plan_err!(
+                "Cannot establish a common OneLake workspace for snapshot expiration"
+            );
+        }
         if self.paths.len() >= max_paths && !self.paths.contains_key(&path) {
             return plan_err!(
                 "Iceberg garbage collection exceeds the coordinator inventory limit of {max_paths} physical paths"
@@ -633,23 +653,52 @@ enum InventoryScope<'a> {
     Orphans(OrphanPrefixes<'a>),
 }
 
+struct InventoryMetadata {
+    path: Path,
+    // Configured aliases use the validated table key. OneLake can require a
+    // different client and key to read the same object through its original URI.
+    onelake_uri: Option<String>,
+}
+
+impl InventoryMetadata {
+    async fn read(&self, store: &StoreContext) -> Result<Bytes> {
+        let object = if let Some(raw) = &self.onelake_uri {
+            let (storage, path) = store.resolve_object(raw)?;
+            storage.get(&path).await?
+        } else {
+            store.base.get(&self.path).await?
+        };
+        Ok(object.bytes().await?)
+    }
+}
+
 impl InventoryScope<'_> {
-    fn metadata_path(&self, store: &StoreContext, table: &Url, raw: &str) -> Result<Path> {
-        match self {
-            Self::Expiration(_) => checked_path(store, table, raw),
-            Self::Orphans(prefixes) => {
-                let Some(url) = crate::utils::parse_absolute_url(raw) else {
-                    return checked_path(store, table, raw);
-                };
-                if let Some(path) = onelake_orphan_path(store, table, &url, raw)? {
-                    return Ok(path);
-                }
-                if !(prefixes.same_store)(raw, &url) {
-                    return plan_err!("Conflicting authorities/schemes for {raw}");
-                }
-                checked_path(store, &url, raw)
+    fn metadata_file(
+        &self,
+        store: &StoreContext,
+        table: &Url,
+        raw: &str,
+    ) -> Result<InventoryMetadata> {
+        let path = if let Self::Orphans(prefixes) = self
+            && let Some(url) = crate::utils::parse_absolute_url(raw)
+        {
+            if let Some(path) = onelake_orphan_path(store, table, &url, raw)? {
+                return Ok(InventoryMetadata {
+                    path,
+                    onelake_uri: Some(raw.to_owned()),
+                });
             }
-        }
+            if !(prefixes.same_store)(raw, &url) {
+                return plan_err!("Conflicting authorities/schemes for {raw}");
+            }
+            checked_path(store, &url, raw)?
+        } else {
+            checked_path(store, table, raw)?
+        };
+        Ok(InventoryMetadata {
+            path,
+            onelake_uri: None,
+        })
     }
 
     fn location(
@@ -698,6 +747,12 @@ async fn scan_inventory(
         return plan_err!("Iceberg garbage collection does not support encrypted tables");
     }
     let mut result = Inventory::default();
+    if matches!(scope, InventoryScope::Expiration(_))
+        && url.scheme() == "https"
+        && is_onelake_location(url)
+    {
+        result.workspace = Some(Path::parse(onelake_workspace(url)?)?);
+    }
     let mut manifests = HashSet::new();
     let mut lists: HashMap<Path, HashSet<i32>> = HashMap::new();
     // Selected snapshots come first: cached manifests' live files are already selected
@@ -707,7 +762,6 @@ async fn scan_inventory(
             InventoryScope::Expiration(Some(ids)) => ids.contains(&id),
             _ => true,
         };
-        // Deduplicate by listing key, but read through each original URI's store.
         let mut lists_to_fetch = Vec::new();
         let mut queued_lists: HashSet<Path> = HashSet::new();
         let mut inline_manifests: Vec<&str> = Vec::new();
@@ -724,7 +778,7 @@ async fn scan_inventory(
                     inline_manifests.extend(paths.iter().map(String::as_str));
                 }
                 (None, false) => {
-                    let path = result.insert(
+                    let file = result.insert(
                         &scope,
                         store,
                         url,
@@ -732,14 +786,14 @@ async fn scan_inventory(
                         InventoryEntry { kind: 4, selected },
                         max_paths,
                     )?;
-                    if let Some(specs) = lists.get(&path) {
+                    if let Some(specs) = lists.get(&file.path) {
                         if !selected {
                             result.specs.extend(specs);
                         }
                         continue;
                     }
-                    if queued_lists.insert(path.clone()) {
-                        lists_to_fetch.push((path, snapshot.manifest_list.clone()));
+                    if queued_lists.insert(file.path.clone()) {
+                        lists_to_fetch.push(file);
                     }
                 }
                 _ => return plan_err!("Invalid or unsupported inline Iceberg manifests"),
@@ -747,9 +801,11 @@ async fn scan_inventory(
         }
 
         let format_version = metadata.format_version;
-        let list_futures = lists_to_fetch.into_iter().map(|(path, raw)| async move {
-            let list = load_manifest_list_with_version(store, &raw, format_version).await?;
-            Ok::<_, DataFusionError>((path, list))
+        let list_futures = lists_to_fetch.into_iter().map(|file| async move {
+            let bytes = file.read(store).await?;
+            let list = ManifestList::parse_with_version(&bytes, format_version)
+                .map_err(DataFusionError::Execution)?;
+            Ok::<_, DataFusionError>((file.path, list))
         });
         // Consume each list before fetching more. Successive snapshots can share
         // most descriptors, so collecting all lists retains a quadratic history.
@@ -765,7 +821,7 @@ async fn scan_inventory(
                     );
                 }
                 specs.insert(descriptor.partition_spec_id);
-                let path = result.insert(
+                let file = result.insert(
                     &scope,
                     store,
                     url,
@@ -773,8 +829,8 @@ async fn scan_inventory(
                     InventoryEntry { kind: 3, selected },
                     max_paths,
                 )?;
-                if manifests.insert(path) {
-                    manifests_to_fetch.push(descriptor.manifest_path);
+                if manifests.insert(file.path.clone()) {
+                    manifests_to_fetch.push(file);
                 }
             }
             if !selected {
@@ -783,7 +839,7 @@ async fn scan_inventory(
             lists.insert(list_path, specs);
         }
         for manifest_path in inline_manifests {
-            let path = result.insert(
+            let file = result.insert(
                 &scope,
                 store,
                 url,
@@ -791,14 +847,13 @@ async fn scan_inventory(
                 InventoryEntry { kind: 3, selected },
                 max_paths,
             )?;
-            if manifests.insert(path) {
-                manifests_to_fetch.push(manifest_path.to_owned());
+            if manifests.insert(file.path.clone()) {
+                manifests_to_fetch.push(file);
             }
         }
 
-        let manifest_futures = manifests_to_fetch.into_iter().map(|raw| async move {
-            let (storage, path) = store.resolve_object(&raw)?;
-            let bytes = storage.get(&path).await?.bytes().await?;
+        let manifest_futures = manifests_to_fetch.into_iter().map(|file| async move {
+            let bytes = file.read(store).await?;
             Manifest::decode_inventory_entries(&bytes).map_err(DataFusionError::Execution)
         });
         let mut decoded_manifests =

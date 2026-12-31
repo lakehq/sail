@@ -863,7 +863,7 @@ async fn encoded_uri_paths_preserve_live_paths_and_do_not_touch_double_escaped_k
                     selected: true,
                 },
             )]),
-            specs: HashSet::new(),
+            ..Inventory::default()
         },
         concurrency: 1,
         table_uuid: metadata.table_uuid,
@@ -1048,6 +1048,118 @@ async fn windows_drive_aliases_are_rejected_before_publication_on_every_platform
                 .as_ref(),
             b"live statistics"
         );
+    }
+}
+
+#[tokio::test]
+async fn expiration_rejects_ambiguous_onelake_workspaces_in_retained_snapshots() {
+    let (source, _, mut metadata) = fixture().await;
+    let host = "https://onelake.blob.fabric.microsoft.com";
+    let root = format!("{host}/My%20Workspace%2520/lake/table");
+    let alias = format!("{host}/11111111-2222-3333-4444-555555555555/lake/table");
+    let url = Url::parse(&root).expect("url");
+    let store = StoreContext::new(source.base.clone(), &url).expect("store");
+    metadata.location = root.clone();
+    for name in ["list.avro", "new-list.avro", "input-0.avro"] {
+        store
+            .base
+            .copy(
+                &Path::from(format!("table/metadata/{name}")),
+                &Path::parse(format!("My Workspace%20/lake/table/metadata/{name}")).expect("key"),
+            )
+            .await
+            .expect("copy");
+    }
+    let shared = Path::from("metadata/shared.puffin");
+    store
+        .prefixed
+        .put(&shared, "live".into())
+        .await
+        .expect("put");
+    let stats = |id, location: &str| {
+        serde_json::from_value(serde_json::json!({
+            "snapshot-id": id,
+            "statistics-path": format!("{location}/metadata/shared.puffin"),
+            "file-size-in-bytes": 4, "file-footer-size-in-bytes": 0, "blob-metadata": []
+        }))
+        .expect("statistics")
+    };
+    let ctx = TaskContext::default();
+    metadata.statistics = vec![stats(10, &root), stats(20, &alias)];
+    assert!(matches!(
+        operation().prepare(&ctx, &store, &url, &metadata).await,
+        Err(DataFusionError::Plan(message)) if message.contains("workspace")
+    ));
+
+    // Different encodings of the same workspace are safe. A new, unverified
+    // alias observed only after publication must preserve every candidate.
+    metadata.statistics[1] = stats(20, &root.replace("My", "%4Dy"));
+    let prepared = operation()
+        .prepare(&ctx, &store, &url, &metadata)
+        .await
+        .expect("prepare");
+    metadata.snapshots.remove(0);
+    metadata.statistics = vec![stats(20, &alias)];
+    let result = prepared
+        .expiration
+        .finish(
+            &ctx,
+            &store,
+            &url,
+            Ok(metadata),
+            IcebergProcedureType::ExpireSnapshots
+                .descriptor()
+                .expect("descriptor")
+                .schema(),
+        )
+        .await
+        .expect("safe finish");
+    for column in result.columns() {
+        assert_eq!(
+            column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count")
+                .value(0),
+            0
+        );
+    }
+    store
+        .prefixed
+        .head(&shared)
+        .await
+        .expect("retained statistics");
+    store
+        .prefixed
+        .head(&Path::from("metadata/list.avro"))
+        .await
+        .expect("preserved candidate");
+}
+
+#[tokio::test]
+async fn expiration_checks_onelake_workspaces_before_fetching_manifest_lists() {
+    let (source, _, mut metadata) = fixture().await;
+    let url = Url::parse("https://onelake.blob.fabric.microsoft.com/table/").expect("url");
+    let store = StoreContext::new(source.base, &url).expect("store");
+    metadata.location = url.to_string();
+    metadata.snapshots[1].manifest_list =
+        "https://onelake.blob.fabric.microsoft.com/table2/metadata/new-list.avro".into();
+    assert!(matches!(
+        operation().prepare(&TaskContext::default(), &store, &url, &metadata).await,
+        Err(DataFusionError::Plan(message)) if message.contains("workspace")
+    ));
+}
+
+#[test]
+fn onelake_metadata_aliases_are_not_distinct_statistics_stores() {
+    let table =
+        Url::parse("abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/table").expect("table");
+    for raw in [
+        "abfss://11111111-2222-3333-4444-555555555555@onelake.dfs.fabric.microsoft.com/table/stats",
+        "abfss://My%20Workspace@onelake.blob.fabric.microsoft.com/table/stats",
+    ] {
+        let file = Url::parse(raw).expect("statistics");
+        assert!(external_metadata_store(&table, &file).is_err());
     }
 }
 
