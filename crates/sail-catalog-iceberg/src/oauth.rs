@@ -12,10 +12,10 @@ use reqwest::{Client, Method, Response, StatusCode};
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::openapi::{
-    PreparedErrorResponse, REDACTED, SensitiveSecret, collect_request_secrets, extend_raw_secrets,
-    extend_url_secrets, finalize_secrets, is_sensitive_query_param, non_empty_json_str,
-    prepare_error_response, read_error_body, sanitize_reqwest_error, sanitize_url,
-    scrub_text_with_secrets, truncate_error_message,
+    PreparedErrorResponse, REDACTED, SensitiveSecret, can_safely_scrub_header,
+    collect_request_secrets, extend_raw_secrets, extend_url_secrets, finalize_secrets,
+    is_sensitive_query_param, non_empty_json_str, prepare_error_response, read_error_body,
+    sanitize_reqwest_error, sanitize_url, scrub_text_with_secrets, truncate_error_message,
 };
 use sail_common::utils::http::SAIL_USER_AGENT;
 use secrecy::{ExposeSecret, SecretString};
@@ -397,6 +397,7 @@ impl OAuthCatalogCredentials {
             &self.options.token_url,
             &secrets,
             &request_secrets,
+            &self.headers,
         )
         .await?;
 
@@ -483,7 +484,7 @@ fn can_safely_scrub_raw_and_decoded(raw: &str) -> bool {
     true
 }
 
-pub(crate) fn can_safely_scrub_raw_secret(raw: &str) -> bool {
+fn can_safely_scrub_raw_secret(raw: &str) -> bool {
     let trimmed = raw.trim();
     can_safely_scrub_raw_and_decoded(raw)
         && (trimmed == raw || can_safely_scrub_raw_and_decoded(trimmed))
@@ -635,6 +636,7 @@ async fn parse_token_response(
     endpoint_url: &str,
     raw_secrets: &[&str],
     request_secrets: &[SensitiveSecret],
+    headers: &[(HeaderName, HeaderValue)],
 ) -> Result<OAuthTokenResponse, TokenFetchError> {
     let status = response.status();
     let response_url = response.url().as_str().to_string();
@@ -642,7 +644,12 @@ async fn parse_token_response(
     if !status.is_success() {
         // The shared scrubber skips short standalone secrets. In that case no
         // server-supplied text is safe to include, even the OAuth error code.
-        let summary = if can_safely_scrub_oauth_secrets(&endpoints, raw_secrets) {
+        let summary = if can_safely_scrub_oauth_secrets(&endpoints, raw_secrets)
+            && headers.iter().all(|(name, value)| {
+                value
+                    .to_str()
+                    .is_ok_and(|value| can_safely_scrub_header(name.as_str(), value))
+            }) {
             let body = read_error_body(response).await;
             let secrets = collect_oauth_secrets(&endpoints, raw_secrets, request_secrets);
             let prepared = prepare_error_response(&body, false, &secrets);
@@ -1309,12 +1316,18 @@ mod tests {
     #[tokio::test]
     async fn redacts_custom_headers_in_token_errors() {
         let server = MockServer::start().await;
-        for (name, value) in [("X-Api-Key", "Q9x"), ("X-Auth", "private-header-value")] {
+        for (name, value, echoed) in [
+            ("X-Api-Key", "Q9x", "Q9x"),
+            ("X-Auth", "private-header-value", "private-header-value"),
+            ("Cookie", "other=longer; session=Q9x", "Q9x"),
+            ("X-Auth", "Basic dXNlcjpROXg=", "Q9x"),
+            ("X-Auth", "Digest nonce=Q9x", "Q9x"),
+        ] {
             Mock::given(method("POST"))
                 .and(wiremock::matchers::header(name, value))
                 .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
                     "error": "invalid_client",
-                    "error_description": format!("Rejected {value}")
+                    "error_description": format!("Rejected {echoed}")
                 })))
                 .expect(1)
                 .mount(&server)
@@ -1327,8 +1340,9 @@ mod tests {
             let err = credentials.retrieve().await.unwrap_err();
             assert!(matches!(err, CatalogError::InvalidArgument(_)));
             let msg = err.to_string();
-            assert!(!msg.contains(value));
-            assert_eq!(msg.contains("Rejected"), value.len() > 3);
+            assert!(!msg.contains(echoed));
+            assert!(msg.contains("400"));
+            assert_eq!(msg.contains("Rejected"), echoed == "private-header-value");
         }
     }
 

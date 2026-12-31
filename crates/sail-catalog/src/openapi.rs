@@ -512,19 +512,25 @@ fn push_standalone(value: &str, secrets: &mut Vec<SensitiveSecret>) {
 }
 
 fn push_raw_and_decoded_secret(raw: &str, secrets: &mut Vec<SensitiveSecret>) {
+    visit_raw_and_decoded_secret(raw, |value| push_standalone(value, secrets));
+}
+
+fn visit_raw_and_decoded_secret(raw: &str, mut visit: impl FnMut(&str)) -> bool {
     if raw.is_empty() {
-        return;
+        return true;
     }
-    push_standalone(raw, secrets);
-    if let Ok(decoded) = percent_decode_str(raw).decode_utf8()
-        && decoded.as_ref() != raw
-    {
-        push_standalone(decoded.as_ref(), secrets);
+    visit(raw);
+    let Ok(decoded) = percent_decode_str(raw).decode_utf8() else {
+        return false;
+    };
+    if decoded.as_ref() != raw {
+        visit(decoded.as_ref());
         let decoded_trimmed = decoded.trim();
         if !decoded_trimmed.is_empty() && decoded_trimmed != decoded.as_ref() {
-            push_standalone(decoded_trimmed, secrets);
+            visit(decoded_trimmed);
         }
     }
+    true
 }
 
 fn collect_url_secrets_into(url: &Url, secrets: &mut Vec<SensitiveSecret>) {
@@ -648,91 +654,82 @@ fn collect_header_secrets_into(headers: &HeaderMap, secrets: &mut Vec<SensitiveS
         let Ok(raw) = value.to_str() else {
             continue;
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if header_name.eq_ignore_ascii_case("cookie") {
-            push_cookie_secrets(trimmed, secrets);
-            continue;
-        }
-
-        let is_auth_header = is_auth_scheme_header_name(header_name);
-        if let Some((scheme, rest)) = trimmed.split_once([' ', '\t']) {
-            let payload = rest.trim_start();
-            let looks_like_auth_scheme = is_auth_header
-                || matches!(
-                    scheme.to_ascii_lowercase().as_str(),
-                    "bearer" | "basic" | "token" | "digest" | "aws4-hmac-sha256" | "apikey"
-                );
-            if looks_like_auth_scheme && !scheme.is_empty() && !payload.is_empty() {
+        visit_header_secrets(header_name, raw, |payload, scheme| {
+            if let Some(scheme) = scheme {
                 if let Some(secret) = SensitiveSecret::with_scheme(scheme, payload) {
                     secrets.push(secret);
                 }
-                if payload.len() >= MIN_SCRUB_SECRET_LENGTH
-                    && let Ok(decoded) = percent_decode_str(payload).decode_utf8()
-                    && decoded.as_ref() != payload
-                {
-                    push_standalone(decoded.as_ref(), secrets);
-                }
-                if scheme.eq_ignore_ascii_case("basic") {
-                    push_basic_secrets(payload, secrets);
-                }
-                push_auth_param_secrets(payload, secrets);
-                continue;
+            } else {
+                push_standalone(payload, secrets);
             }
-        }
-
-        push_raw_and_decoded_secret(trimmed, secrets);
+        });
     }
 }
 
-fn push_cookie_secrets(cookie_header: &str, secrets: &mut Vec<SensitiveSecret>) {
-    push_standalone(cookie_header, secrets);
-    for pair in cookie_header.split(';') {
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
-        if let Some((_name, value)) = pair.split_once('=') {
-            let value = value.trim();
-            push_raw_and_decoded_secret(value, secrets);
-            if let Some(unquoted) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                push_raw_and_decoded_secret(unquoted, secrets);
+/// Whether all parts of a sensitive header can be scrubbed when echoed on their
+/// own. A scheme-qualified match alone cannot protect an unqualified payload.
+pub fn can_safely_scrub_header(name: &str, raw: &str) -> bool {
+    if !raw.is_ascii() {
+        return false;
+    }
+    let mut safe = true;
+    let parsed = visit_header_secrets(name, raw, |payload, _| {
+        safe &= payload.is_empty() || payload.len() >= MIN_SCRUB_SECRET_LENGTH;
+    });
+    parsed && safe
+}
+
+/// Visit candidates before filtering out short values. Return false when a
+/// structured credential cannot be decoded.
+fn visit_header_secrets(name: &str, raw: &str, mut visit: impl FnMut(&str, Option<&str>)) -> bool {
+    let mut parsed = true;
+    let decoded = visit_raw_and_decoded_secret(raw.trim(), |value| {
+        if name.eq_ignore_ascii_case("cookie") {
+            visit(value, None);
+            for pair in value.split(';') {
+                let part = pair.split_once('=').map_or(pair, |(_, v)| v).trim();
+                parsed &= visit_raw_and_decoded_secret(part, |v| visit(v, None));
+                if let Some(unquoted) = part.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    parsed &= visit_raw_and_decoded_secret(unquoted.trim(), |v| visit(v, None));
+                }
             }
+        } else if let Some((scheme, rest)) = value.split_once([' ', '\t'])
+            && (is_auth_scheme_header_name(name)
+                || matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "bearer" | "basic" | "token" | "digest" | "aws4-hmac-sha256" | "apikey"
+                ))
+        {
+            let payload = rest.trim_start();
+            visit(payload, Some(scheme));
+            if scheme.eq_ignore_ascii_case("basic") {
+                parsed &= visit_basic_secrets(payload, |v| visit(v, None));
+            }
+            visit_auth_param_secrets(payload, |v| visit(v, None));
         } else {
-            push_raw_and_decoded_secret(pair, secrets);
+            visit(value, None);
         }
-    }
+    });
+    parsed && decoded
 }
 
-fn push_basic_secrets(payload: &str, secrets: &mut Vec<SensitiveSecret>) {
-    let trimmed = payload.trim();
-    if trimmed.is_empty() {
-        return;
-    }
+fn visit_basic_secrets(payload: &str, mut visit: impl FnMut(&str)) -> bool {
     let decoded = base64::engine::general_purpose::STANDARD
-        .decode(trimmed)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed));
-    let Ok(bytes) = decoded else {
-        return;
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload));
+    let Some(user_pass) = decoded.ok().and_then(|bytes| String::from_utf8(bytes).ok()) else {
+        return false;
     };
-    let Ok(user_pass) = String::from_utf8(bytes) else {
-        return;
-    };
-    push_standalone(&user_pass, secrets);
+    visit(&user_pass);
     if let Some((user, password)) = user_pass.split_once(':') {
-        if !password.is_empty() {
-            push_standalone(password, secrets);
-        } else {
-            // Token-as-username Basic auth (`<token>:`).
-            push_standalone(user, secrets);
-        }
+        // Token-as-username Basic auth uses an empty password.
+        let secret = if password.is_empty() { user } else { password };
+        return visit_raw_and_decoded_secret(secret.trim(), visit);
     }
+    true
 }
 
-fn push_auth_param_secrets(payload: &str, secrets: &mut Vec<SensitiveSecret>) {
+fn visit_auth_param_secrets(payload: &str, mut visit: impl FnMut(&str)) {
     for (param_name, param_value) in parse_auth_params(payload) {
         if !SECRET_AUTH_PARAMS
             .iter()
@@ -740,12 +737,16 @@ fn push_auth_param_secrets(payload: &str, secrets: &mut Vec<SensitiveSecret>) {
         {
             continue;
         }
-        push_raw_and_decoded_secret(param_value, secrets);
-        if param_name.eq_ignore_ascii_case("credential")
-            && let Some(akid) = param_value.split('/').next()
-        {
-            push_raw_and_decoded_secret(akid, secrets);
-        }
+        // Decode each parameter independently so encoded separators remain
+        // part of its value.
+        visit_raw_and_decoded_secret(param_value.trim(), |value| {
+            visit(value);
+            if param_name.eq_ignore_ascii_case("credential")
+                && let Some((akid, _)) = value.split_once('/')
+            {
+                visit(akid.trim());
+            }
+        });
     }
 }
 
@@ -1419,6 +1420,38 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_header_checks_cover_embedded_and_decoded_values() {
+        for (name, value) in [
+            ("Cookie", "session=Q9x"),
+            ("COOKIE", r#"first=long-value; second="%51%39%78""#),
+            ("Cookie", "session=%22Q9x%22"),
+            ("X-Auth", "Bearer Q9x"),
+            ("X-Auth", "Bearer%20Q9x"),
+            ("X-Auth", "Basic dXNlcjpROXg="),
+            ("X-Auth", "Basic UTl4Og=="),
+            ("X-Auth", "Basic invalid!"),
+            ("X-Auth", r#"Digest realm="public", nonce="Q9x""#),
+            (
+                "Original-Authorization",
+                "AWS4-HMAC-SHA256 Credential=Q9x/scope",
+            ),
+            ("X-Key", "%20Q9x%20"),
+            ("X-Key", "%ff%ff"),
+            ("X-Key", "non-ascii-ä"),
+        ] {
+            assert!(!can_safely_scrub_header(name, value), "{name}");
+        }
+        for (name, value) in [
+            ("Cookie", "session=Q9xy; empty="),
+            ("X-Auth", "Bearer Q9xy"),
+            ("X-Auth", r#"Digest realm="abc", nonce="Q9xy""#),
+            ("X-Key", "%20Q9xy%20"),
+        ] {
+            assert!(can_safely_scrub_header(name, value), "{name}");
+        }
+    }
+
+    #[test]
     fn collect_and_scrub_cookies_userinfo_auth_params_and_encodings() {
         let client = reqwest::Client::new();
         let mut req = client
@@ -1428,6 +1461,7 @@ mod tests {
                 "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/execute-api/aws4_request, SignedHeaders=host;x-amz-date, Signature=deadbeef0123456789",
             )
             .header(COOKIE, "session=cook_val_1234; csrf=\"csrf_tok=99==\"")
+            .header("original-authorization", "Digest nonce=fixture%2Cembedded")
             .header(
                 HeaderName::from_static("x-amz-security-token"),
                 HeaderValue::from_static("IQoJb3Jp/tok+val=1"),
@@ -1445,6 +1479,7 @@ mod tests {
 
         let raw_truncated_body = concat!(
             r#"{"msg":"user alice_tok akid AKIAIOSFODNN7EXAMPLE sig deadbeef0123456789 "#,
+            r#"nonce fixture,embedded "#,
             r#"cookie1 cook_val_1234 cookie2 csrf_tok\u003D99\u003d\u003d "#,
             r#"stoken IQoJb3Jp\/tok\u002bval\u003d1 "#,
             r#"form post+sign%7ekey%2f1 rfc3986 post%20sign~key%2F1 nonalnum post%20sign%7Ekey%2f1 "#,
@@ -1458,6 +1493,7 @@ mod tests {
             "AKIAIOSFODNN7EXAMPLE",
             "deadbeef0123456789",
             "cook_val_1234",
+            "embedded",
             "csrf_tok",
             "IQoJb3Jp",
             "post+sign",

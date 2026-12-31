@@ -16,7 +16,7 @@ use sail_catalog::lakehouse::{
     TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
     plan_lakehouse_create_from_requirement,
 };
-use sail_catalog::openapi::{REDACTED, sanitize_url};
+use sail_catalog::openapi::{REDACTED, can_safely_scrub_header, sanitize_url};
 use sail_catalog::provider::{
     AlterDatabaseOptions, AlterTableOptions, CatalogPartitionField, CatalogProvider,
     CreateDatabaseOptions, CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions,
@@ -468,8 +468,9 @@ impl CatalogConfig<'_> {
     // The shared scrubber skips short standalone secrets and non-ASCII HeaderValues.
     fn suppress_error_details(&self) -> bool {
         self.properties.iter().any(|(key, value)| {
-            strip_header_property_name(key).is_some_and(|name| !is_reserved_custom_header(name))
-                && (!value.is_ascii() || !crate::oauth::can_safely_scrub_raw_secret(value))
+            strip_header_property_name(key).is_some_and(|name| {
+                !is_reserved_custom_header(name) && !can_safely_scrub_header(name, value)
+            })
         })
     }
 
@@ -12236,32 +12237,40 @@ mod tests {
 
     #[tokio::test]
     async fn custom_headers_are_sensitive_even_with_unrecognized_names() {
-        for secret in ["custom-auth-value", "Q9x"] {
+        for (name, secret, echoed) in [
+            ("X-Auth", "custom-auth-value", "custom-auth-value"),
+            ("X-Auth", "Q9x", "Q9x"),
+            ("Cookie", "session=Q9x", "Q9x"),
+            ("X-Auth", "Bearer %51%39%78", "Q9x"),
+        ] {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/v1/config"))
-                .and(header("x-auth", secret))
+                .and(header(name, secret))
                 .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                    "error": {"code":400, "type":"BadRequest", "message":format!("invalid {secret}")}
+                    "error": {"code":400, "type":"BadRequest", "message":format!("invalid {echoed}")}
                 })))
                 .expect(1)
                 .mount(&server)
                 .await;
             let options = test_options(HashMap::from([
                 ("uri".into(), server.uri()),
-                ("Header.X-Auth".into(), secret.into()),
+                (format!("Header.{name}"), secret.into()),
                 ("属性配置".into(), "ignored".into()),
             ]));
             assert!(!format!("{options:?}").contains(secret));
             assert!(
-                validate_custom_header("X-Auth", secret)
+                validate_custom_header(name, secret)
                     .unwrap()
                     .1
                     .is_sensitive()
             );
             let catalog = IcebergRestCatalogProvider::new("test".into(), options).unwrap();
             let error = catalog.resolved_catalog_config().await.unwrap_err();
-            assert!(!error.to_string().contains(secret));
+            let message = error.to_string();
+            assert!(!message.contains(echoed));
+            assert!(message.contains("400"));
+            assert_eq!(message.contains("invalid "), echoed == "custom-auth-value");
         }
     }
 
