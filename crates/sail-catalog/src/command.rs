@@ -43,8 +43,9 @@ use crate::provider::{
 };
 use crate::storage_credentials::{
     begin_table_access_and_install_credentials, install_create_plan_storage_credentials,
-    install_execution_storage_credentials, install_replacement_storage_credentials,
-    install_table_storage_credentials, prepare_database_storage_credentials_eviction,
+    install_created_table_storage_credentials, install_execution_storage_credentials,
+    install_replacement_storage_credentials, install_table_storage_credentials,
+    prepare_database_storage_credentials_eviction,
     prepare_resolved_table_storage_credentials_eviction,
     prepare_table_storage_credentials_eviction,
 };
@@ -847,17 +848,12 @@ impl CatalogCommand {
                     post_commit.await;
                 }
                 cleanup_guard.run_now();
-                let location = match &status.kind {
-                    TableKind::Table { location, .. } => location.as_deref(),
-                    _ => None,
-                }
-                .or(create_plan.table.status.location.as_deref());
-                install_execution_storage_credentials(
+                install_created_table_storage_credentials(
                     ctx,
+                    manager,
                     &table,
-                    location,
-                    &create_plan.table.execution,
-                    None,
+                    &create_plan,
+                    &status,
                     initial_credentials,
                 )
                 .await?;
