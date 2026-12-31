@@ -956,15 +956,31 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             else {
                 continue;
             };
-            if entry_loc.is_bucket_root()
-                || location_covers_with_fabric_alias(entry_loc, table_prefix)
-            {
+            let Some(extracted) = entry.pre_extracted.clone() else {
                 continue;
-            }
+            };
+
             let route = https_route
                 .as_deref()
                 .filter(|route| route.host().is_some_and(is_onelake_storage_host))
                 .unwrap_or(entry_loc);
+            if entry_loc.is_bucket_root() {
+                continue;
+            }
+            if location_covers_with_fabric_alias(entry_loc, table_prefix) {
+                // The root selection already clamps ancestor grants to this table. Keep
+                // a distinct grant for an explicit OneLake alias of the root itself,
+                // even if that endpoint occurs only in manifest file locations.
+                let distinct_root_grant = route.host().is_some_and(is_onelake_storage_host)
+                    && route != &table.route
+                    && entry_loc.decoded_segments().len() == table_prefix.decoded_segments().len()
+                    && best_table_match.as_ref().is_some_and(|(rank, selected)| {
+                        rank.3 == EndpointRank::Exact || *selected != extracted
+                    });
+                if !distinct_root_grant {
+                    continue;
+                }
+            }
             // Broad ancestors covering out-of-root table locations (e.g. a shared warehouse
             // prefix covering `write.data.path` and sibling tables) must not be installed
             // verbatim; clamp them strictly to the validated `additional_table_locations` below.
@@ -979,10 +995,6 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             if covers_extra_outside_table_roots {
                 continue;
             }
-            let Some(extracted) = entry.pre_extracted.clone() else {
-                continue;
-            };
-
             let exact_extra_matches = out_of_root_extras
                 .iter()
                 .any(|extra| extra.prefix().covers(entry_loc) || entry_loc.covers(extra.prefix()));
@@ -1498,6 +1510,8 @@ mod tests {
         });
         for _ in 0..2 {
             for (table, extra) in [
+                (abfs, None),
+                (https, None),
                 (abfs, Some(https)),
                 (abfs.trim_end_matches("/t"), None),
                 (https.trim_end_matches("/t"), None),
