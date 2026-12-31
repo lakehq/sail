@@ -89,6 +89,7 @@ pub struct OneLakeCatalogProvider {
     name: String,
     config: OneLakeCatalogConfig,
     credentials: Arc<OneLakeCredentials>,
+    forward_bearer_token: bool,
     http_client: reqwest::Client,
     dfs_endpoint: String,
     inner: Arc<dyn CatalogProvider>,
@@ -184,10 +185,25 @@ impl OneLakeCatalogProvider {
                 api,
             },
             credentials,
+            forward_bearer_token: false,
             http_client,
             dfs_endpoint: ONE_LAKE_DFS_ENDPOINT.to_string(),
             inner,
         })
+    }
+
+    /// Enable reuse of a static catalog token for Delta storage, including on workers.
+    pub fn with_bearer_token_forwarding(mut self, enabled: bool) -> CatalogResult<Self> {
+        if enabled
+            && !(self.config.api == OneLakeApiKind::Delta
+                && matches!(self.credentials.as_ref(), OneLakeCredentials::Static { .. }))
+        {
+            return Err(CatalogError::InvalidArgument(
+                "forward_bearer_token requires a OneLake Delta catalog with bearer_token".into(),
+            ));
+        }
+        self.forward_bearer_token = enabled;
+        Ok(self)
     }
 
     fn catalog_name(&self) -> String {
@@ -195,8 +211,8 @@ impl OneLakeCatalogProvider {
     }
 
     fn delta_storage_token(&self) -> Option<&str> {
-        match (self.config.api, self.credentials.as_ref()) {
-            (OneLakeApiKind::Delta, OneLakeCredentials::Static { bearer_token }) => {
+        match self.credentials.as_ref() {
+            OneLakeCredentials::Static { bearer_token } if self.forward_bearer_token => {
                 Some(bearer_token)
             }
             _ => None,
@@ -863,8 +879,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
 
     fn vended_credentials_enabled(&self) -> bool {
         match self.config.api {
-            // A configured token uses the same session routes even when server vending is off,
-            // while OneLake Delta does not vend Unity Catalog credentials otherwise.
+            // Delta only uses the credential routes for explicit catalog token forwarding.
             OneLakeApiKind::Delta => self.delta_storage_token().is_some(),
             OneLakeApiKind::Iceberg => self.inner.vended_credentials_enabled(),
         }
@@ -1249,8 +1264,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         if matches!(self.config.api, OneLakeApiKind::Delta) {
-            // Use local table routes for a configured token. OneLake does not vend UC
-            // credentials or support ratified commits.
+            // OneLake does not vend Unity Catalog credentials or support ratified commits.
             let mut capabilities = vec![LakehouseCapability::DeltaLogDiscovery];
             if self.delta_storage_token().is_some() {
                 capabilities.push(LakehouseCapability::CredentialVending);
@@ -1770,6 +1784,7 @@ mod tests {
             credentials: Arc::new(OneLakeCredentials::Static {
                 bearer_token: "test-token".into(),
             }),
+            forward_bearer_token: api == OneLakeApiKind::Delta,
             http_client: reqwest::Client::new(),
             dfs_endpoint,
             inner,
@@ -1948,12 +1963,13 @@ mod tests {
                     Vec::<String>::from(provider.default_namespace()),
                     vec!["dbo".to_string()]
                 );
+                assert!(provider.with_bearer_token_forwarding(true).is_err());
             }
         }
     }
 
     #[tokio::test]
-    async fn delta_storage_credentials_are_scoped_to_the_catalog_table() {
+    async fn delta_storage_token_forwarding_requires_opt_in_and_a_matching_table() {
         use sail_common_datafusion::catalog::StorageAccess;
 
         let ns = OneLakeCatalogProvider::single_level_namespace("dbo");
@@ -1997,6 +2013,25 @@ mod tests {
                     .is_none()
             );
             let configured = provider(Some("test-token".into()), enabled);
+            assert!(!configured.vended_credentials_enabled());
+            assert_eq!(
+                configured.lakehouse_capabilities(),
+                vec![LakehouseCapability::DeltaLogDiscovery]
+            );
+            assert!(matches!(
+                configured.delta_storage_credentials_update(),
+                TableStorageCredentialsUpdate::NotLoaded
+            ));
+            for access in [StorageAccess::Read, StorageAccess::ReadWrite] {
+                assert!(
+                    configured
+                        .get_table_storage_credentials(&ns, "t", request(location.into(), access))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let configured = configured.with_bearer_token_forwarding(true).unwrap();
             assert!(configured.vended_credentials_enabled());
             assert_eq!(
                 configured.lakehouse_capabilities(),
@@ -2021,7 +2056,9 @@ mod tests {
             }
         }
 
-        let configured = provider(Some("test-token".into()), false);
+        let configured = provider(Some("test-token".into()), false)
+            .with_bearer_token_forwarding(true)
+            .unwrap();
         for other in [
             location.replace("My%20R&D", "other"),
             location.replace("R&D", "R%2526D"),
@@ -3717,6 +3754,8 @@ mod tests {
                 Some("test-token".into()),
                 false,
             )
+            .unwrap()
+            .with_bearer_token_forwarding(true)
             .unwrap();
             let canonical = provider.onelake_table_location("dbo", "t");
             if normalized.contains("@onelake.dfs.fabric.microsoft.com/") {

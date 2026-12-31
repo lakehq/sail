@@ -15,7 +15,8 @@ You can configure a OneLake catalog using the following options.
 - `name` (required): The catalog name.
 - `url` (required): The OneLake item location.
 - `api` (optional): The OneLake catalog API. Use `delta` for the Unity Catalog endpoint or `iceberg` for the Iceberg REST catalog endpoint. The default is `iceberg`.
-- `bearer_token` (optional): The bearer token for authentication.
+- `bearer_token` (optional): The bearer token for catalog requests and Delta schema directory operations.
+- `forward_bearer_token` (optional) allows Sail to reuse `bearer_token` for Delta table storage. It defaults to `false` and requires `api="delta"` with an explicit `bearer_token`.
 
 See [Common Options](./index.md#common-options) for caching and other common options.
 
@@ -28,6 +29,15 @@ With `api="delta"`, Sail uses the Unity Catalog API for discovery and writes Del
 Sail creates schema directories under `Tables/<schema>` and stores each Delta table under `Tables/<schema>/<table>`.
 Custom schema locations, comments, and properties are unsupported.
 A successful Delta log commit publishes the table. It may take a short time for the table to appear in catalog queries.
+
+By default, Delta table reads and writes use storage credentials configured on the driver and workers.
+Setting `vended_credentials=true` alone does not forward a catalog token. OneLake Delta does not vend Unity Catalog storage credentials.
+
+::: warning
+Enable `forward_bearer_token=true` only when you trust every worker with the catalog identity.
+Workers receive a reusable bearer token with the principal's full permissions until it expires.
+Sail selects the token by table location, but that selection does not restrict the token's permissions to one table.
+:::
 
 Switching from another catalog to a schema-enabled OneLake Lakehouse with `USE CATALOG` selects the `dbo` schema.
 If OneLake is the initial catalog, set `SAIL_CATALOG__DEFAULT_DATABASE='["dbo"]'` to start in that schema.

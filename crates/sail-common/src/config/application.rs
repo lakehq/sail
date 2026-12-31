@@ -1126,6 +1126,8 @@ pub enum CatalogType {
         )]
         bearer_token: Option<SecretString>,
         #[serde(default)]
+        forward_bearer_token: bool,
+        #[serde(default)]
         vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,

@@ -173,6 +173,7 @@ pub fn create_catalog_manager(
                     url,
                     api,
                     bearer_token,
+                    forward_bearer_token,
                     vended_credentials,
                     cache,
                 } => {
@@ -214,7 +215,8 @@ pub fn create_catalog_manager(
                                 api,
                                 token.clone(),
                                 *vended_credentials,
-                            )
+                            )?
+                            .with_bearer_token_forwarding(*forward_bearer_token)
                         },
                     )
                 }
