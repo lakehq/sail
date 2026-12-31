@@ -545,6 +545,65 @@ def test_set_operation_propagates_left_hint_and_drops_right_hint(spark, hint_con
         assert "SortMergeJoinExec: join_type=LeftAnti" not in plan
 
 
+@pytest.mark.parametrize(
+    ("query", "expected", "internal"),
+    [
+        (
+            "SELECT l.id FROM range(6) l WHERE EXISTS (SELECT {} 1 FROM range(3) r WHERE r.id = l.id)",
+            [(0,), (1,), (2,)],
+            False,
+        ),
+        (
+            "SELECT l.id, EXISTS (SELECT {} 1 FROM range(3) r WHERE r.id = l.id) AS found FROM range(4) l",
+            [(0, True), (1, True), (2, True), (3, False)],
+            False,
+        ),
+        ("SELECT l.id FROM range(6) l WHERE l.id IN (SELECT {} r.id FROM range(3) r)", [(0,), (1,), (2,)], False),
+        (
+            "SELECT l.id FROM range(6) l WHERE (l.id, l.id) IN (SELECT {} r.id, r.id FROM range(3) r)",
+            [(0,), (1,), (2,)],
+            False,
+        ),
+        (
+            "SELECT l.id, (SELECT {} max(r.id) FROM range(3) r WHERE r.id = l.id) FROM range(4) l",
+            [(0, 0), (1, 1), (2, 2), (3, None)],
+            False,
+        ),
+        (
+            "SELECT l.id, t.id FROM range(4) l LEFT JOIN LATERAL (SELECT {} id FROM range(3) r WHERE r.id = l.id) t",
+            [(0, 0), (1, 1), (2, 2), (3, None)],
+            False,
+        ),
+        (
+            "SELECT l.id FROM range(6) l WHERE EXISTS "
+            "(SELECT {} 1 FROM range(3) r JOIN range(2) b ON r.id = b.id WHERE r.id = l.id)",
+            [(0,), (1,)],
+            True,
+        ),
+    ],
+    ids=["exists", "projected-exists", "in", "multi-column-in", "scalar", "lateral", "internal-join"],
+)
+def test_subquery_hint_propagation(spark, hint_config, query, expected, internal):  # noqa: ARG001
+    key = "spark.sql.optimizer.pullHintsIntoSubqueries"
+    previous = spark.conf.get(key)
+    try:
+        plain = spark.sql(query.format(""))
+        assert sorted(plain.collect()) == expected
+        plans = {}
+        for enabled in ("true", "false"):
+            spark.conf.set(key, enabled)
+            result = spark.sql(query.format("/*+ BROADCAST(b) */" if internal else "/*+ BROADCAST(r) */"))
+            assert sorted(result.collect()) == expected
+            if not is_jvm_spark():
+                plans[enabled] = normalize_plan_text(result._explain_string())  # noqa: SLF001
+        if not is_jvm_spark():
+            unhinted = normalize_plan_text(plain._explain_string())  # noqa: SLF001
+            assert plans["true"] != unhinted
+            assert plans["false"] == (plans["true"] if internal else unhinted)
+    finally:
+        spark.conf.set(key, previous)
+
+
 @pytest.mark.parametrize("case_sensitive", [False, True])
 def test_join_hint_matches_unicode_alias(spark, hint_config, case_sensitive):  # noqa: ARG001
     key = "spark.sql.caseSensitive"

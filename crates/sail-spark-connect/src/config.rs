@@ -229,6 +229,7 @@ impl SparkRuntimeConfig {
             key.as_str(),
             SparkConfigKey::SPARK_SQL_ADAPTIVE_ENABLED
                 | SparkConfigKey::SPARK_SQL_OPTIMIZER_DISABLE_HINTS
+                | SparkConfigKey::SPARK_SQL_OPTIMIZER_PULL_HINTS_INTO_SUBQUERIES
                 | SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING
         ) && value.trim().to_ascii_lowercase().parse::<bool>().is_err()
         {
@@ -458,6 +459,10 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             (
                 SparkConfigKey::SPARK_SQL_OPTIMIZER_DISABLE_HINTS,
                 &mut output.disable_hints,
+            ),
+            (
+                SparkConfigKey::SPARK_SQL_OPTIMIZER_PULL_HINTS_INTO_SUBQUERIES,
+                &mut output.pull_hints_into_subqueries,
             ),
             (
                 SparkConfigKey::SPARK_SQL_ADAPTIVE_ENABLED,

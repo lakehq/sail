@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_recursion::async_recursion;
 use datafusion::arrow::datatypes::Schema;
+use datafusion_common::DFSchemaRef;
 use datafusion_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder};
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_common::spec;
@@ -57,6 +58,22 @@ pub(super) use missing_input::{MissingInputBoundaries, MissingInputResolution};
 pub(super) use temp_view::{CatalogTableOrigin, LakePathOrigin, TableOrigin};
 
 impl PlanResolver<'_> {
+    pub(super) async fn resolve_subquery_plan(
+        &self,
+        plan: spec::QueryPlan,
+        outer_schema: DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let mut scope = state.enter_query_scope(outer_schema);
+        let plan = self.resolve_query_plan(plan, scope.state()).await?;
+        if self.config.pull_hints_into_subqueries {
+            Ok(plan)
+        } else {
+            // Keep hints on joins inside the subquery.
+            Ok(JoinHintNode::take_from_input(plan)?.0)
+        }
+    }
+
     /// Resolve query plan.
     /// No hidden fields are kept in the resolved plan.
     #[async_recursion]

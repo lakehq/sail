@@ -28,8 +28,9 @@ impl PlanResolver<'_> {
     ) -> PlanResult<NamedExpr> {
         let mut expr = self.resolve_expression(expr, schema, state).await?;
         let mut subquery = {
-            let mut scope = state.enter_query_scope(Arc::clone(schema));
-            let plan = self.resolve_query_plan(subquery, scope.state()).await?;
+            let plan = self
+                .resolve_subquery_plan(subquery, Arc::clone(schema), state)
+                .await?;
             // Wrap in a Projection so that DataFusion's head_output_expr() works
             // for plans without a top-level Projection (e.g. bare Extension nodes
             // like RangeNode from Spark Connect). SQL subqueries already have a
@@ -92,10 +93,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let subquery = {
-            let mut scope = state.enter_query_scope(Arc::clone(schema));
-            self.resolve_query_plan(subquery, scope.state()).await?
-        };
+        let subquery = self
+            .resolve_subquery_plan(subquery, Arc::clone(schema), state)
+            .await?;
         let subquery = prepare_scalar_subquery(subquery)?;
         let mut root = &subquery;
         loop {
@@ -334,10 +334,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let subquery = {
-            let mut scope = state.enter_query_scope(Arc::clone(schema));
-            self.resolve_query_plan(subquery, scope.state()).await?
-        };
+        let subquery = self
+            .resolve_subquery_plan(subquery, Arc::clone(schema), state)
+            .await?;
         let exists = if !negated {
             expr_fn::exists(Arc::new(subquery))
         } else {
@@ -378,10 +377,9 @@ impl PlanResolver<'_> {
                 .data()?;
             outer_refs.push(outer_ref);
         }
-        let subquery_plan = {
-            let mut scope = state.enter_query_scope(Arc::clone(schema));
-            self.resolve_query_plan(subquery, scope.state()).await?
-        };
+        let subquery_plan = self
+            .resolve_subquery_plan(subquery, Arc::clone(schema), state)
+            .await?;
         let subquery_cols = subquery_plan.schema().columns();
         if subquery_cols.len() != outer_refs.len() {
             return Err(PlanError::invalid(format!(

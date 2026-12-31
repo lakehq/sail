@@ -40,7 +40,12 @@ def test_sql_set_preserves_config_value(spark, value):
 
 
 @pytest.mark.parametrize(
-    ("key", "value"), [("spark.sql.optimizer.disableHints", " TrUe "), ("spark.sql.adaptive.enabled", " FaLsE ")]
+    ("key", "value"),
+    [
+        ("spark.sql.optimizer.disableHints", " TrUe "),
+        ("spark.sql.optimizer.pullHintsIntoSubqueries", " FaLsE "),
+        ("spark.sql.adaptive.enabled", " FaLsE "),
+    ],
 )
 def test_invalid_hint_config_preserves_previous_value(config_sessions, key, value):
     session = config_sessions.create()

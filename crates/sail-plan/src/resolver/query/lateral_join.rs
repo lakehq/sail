@@ -41,8 +41,7 @@ impl PlanResolver<'_> {
             } else {
                 left.schema().clone()
             };
-            let mut scope = state.enter_query_scope(schema);
-            self.resolve_query_plan(right, scope.state()).await?
+            self.resolve_subquery_plan(right, schema, state).await?
         };
 
         // FROM LATERAL (...) without a preceding relation has a one-row,
