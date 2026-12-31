@@ -11,6 +11,8 @@ use crate::options::r#gen::{ParquetReadOptions, ParquetWriteOptions};
 
 // Some of the code in the `read` and `write` modules is adapted from the DataFusion `ParquetFormat` implementation.
 
+const SPARK_SCHEMA_KEY: &str = "org.apache.spark.sql.parquet.row.metadata";
+
 mod options;
 mod read;
 mod reader;

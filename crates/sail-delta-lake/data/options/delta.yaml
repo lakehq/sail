@@ -584,6 +584,18 @@
     - write
   origins: []
 
+- key: legacy_char_varchar_as_string
+  description: |
+    Treat CHAR and VARCHAR as unbounded strings for writes when enabled in the Spark session.
+  supported: true
+  rust_type: bool
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  scopes:
+    - write
+  origins: []
+
 - key: session_compression
   description: |
     Session fallback for `spark.sql.parquet.compression.codec` when no write option is set.

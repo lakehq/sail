@@ -55,7 +55,7 @@ impl PlanResolver<'_> {
                 default,
                 position,
             } => {
-                let field = self.resolve_field(
+                let field = self.resolve_table_field(
                     &spec::Field {
                         name: path.last().cloned().unwrap_or_default(),
                         data_type,
@@ -414,7 +414,7 @@ impl PlanResolver<'_> {
         let partition_by = partition_by
             .into_iter()
             .map(|col| {
-                let field = self.resolve_field(
+                let field = self.resolve_table_field(
                     &spec::Field {
                         name: col.name.clone(),
                         data_type: col.data_type,
@@ -1066,7 +1066,7 @@ impl PlanResolver<'_> {
                     generated_always_as,
                     identity,
                 } = x;
-                let field = self.resolve_field(
+                let field = self.resolve_table_field(
                     &spec::Field {
                         name: name.clone(),
                         data_type,
@@ -1295,7 +1295,7 @@ impl PlanResolver<'_> {
                 AlterTableOptions::UnsetTableProperties { keys, if_exists }
             }
             spec::AlterTableOperation::AlterColumnType { name, data_type } => {
-                let field = self.resolve_field(
+                let field = self.resolve_table_field(
                     &spec::Field {
                         name: String::new(),
                         data_type,

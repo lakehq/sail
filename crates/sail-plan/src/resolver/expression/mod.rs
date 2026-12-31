@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt::Debug;
+use std::future::poll_fn;
 
 use async_recursion::async_recursion;
 use datafusion_common::DFSchemaRef;
@@ -28,8 +29,10 @@ mod wildcard;
 mod window;
 
 pub(super) use predicate::{
-    ansi_float_comparison_types, is_comparison, spark_interval_metadata_for_expression,
+    ansi_float_comparison_types, cast_ansi_string_value, is_comparison,
+    spark_interval_metadata_for_expression,
 };
+pub(super) use struct_comparison::align_set_operation_fields;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct NamedExpr {
@@ -102,8 +105,22 @@ impl PlanResolver<'_> {
     /// Dispatches to type-specific resolvers based on the expression variant (e.g., Cast, Literal,
     /// Function). Returns a `NamedExpr` containing the resolved expression and display name(s)
     /// for projection/aliasing.
-    #[async_recursion]
     pub(super) async fn resolve_named_expression(
+        &self,
+        expr: spec::Expr,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<NamedExpr> {
+        // Boxing the recursive future limits its size, but a chain of ANDs can
+        // still poll every child on the same stack. Check on each poll since
+        // the runtime can resume the future on a different thread.
+        let mut future = self.resolve_named_expression_inner(expr, schema, state);
+        poll_fn(|cx| stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || future.as_mut().poll(cx)))
+            .await
+    }
+
+    #[async_recursion]
+    async fn resolve_named_expression_inner(
         &self,
         expr: spec::Expr,
         schema: &DFSchemaRef,

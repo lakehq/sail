@@ -114,13 +114,11 @@ fn type_of(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let expr = arguments.one()?;
-    let data_type = expr.get_type(function_context.schema)?;
+    let (_, field) = expr.to_field(function_context.schema)?;
     let service = function_context
         .session_context
         .extension::<PlanService>()?;
-    let type_of = service
-        .plan_formatter()
-        .data_type_to_simple_string(&data_type)?;
+    let type_of = service.plan_formatter().field_to_simple_string(&field)?;
     Ok(lit(type_of))
 }
 

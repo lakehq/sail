@@ -115,7 +115,14 @@ impl PlanResolver<'_> {
             ));
         }
 
-        let input = if matches!(&mode, InsertMode::ReplaceOn { by_name: false, .. }) {
+        // Positional writes can have repeated output names (e.g. SELECT 1, NULL, NULL).
+        // Keep the unique internal names until the target columns are assigned.
+        let input = if matches!(
+            &mode,
+            InsertMode::ReplaceOn { by_name: false, .. }
+                | InsertMode::InsertByPosition { .. }
+                | InsertMode::InsertByColumns { .. }
+        ) {
             self.resolve_query_plan(input, state).await?
         } else {
             self.resolve_write_input(input, state).await?

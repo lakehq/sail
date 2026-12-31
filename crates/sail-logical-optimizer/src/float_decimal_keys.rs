@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion_common::Result;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_expr::expr::{BinaryExpr, Cast};
+use datafusion_common::{DFSchema, Result};
+use datafusion_expr::expr::{BinaryExpr, Cast, ScalarFunction};
 use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::{Expr, LogicalPlan, Operator};
+use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Operator};
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 
 /// Restore the plain cast for strict FLOAT or DOUBLE to DECIMAL correlation keys of
 /// `IN` and `EXISTS` subqueries that native decorrelation cannot pull up.
@@ -82,7 +83,9 @@ fn restore_below(plan: LogicalPlan, below_aggregate: bool) -> Result<Transformed
     plan.map_children(|child| restore_below(child, below))?
         .transform_data(|plan| match plan {
             LogicalPlan::Filter(mut filter) if below_aggregate => {
-                let predicate = filter.predicate.transform_up(restore_cast_key)?;
+                let predicate = filter
+                    .predicate
+                    .transform_up(|expr| restore_cast_key(expr, filter.input.schema()))?;
                 filter.predicate = predicate.data;
                 Ok(Transformed::new_transformed(
                     LogicalPlan::Filter(filter),
@@ -93,37 +96,59 @@ fn restore_below(plan: LogicalPlan, below_aggregate: bool) -> Result<Transformed
         })
 }
 
-fn restore_cast_key(expression: Expr) -> Result<Transformed<Expr>> {
+fn restore_cast_key(expression: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expression else {
         return Ok(Transformed::no(expression));
     };
     let outer = |expression: &Expr| expression.contains_outer() && !expression.any_column_refs();
-    let (left, right, transformed) = match (op, strict_cast(&left), strict_cast(&right)) {
-        (Operator::Eq, Some(cast), _) if outer(&right) => (cast, *right, true),
-        (Operator::Eq, _, Some(cast)) if outer(&left) => (*left, cast, true),
-        _ => (*left, *right, false),
-    };
+    let (left, right, transformed) =
+        match (op, strict_cast(&left, schema), strict_cast(&right, schema)) {
+            (Operator::Eq, Some(cast), _) if outer(&right) => (cast, *right, true),
+            (Operator::Eq, _, Some(cast)) if outer(&left) => (*left, cast, true),
+            _ => (*left, *right, false),
+        };
     Ok(Transformed::new_transformed(
         Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right))),
         transformed,
     ))
 }
 
-/// The plain cast of a column that a strict FLOAT or DOUBLE to DECIMAL function replaces.
-fn strict_cast(expression: &Expr) -> Option<Expr> {
+/// Spark string casts and strict floating-to-decimal casts use scalar
+/// functions. All decorrelation passes must agree on which ones are keys.
+pub(crate) fn string_cast_target(function: &ScalarFunction) -> Option<DataType> {
+    let inner = function.func.inner();
+    if inner.is::<ToUtf8>() {
+        Some(DataType::Utf8)
+    } else if inner.is::<ToLargeUtf8>() {
+        Some(DataType::LargeUtf8)
+    } else if inner.is::<ToUtf8View>() {
+        Some(DataType::Utf8View)
+    } else {
+        None
+    }
+}
+
+fn strict_cast(expression: &Expr, schema: &DFSchema) -> Option<Expr> {
     let Expr::ScalarFunction(function) = expression else {
         return None;
     };
-    let decimal = function
-        .func
-        .inner()
-        .downcast_ref::<FloatToDecimal>()
-        .filter(|function| !function.null_on_overflow())?;
+    let target = if let Some(target) = string_cast_target(function) {
+        // Other string functions carry session-time-zone or nested type
+        // semantics that a plain cast cannot represent.
+        if !function.args.first()?.get_type(schema).ok()?.is_floating() {
+            return None;
+        }
+        target
+    } else {
+        let decimal = function
+            .func
+            .inner()
+            .downcast_ref::<FloatToDecimal>()
+            .filter(|function| !function.null_on_overflow())?;
+        DataType::Decimal128(decimal.precision(), decimal.scale())
+    };
     match function.args.as_slice() {
-        [column @ Expr::Column(_)] => Some(Expr::Cast(Cast::new(
-            Box::new(column.clone()),
-            DataType::Decimal128(decimal.precision(), decimal.scale()),
-        ))),
+        [column @ Expr::Column(_)] => Some(Expr::Cast(Cast::new(Box::new(column.clone()), target))),
         _ => None,
     }
 }

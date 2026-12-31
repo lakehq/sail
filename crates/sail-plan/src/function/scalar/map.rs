@@ -2,9 +2,10 @@
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::functions_nested::expr_fn;
-use datafusion_common::{DFSchemaRef, ScalarValue};
+use datafusion_common::ScalarValue;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
-use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
+use sail_common_datafusion::metadata::coerce_nested_type;
+use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::map::map_entries::MapEntries;
@@ -13,7 +14,7 @@ use sail_function::scalar::map::str_to_map::StrToMap;
 
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
 };
@@ -35,21 +36,13 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .iter()
         .map(|[key, value]| (key.clone(), value.clone()))
         .unzip();
-    let (keys, values) = if input.function_context.plan_config.ansi_mode {
-        (
-            coerce_ansi_map_strings(keys, schema)?,
-            coerce_ansi_map_strings(values, schema)?,
-        )
-    } else {
-        (keys, values)
-    };
     let timezone = &input.function_context.plan_config.session_timezone;
     let keys = coerce_timestamp_ntz_values(keys, schema, timezone)?;
     let values = coerce_timestamp_ntz_values(values, schema, timezone)?;
 
     let array = ScalarUDF::from(ArrayFromValues::new());
-    let keys = array.call(keys);
-    let values = array.call(values);
+    let keys = array.call(coerce_ansi_map_values(keys, &input.function_context)?);
+    let values = array.call(coerce_ansi_map_values(values, &input.function_context)?);
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
@@ -58,28 +51,37 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     })
 }
 
-fn coerce_ansi_map_strings(
+/// Map keys and values are widened independently before duplicate key checks.
+fn coerce_ansi_map_values(
     arguments: Vec<expr::Expr>,
-    schema: &DFSchemaRef,
+    context: &FunctionContextInput<'_>,
 ) -> PlanResult<Vec<expr::Expr>> {
+    if !context.plan_config.ansi_mode || arguments.len() < 2 {
+        return Ok(arguments);
+    }
+    let schema = context.schema;
     let types = arguments
         .iter()
         .map(|argument| argument.get_type(schema.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
-    if !types.iter().any(DataType::is_string) {
+    if types.windows(2).all(|pair| pair[0] == pair[1]) {
         return Ok(arguments);
     }
+    let timezone = context.plan_config.session_timezone_label();
     let target = types
         .iter()
         .try_fold(DataType::Null, |previous, data_type| {
-            ansi_map_common_type(&previous, data_type)
+            set_operation_coercion(&previous, data_type, true, &timezone)
         })
         .ok_or_else(|| PlanError::analysis("map arguments have incompatible types"))?;
+    let target = coerce_nested_type(target, &types.iter().collect::<Vec<_>>())?;
     arguments
         .into_iter()
         .zip(types)
         .map(|(argument, source)| {
-            if source == target {
+            // Let the array constructor handle untyped NULL. Casting it here
+            // would introduce a default interval range into the map's schema.
+            if source.is_null() || source == target {
                 return Ok(argument);
             }
             let converted = cast(argument, target.clone());
@@ -91,33 +93,6 @@ fn coerce_ansi_map_strings(
             }
         })
         .collect()
-}
-
-fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
-    if left == right || right.is_null() {
-        return Some(left.clone());
-    }
-    if left.is_null() {
-        return Some(right.clone());
-    }
-    if left.is_string() != right.is_string() {
-        let atomic = if left.is_string() { right } else { left };
-        return if atomic.is_integer() {
-            Some(DataType::Int64)
-        } else if atomic.is_numeric() {
-            Some(DataType::Float64)
-        } else if atomic.is_nested()
-            || matches!(atomic, DataType::Interval(_) | DataType::Duration(_))
-        {
-            None
-        } else {
-            Some(atomic.clone())
-        };
-    }
-    if left.is_numeric() && right.is_numeric() && (left.is_floating() || right.is_floating()) {
-        return Some(DataType::Float64);
-    }
-    comparison_coercion(left, right)
 }
 
 fn map_from_arrays(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -177,8 +152,8 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         })
         .unzip();
 
-    let keys = expr_fn::array_concat(keys);
-    let values = expr_fn::array_concat(values);
+    let keys = expr_fn::array_concat(coerce_ansi_map_values(keys, &input.function_context)?);
+    let values = expr_fn::array_concat(coerce_ansi_map_values(values, &input.function_context)?);
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let result = F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {

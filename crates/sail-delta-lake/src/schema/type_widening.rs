@@ -580,6 +580,9 @@ fn rewrite_data_type(
                 changes,
             ))
         }
+        // VOID was absent from old Parquet files. Assigning its first
+        // concrete type requires neither a conversion nor delta.typeChanges.
+        (DataType::Primitive(PrimitiveType::Void), new) => Ok((new.clone(), Vec::new())),
         (old, new) if old == new => Ok((new.clone(), Vec::new())),
         (old @ DataType::Primitive(_), new @ DataType::Primitive(_)) => {
             if !is_supported_type_change(old, new) {
@@ -662,6 +665,7 @@ fn collect_data_type_changes(
                 out,
             )
         }
+        (DataType::Primitive(PrimitiveType::Void), _) => Ok(()),
         (old, new) if old == new => Ok(()),
         (old @ DataType::Primitive(_), new @ DataType::Primitive(_)) => {
             if !is_supported_type_change(old, new) {

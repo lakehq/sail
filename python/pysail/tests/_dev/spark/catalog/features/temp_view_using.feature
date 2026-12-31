@@ -1283,7 +1283,7 @@ Feature: Data source temporary views
       """
     Then query result ordered
       | col_name | data_type | comment |
-      | id       | bigint    | NULL    |
+      | id       | int       | NULL    |
       | name     | string    | NULL    |
     Given statement template
       """

@@ -20,6 +20,7 @@ mod rewrite_exec;
 pub mod scan_by_data_files_exec;
 pub mod statistics_exec;
 pub mod table_stats_exec;
+pub(crate) mod write_assignment;
 pub(crate) mod write_context;
 pub(crate) mod write_location;
 mod writer_exec;

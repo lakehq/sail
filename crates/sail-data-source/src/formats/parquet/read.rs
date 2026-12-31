@@ -361,6 +361,18 @@ impl ParquetReadSchema<'_> {
                     && data_type.is_decimal()
                     && target.is_some_and(|ty| ty.is_binary() || ty.is_string());
                 let ty = match data_type {
+                    // DataFusion otherwise asks parquet-rs for strings, even though
+                    // byte arrays without a UTF8 annotation are not validated. Keep
+                    // binary dictionary values until the validating projection cast.
+                    _ if physical == PhysicalType::BYTE_ARRAY
+                        && (data_type.is_binary() || raw_decimal)
+                        && target.is_some_and(DataType::is_string) =>
+                    {
+                        Some(DataType::Dictionary(
+                            Box::new(DataType::Int32),
+                            Box::new(DataType::Binary),
+                        ))
+                    }
                     _ if raw_decimal => Some(DataType::Binary),
                     DataType::Timestamp(_, None) if physical == PhysicalType::INT96 => {
                         self.int96_type.cloned()
@@ -485,7 +497,7 @@ pub fn infer_parquet_file_schema(
     };
     let spark_fields = schema
         .metadata
-        .remove("org.apache.spark.sql.parquet.row.metadata")
+        .remove(super::SPARK_SCHEMA_KEY)
         .and_then(|raw| spark_footer_fields(&raw, &resolver));
     let fields = spark_fields.unwrap_or(schema.fields);
     Ok(Arc::new(Schema::new(fields)))
@@ -658,7 +670,7 @@ impl ReadFormat for ParquetReadFormat {
         let schemas = schemas.into_iter().map(|(_, mut schema)| {
             let spark_fields = schema
                 .metadata
-                .remove("org.apache.spark.sql.parquet.row.metadata")
+                .remove(super::SPARK_SCHEMA_KEY)
                 .and_then(|raw| spark_footer_fields(&raw, &resolver));
             let has_spark_schema = spark_fields.is_some();
             schema.fields = spark_fields

@@ -395,7 +395,7 @@ fn parse_csv_line_to_scalar_values(
         .collect()
 }
 
-fn parse_csv_interval(
+pub fn parse_csv_interval(
     value: &str,
     data_type: &DataType,
     qualifier: Option<spec::SparkIntervalMetadata>,

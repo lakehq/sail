@@ -8,6 +8,7 @@ use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 
 use crate::config::PlanConfig;
 
+mod char_varchar;
 mod command;
 mod constraint;
 mod data_type;

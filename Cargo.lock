@@ -177,6 +177,7 @@ checksum = "99df1cb179dda2bed7b366b43b6a319349e4c0e920e287f09b285f852db6884e"
 dependencies = [
  "bigdecimal",
  "bon",
+ "crc-fast",
  "digest 0.11.3",
  "log",
  "miniz_oxide",
@@ -188,9 +189,11 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "snap",
  "strum 0.28.0",
  "thiserror",
  "uuid",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -4479,6 +4482,8 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -7326,11 +7331,13 @@ dependencies = [
 name = "sail-data-source"
 version = "0.8.0"
 dependencies = [
+ "apache-avro",
  "arrow",
  "arrow-pyarrow",
  "arrow-schema",
  "async-stream",
  "async-trait",
+ "base64 0.23.1",
  "bigdecimal",
  "bytes",
  "chrono",
@@ -7348,6 +7355,7 @@ dependencies = [
  "futures",
  "glob",
  "icu_properties 2.3.0",
+ "indexmap",
  "lexical-core",
  "log",
  "memchr",
@@ -7823,6 +7831,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "stacker",
  "thiserror",
  "tokio",
  "tonic",

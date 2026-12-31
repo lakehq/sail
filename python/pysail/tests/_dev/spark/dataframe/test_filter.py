@@ -16,6 +16,12 @@ COLUMN_SELECTOR_MARK = pytest.mark.spark(version=">=4", reason="Uses Spark Conne
 SQL_DATAFRAME_ARGS_MARK = pytest.mark.spark(version=">=4", reason="Uses DataFrame arguments in spark.sql()")
 
 
+def test_deep_conjunction(spark):
+    # SQL builds a left-deep chain. Resolve all terms, including both ends.
+    predicate = " AND ".join(f"id <> {i}" for i in range(160))
+    assert spark.range(161).where(predicate).collect() == [Row(id=160)]
+
+
 @pytest.fixture
 def filter_source(spark):
     return spark.createDataFrame(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import json
 from datetime import timedelta
 from decimal import Decimal
 
@@ -8,6 +9,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import types
+
+from pysail.testing.spark.utils.common import pyspark_version
 
 
 def test_parquet_spark_footer_intervals(spark, tmp_path):
@@ -152,3 +155,80 @@ def test_parquet_string_from_variable_length_decimal(spark, variable_length_deci
     assert df.collect() == [("A",), ("\x00A",), ("\x00B",), ("B",), (None,)]
     assert df.selectExpr("min(s)", "max(s)", "count(s)").collect() == [("\x00A", "B", 4)]
     assert df.where("s < 'A'").collect() == [("\x00A",), ("\x00B",)]
+
+
+def _spark_parquet_footer(path):
+    file = pq.ParquetFile(next(path.glob("*.parquet")))
+    schema = json.loads(file.metadata.metadata[b"org.apache.spark.sql.parquet.row.metadata"])
+    return file.schema, {f["name"]: f["type"] for f in schema["fields"]}
+
+
+def test_parquet_write_spark_interval_footer(spark, tmp_path):
+    path = tmp_path / "intervals"
+    spark.sql("""
+        SELECT INTERVAL '-1-2' YEAR TO MONTH AS ym, INTERVAL '5' DAY AS ds,
+               named_struct('nested', array(INTERVAL '3' MONTH)) AS s
+    """).write.parquet(str(path))
+    physical, logical = _spark_parquet_footer(path)
+    assert [physical.column(i).physical_type for i in range(3)] == ["INT32", "INT64", "INT32"]
+    assert logical["ym"] == "interval year to month"
+    assert logical["ds"] == "interval day"
+    assert logical["s"]["fields"][0]["type"]["elementType"] == "interval month"
+    df = spark.read.parquet(str(path))
+    assert df.selectExpr(
+        "extract(year from ym)", "extract(month from ym)", "ds", "extract(month from s.nested[0])"
+    ).collect() == [(-1, -2, timedelta(days=5), 3)]
+
+
+@pytest.mark.skipif(pyspark_version() < (4, 0), reason="VariantType requires PySpark 4.0+")
+def test_parquet_write_spark_variant_footer(spark, tmp_path):
+    path = tmp_path / "variant"
+    spark.sql("""
+        SELECT parse_json('{"item":[1,null,true]}') AS v,
+               named_struct('value', X'01', 'metadata', X'02') AS ordinary
+    """).write.parquet(str(path))
+    _, logical = _spark_parquet_footer(path)
+    assert logical["v"] == "variant"
+    assert logical["ordinary"]["type"] == "struct"
+    df = spark.read.parquet(str(path))
+    assert df.schema["v"].dataType == types.VariantType()
+    assert df.selectExpr("to_json(v)", "hex(ordinary.value)").collect() == [('{"item":[1,null,true]}', "01")]
+
+
+@pytest.mark.skipif(pyspark_version() < (4, 1), reason="GeometryType and GeographyType require PySpark 4.1+")
+def test_parquet_write_spark_spatial_footer(spark, tmp_path):
+    path = tmp_path / "spatial"
+    point = "0101000000000000000000F03F0000000000000040"
+    spark.sql(f"SELECT st_geomfromwkb(X'{point}') AS g, st_geogfromwkb(X'{point}') AS h").write.parquet(str(path))
+    _, logical = _spark_parquet_footer(path)
+    assert logical == {"g": "geometry(SRID:0)", "h": "geography(OGC:CRS84, SPHERICAL)"}
+    df = spark.read.parquet(str(path))
+    assert df.schema["g"].dataType == types.GeometryType(0)
+    assert df.schema["h"].dataType == types.GeographyType(4326)
+    assert df.selectExpr("hex(st_asbinary(g))", "hex(st_asbinary(h))").collect() == [(point, point)]
+
+
+@pytest.mark.skipif(pyspark_version() < (4, 3), reason="Parquet VOID requires Spark 4.3+")
+def test_parquet_write_spark_void_footer(spark, tmp_path):
+    path = tmp_path / "void"
+    spark.sql("SELECT NULL AS n, array(NULL, NULL) AS a").write.parquet(str(path))
+    _, logical = _spark_parquet_footer(path)
+    assert logical["n"] == "void"
+    assert logical["a"]["elementType"] == "void"
+    df = spark.read.parquet(str(path))
+    assert df.schema.simpleString() == "struct<n:void,a:array<void>>"
+    assert df.collect() == [(None, [None, None])]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Arrow strings require valid UTF-8, unlike JVM Spark UTF8String")
+@pytest.mark.parametrize("dictionary", [True, False])
+def test_parquet_binary_as_string_validates_utf8(spark, tmp_path, dictionary):
+    path = tmp_path / "bytes.parquet"
+    table = pa.table({"valid": [b"a\xc3\xb6"], "invalid": [b"\x00\xfa\xff"]})
+    pq.write_table(table, path, use_dictionary=dictionary)
+    df = spark.read.schema("valid STRING, invalid STRING").parquet(str(path))
+    assert df.select("valid").collect() == [("aö",)]
+    with pytest.raises(Exception, match=r"(?i)utf-?8") as exc:
+        df.selectExpr("hex(invalid)").collect()
+    assert "panic" not in str(exc.value).lower()
+    assert spark.read.parquet(str(path)).selectExpr("hex(invalid)").collect() == [("00FAFF",)]

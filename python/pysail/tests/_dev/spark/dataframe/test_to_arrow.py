@@ -10,10 +10,11 @@ against Spark JVM 4.2.0 with `spark.sql.session.timeZone = UTC` and
 """
 
 import contextlib
+import datetime
 
 import pytest
 
-pytest.importorskip("pyarrow")
+pa = pytest.importorskip("pyarrow")
 
 pytestmark = pytest.mark.spark(version=">=4", reason="Uses DataFrame.toArrow")
 
@@ -119,3 +120,67 @@ def test_to_arrow_describe_and_summary_decimal_38_2(arrow_spark):
         "min": "1.00",
         "max": "3.00",
     }
+
+
+@pytest.mark.spark(version=">=4.1", reason="Uses TIME")
+@pytest.mark.parametrize(("precision", "micros"), [(0, 0), (3, 123000), (6, 123456)])
+def test_time_collection_and_arrow_precision(arrow_spark, precision, micros):
+    df = (
+        arrow_spark.sql("SELECT id, v FROM VALUES (1, '12:34:56.123456'), (2, NULL) AS src(id, v)")
+        .orderBy("id")
+        .selectExpr(f"CAST(v AS TIME({precision})) AS t")
+        .selectExpr("t", "array(t) AS items", "named_struct('t', t) AS s", "map('t', t) AS m")
+    )
+    expected = datetime.time(12, 34, 56, micros)
+    assert df.schema["t"].dataType.precision == precision
+    assert [(r.t, r.items, r.s.t, r.m) for r in df.collect()] == [
+        (expected, [expected], expected, {"t": expected}),
+        (None, [None], None, {"t": None}),
+    ]
+    table = df.toArrow()
+    assert table.schema.field("t").type == pa.time64("ns")
+    assert table.column("t").to_pylist() == [expected, None]
+
+
+@pytest.mark.spark(version=">=4.1", reason="Uses geometry and geography")
+@pytest.mark.parametrize(
+    ("function", "tag", "srid"), [("st_geomfromwkb", "geometry", 0), ("st_geogfromwkb", "geography", 4326)]
+)
+def test_spatial_collection_and_arrow_layout(arrow_spark, function, tag, srid):
+    wkb = bytes.fromhex("010100000000000000000010400000000000001440")
+    df = (
+        arrow_spark.createDataFrame([(1, wkb), (2, None)], "id INT, wkb BINARY")
+        .orderBy("id")
+        .selectExpr(f"{function}(wkb) AS v")
+        .selectExpr("v", "array(v) AS points", "st_asbinary(v) AS raw")
+    )
+    value, missing = df.collect()
+    assert value.v.getSrid() == srid
+    assert value.v.getBytes() == value.raw == wkb
+    assert value.points == [value.v]
+    assert (missing.v, missing.points, missing.raw) == (None, [None], None)
+
+    table = df.limit(1).toArrow()
+    spatial_type = pa.struct(
+        [
+            pa.field("srid", pa.int32(), nullable=False),
+            pa.field("wkb", pa.binary(), nullable=False, metadata={tag: "true", "srid": str(srid)}),
+        ]
+    )
+    assert table.schema.field("v").type.equals(spatial_type, check_metadata=True)
+    assert table.schema.field("points").type.value_type.equals(spatial_type, check_metadata=True)
+    assert table.column("v").to_pylist() == [{"srid": srid, "wkb": wkb}]
+    assert table.column("raw").to_pylist() == [wkb]
+
+
+@pytest.mark.spark(version=">=4.1", skip_if_jvm=True, reason="Spark 4.3 emits nulls in the non-nullable WKB child")
+def test_nullable_spatial_to_arrow(arrow_spark):
+    wkb = bytes.fromhex("010100000000000000000010400000000000001440")
+    table = (
+        arrow_spark.createDataFrame([(1, wkb), (2, None)], "id INT, wkb BINARY")
+        .orderBy("id")
+        .selectExpr("st_geomfromwkb(wkb) AS v", "array(st_geogfromwkb(wkb)) AS points")
+        .toArrow()
+    )
+    assert table.column("v").to_pylist() == [{"srid": 0, "wkb": wkb}, None]
+    assert table.column("points").to_pylist() == [[{"srid": 4326, "wkb": wkb}], [None]]

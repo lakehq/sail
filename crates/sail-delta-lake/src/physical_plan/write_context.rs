@@ -277,6 +277,8 @@ pub fn prepare_delta_write_context(
     let mut initial_actions: Vec<Action> = Vec::new();
     let mut domain_metadata_actions: Vec<DomainMetadata> = Vec::new();
     let mut schema_actions: Vec<Action> = Vec::new();
+    let check_append_schema =
+        matches!(sink_mode, PhysicalSinkMode::Append) && options.row_level_command.is_none();
     let planned_operation = operation_for_sink_mode(table_url, partition_columns, sink_mode);
     let is_table_replace = table_definition_replace.is_some();
     let replaces_metadata = table_definition_replace.is_some_and(|r| r.replace_metadata);
@@ -401,6 +403,7 @@ pub fn prepare_delta_write_context(
                 &input_schema,
                 schema_mode,
                 partition_columns,
+                check_append_schema,
             )?;
             if matches!(sink_mode, PhysicalSinkMode::Overwrite)
                 && let Some(comment) = metadata_configuration.get("comment")
@@ -765,6 +768,7 @@ fn handle_schema_evolution(
     input_schema: &SchemaRef,
     schema_mode: Option<SchemaMode>,
     partition_columns: &[String],
+    check_append_schema: bool,
 ) -> Result<(SchemaRef, Option<Protocol>, Option<Metadata>)> {
     let table_arrow_schema = Arc::new(
         snapshot
@@ -875,7 +879,7 @@ fn handle_schema_evolution(
             ))
         }
         None => {
-            validate_schema_compatibility(&table_arrow_schema, input_schema)?;
+            validate_schema_compatibility(&table_arrow_schema, input_schema, check_append_schema)?;
             Ok((table_arrow_schema, None, None))
         }
     }
@@ -918,28 +922,29 @@ fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaR
     Ok(Arc::new(Schema::new(merged_fields)))
 }
 
-fn validate_schema_compatibility(table_schema: &Schema, input_schema: &Schema) -> Result<()> {
+fn validate_schema_compatibility(
+    table_schema: &Schema,
+    input_schema: &Schema,
+    check_append_schema: bool,
+) -> Result<()> {
     DeltaTypeConverter::validate_no_duplicate_fields(input_schema.fields())?;
     for input_field in input_schema.fields() {
         match table_schema.fields().iter().find(|f| {
             sail_common::utils::string::spark_case_insensitive_name_eq(f.name(), input_field.name())
         }) {
             Some(table_field) => {
-                if table_field.data_type() != input_field.data_type()
-                    && DeltaTypeConverter::validate_cast_safety(
-                        input_field.data_type(),
-                        table_field.data_type(),
-                        input_field.name(),
-                    )
-                    .is_err()
-                {
-                    return Err(DataFusionError::Plan(format!(
-                        "Schema mismatch for field '{}': table has type {:?}, input has type {:?}. Use mergeSchema=true to allow schema evolution.",
-                        input_field.name(),
-                        table_field.data_type(),
-                        input_field.data_type()
-                    )));
-                }
+                DeltaTypeConverter::validate_write_type(
+                    input_field.data_type(),
+                    table_field.data_type(),
+                    input_field.name(),
+                    check_append_schema,
+                )
+                .map_err(|error| DataFusionError::Plan(format!(
+                    "Schema mismatch for field '{}': table has type {:?}, input has type {:?}. {error}",
+                    input_field.name(),
+                    table_field.data_type(),
+                    input_field.data_type()
+                )))?;
             }
             None => {
                 return Err(DataFusionError::Plan(format!(

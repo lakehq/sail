@@ -30,6 +30,7 @@ pub(crate) const STRING_PREFIX_LENGTH: &str = "spark.databricks.io.skipping.stri
 const PARQUET_COMPRESSION_CODEC_CONFIG: &str = "spark.sql.parquet.compression.codec";
 const MAX_RECORDS_PER_FILE_CONFIG: &str = "spark.sql.files.maxRecordsPerFile";
 
+const LEGACY_CHAR_VARCHAR_AS_STRING: &str = "spark.sql.legacy.charVarcharAsString";
 const USER_METADATA_CONFIG: &str = "spark.databricks.delta.commitInfo.userMetadata";
 const REPLACE_WHERE_CHECK_CONFIG: &str =
     "spark.databricks.delta.replaceWhere.constraintCheck.enabled";
@@ -334,12 +335,17 @@ impl ResolveOptions for r#gen::DeltaWriteOptions {
                     STRING_PREFIX_LENGTH,
                     PARQUET_COMPRESSION_CODEC_CONFIG,
                     MAX_RECORDS_PER_FILE_CONFIG,
+                    LEGACY_CHAR_VARCHAR_AS_STRING,
                 ])?
                 .into_iter();
             options.session_parquet_writer_version = defaults.next().flatten();
             options.session_string_prefix_length = defaults.next().flatten();
             options.session_compression = defaults.next().flatten();
             options.session_max_records_per_file = defaults.next().flatten();
+            options.legacy_char_varchar_as_string = defaults
+                .next()
+                .flatten()
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
         }
         Ok(options)
     }
@@ -374,9 +380,10 @@ mod tests {
                     STRING_PREFIX_LENGTH,
                     PARQUET_COMPRESSION_CODEC_CONFIG,
                     MAX_RECORDS_PER_FILE_CONFIG,
+                    LEGACY_CHAR_VARCHAR_AS_STRING,
                 ]
             {
-                return Ok(vec![None, None, None, None]);
+                return Ok(vec![None; keys.len()]);
             }
             if keys == ALL_FILES_IN_CRC {
                 return Ok(vec![None; keys.len()]);

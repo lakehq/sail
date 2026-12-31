@@ -18,7 +18,8 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator, col, lit};
 use datafusion::prelude::SessionContext;
 
 use crate::conversion::parse_optional_partition_value;
-use crate::datasource::pruning::partition_filter_mask;
+use crate::conversion::scalar::parse_scan_partition_value;
+use crate::datasource::pruning::{has_local_timestamp_partitions, partition_filter_mask};
 use crate::spec::{Add, LogicalFileKey, Remove, logical_file_key};
 use crate::table::DeltaSnapshot;
 
@@ -34,15 +35,17 @@ pub(crate) fn normalize_partition_scalar(value: ScalarValue) -> ScalarValue {
 pub(crate) fn extract_add_partition_key(
     add: &Add,
     partition_fields: &[(String, ArrowDataType)],
+    session_zone: Option<&str>,
 ) -> Result<Vec<ScalarValue>> {
     partition_fields
         .iter()
         .map(|(physical_name, data_type)| {
-            parse_optional_partition_value(
+            parse_scan_partition_value(
                 add.partition_values
                     .get(physical_name)
                     .and_then(Option::as_deref),
                 data_type,
+                session_zone,
             )
             .map(normalize_partition_scalar)
             .map_err(|error| DataFusionError::External(Box::new(error)))
@@ -50,8 +53,12 @@ pub(crate) fn extract_add_partition_key(
         .collect()
 }
 
-/// Resolve `(physical_name, arrow_data_type)` pairs for the snapshot's partition columns.
-fn snapshot_partition_fields(snapshot: &DeltaSnapshot) -> Option<Vec<(String, ArrowDataType)>> {
+/// Conflict checking has no reader session zone. Fall back to whole-table
+/// checks when a legacy partition key would depend on it.
+fn conflict_partition_fields(
+    snapshot: &DeltaSnapshot,
+    adds: &[Add],
+) -> Option<Vec<(String, ArrowDataType)>> {
     let logical_schema = snapshot.input_schema().ok()?;
     let columns = snapshot.physical_partition_columns();
     if columns.is_empty() {
@@ -61,6 +68,9 @@ fn snapshot_partition_fields(snapshot: &DeltaSnapshot) -> Option<Vec<(String, Ar
         .into_iter()
         .map(|column| {
             let field = logical_schema.field_with_name(&column.logical_name).ok()?;
+            if has_local_timestamp_partitions(adds, &column.physical_name, field.data_type()) {
+                return None;
+            }
             Some((column.physical_name, field.data_type().clone()))
         })
         .collect()
@@ -185,6 +195,9 @@ pub(crate) fn any_add_matches_partition_expr(
     let Ok(logical_schema) = snapshot.input_schema() else {
         return true;
     };
+    if conflict_partition_fields(snapshot, adds).is_none() {
+        return true;
+    }
     let Ok(mask) = partition_filter_mask(
         &PREDICATE_SESSION.state(),
         snapshot,
@@ -243,6 +256,9 @@ pub(crate) fn read_files_matching_partition_expr(
     let Ok(logical_schema) = snapshot.input_schema() else {
         return fallback();
     };
+    if conflict_partition_fields(snapshot, adds).is_none() {
+        return fallback();
+    }
     let Ok(mask) = partition_filter_mask(
         &PREDICATE_SESSION.state(),
         snapshot,
@@ -267,11 +283,11 @@ pub(crate) fn any_add_matches_partition_keys(
     if adds.is_empty() || keys.is_empty() {
         return false;
     }
-    let Some(partition_fields) = snapshot_partition_fields(snapshot) else {
+    let Some(partition_fields) = conflict_partition_fields(snapshot, adds) else {
         return true;
     };
     adds.iter().any(
-        |add| match extract_add_partition_key(add, &partition_fields) {
+        |add| match extract_add_partition_key(add, &partition_fields, None) {
             Ok(key) => keys.contains(&key),
             // Conservatively treat unparseable partition keys as matching.
             Err(_) => true,
@@ -283,7 +299,7 @@ pub(crate) fn read_files_matching_partition_keys(
     snapshot: &DeltaSnapshot,
     keys: &HashSet<Vec<ScalarValue>>,
 ) -> HashSet<LogicalFileKey> {
-    let Some(partition_fields) = snapshot_partition_fields(snapshot) else {
+    let Some(partition_fields) = conflict_partition_fields(snapshot, snapshot.adds()) else {
         return snapshot
             .adds()
             .iter()
@@ -294,7 +310,7 @@ pub(crate) fn read_files_matching_partition_keys(
         .adds()
         .iter()
         .filter(
-            |add| match extract_add_partition_key(add, &partition_fields) {
+            |add| match extract_add_partition_key(add, &partition_fields, None) {
                 Ok(key) => keys.contains(&key),
                 Err(_) => true,
             },

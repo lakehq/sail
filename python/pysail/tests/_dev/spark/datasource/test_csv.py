@@ -5,7 +5,8 @@ import glob
 import gzip
 import lzma
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from functools import partial
 
 import pyarrow as pa
@@ -15,7 +16,6 @@ from pyspark.sql import Row
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
-from pysail.testing.spark.utils.common import is_jvm_spark
 from pysail.testing.spark.utils.sql import escape_sql_identifier
 
 
@@ -68,21 +68,24 @@ def test_csv_read_write_basic(spark, sample_df, tmp_path, infer_schema):
     ],
 )
 def test_csv_infer_schema_timestamp_fractional_digits(spark, tmp_path, fraction, expected_microsecond):
-    # The inferred Arrow timestamp unit follows the number of fractional digits, but every one of
-    # them has to reach Spark as a single microsecond timestamp type.
+    # Spark truncates timestamps to microseconds, including when NTZ is the session default.
     path = tmp_path / "csv_timestamp"
     path.mkdir()
     (path / "data.csv").write_text(f"t\n2018-05-01 00:00:05{fraction}\n")
 
-    df = spark.read.option("header", True).option("inferSchema", True).csv(str(path))
-
-    assert df.schema.simpleString() == "struct<t:timestamp_ntz>"
-    assert df.collect() == [Row(t=datetime(2018, 5, 1, 0, 0, 5, expected_microsecond))]  # noqa: DTZ001
+    key = "spark.sql.timestampType"
+    previous = spark.conf.get(key)
+    try:
+        spark.conf.set(key, "TIMESTAMP_NTZ")
+        df = spark.read.option("header", True).option("inferSchema", True).csv(str(path))
+        assert df.schema.simpleString() == "struct<t:timestamp_ntz>"
+        assert df.collect() == [Row(t=datetime(2018, 5, 1, 0, 0, 5, expected_microsecond))]  # noqa: DTZ001
+    finally:
+        spark.conf.set(key, previous)
 
 
 def test_csv_infer_schema_merges_mixed_timestamp_precisions(spark, tmp_path):
-    # A directory whose files disagree only on fractional digits merges: without normalizing the
-    # nanosecond file first, `Schema::try_merge` rejects `timestamp[ns]` against `timestamp[us]`.
+    # The default Spark timestamp type applies to both files regardless of fractional precision.
     path = tmp_path / "csv_timestamp_mixed_precision"
     path.mkdir()
     (path / "a_nanosecond.csv").write_text("t\n2018-05-01 00:00:05.123456789\n")
@@ -91,7 +94,7 @@ def test_csv_infer_schema_merges_mixed_timestamp_precisions(spark, tmp_path):
     df = spark.read.option("header", True).option("inferSchema", True).csv(str(path))
     rows = df.selectExpr("CAST(t AS STRING) AS value").orderBy("value").collect()
 
-    assert df.schema.simpleString() == "struct<t:timestamp_ntz>"
+    assert df.schema.simpleString() == "struct<t:timestamp>"
     assert rows == [
         Row(value="2018-05-01 00:00:05.123456"),
         Row(value="2018-05-01 00:00:06.123456"),
@@ -330,7 +333,6 @@ def test_csv_read_truncated_rows_failfast(spark, tmp_path, infer_schema, mode):
         df.collect()
 
 
-@pytest.mark.xfail(not is_jvm_spark(), reason="DROPMALFORMED fails on malformed rows in Sail", strict=True)
 @pytest.mark.parametrize("infer_schema", [True, False])
 def test_csv_read_truncated_rows_dropmalformed(spark, tmp_path, infer_schema):
     df = read_truncated_rows_csv(spark, tmp_path, infer_schema, {"mode": "DROPMALFORMED"})
@@ -912,12 +914,10 @@ def test_csv_read_projection_does_not_change_record_framing(spark, tmp_path):
 
 
 def test_csv_read_field_count_mismatch(spark, tmp_path):
-    # Existing Sail behavior (Spark PERMISSIVE would return the row with the extra
-    # field dropped): the error text is unchanged by the projected decoder.
+    # Spark drops extra fields in PERMISSIVE mode.
     path = tmp_path / "csv_too_many_fields"
     _write_csv(path, "data", b"a,b,c\n1,2,3,4\n")
-    with pytest.raises(SparkConnectGrpcException, match="incorrect number of fields for line 2, expected 3 got 4"):
-        spark.read.option("header", True).csv(str(path)).select("a").collect()
+    assert spark.read.option("header", True).csv(str(path)).select("a").collect() == [Row(a="1")]
 
     # Spark PERMISSIVE pads the missing fields with null (verified against JVM Spark 4.1.1);
     # Sail needs `allowTruncatedRows` for the same rows.
@@ -973,3 +973,96 @@ def test_single_file_temp_view_observes_updated_content(spark, tmp_path):
     target_pq.write_bytes(pq_file.read_bytes())
     assert spark.sql("SELECT count(*) FROM v_single_pq").collect() == [Row(count=10)]
     assert [r[0] for r in spark.sql("SELECT id FROM v_single_pq ORDER BY id").collect()] == list(range(10))
+
+
+def test_csv_default_field_rendering(spark, tmp_path):
+    path = tmp_path / "fields"
+    df = spark.sql(
+        """SELECT ' a ' AS s, '' AS e, CAST(NULL AS STRING) AS n, 'a,b' AS comma, 'x"y' AS q,
+                  CAST('NaN' AS DOUBLE) AS nan_value, CAST('Infinity' AS FLOAT) AS pos,
+                  CAST('-Infinity' AS DOUBLE) AS neg, X'DEADBEEF' AS bytes"""
+    )
+    df.coalesce(1).write.csv(str(path))
+    [output] = path.glob("*.csv")
+    assert output.read_text() == 'a,"",,"a,b","x\\"y",NaN,Infinity,-Infinity,[DE AD BE EF]\n'
+    row = spark.read.schema(df.schema).csv(str(path)).first()
+    assert (row.s, row.e, row.n, row.comma, row.q) == ("a", None, None, "a,b", 'x"y')
+    assert row.pos == float("inf")
+    assert row.neg == float("-inf")
+    assert row.bytes == b"[DE AD BE EF]"
+
+
+@pytest.mark.parametrize("mode", ["PERMISSIVE", "DROPMALFORMED", "FAILFAST"])
+def test_csv_parse_mode_on_invalid_fields(spark, tmp_path, mode):
+    path = tmp_path / "numbers.csv"
+    path.write_text("1,1.005,127,true\n2,999.995,5,1\n3,-1.005,128,false\n4,,0,TRUE\n")
+    df = spark.read.schema("id INT, n DECIMAL(5,2), i TINYINT, b BOOLEAN").option("mode", mode).csv(str(path))
+    if mode == "FAILFAST":
+        with pytest.raises(SparkConnectGrpcException):
+            df.collect()
+        return
+
+    expected = [Row(id=1, n=Decimal("1.01"), i=127, b=True)]
+    if mode == "PERMISSIVE":
+        expected += [Row(id=2, n=None, i=5, b=None), Row(id=3, n=Decimal("-1.01"), i=None, b=False)]
+    expected += [Row(id=4, n=None, i=0, b=True)]
+    assert df.collect() == expected
+
+
+def test_csv_temporal_formats(spark, tmp_path):
+    path = tmp_path / "dates.csv"
+    path.write_text("29/02/2024,01/01/2024 00:00:00,2024-01-01T00:00:00+08:00\n")
+    df = (
+        spark.read.schema("d DATE, ts TIMESTAMP, ntz TIMESTAMP_NTZ")
+        .options(timeZone="America/Los_Angeles", dateFormat="dd/MM/yyyy", timestampFormat="dd/MM/yyyy HH:mm:ss")
+        .csv(str(path))
+    )
+    assert df.selectExpr("d", "unix_seconds(ts) AS seconds", "ntz").collect() == [
+        Row(d=date(2024, 2, 29), seconds=1704096000, ntz=None)
+    ]
+
+    target = tmp_path / "dates"
+    spark.sql(
+        "SELECT timestamp_micros(1704096000123456L) AS ts, timestamp_ntz '2024-01-01 12:00:00.987654' AS ntz"
+    ).coalesce(1).write.option("timeZone", "America/Los_Angeles").csv(str(target))
+    [output] = target.glob("*.csv")
+    assert output.read_text() == "2024-01-01T00:00:00.123-08:00,2024-01-01T12:00:00.987\n"
+
+
+def test_csv_infer_numeric_width_and_timestamp_offset(spark, tmp_path):
+    path = tmp_path / "inference.csv"
+    path.write_text(
+        "i,l,big,wide,ts\n"
+        "1,1,1,1,2024-01-01T00:00:00Z\n"
+        "2,2147483648,9223372036854775809,99999999999999999999999999999999999999,2024-01-01T08:00:00+08:00\n"
+    )
+    df = spark.read.options(header=True, inferSchema=True).csv(str(path))
+    assert df.schema.simpleString() == "struct<i:int,l:bigint,big:decimal(19,0),wide:decimal(38,0),ts:timestamp>"
+    assert df.selectExpr("big", "wide", "unix_seconds(ts) AS seconds").orderBy("big").collect() == [
+        Row(big=Decimal(1), wide=Decimal(1), seconds=1704067200),
+        Row(big=Decimal(9223372036854775809), wide=Decimal("9" * 38), seconds=1704067200),
+    ]
+
+
+def test_csv_decimal_tokens(spark, tmp_path):
+    path = tmp_path / "decimal.csv"
+    path.write_text('1,"1,234.565"\n2, 1.50 \n3,-1.005\n4,1.2E1\n')
+    df = spark.read.schema("id INT, d DECIMAL(6,2)").csv(str(path))
+    assert df.collect() == [
+        Row(id=1, d=Decimal("1234.57")),
+        Row(id=2, d=None),
+        Row(id=3, d=Decimal("-1.01")),
+        Row(id=4, d=Decimal("12.00")),
+    ]
+
+
+def test_csv_ansi_intervals(spark, tmp_path):
+    path = tmp_path / "intervals"
+    df = spark.sql("SELECT INTERVAL '2-3' YEAR TO MONTH AS ym, INTERVAL '1 02:03:04.123456' DAY TO SECOND AS ds")
+    df.coalesce(1).write.csv(str(path))
+    [output] = path.glob("*.csv")
+    assert output.read_text() == "INTERVAL '2-3' YEAR TO MONTH,INTERVAL '1 02:03:04.123456' DAY TO SECOND\n"
+    rows = (
+        spark.read.schema(df.schema).csv(str(path)).selectExpr("CAST(ym AS STRING) AS ym", "CAST(ds AS STRING) AS ds")
+    )
+    assert rows.collect() == [Row(ym="INTERVAL '2-3' YEAR TO MONTH", ds="INTERVAL '1 02:03:04.123456' DAY TO SECOND")]

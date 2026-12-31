@@ -20,6 +20,8 @@ use datafusion::arrow::datatypes::DataType as ArrowDataType;
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
+use sail_function::scalar::datetime::timestamp::TimestampParser;
 use serde_json::Value;
 
 use crate::spec::{
@@ -496,22 +498,16 @@ impl ScalarExt for ScalarValue {
             ScalarValue::UInt16(Some(v)) => Cow::Owned(v.to_string()),
             ScalarValue::UInt32(Some(v)) => Cow::Owned(v.to_string()),
             ScalarValue::UInt64(Some(v)) => Cow::Owned(v.to_string()),
-            ScalarValue::Float32(Some(v)) => {
-                if !v.is_finite() {
-                    Cow::Borrowed(format_delta_non_finite_float(f64::from(*v)))
-                } else {
-                    Cow::Owned(canonicalize_nan_f32(*v).to_string())
-                }
-            }
-            ScalarValue::Float64(Some(v)) => {
-                if !v.is_finite() {
-                    Cow::Borrowed(format_delta_non_finite_float(*v))
-                } else {
-                    Cow::Owned(canonicalize_nan_f64(*v).to_string())
-                }
-            }
+            ScalarValue::Float32(Some(v)) => Cow::Owned(spark_f32_to_string(*v)),
+            ScalarValue::Float64(Some(v)) => Cow::Owned(spark_f64_to_string(*v)),
             ScalarValue::Boolean(Some(v)) => Cow::Owned(v.to_string()),
-            ScalarValue::TimestampMicrosecond(Some(ts), _) => Cow::Owned(format_timestamp(*ts)),
+            ScalarValue::TimestampMicrosecond(Some(ts), Some(_)) => Cow::Owned(
+                Utc.timestamp_micros(*ts)
+                    .single()
+                    .map(|ts| ts.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+                    .unwrap_or_else(|| ts.to_string()),
+            ),
+            ScalarValue::TimestampMicrosecond(Some(ts), None) => Cow::Owned(format_timestamp(*ts)),
             ScalarValue::Date32(Some(days)) => Cow::Owned(format_date(*days)),
             ScalarValue::Decimal128(Some(bits), _, scale) => {
                 Cow::Owned(serialize_decimal(*bits, *scale))
@@ -533,7 +529,13 @@ impl ScalarExt for ScalarValue {
         if self.is_null() {
             return NULL_PARTITION_VALUE_DATA_PATH.to_string();
         }
-        let serialized = self.serialize();
+        // Keep the Hive directory representation independent of the UTC log encoding.
+        let serialized = match self {
+            ScalarValue::TimestampMicrosecond(Some(ts), Some(_)) => {
+                Cow::Owned(format_timestamp(*ts))
+            }
+            _ => self.serialize(),
+        };
         if serialized.is_empty() {
             return NULL_PARTITION_VALUE_DATA_PATH.to_string();
         }
@@ -677,6 +679,35 @@ pub fn parse_partition_value(raw: &str, field_dt: &ArrowDataType) -> DeltaResult
     }
     ScalarConverter::string_to_arrow_scalar_value(raw, field_dt)
         .map_err(|e| DeltaTableError::generic(format!("Failed to parse partition value: {e}")))
+}
+
+pub(crate) fn is_local_timestamp_partition(raw: &str) -> bool {
+    !raw.is_empty() && !raw.ends_with('Z') && !TimestampParser::has_explicit_timezone(raw)
+}
+
+/// Legacy Delta writers stored local timestamp strings with no zone. Spark resolves
+/// them in the reader's session, while an explicit offset always wins.
+pub(crate) fn parse_scan_partition_value(
+    raw: Option<&str>,
+    field_dt: &ArrowDataType,
+    session_zone: Option<&str>,
+) -> DeltaResultLocal<ScalarValue> {
+    if let ArrowDataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(zone)) = field_dt
+        && let Some(value) = raw.filter(|value| is_local_timestamp_partition(value))
+        && let Some(session_zone) = session_zone
+    {
+        let parser = TimestampParser::Ltz {
+            default_timezone: session_zone.to_owned(),
+        };
+        let micros = parser.parse_unformatted(value).map_err(|e| {
+            DeltaTableError::generic(format!("Failed to parse timestamp partition: {e}"))
+        })?;
+        return Ok(ScalarValue::TimestampMicrosecond(
+            Some(micros),
+            Some(Arc::clone(zone)),
+        ));
+    }
+    parse_optional_partition_value(raw, field_dt)
 }
 
 pub fn parse_optional_partition_value(

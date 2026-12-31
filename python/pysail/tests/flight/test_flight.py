@@ -207,3 +207,29 @@ def test_flight_multiple_cursors(flight_connection):
 
     cur1.close()
     cur2.close()
+
+
+@pytest.mark.skipif("SAIL_FLIGHT_URI" in os.environ, reason="The Flight server needs local file access")
+@pytest.mark.parametrize("kind", ["dictionary", "dense_union", "sparse_union"])
+def test_flight_encoded_schema(flight_connection, tmp_path, kind):
+    """ADBC checks the DoGet schema against the one advertised by GetFlightInfo."""
+    pa = pytest.importorskip("pyarrow")
+    if kind == "dictionary":
+        values = pa.array(["a", "b", None], type=pa.dictionary(pa.int8(), pa.string()))
+    else:
+        ids = pa.array([0, 1, 0], type=pa.int8())
+        if kind == "dense_union":
+            offsets = pa.array([0, 0, 1], type=pa.int32())
+            values = pa.UnionArray.from_dense(ids, offsets, [pa.array([1, None]), pa.array(["b"])])
+        else:
+            values = pa.UnionArray.from_sparse(ids, [pa.array([1, None, None]), pa.array([None, "b", None])])
+    table = pa.table({"v": values})
+    path = tmp_path / "values.arrow"
+    with pa.ipc.new_file(path, table.schema) as writer:
+        writer.write_table(table)
+    with flight_connection.cursor() as cur:
+        escaped = path.as_posix().replace("`", "``")
+        cur.execute(f"SELECT v FROM arrow.`{escaped}`")  # noqa: S608
+        result = cur.fetch_arrow_table()
+    assert result.column("v").to_pylist() == values.to_pylist()
+    assert result.schema.field("v").type == (pa.string() if kind == "dictionary" else values.type)

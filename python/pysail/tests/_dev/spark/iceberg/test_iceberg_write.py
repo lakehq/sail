@@ -658,6 +658,157 @@ def test_iceberg_write_allows_int_to_long_without_merge_schema(spark, sql_catalo
         sql_catalog.drop_table(identifier)
 
 
+def test_iceberg_path_append_assigns_values_by_name(spark, tmp_path):
+    path = tmp_path / "prices"
+    spark.createDataFrame(
+        [(0, Decimal("0.00"), None, (1, 2), [Decimal("0.00")])],
+        "id INT, price DECIMAL(5,2), flag BOOLEAN, pair STRUCT<a:INT,b:INT>, amounts ARRAY<DECIMAL(5,2)>",
+    ).write.format("iceberg").mode("overwrite").save(str(path))
+    original = _find_latest_metadata(path)
+    spark.sql("""
+        SELECT 1.005D AS price, CAST(1 AS SMALLINT) AS id, NULL AS flag,
+               named_struct('b', 3L, 'a', 4L) AS pair, array(-1.005D, NULL) AS amounts
+    """).write.format("iceberg").mode("append").save(str(path))
+    spark.createDataFrame([(2, Decimal("12.345"))], ["id", "price"]).write.format("iceberg").mode("append").save(
+        str(path)
+    )
+
+    current = _find_latest_metadata(path)
+    assert current["schemas"] == original["schemas"]
+    rows = spark.read.format("iceberg").load(str(path)).orderBy("id").collect()
+    assert [r.price for r in rows] == [Decimal("0.00"), Decimal("1.01"), Decimal("12.35")]
+    assert rows[1].flag is None
+    assert (rows[1].pair.a, rows[1].pair.b) == (4, 3)
+    assert rows[1].amounts == [Decimal("-1.01"), None]
+
+
+@pytest.mark.parametrize("value", ["2147483648L", "-2147483649L", "999.995", "1e30D"])
+def test_iceberg_path_append_overflow_preserves_snapshot(spark, tmp_path, value):
+    path = tmp_path / "prices"
+    target = "INT" if value.endswith("L") else "DECIMAL(5,2)"
+    spark.sql(f"SELECT CAST(1 AS {target}) AS price").write.format("iceberg").mode("overwrite").save(str(path))
+    before = _find_latest_metadata(path)
+    with pytest.raises(Exception, match=r"(?i)overflow|out.of.range|too large|can't cast value"):
+        spark.sql(f"SELECT {value} AS price").write.format("iceberg").mode("append").save(str(path))
+    assert _find_latest_metadata(path) == before
+    assert [r.price for r in spark.read.format("iceberg").load(str(path)).collect()] == [1]
+
+
+def test_iceberg_path_append_honors_assignment_policy(spark, tmp_path):
+    path = tmp_path / "numbers"
+    spark.sql("SELECT 0 AS id").write.format("iceberg").mode("overwrite").save(str(path))
+    key = "spark.sql.storeAssignmentPolicy"
+    original = spark.conf.get(key)
+    try:
+        spark.conf.set(key, "STRICT")
+        small = spark.sql("SELECT CAST(1 AS SMALLINT) AS id")
+        small.write.format("iceberg").mode("append").save(str(path))
+        before = _find_latest_metadata(path)
+        with pytest.raises(Exception, match=r"Column 'id' has type"):
+            spark.sql("SELECT 2L AS id").write.format("iceberg").mode("append").save(str(path))
+        spark.conf.set(key, "LEGACY")
+        with pytest.raises(Exception, match="LEGACY store assignment policy"):
+            small.write.format("iceberg").mode("append").save(str(path))
+        assert _find_latest_metadata(path) == before
+    finally:
+        spark.conf.set(key, original)
+    assert [r.id for r in spark.read.format("iceberg").load(str(path)).orderBy("id").collect()] == [0, 1]
+
+
+def test_iceberg_path_append_legacy_accepts_same_spark_types(spark, tmp_path):
+    path = tmp_path / "binary_values"
+    values = spark.sql("SELECT X'FF' AS payload, array(named_struct('a', 1)) AS items")
+    values.write.format("iceberg").save(str(path))
+    key = "spark.sql.storeAssignmentPolicy"
+    original = spark.conf.get(key)
+    try:
+        spark.conf.set(key, "LEGACY")
+        values.write.format("iceberg").mode("append").save(str(path))
+    finally:
+        spark.conf.set(key, original)
+    rows = spark.read.format("iceberg").load(str(path)).collect()
+    assert rows == [(b"\xff", [(1,)])] * 2
+
+
+def test_iceberg_path_append_checks_required_struct_values_after_cast(spark, tmp_path):
+    path = tmp_path / "required"
+
+    def write(value, mode):
+        values = spark.sql(f"SELECT array(named_struct('price', {value})) AS items")
+        values.write.format("iceberg").mode(mode).save(str(path))
+
+    write("CAST(0 AS DECIMAL(5,2))", "overwrite")
+    write("1.005D", "append")
+    before = _find_latest_metadata(path)
+    with pytest.raises(Exception, match=r"non-nullable|null values|not nullable"):
+        write("CAST(NULL AS DOUBLE)", "append")
+    assert _find_latest_metadata(path) == before
+    rows = spark.read.format("iceberg").load(str(path)).collect()
+    assert sorted(row.items[0].price for row in rows) == [Decimal("0.00"), Decimal("1.01")]
+
+
+def test_iceberg_path_append_resolves_case_and_nested_fields(spark, tmp_path):
+    path = tmp_path / "pairs"
+    spark.sql("SELECT 0 AS id, named_struct('a', 1, 'b', 2) AS pair").write.format("iceberg").save(str(path))
+    key = "spark.sql.caseSensitive"
+    original = spark.conf.get(key)
+    try:
+        spark.conf.set(key, "false")
+        query = "SELECT 1 AS ID, named_struct('B', 3L, 'A', 4L) AS pair"
+        spark.sql(query).write.format("iceberg").mode("append").save(str(path))
+        before = _find_latest_metadata(path)
+        with pytest.raises(Exception, match="Missing field 'b'"):
+            spark.sql("SELECT 2 AS id, named_struct('a', 5) AS pair").write.format("iceberg").mode("append").save(
+                str(path)
+            )
+        spark.conf.set(key, "true")
+        with pytest.raises(Exception, match=r"Missing field 'a'|Column 'ID' not found"):
+            spark.sql(query).write.format("iceberg").mode("append").save(str(path))
+        assert _find_latest_metadata(path) == before
+    finally:
+        spark.conf.set(key, original)
+    assert spark.read.format("iceberg").load(str(path)).orderBy("id").collect() == [(0, (1, 2)), (1, (4, 3))]
+
+
+def test_iceberg_path_append_with_merge_schema_assigns_existing_columns(spark, tmp_path):
+    path = tmp_path / "prices"
+    spark.sql("SELECT 0 AS id, CAST(0 AS DECIMAL(5,2)) AS price").write.format("iceberg").save(str(path))
+    values = spark.sql("SELECT CAST(1 AS SMALLINT) AS id, 1.005D AS price, 'new' AS note")
+    values.write.format("iceberg").mode("append").option("mergeSchema", "true").save(str(path))
+    result = spark.read.format("iceberg").load(str(path))
+    assert result.schema.simpleString() == "struct<id:int,price:decimal(5,2),note:string>"
+    assert result.orderBy("id").collect() == [(0, Decimal("0.00"), None), (1, Decimal("1.01"), "new")]
+
+
+def test_iceberg_path_append_and_insert_detect_map_key_collisions(spark, tmp_path):
+    path = tmp_path / "maps"
+    table = "iceberg_map_assignment"
+    key = "spark.sql.mapKeyDedupPolicy"
+    original = spark.conf.get(key)
+    expr = "map(1.2D, 'x', 1.5D, 'y')"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, d MAP<INT, STRING>) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.conf.set(key, "EXCEPTION")
+        before = _find_latest_metadata(path)
+        with pytest.raises(Exception, match="DUPLICATED_MAP_KEY"):
+            spark.sql(f"INSERT INTO {table} SELECT 0, {expr}").collect()
+        with pytest.raises(Exception, match="DUPLICATED_MAP_KEY"):
+            spark.sql(f"SELECT 1 AS id, {expr} AS d").write.format("iceberg").mode("append").save(str(path))
+        assert _find_latest_metadata(path) == before
+        # Explicit casts preserve both entries, even if their converted keys collide.
+        entries = spark.sql(f"SELECT map_entries(CAST({expr} AS MAP<INT, STRING>))").first()[0]
+        assert entries == [(1, "x"), (1, "y")]
+        spark.conf.set(key, "LAST_WIN")
+        spark.sql(f"INSERT INTO {table} SELECT 0, {expr}").collect()
+        spark.sql(f"SELECT 1 AS id, {expr} AS d").write.format("iceberg").mode("append").save(str(path))
+        assert spark.read.format("iceberg").load(str(path)).orderBy("id").collect() == [(0, {1: "y"}), (1, {1: "y"})]
+    finally:
+        spark.conf.set(key, original)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_iceberg_write_rejects_incompatible_type_without_merge_schema(spark, sql_catalog):
     identifier = "default.safe_cast_incompatible"
     table = sql_catalog.create_table(

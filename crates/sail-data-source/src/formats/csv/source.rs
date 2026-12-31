@@ -5,15 +5,12 @@ use std::io::{BufReader, Read};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use csv_core::{ReadRecordResult, ReaderBuilder, Terminator};
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::csv;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::error::ArrowError;
 #[cfg(not(target_arch = "wasm32"))]
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::datasource::file_format::csv::CsvDecoder;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::projection::ProjectionExprs;
@@ -37,9 +34,11 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{GetOptions, GetResultPayload, ObjectStore};
 use regex::Regex;
+use sail_function::scalar::json::from_json::FromJsonOptions;
 
 use super::decoder::{CsvInputDecoder, CsvInputReader, decode_csv_input_stream};
 use super::projected::{DecoderBatchReader, ProjectedCsvDecoder, ProjectedCsvOptions};
+use crate::options::ParseMode;
 
 type CsvBatchReader = Box<dyn Iterator<Item = std::result::Result<RecordBatch, ArrowError>> + Send>;
 
@@ -142,85 +141,14 @@ fn prefetch_byte_stream(
     input
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn local_csv_chunks(reader: Box<dyn Read + Send>) -> BoxStream<'static, Result<Bytes>> {
-    stream::try_unfold(reader, |mut reader| async move {
-        SpawnedTask::spawn_blocking(move || {
-            let mut bytes = Vec::new();
-            (&mut reader).take(64 * 1024).read_to_end(&mut bytes)?;
-            Ok((!bytes.is_empty()).then(|| (Bytes::from(bytes), reader)))
-        })
-        .await
-        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?
-    })
-    .boxed()
-}
-
-/// Count the fields in the first logical record. Reopen files whose leading comments or
-/// first record exceed the replay buffer instead of retaining an unbounded prefix.
-async fn multiline_file_width(
-    input: BoxStream<'static, Result<Bytes>>,
-    options: &CsvOptions,
-) -> Result<(usize, Option<BoxStream<'static, Result<Bytes>>>)> {
-    const REPLAY_LIMIT: usize = 64 * 1024;
-    let mut input = input.fuse();
-    let mut parser = ReaderBuilder::new();
-    parser
-        .delimiter(options.delimiter)
-        .quote(options.quote)
-        .escape(options.escape)
-        .comment(options.comment);
-    if let Some(terminator) = options.terminator {
-        parser.terminator(Terminator::Any(terminator));
-    }
-    let mut parser = parser.build();
-    let mut prefix = Some(Vec::new());
-    let mut retained = 0;
-    let mut width = 0;
-    let mut field_bytes = [0; 4096];
-    let mut field_ends = [0; 64];
-    loop {
-        let Some(bytes) = input.try_next().await? else {
-            let (_, _, _, fields) = parser.read_record(&[], &mut field_bytes, &mut field_ends);
-            width += fields;
-            break;
-        };
-        let mut chunk = bytes.as_ref();
-        let mut complete = false;
-        while !chunk.is_empty() {
-            let (result, read, _, fields) =
-                parser.read_record(chunk, &mut field_bytes, &mut field_ends);
-            width += fields;
-            chunk = &chunk[read..];
-            if result == ReadRecordResult::Record {
-                complete = true;
-                break;
-            }
-        }
-        if let Some(chunks) = &mut prefix {
-            retained += bytes.len();
-            if complete || retained <= REPLAY_LIMIT {
-                chunks.push(bytes);
-            } else {
-                prefix = None;
-            }
-        }
-        if complete {
-            break;
-        }
-    }
-    Ok((
-        width,
-        prefix.map(|chunks| stream::iter(chunks).map(Ok).chain(input).boxed()),
-    ))
-}
-
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/0d1f2ebe2cc97c91b736bc0a160b5b73cf40437a/datafusion/datasource-csv/src/source.rs
 #[derive(Debug, Clone)]
 pub struct CsvSource {
     options: CsvOptions,
+    mode: ParseMode,
+    time_zone: String,
     batch_size: Option<usize>,
     table_schema: TableSchema,
     projection: SplitProjection,
@@ -234,6 +162,8 @@ impl CsvSource {
         let table_schema = table_schema.into();
         Self {
             options: CsvOptions::default(),
+            mode: ParseMode::Permissive,
+            time_zone: "UTC".to_owned(),
             batch_size: None,
             projection: SplitProjection::unprojected(&table_schema),
             filter_pushdown: true,
@@ -246,6 +176,26 @@ impl CsvSource {
     pub fn with_csv_options(mut self, options: CsvOptions) -> Self {
         self.options = options;
         self
+    }
+
+    pub fn with_parsing(mut self, mode: ParseMode, time_zone: String) -> Self {
+        self.mode = mode;
+        if !time_zone.is_empty() {
+            self.time_zone = time_zone;
+        }
+        self
+    }
+
+    pub fn time_zone(&self) -> &str {
+        &self.time_zone
+    }
+
+    pub fn mode(&self) -> &'static str {
+        match self.mode {
+            ParseMode::Permissive => "PERMISSIVE",
+            ParseMode::DropMalformed => "DROPMALFORMED",
+            ParseMode::FailFast => "FAILFAST",
+        }
     }
 
     pub(super) fn with_filter_pushdown(mut self, enabled: bool) -> Self {
@@ -272,10 +222,6 @@ impl CsvSource {
 
     fn truncate_rows(&self) -> bool {
         self.options.truncated_rows.unwrap_or(false)
-    }
-
-    fn permissive_multiline(&self) -> bool {
-        self.options.newlines_in_values == Some(true) && self.truncate_rows()
     }
 
     fn all_string_fields(&self) -> bool {
@@ -321,14 +267,10 @@ impl CsvSource {
     }
 
     fn open<R: Read + Send + 'static>(&self, reader: R) -> Result<CsvBatchReader> {
-        let schema = self.table_schema.file_schema();
-        match self.projected_decoder()? {
-            Some(decoder) => Ok(Box::new(DecoderBatchReader::new(
-                BufReader::new(reader),
-                decoder,
-            ))),
-            None => Ok(Box::new(self.builder(schema)?.build(reader)?)),
-        }
+        Ok(Box::new(DecoderBatchReader::new(
+            BufReader::new(reader),
+            self.projected_decoder()?,
+        )))
     }
 
     fn batch_size(&self) -> Result<usize> {
@@ -337,12 +279,13 @@ impl CsvSource {
         })
     }
 
-    /// The projected decoder covers all-string file schemas (the Spark default
-    /// `inferSchema=false`); typed columns keep the arrow decoder.
-    fn projected_decoder(&self) -> Result<Option<ProjectedCsvDecoder>> {
-        if !self.all_string_fields() {
-            return Ok(None);
-        }
+    fn projected_decoder(&self) -> Result<ProjectedCsvDecoder> {
+        let temporal = FromJsonOptions::for_records(
+            &self.time_zone,
+            self.options.date_format.as_deref(),
+            self.options.timestamp_tz_format.as_deref(),
+            self.options.timestamp_format.as_deref(),
+        )?;
         let null_regex = self.compile_null_regex()?;
         let decoder = ProjectedCsvDecoder::try_new(ProjectedCsvOptions {
             schema: Arc::clone(self.table_schema.file_schema()),
@@ -354,12 +297,14 @@ impl CsvSource {
             terminator: self.terminator(),
             has_header: self.has_header(),
             truncated_rows: self.truncate_rows(),
-            ignore_extra_fields: self.permissive_multiline(),
+            ignore_extra_fields: self.mode == ParseMode::Permissive,
+            mode: self.mode,
+            temporal: Some(Arc::new(temporal)),
             null_regex,
             batch_size: self.batch_size()?,
             eq_filters: self.eq_filters.clone(),
         })?;
-        Ok(Some(decoder))
+        Ok(decoder)
     }
 
     fn extract_eq_filters(
@@ -417,31 +362,6 @@ impl CsvSource {
             }
             _ => {}
         }
-    }
-
-    fn builder(&self, schema: &SchemaRef) -> Result<csv::ReaderBuilder> {
-        let mut builder = csv::ReaderBuilder::new(Arc::clone(schema))
-            .with_delimiter(self.delimiter())
-            .with_batch_size(self.batch_size()?)
-            .with_header(self.has_header())
-            .with_quote(self.quote())
-            .with_truncated_rows(self.truncate_rows())
-            .with_projection(self.projection.file_indices.clone());
-
-        if let Some(terminator) = self.terminator() {
-            builder = builder.with_terminator(terminator);
-        }
-        if let Some(escape) = self.escape() {
-            builder = builder.with_escape(escape);
-        }
-        if let Some(comment) = self.comment() {
-            builder = builder.with_comment(comment);
-        }
-        if let Some(null_regex) = self.compile_null_regex()? {
-            builder = builder.with_null_regex(null_regex);
-        }
-
-        Ok(builder)
     }
 }
 
@@ -615,16 +535,7 @@ impl FileOpener for CsvOpener {
                         .convert_stream(prefetch_byte_stream(aligned_stream.boxed()))?;
                     let input =
                         decode_csv_input_stream(input, CsvInputDecoder::new(&config.options));
-                    let stream = match config.projected_decoder()? {
-                        Some(decoder) => decode_csv_batches(input, decoder),
-                        None => {
-                            let decoder = config
-                                .builder(config.table_schema.file_schema())?
-                                .build_decoder();
-                            decode_csv_batches(input, CsvDecoder::new(decoder))
-                        }
-                    };
-                    return Ok(stream);
+                    return Ok(decode_csv_batches(input, config.projected_decoder()?));
                 }
             }
 
@@ -632,79 +543,27 @@ impl FileOpener for CsvOpener {
                 .get_opts(&location, GetOptions::default())
                 .await?;
 
-            let multiline_width = config.permissive_multiline() && !config.all_string_fields();
-            let reopen = GetOptions {
-                if_match: result.meta.e_tag.clone(),
-                version: result.meta.version.clone(),
-                ..Default::default()
-            };
-            match result.payload {
-                #[cfg(not(target_arch = "wasm32"))]
-                GetResultPayload::File(file, _) if !multiline_width => {
-                    let decompressed = file_compression_type.convert_read(file)?;
-                    let decoder = CsvInputDecoder::new(&config.options);
-                    let mut reader = config.open(CsvInputReader::new(decompressed, decoder))?;
-                    let iterator = std::iter::from_fn(move || {
-                        let mut timer = baseline_metrics.elapsed_compute().timer();
-                        let result = reader.next();
-                        timer.stop();
-                        result
-                    });
+            #[cfg(not(target_arch = "wasm32"))]
+            if let GetResultPayload::File(file, _) = result.payload {
+                let decompressed = file_compression_type.convert_read(file)?;
+                let decoder = CsvInputDecoder::new(&config.options);
+                let mut reader = config.open(CsvInputReader::new(decompressed, decoder))?;
+                let iterator = std::iter::from_fn(move || {
+                    let mut timer = baseline_metrics.elapsed_compute().timer();
+                    let result = reader.next();
+                    timer.stop();
+                    result
+                });
 
-                    return Ok(futures::stream::iter(iterator)
-                        .map_err(DataFusionError::from)
-                        .boxed());
-                }
-                _ => {}
+                return Ok(futures::stream::iter(iterator)
+                    .map_err(DataFusionError::from)
+                    .boxed());
             }
-            let decode = |result: object_store::GetResult| -> Result<_> {
-                let input = match result.payload {
-                    // Local decoders read concatenated bzip2, XZ, and Zstandard streams.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    GetResultPayload::File(file, _) if file_compression_type.is_compressed() => {
-                        local_csv_chunks(file_compression_type.convert_read(file)?)
-                    }
-                    _ => {
-                        let stream = prefetch_byte_stream(
-                            result.into_stream().map_err(DataFusionError::from).boxed(),
-                        );
-                        file_compression_type.convert_stream(stream)?
-                    }
-                };
-                Ok(decode_csv_input_stream(
-                    input,
-                    CsvInputDecoder::new(&config.options),
-                ))
-            };
-            let input = decode(result)?;
-            let mut schema = Arc::clone(config.table_schema.file_schema());
-            let input = if multiline_width {
-                let (width, input) = multiline_file_width(input, &config.options).await?;
-                if width == 0 {
-                    return Ok(stream::empty().boxed());
-                }
-                if width > schema.fields.len() {
-                    // Spark takes column names from the first input and ignores trailing fields.
-                    // Arrow validates record width before applying the logical projection.
-                    let mut fields = schema.fields.to_vec();
-                    fields.resize(width, Arc::new(Field::new("", DataType::Utf8, true)));
-                    schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata.clone()));
-                }
-                match input {
-                    Some(input) => input,
-                    None => decode(object_store.get_opts(&location, reopen).await?)?,
-                }
-            } else {
-                input
-            };
-            let stream = match config.projected_decoder()? {
-                Some(decoder) => decode_csv_batches(input, decoder),
-                None => {
-                    let decoder = config.builder(&schema)?.build_decoder();
-                    decode_csv_batches(input, CsvDecoder::new(decoder))
-                }
-            };
-            Ok(stream)
+            let stream =
+                prefetch_byte_stream(result.into_stream().map_err(DataFusionError::from).boxed());
+            let input = file_compression_type.convert_stream(stream)?;
+            let input = decode_csv_input_stream(input, CsvInputDecoder::new(&config.options));
+            Ok(decode_csv_batches(input, config.projected_decoder()?))
         }))
     }
 }
@@ -713,6 +572,10 @@ impl FileOpener for CsvOpener {
 #[expect(clippy::panic, clippy::unwrap_used)]
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use datafusion::arrow::csv;
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::datasource::file_format::csv::CsvDecoder;
+
     use super::*;
 
     #[tokio::test]

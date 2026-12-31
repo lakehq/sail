@@ -3,6 +3,7 @@
 import re
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pyspark.errors import IllegalArgumentException, SparkRuntimeException
 
@@ -254,9 +255,14 @@ def test_nested_float_string_correlation_keeps_colliding_computed_keys(spark):
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Tests Sail's Time64 formatting validation")
-def test_nested_time_string_cast_rejects_invalid_time(spark):
+def test_nested_time_string_cast_rejects_invalid_time(spark, tmp_path):
+    # Spark rejects BIGINT to TIME during analysis. Use an invalid physical
+    # TIME value to exercise element formatting in the nested cast.
+    path = tmp_path / "invalid-time.parquet"
+    pq.write_table(pa.table({"t": pa.array([4294967296000000], type=pa.time64("us"))}), path)
+    frame = spark.read.parquet(str(path))
     with pytest.raises(Exception, match=r"Failed to convert 4294967296000000 to temporal for Time64"):
-        spark.sql("SELECT CAST(array(CAST(4294967296000000L AS TIME)) AS ARRAY<STRING>)").collect()
+        frame.selectExpr("CAST(array(t) AS ARRAY<STRING>)").collect()
 
 
 @pytest.mark.spark(version=">=4", reason="Uses Arrow table input")

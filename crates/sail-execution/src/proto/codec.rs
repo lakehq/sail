@@ -130,7 +130,8 @@ use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
-use sail_data_source::formats::csv::CsvSource;
+use sail_data_source::formats::csv::{CsvSource, SparkCsvSink};
+use sail_data_source::formats::json::{SparkJsonSink, SparkJsonSource};
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -775,6 +776,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             NodeKind::NdJson(r#gen::NdJsonExecNode {
                 base_config,
+                options,
                 file_compression_type,
             }) => {
                 let file_compression_type: FileCompressionType =
@@ -785,7 +787,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(JsonSource::new(table_schema)),
+                    match options {
+                        None => Arc::new(JsonSource::new(table_schema)),
+                        Some(options) => Arc::new(SparkJsonSource::new(
+                            table_schema,
+                            serde_json::from_slice(&options).map_err(|e| {
+                                plan_datafusion_err!("Invalid JSON scan options: {e}")
+                            })?,
+                        )),
+                    },
                 )?;
                 let source = FileScanConfigBuilder::from(source)
                     .with_file_compression_type(file_compression_type)
@@ -796,6 +806,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 base_config,
                 options,
                 eq_filters,
+                time_zone,
+                mode,
             }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -816,6 +828,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .collect::<Result<Vec<_>>>()?;
                 let source = CsvSource::new(table_schema)
                     .with_csv_options(csv_options)
+                    .with_parsing(
+                        sail_data_source::options::parsers::parse_parse_mode("mode", &mode)?,
+                        time_zone,
+                    )
                     .with_eq_filters(eq_filters);
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
@@ -1693,6 +1709,98 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .map_err(|_| plan_datafusion_err!("invalid Arrow sink alignment"))?,
                 };
                 let sink = ArrowSink::try_new(config, options)?;
+                let sort_order = sort_order
+                    .map(|order| {
+                        let nodes = order
+                            .physical_sort_expr_nodes
+                            .iter()
+                            .map(|node| try_decode_message(node))
+                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                        parse_physical_sort_exprs(
+                            &nodes,
+                            &PhysicalPlanDecodeContext::new(ctx, self),
+                            &input.schema(),
+                            proto_converter,
+                        )
+                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::CsvSink(r#gen::CsvSinkExecNode {
+                base_config,
+                sort_order,
+                options,
+                time_zone,
+                escape_quotes,
+                quote_all,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!("CSV sink expects exactly one input, got {}", inputs.len());
+                };
+                let config: datafusion_proto::protobuf::FileSinkConfig =
+                    try_decode_message(&base_config)?;
+                let config = FileSinkConfig::try_from(&config)?;
+                if config.output_schema != input.schema() {
+                    return plan_err!("CSV sink schema does not match its input");
+                }
+                let options = try_decode_message::<gen_datafusion_common::CsvOptions>(&options)?;
+                let sink = SparkCsvSink::try_new(
+                    config,
+                    (&options).try_into()?,
+                    time_zone,
+                    escape_quotes,
+                    quote_all,
+                )?;
+                let sort_order = sort_order
+                    .map(|order| {
+                        let nodes = order
+                            .physical_sort_expr_nodes
+                            .iter()
+                            .map(|node| try_decode_message(node))
+                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                        parse_physical_sort_exprs(
+                            &nodes,
+                            &PhysicalPlanDecodeContext::new(ctx, self),
+                            &input.schema(),
+                            proto_converter,
+                        )
+                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::JsonSink(r#gen::JsonSinkExecNode {
+                base_config,
+                compression,
+                options,
+                sort_order,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!("JSON sink expects exactly one input, got {}", inputs.len());
+                };
+                let config: datafusion_proto::protobuf::FileSinkConfig =
+                    try_decode_message(&base_config)?;
+                let config = FileSinkConfig::try_from(&config)?;
+                if config.output_schema != input.schema() {
+                    return plan_err!("JSON sink schema does not match its input");
+                }
+                let sink = SparkJsonSink::new(
+                    config,
+                    self.try_decode_compression_type_variant(compression)?,
+                    serde_json::from_slice(&options)
+                        .map_err(|e| plan_datafusion_err!("Invalid JSON sink options: {e}"))?,
+                );
                 let sort_order = sort_order
                     .map(|order| {
                         let nodes = order
@@ -3357,6 +3465,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         base_config,
                         options,
                         eq_filters,
+                        time_zone: csv_source.time_zone().to_owned(),
+                        mode: csv_source.mode().to_owned(),
                     })
                 } else if let Some(parquet_source) = file_source.downcast_ref::<ParquetSource>() {
                     // The Parquet node carries the adapter configuration separately.
@@ -3435,7 +3545,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         file_validators,
                         immutable_files,
                     })
-                } else if file_source.is::<JsonSource>() {
+                } else if file_source.is::<JsonSource>() || file_source.is::<SparkJsonSource>() {
+                    let options = file_source
+                        .downcast_ref::<SparkJsonSource>()
+                        .map(|source| serde_json::to_vec(source.options()))
+                        .transpose()
+                        .map_err(|e| plan_datafusion_err!("Invalid JSON scan options: {e}"))?;
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
@@ -3445,6 +3560,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         self.try_encode_file_compression_type(file_scan.file_compression_type)?;
                     NodeKind::NdJson(r#gen::NdJsonExecNode {
                         base_config,
+                        options,
                         file_compression_type,
                     })
                 } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
@@ -3826,6 +3942,29 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     compression_level: sink.options().compression_level,
                     alignment: u64::try_from(sink.options().alignment)
                         .map_err(|_| plan_datafusion_err!("invalid Arrow sink alignment"))?,
+                    sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkCsvSink>() {
+                NodeKind::CsvSink(r#gen::CsvSinkExecNode {
+                    base_config: try_encode_message(
+                        datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
+                    )?,
+                    sort_order,
+                    options: try_encode_message(gen_datafusion_common::CsvOptions::try_from(
+                        &sink.options,
+                    )?)?,
+                    time_zone: sink.time_zone.clone(),
+                    escape_quotes: sink.escape_quotes,
+                    quote_all: sink.quote_all,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkJsonSink>() {
+                NodeKind::JsonSink(r#gen::JsonSinkExecNode {
+                    base_config: try_encode_message(
+                        datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
+                    )?,
+                    compression: self.try_encode_compression_type_variant(sink.compression)?,
+                    options: serde_json::to_vec(&sink.options)
+                        .map_err(|e| plan_datafusion_err!("Invalid JSON sink options: {e}"))?,
                     sort_order,
                 })
             } else if let Some(sink) = data_sink.sink().downcast_ref::<AvroSink>() {

@@ -24,7 +24,8 @@ use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use super::DeltaSnapshot;
 use crate::datasource::pruning::{
     arrow_type_contains_timestamp, canonicalize_float_nan_array, canonicalize_float_scalar,
-    canonicalize_float_stat_array, widen_timestamp_max_scalar, widen_timestamp_max_stat,
+    canonicalize_float_stat_array, has_local_timestamp_partitions, widen_timestamp_max_scalar,
+    widen_timestamp_max_stat,
 };
 use crate::schema::arrow_field_physical_name;
 use crate::spec::fields::{
@@ -410,7 +411,13 @@ impl<'a> SnapshotPruningStats<'a> {
         let Some(values) = partition_values.column_by_name(physical_name) else {
             return Precision::Absent;
         };
-        if values.len() != file_rows.len() {
+        if values.len() != file_rows.len()
+            || has_local_timestamp_partitions(
+                self.snapshot.adds(),
+                physical_name,
+                values.data_type(),
+            )
+        {
             return Precision::Absent;
         }
         let live_files =
@@ -592,6 +599,13 @@ impl<'a> SnapshotPruningStats<'a> {
             .partition_columns()
             .contains(&column.name)
         {
+            if has_local_timestamp_partitions(
+                self.snapshot.adds(),
+                physical_name,
+                field.data_type(),
+            ) {
+                return None;
+            }
             let partition_values =
                 match batch_column::<StructArray>(self.data, FIELD_NAME_PARTITION_VALUES_PARSED) {
                     Ok(values) => values,

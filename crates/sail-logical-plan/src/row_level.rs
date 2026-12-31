@@ -29,7 +29,13 @@ use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::schema_evolution::FIELD_DEFAULT_METADATA_KEY;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
-use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::timestamp::Timestamp as SparkTimestamp;
+use sail_function::scalar::datetime::timestamp_cast::{
+    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz, cast_timestamp_numeric,
+};
 use sail_function::scalar::map::transform_keys::TransformKeys;
 use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
@@ -63,7 +69,17 @@ pub struct RowLevelEffectRequirements {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StructFieldAlignment {
+    /// An explicit nested cast after its struct fields have been renamed by position.
+    Cast {
+        is_try: bool,
+    },
+    /// Non-ANSI CAST wraps narrowing integer conversions and nulls invalid values.
+    LegacyCast,
     Exact,
+    /// Table writes rebuild maps and check for key collisions after conversion.
+    StoreAssignment {
+        last_value_wins: bool,
+    },
     FillMissingWithNull,
     /// Replace an Iceberg value, aligning nested map keys to the stored schema.
     Evolve,
@@ -105,6 +121,87 @@ fn has_required_struct(data_type: &DataType) -> bool {
     fields.iter().any(|field| {
         matches!(field.data_type(), DataType::Struct(_))
             && (!field.is_nullable() || has_required_struct(field.data_type()))
+    })
+}
+
+/// Arrow's nested cast cannot dispatch Spark's scalar conversions at the leaves.
+/// For positional casts the source must first be renamed to the target field names.
+pub fn needs_spark_cast(source: &DataType, target: &DataType) -> bool {
+    use DataType::*;
+    match (source, target) {
+        (Struct(s), Struct(t)) => s
+            .iter()
+            .zip(t)
+            .any(|(s, t)| needs_spark_cast(s.data_type(), t.data_type())),
+        (List(s) | LargeList(s), List(t) | LargeList(t)) | (Map(s, _), Map(t, _)) => {
+            needs_spark_cast(s.data_type(), t.data_type())
+        }
+        (Float32 | Float64, Decimal128(..))
+        | (Timestamp(_, Some(_)), Timestamp(_, None))
+        | (Timestamp(_, None) | Date32 | Date64, Timestamp(_, Some(_)))
+        | (Utf8 | LargeUtf8 | Utf8View, Timestamp(..) | Date32)
+        | (Float32 | Float64 | Timestamp(..), Utf8 | LargeUtf8 | Utf8View) => true,
+        (s, Boolean) | (Boolean, s) => s.is_decimal(),
+        (s, Utf8 | LargeUtf8 | Utf8View) => s.is_nested(),
+        (Timestamp(_, Some(_)), t) => t.is_numeric(),
+        (s, Timestamp(_, Some(_))) => s.is_numeric(),
+        _ => false,
+    }
+}
+
+fn cast_assignment_leaf(
+    value: Expr,
+    source: &DataType,
+    target: &DataType,
+    timezone: &str,
+    alignment: &StructFieldAlignment,
+) -> Result<Expr> {
+    use DataType::*;
+    let legacy = matches!(alignment, StructFieldAlignment::LegacyCast);
+    if legacy && target.is_signed_integer() && source.is_numeric() {
+        return crate::store_assignment::legacy_integer_cast(value, source, target);
+    }
+    let is_try = legacy || matches!(alignment, StructFieldAlignment::Cast { is_try: true });
+    let result = match (source, target) {
+        (Float32 | Float64, Decimal128(p, s)) => {
+            return Ok(ScalarUDF::from(FloatToDecimal::new(*p, *s, is_try)).call(vec![value]));
+        }
+        (Timestamp(_, Some(_)), Timestamp(_, None)) => {
+            cast_timestamp_ltz_to_ntz(value, timezone, is_try)
+        }
+        (Timestamp(_, None) | Date32 | Date64, Timestamp(_, Some(_))) => {
+            cast_timestamp_ntz_to_ltz(value, &Arc::from(timezone), is_try)
+        }
+        (Utf8 | LargeUtf8 | Utf8View, Timestamp(_, zone)) => ScalarUDF::from(
+            SparkTimestamp::try_new(zone.as_ref().map(|_| Arc::from(timezone)), !is_try, is_try)?,
+        )
+        .call(vec![value]),
+        (Utf8 | LargeUtf8 | Utf8View, Date32) => {
+            ScalarUDF::from(Date::new(is_try)).call(vec![value])
+        }
+        (s, Boolean) if s.is_decimal() => {
+            return Ok(value.not_eq(lit(ScalarValue::new_zero(source)?)));
+        }
+        (Boolean, t) if t.is_decimal() => cast(value, Int8),
+        (Timestamp(_, Some(_)), t) if t.is_numeric() => {
+            return cast_timestamp_numeric(value, source, target, is_try);
+        }
+        (s, Timestamp(_, Some(_))) if s.is_numeric() => {
+            return cast_timestamp_numeric(value, source, target, is_try);
+        }
+        (s, Utf8 | LargeUtf8 | Utf8View)
+            if s.is_nested() || s.is_floating() || matches!(s, Timestamp(..)) =>
+        {
+            ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::from(timezone))))
+                .call(vec![value])
+        }
+        _ => value,
+    };
+    // The table can use a different timestamp unit or timezone label.
+    Ok(if is_try {
+        datafusion_expr::try_cast(result, target.clone())
+    } else {
+        cast(result, target.clone())
     })
 }
 
@@ -151,6 +248,11 @@ fn align_row_level_value_inner(
         alignment,
         StructFieldAlignment::Evolve | StructFieldAlignment::PreserveTarget { .. }
     );
+    let element_alignment = if evolving {
+        StructFieldAlignment::Evolve
+    } else {
+        alignment.clone()
+    };
     let collection = match (source_type, target_type) {
         (
             DataType::List(source) | DataType::LargeList(source),
@@ -163,9 +265,10 @@ fn align_row_level_value_inner(
                 {
                     // Map keys cannot evolve. Align source struct keys to
                     // the existing key type before converting map values.
-                    if evolving
-                        && source[0].data_type().is_nested()
-                        && source[0].data_type() != target[0].data_type()
+                    if source[0].data_type() != target[0].data_type()
+                        && (matches!(alignment, StructFieldAlignment::StoreAssignment { .. })
+                            || source[0].data_type().is_nested()
+                            || needs_spark_cast(source[0].data_type(), target[0].data_type()))
                     {
                         let key = "__sail_key".to_string();
                         let variable = Expr::LambdaVariable(LambdaVariable::new(
@@ -177,12 +280,22 @@ fn align_row_level_value_inner(
                             source[0].data_type(),
                             target[0].data_type(),
                             case_sensitive,
-                            StructFieldAlignment::Evolve,
+                            element_alignment.clone(),
                             session_timezone_label,
                         )?;
                         let params = vec![key, "__sail_value".to_string()];
+                        let transform = match alignment {
+                            StructFieldAlignment::StoreAssignment { last_value_wins } => {
+                                TransformKeys::new(last_value_wins)
+                            }
+                            StructFieldAlignment::LegacyCast
+                            | StructFieldAlignment::Cast { .. } => {
+                                TransformKeys::new_preserving_duplicates()
+                            }
+                            _ => TransformKeys::default(),
+                        };
                         value = Expr::HigherOrderFunction(HigherOrderFunction::new(
-                            Arc::new(HigherOrderUDF::new_from_impl(TransformKeys::default())),
+                            Arc::new(HigherOrderUDF::new_from_impl(transform)),
                             vec![value, Expr::Lambda(Lambda::new(params, body))],
                         ));
                     }
@@ -194,7 +307,9 @@ fn align_row_level_value_inner(
         _ => None,
     };
     if let Some((source, target, is_map)) = collection
-        && source.data_type().is_nested()
+        && (matches!(alignment, StructFieldAlignment::LegacyCast)
+            || source.data_type().is_nested()
+            || needs_spark_cast(source.data_type(), target.data_type()))
         && source.data_type() != target.data_type()
     {
         let parameter = "__sail_value".to_string();
@@ -207,11 +322,7 @@ fn align_row_level_value_inner(
             source.data_type(),
             target.data_type(),
             case_sensitive,
-            if evolving {
-                StructFieldAlignment::Evolve
-            } else {
-                StructFieldAlignment::FillMissingWithNull
-            },
+            element_alignment,
             session_timezone_label,
         )?;
         let (function, params) = if is_map {
@@ -235,17 +346,16 @@ fn align_row_level_value_inner(
     let (DataType::Struct(source_fields), DataType::Struct(target_fields)) =
         (source_type, target_type)
     else {
-        // Spark takes the wall-clock time of a TIMESTAMP value in the session time zone for a
-        // TIMESTAMP_NTZ target, and Arrow in UTC.
-        if let (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) =
-            (source_type, target_type)
-        {
-            return Ok((
-                session_wall_clock(value, target_type, session_timezone_label),
-                false,
-            ));
-        }
-        return Ok((cast(value, target_type.clone()), false));
+        return Ok((
+            cast_assignment_leaf(
+                value,
+                source_type,
+                target_type,
+                session_timezone_label,
+                &alignment,
+            )?,
+            false,
+        ));
     };
 
     let names_equal = |left: &str, right: &str| {
@@ -269,9 +379,6 @@ fn align_row_level_value_inner(
             );
         }
         let child_alignment = match &alignment {
-            StructFieldAlignment::Exact => StructFieldAlignment::Exact,
-            StructFieldAlignment::FillMissingWithNull => StructFieldAlignment::FillMissingWithNull,
-            StructFieldAlignment::Evolve => StructFieldAlignment::Evolve,
             StructFieldAlignment::PreserveTarget {
                 target,
                 nested_coercion,
@@ -281,6 +388,7 @@ fn align_row_level_value_inner(
                 nested_coercion: *nested_coercion,
                 expand_null: *nested_coercion && !target_field.is_nullable(),
             },
+            _ => alignment.clone(),
         };
         let (child_value, preserves_child) = match source_field {
             Some(source_field) => align_row_level_value_inner(
@@ -297,7 +405,15 @@ fn align_row_level_value_inner(
                     false,
                 ),
                 StructFieldAlignment::PreserveTarget { target, .. } => (target, true),
-                StructFieldAlignment::Exact => {
+                StructFieldAlignment::StoreAssignment { .. } => {
+                    return plan_err!(
+                        "Cannot automatically convert {source_type} to {target_type}: missing struct field '{}'",
+                        target_field.name()
+                    );
+                }
+                StructFieldAlignment::Exact
+                | StructFieldAlignment::LegacyCast
+                | StructFieldAlignment::Cast { .. } => {
                     return plan_err!(
                         "source struct is missing target field '{}' during row-level assignment",
                         target_field.name()

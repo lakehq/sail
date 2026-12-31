@@ -7,7 +7,7 @@ use datafusion::common::DataFusionError;
 use datafusion::execution::TaskContext;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
-use object_store::path::Path as ObjectPath;
+use object_store::path::{Path as ObjectPath, PathPart};
 use sail_common::runtime::RuntimeHandle;
 use tokio::runtime::TryCurrentError;
 use url::Url;
@@ -82,12 +82,10 @@ impl StoreContext {
         &'a self,
         raw: &str,
     ) -> Result<(&'a Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
-        if crate::utils::parse_absolute_url(raw).is_some() {
+        if raw.starts_with(object_store::path::DELIMITER)
+            || crate::utils::parse_absolute_url(raw).is_some()
+        {
             return Ok((&self.base, self.resolve_to_absolute_path(raw)?));
-        }
-        if raw.starts_with(object_store::path::DELIMITER) {
-            let no_leading = raw.trim_prefix('/');
-            return Ok((&self.base, ObjectPath::from(no_leading)));
         }
         Ok((
             &self.prefixed,
@@ -148,14 +146,26 @@ impl StoreContext {
             return literal_uri_path(&url, raw_path);
         }
 
-        if raw_path.starts_with(object_store::path::DELIMITER) {
-            let no_leading = raw_path.trim_prefix('/');
-            return Ok(ObjectPath::from(no_leading));
-        }
-
-        let mut full = self.prefix_path.clone();
-        for comp in raw_path.split('/').filter(|s| !s.is_empty()) {
-            full = full.join(comp);
+        let mut full = if raw_path.starts_with(object_store::path::DELIMITER) {
+            ObjectPath::default()
+        } else {
+            self.prefix_path.clone()
+        };
+        let mut parts = raw_path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .peekable();
+        while let Some(part) = parts.next() {
+            // Hadoop's Hive-style partition directories already contain literal
+            // escapes such as %2F. Keep the existing encoding for plain path
+            // components and filenames, which may refer to different objects.
+            if parts.peek().is_some() && part.contains('=') {
+                full = full.join(
+                    PathPart::parse(part).map_err(|e| DataFusionError::External(Box::new(e)))?,
+                );
+            } else {
+                full = full.join(part);
+            }
         }
         Ok(full)
     }
@@ -507,6 +517,25 @@ pub(crate) async fn load_delete_file_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partition_escapes_are_literal_in_manifest_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let store = StoreContext::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            &Url::parse("s3://warehouse/table/")?,
+        )?;
+        let relative = "data/part=a%2Fb%252B+c/part.parquet";
+        let absolute = format!("/table/{relative}");
+        let expected = ObjectPath::parse(&absolute)?;
+        let (_, path) = store.resolve(relative)?;
+        assert_eq!(path.as_ref(), relative);
+        assert_eq!(store.resolve_to_absolute_path(relative)?, expected);
+        for raw in [format!("s3://warehouse{absolute}"), absolute] {
+            assert_eq!(store.resolve(&raw)?.1, expected);
+            assert_eq!(store.resolve_to_absolute_path(&raw)?, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_normalization_preserves_literal_hadoop_names()

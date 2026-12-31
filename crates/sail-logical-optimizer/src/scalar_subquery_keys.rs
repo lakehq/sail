@@ -24,7 +24,7 @@ use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
-use crate::float_decimal_keys::restore_cast_keys;
+use crate::float_decimal_keys::{restore_cast_keys, string_cast_target};
 
 mod projection;
 
@@ -144,6 +144,73 @@ fn normalize_subqueries(
     })
 }
 
+// ARRAY<FLOAT/DOUBLE> to ARRAY<STRING> formats each element with Spark's
+// string conversion. Group the formatted arrays so colliding NaNs share a key.
+pub(super) fn array_string_cast_column(cast: &Cast) -> Option<&Column> {
+    let Expr::HigherOrderFunction(function) = cast.expr.as_ref() else {
+        return None;
+    };
+    if !cast.field.data_type().is_list() || function.name() != "transform" {
+        return None;
+    }
+    let [Expr::Column(column), Expr::Lambda(lambda)] = function.args.as_slice() else {
+        return None;
+    };
+    let body = match lambda.body.as_ref() {
+        Expr::Cast(cast) if cast.field.data_type().is_string() => cast.expr.as_ref(),
+        body => body,
+    };
+    let Expr::ScalarFunction(format) = body else {
+        return None;
+    };
+    string_cast_target(format)?;
+    let [Expr::LambdaVariable(variable)] = format.args.as_slice() else {
+        return None;
+    };
+    variable
+        .field
+        .as_ref()?
+        .data_type()
+        .is_floating()
+        .then_some(column)
+}
+
+// Some Spark casts expand into expressions before decorrelation. Keep their
+// single-column computation intact when a window or aggregate lifts the key.
+fn expanded_cast(expr: &Expr) -> Option<(&Column, FieldRef)> {
+    let field = match expr {
+        Expr::ScalarFunction(function) => {
+            let target = string_cast_target(function)?;
+            let [Expr::Column(column)] = function.args.as_slice() else {
+                return None;
+            };
+            return Some((column, Arc::new(Field::new("", target, true))));
+        }
+        Expr::Cast(cast) if array_string_cast_column(cast).is_some() => Arc::clone(&cast.field),
+        Expr::Cast(cast)
+            if matches!(cast.expr.as_ref(), Expr::BinaryExpr(binary)
+            if binary.op == Operator::BitwiseShiftRight) =>
+        {
+            Arc::clone(&cast.field)
+        }
+        Expr::TryCast(cast)
+            if matches!(cast.expr.as_ref(), Expr::ScalarFunction(function)
+            if function.func.name() == "regexp_replace") =>
+        {
+            Arc::clone(&cast.field)
+        }
+        _ => return None,
+    };
+    if expr.contains_outer() || expr.is_volatile() {
+        return None;
+    }
+    let columns = expr.column_refs();
+    if columns.len() != 1 {
+        return None;
+    }
+    Some((columns.into_iter().next()?, field))
+}
+
 fn native_equality(expression: &Expr) -> Option<(&Expr, &Expr)> {
     let Expr::BinaryExpr(binary) = expression else {
         return None;
@@ -153,6 +220,7 @@ fn native_equality(expression: &Expr) -> Option<(&Expr, &Expr)> {
     }
     let inner_key = |expression: &Expr| {
         matches!(expression, Expr::Column(_))
+            || expanded_cast(expression).is_some()
             || matches!(expression, Expr::Cast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::TryCast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::ScalarFunction(function)
@@ -572,6 +640,7 @@ fn lift_keys(
 enum KeyCast {
     Cast(FieldRef),
     TryCast(FieldRef),
+    Expanded(FieldRef, Box<Expr>),
     /// A FLOAT or DOUBLE to DECIMAL cast that Sail plans as a function rounding like Spark.
     FloatToDecimal(FieldRef, Arc<ScalarUDF>),
 }
@@ -579,12 +648,26 @@ enum KeyCast {
 impl KeyCast {
     fn field(&self) -> &FieldRef {
         match self {
-            Self::Cast(field) | Self::TryCast(field) | Self::FloatToDecimal(field, _) => field,
+            Self::Cast(field)
+            | Self::TryCast(field)
+            | Self::Expanded(field, _)
+            | Self::FloatToDecimal(field, _) => field,
         }
     }
 
-    fn apply(self, expression: Expr) -> Expr {
-        match self {
+    fn apply(self, expression: Expr) -> Result<Expr> {
+        Ok(match self {
+            Self::Expanded(_, original) => {
+                (*original)
+                    .transform_up(|node| {
+                        Ok(if matches!(node, Expr::Column(_)) {
+                            Transformed::yes(expression.clone())
+                        } else {
+                            Transformed::no(node)
+                        })
+                    })?
+                    .data
+            }
             Self::Cast(field) => Expr::Cast(Cast::new_from_field(Box::new(expression), field)),
             Self::TryCast(field) => {
                 Expr::TryCast(TryCast::new_from_field(Box::new(expression), field))
@@ -592,7 +675,7 @@ impl KeyCast {
             Self::FloatToDecimal(_, function) => {
                 Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expression]))
             }
-        }
+        })
     }
 }
 
@@ -606,6 +689,13 @@ fn lifted_key<'a>(
     domains: &BTreeSet<Column>,
 ) -> Option<KeyEquality<'a>> {
     let (inner, outer) = native_equality(expression)?;
+    if let Some((column, field)) = expanded_cast(inner) {
+        return Some((
+            Some(KeyCast::Expanded(field, Box::new(inner.clone()))),
+            column,
+            outer,
+        ));
+    }
     match inner {
         Expr::Column(column) if domains.contains(column) => Some((None, column, outer)),
         Expr::Cast(cast) => {
@@ -1138,31 +1228,32 @@ impl Lift<'_> {
             } else {
                 outer
             };
-            let float_string_nan =
-                if matches!(cast, Some(KeyCast::Cast(_))) && data_type.is_string() {
-                    input
-                        .schema()
-                        .qualified_field_from_column(&column)
-                        .ok()
-                        .and_then(|(_, field)| match field.data_type() {
-                            DataType::Float32 => {
-                                Some(ScalarValue::Float32(Some(f32::from_bits(0x7fc0_0000))))
-                            }
-                            DataType::Float64 => Some(ScalarValue::Float64(Some(f64::from_bits(
-                                0x7ff8_0000_0000_0000,
-                            )))),
-                            _ => None,
-                        })
-                } else {
-                    None
-                };
+            let float_string_nan = if matches!(cast, Some(KeyCast::Cast(_) | KeyCast::Expanded(..)))
+                && data_type.is_string()
+            {
+                input
+                    .schema()
+                    .qualified_field_from_column(&column)
+                    .ok()
+                    .and_then(|(_, field)| match field.data_type() {
+                        DataType::Float32 => {
+                            Some(ScalarValue::Float32(Some(f32::from_bits(0x7fc0_0000))))
+                        }
+                        DataType::Float64 => Some(ScalarValue::Float64(Some(f64::from_bits(
+                            0x7ff8_0000_0000_0000,
+                        )))),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
             // Match Spark's float-to-string shortcut, including its signed-zero
             // collapse. Only this private key merges NaN payloads; raw values stay intact.
             let key = if let Some(nan) = float_string_nan {
                 ScalarUDF::from(NormalizeFloatKeys::new())
                     .call(vec![nanvl(Expr::Column(column), lit(nan))])
             } else if !canonical
-                && !matches!(cast, Some(KeyCast::TryCast(_)))
+                && !matches!(cast, Some(KeyCast::TryCast(_) | KeyCast::Expanded(..)))
                 && input
                     .schema()
                     .qualified_field_from_column(&column)
@@ -1172,7 +1263,7 @@ impl Lift<'_> {
                 Expr::Column(column)
             } else {
                 let value = match cast {
-                    Some(cast) => cast.apply(Expr::Column(column)),
+                    Some(cast) => cast.apply(Expr::Column(column))?,
                     None => Expr::Column(column),
                 };
                 if canonical {

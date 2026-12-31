@@ -2534,7 +2534,7 @@ async fn test_delta_non_committing_write_modes_bypass_snapshot_pins() -> TestRes
     ] {
         let (fixture, store) = try_new_sql_delta_table(checkpointed_ddl).await?;
         let seed_plan = make_delta_path_write_plan(
-            parse_query_plan("SELECT 1 AS k, 10 AS v")?,
+            parse_query_plan("SELECT 1L AS k, 10L AS v")?,
             spec::SaveMode::Append,
             txn_opts.clone(),
         );

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use datafusion::execution::SendableRecordBatchStream;
+use arrow_flight::encode::FlightDataEncoder;
 use tonic::Status;
 use uuid::Uuid;
 
@@ -43,7 +43,7 @@ impl TryFrom<&[u8]> for QueryHandle {
 }
 
 pub struct SailFlightSqlState {
-    streams: HashMap<QueryHandle, SendableRecordBatchStream>,
+    streams: HashMap<QueryHandle, FlightDataEncoder>,
 }
 
 impl SailFlightSqlState {
@@ -53,11 +53,11 @@ impl SailFlightSqlState {
         }
     }
 
-    pub fn add_stream(&mut self, handle: QueryHandle, stream: SendableRecordBatchStream) {
+    pub fn add_stream(&mut self, handle: QueryHandle, stream: FlightDataEncoder) {
         self.streams.insert(handle, stream);
     }
 
-    pub fn remove_stream(&mut self, handle: &QueryHandle) -> Option<SendableRecordBatchStream> {
+    pub fn remove_stream(&mut self, handle: &QueryHandle) -> Option<FlightDataEncoder> {
         self.streams.remove(handle)
     }
 }

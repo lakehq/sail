@@ -3,7 +3,7 @@
 use std::fmt::{Display, Formatter, Write};
 
 use chrono::format::{Item, Numeric, Pad};
-use chrono::{DateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
 use datafusion::arrow::temporal_conversions::{
@@ -11,6 +11,9 @@ use datafusion::arrow::temporal_conversions::{
 };
 use datafusion_common::arrow::temporal_conversions::{date32_to_datetime, date64_to_datetime};
 use sail_common::spec::{DayTimeIntervalField, YearMonthIntervalField};
+use sail_common::utils::datetime::MICROS_PER_DAY;
+
+use crate::utils::datetime::SparkZone;
 
 pub struct BinaryFormatter<'a>(pub &'a [u8]);
 
@@ -132,8 +135,37 @@ impl Display for TimestampMicrosecondFormatter<'_> {
         let datetime = Utc.timestamp_opt(secs, nanos as u32).earliest();
         match datetime {
             Some(datetime) => TimestampFormatter(&datetime, *tz).fmt(f),
-            None => write!(f, "ERROR"),
+            None => ExtendedTimestampFormatter(
+                *microseconds,
+                tz.copied().map(SparkZone::Named).as_ref(),
+            )
+            .fmt(f),
         }
+    }
+}
+
+/// Spark's microsecond timestamps extend beyond Chrono's supported years.
+/// Shift by complete Gregorian cycles to preserve month, day and weekday
+/// when applying the time zone, then restore the extended year.
+pub(crate) struct ExtendedTimestampFormatter<'a>(pub i64, pub Option<&'a SparkZone>);
+
+impl Display for ExtendedTimestampFormatter<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        const CYCLE: i64 = 146_097 * MICROS_PER_DAY;
+        let Self(micros, zone) = *self;
+        // Keep the representative year beyond modern time zone transitions
+        // on the same side of the epoch as the original instant.
+        let cycles = micros / CYCLE - 10 * micros.signum();
+        let shifted =
+            DateTime::from_timestamp_micros(micros - cycles * CYCLE).ok_or(std::fmt::Error)?;
+        let local = match zone {
+            Some(zone) => zone.local_datetime(&shifted).ok_or(std::fmt::Error)?,
+            None => shifted.naive_utc(),
+        };
+        let year = i64::from(local.year()) + cycles * 400;
+        let rest = local.format_with_items(DATETIME_FORMAT_ITEMS[1..].iter());
+        let fraction = FractionFormatter::<9>(local.nanosecond());
+        write!(f, "{year:+}{rest}{fraction}")
     }
 }
 

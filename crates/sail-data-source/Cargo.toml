@@ -53,9 +53,12 @@ lexical-core = { workspace = true, features = ["format", "power-of-two"] }
 icu_properties = { workspace = true }
 bigdecimal = { workspace = true }
 chrono = { workspace = true }
+base64 = { workspace = true }
+indexmap = { workspace = true, features = ["serde"] }
 pyo3 = { workspace = true }
 arrow = { workspace = true }
 arrow-schema = { workspace = true }
+apache-avro = { workspace = true, features = ["snappy", "zstandard"] }
 dashmap = { workspace = true }
 once_cell = { workspace = true }
 thiserror = { workspace = true }

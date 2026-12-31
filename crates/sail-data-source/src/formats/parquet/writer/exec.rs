@@ -78,10 +78,9 @@ fn check_columns(
                 .values()
                 .any(|col| col.encoding.is_some()))
     {
-        let file_only = file_schema(&Arc::new(Schema::new(
-            file.into_iter().cloned().collect::<Vec<_>>(),
-        )));
-        check_encoding_compatibility(&props, &file_only)?;
+        let file_only = Arc::new(Schema::new(file.into_iter().cloned().collect::<Vec<_>>()));
+        let storage = super::spark::spark_footer(&file_only).and_then(|(_, storage)| storage);
+        check_encoding_compatibility(&props, &file_schema(storage.as_ref().unwrap_or(&file_only)))?;
     }
     Ok(())
 }

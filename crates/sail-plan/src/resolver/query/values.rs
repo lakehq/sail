@@ -9,6 +9,7 @@ use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::logical_plan::Values;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use sail_common::spec;
+use sail_common_datafusion::type_coercion::binary_type_coercion::binary_numeric_coercion;
 use sail_logical_optimizer::type_coercion::cast_nested_value;
 
 use crate::error::{PlanError, PlanResult};
@@ -36,7 +37,7 @@ impl PlanResolver<'_> {
                 .into_iter()
                 .map(|row| row.into_iter().map(|value| value.expr).collect())
                 .collect::<Vec<Vec<Expr>>>();
-            let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
+            Self::resolve_values_float_types(&mut results, &schema)?;
             let _map_column_indices = Self::resolve_values_map_types(&mut results, &schema)?;
             Ok::<_, PlanError>(results)
         }
@@ -136,64 +137,43 @@ impl PlanResolver<'_> {
         Ok(())
     }
 
-    fn resolve_values_nan_types(
-        values: &mut Vec<Vec<Expr>>,
+    // Spark widens mixed decimal and floating-point VALUES columns to DOUBLE.
+    // DataFusion otherwise casts the floating point values to a decimal first,
+    // which loses small values and cannot represent NaN or infinity.
+    fn resolve_values_float_types(
+        values: &mut [Vec<Expr>],
         schema: &DFSchemaRef,
-    ) -> PlanResult<HashSet<usize>> {
-        let mut nan_positions = HashSet::new();
-        for value in values.iter() {
-            value.iter().enumerate().for_each(|(idx, expr)| {
-                if let Expr::Cast(cast) = expr
-                    && let Expr::Literal(sv, _) = cast.expr.as_ref()
-                    && let Some(true) = sv
-                        .try_as_str()
-                        .flatten()
-                        .map(|s| s.to_uppercase() == "NAN" && cast.field.data_type().is_numeric())
-                {
-                    nan_positions.insert(idx);
-                }
-            });
+    ) -> PlanResult<()> {
+        let Some(width) = values.first().map(Vec::len) else {
+            return Ok(());
+        };
+        if values.len() < 2 || values.iter().any(|row| row.len() != width) {
+            return Ok(());
         }
-
-        for idx in nan_positions.clone() {
-            let override_types = values
+        for index in 0..width {
+            let types = values
                 .iter()
-                .map(|result| {
-                    Ok(match result[idx].get_type(&schema)? {
-                        DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8,
-                        DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => {
-                            DataType::Float64
-                        }
-                        _ => DataType::Float32,
-                    })
-                })
-                .collect::<Result<Vec<_>, PlanError>>()?;
-
-            let target_type = override_types
+                .map(|row| row[index].get_type(schema))
+                .collect::<Result<Vec<_>, _>>()?;
+            let Some(float) = types.iter().find(|t| t.is_floating()) else {
+                continue;
+            };
+            let target = types
                 .iter()
-                .try_fold(false, |has_float64, t| match t {
-                    DataType::Utf8 | DataType::LargeUtf8 => Err(PlanError::invalid(format!(
-                        "Found incompatible types in column number {idx:?}"
-                    ))),
-                    DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => {
-                        Ok(true)
-                    }
-                    _ => Ok(has_float64),
+                .filter(|t| !t.is_null())
+                .try_fold(float.clone(), |current, t| {
+                    binary_numeric_coercion(&current, t)
                 })
-                .map(|has_float64| {
-                    if has_float64 {
-                        DataType::Float64
-                    } else {
-                        DataType::Float32
-                    }
+                .ok_or_else(|| {
+                    PlanError::invalid(format!("Found incompatible types in column number {index}"))
                 })?;
-
-            for value in &mut *values {
-                value[idx] = cast(value[idx].clone(), target_type.clone());
+            for (row, source) in values.iter_mut().zip(types) {
+                if source != target {
+                    row[index] = cast(std::mem::take(&mut row[index]), target.clone());
+                }
             }
         }
-
-        Ok(nan_positions)
+        Ok(())
     }
 
     fn resolve_values_map_types(

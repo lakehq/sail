@@ -259,19 +259,50 @@ impl DeltaTypeConverter {
         to_type: &DataType,
         field_name: &str,
     ) -> Result<()> {
+        Self::validate_write_type(from_type, to_type, field_name, false)
+    }
+
+    pub(crate) fn validate_write_type(
+        from_type: &DataType,
+        to_type: &DataType,
+        field_name: &str,
+        check_append_schema: bool,
+    ) -> Result<()> {
         if from_type == to_type {
             return Ok(());
         }
 
         match (from_type, to_type) {
+            // Time units and timezone labels are physical details. Only the
+            // presence of a timezone changes the Delta timestamp type.
+            (DataType::Timestamp(_, source), DataType::Timestamp(_, target))
+                if source.is_some() == target.is_some() =>
+            {
+                return Ok(());
+            }
             (DataType::Dictionary(_, source_value), DataType::Dictionary(_, target_value)) => {
-                return Self::validate_cast_safety(source_value, target_value, field_name);
+                return Self::validate_write_type(
+                    source_value,
+                    target_value,
+                    field_name,
+                    check_append_schema,
+                );
             }
             (DataType::Dictionary(_, source_value), _) => {
-                return Self::validate_cast_safety(source_value, to_type, field_name);
+                return Self::validate_write_type(
+                    source_value,
+                    to_type,
+                    field_name,
+                    check_append_schema,
+                );
             }
             (_, DataType::Dictionary(_, target_value)) => {
-                return Self::validate_cast_safety(from_type, target_value, field_name);
+                return Self::validate_write_type(
+                    from_type,
+                    target_value,
+                    field_name,
+                    check_append_schema,
+                );
             }
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
                 for source_field in source_fields {
@@ -286,10 +317,11 @@ impl DeltaTypeConverter {
                             source_field.name()
                         )));
                     };
-                    Self::validate_cast_safety(
+                    Self::validate_write_type(
                         source_field.data_type(),
                         target_field.data_type(),
                         &format!("{field_name}.{}", target_field.name()),
+                        check_append_schema,
                     )?;
                 }
                 return Ok(());
@@ -309,15 +341,17 @@ impl DeltaTypeConverter {
                         "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
                     )));
                 };
-                Self::validate_cast_safety(
+                Self::validate_write_type(
                     source_key.data_type(),
                     target_key.data_type(),
                     &format!("{field_name}{{}}.key"),
+                    check_append_schema,
                 )?;
-                return Self::validate_cast_safety(
+                return Self::validate_write_type(
                     source_val.data_type(),
                     target_val.data_type(),
                     &format!("{field_name}{{}}.value"),
+                    check_append_schema,
                 );
             }
             _ => {}
@@ -333,11 +367,32 @@ impl DeltaTypeConverter {
                     "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
                 )));
             }
-            return Self::validate_cast_safety(
+            return Self::validate_write_type(
                 from_elem.data_type(),
                 to_elem.data_type(),
                 &format!("{field_name}[]"),
+                check_append_schema,
             );
+        }
+
+        // Direct appends compare logical Delta types before adapting physical arrays.
+        // BYTE, SHORT and INT can widen within Parquet's INT32 representation.
+        if check_append_schema && !from_type.is_null() {
+            use crate::spec::DataType as DeltaType;
+
+            let source = DeltaType::try_from(from_type)?;
+            let target = DeltaType::try_from(to_type)?;
+            if source != target
+                && !matches!(
+                    (source, target),
+                    (DeltaType::BYTE, DeltaType::SHORT | DeltaType::INTEGER)
+                        | (DeltaType::SHORT, DeltaType::INTEGER)
+                )
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge field '{field_name}': table type {to_type}, input type {from_type}"
+                )));
+            }
         }
 
         if let (Some((from_precision, from_scale)), Some((to_precision, to_scale))) = (
@@ -353,7 +408,7 @@ impl DeltaTypeConverter {
         }
 
         let is_allowed_primitive_cast = match (from_type, to_type) {
-            // Direct writes without schema evolution may adapt TIMESTAMP <-> TIMESTAMP_NTZ
+            // Physical writes may still adapt TIMESTAMP <-> TIMESTAMP_NTZ
             // using the session timezone in `DeltaWriterExec`.
             (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => true,
             _ => is_safe_primitive_cast(from_type, to_type),
@@ -490,6 +545,31 @@ mod tests {
     use datafusion::arrow::datatypes::Field;
 
     use super::*;
+
+    #[test]
+    fn direct_append_compares_logical_types() -> Result<()> {
+        use datafusion::arrow::datatypes::TimeUnit;
+
+        for (from, to) in [
+            (DataType::Decimal32(6, 2), DataType::Decimal128(6, 2)),
+            (DataType::Utf8View, DataType::Utf8),
+            (
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+            ),
+        ] {
+            DeltaTypeConverter::validate_write_type(&from, &to, "v", true)?;
+        }
+        for (from, to) in [
+            (DataType::Decimal32(6, 2), DataType::Decimal128(7, 2)),
+            (DataType::Int32, DataType::Int64),
+            (DataType::Float32, DataType::Float64),
+        ] {
+            DeltaTypeConverter::validate_cast_safety(&from, &to, "v")?;
+            assert!(DeltaTypeConverter::validate_write_type(&from, &to, "v", true).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_promote_field_types() {

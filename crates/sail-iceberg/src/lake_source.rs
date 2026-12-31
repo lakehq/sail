@@ -976,9 +976,7 @@ fn describe_sort_order(order: &SortOrder, schema: &Schema) -> Result<String> {
 }
 
 /// Iceberg accepts only UTC timestamp labels, while Sail labels TIMESTAMP values with the session
-/// time zone. Relabeling keeps the stored instants. The fields of an existing TIMESTAMP_NTZ column
-/// of `table` keep a non-UTC zone, so that the write fails as before instead of storing the UTC
-/// wall-clock time.
+/// time zone. Only relabel instants after resolving assignments to local TIMESTAMP_NTZ fields.
 fn relabel_timestamps_as_utc(
     input: Arc<dyn ExecutionPlan>,
     table: Option<&ArrowSchema>,
@@ -1540,6 +1538,31 @@ pub(crate) async fn plan_iceberg_write(
         .and_then(|table| table.metadata().current_schema())
         .map(iceberg_schema_to_arrow)
         .transpose()?;
+    // Path writes bypass the catalog's assignment projection. Convert values before
+    // validating the writer schema and computing partition transforms.
+    let physical_input = if let Some(schema) = &table_schema
+        && options.lakehouse_table.is_none()
+        && !defer_commit
+    {
+        let accept_any_schema = table
+            .as_ref()
+            .and_then(|table| {
+                table
+                    .metadata()
+                    .properties
+                    .get("write.spark.accept-any-schema")
+            })
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        crate::physical_plan::write_assignment::align_path_input(
+            ctx,
+            physical_input,
+            schema,
+            options.merge_schema,
+            accept_any_schema,
+        )?
+    } else {
+        physical_input
+    };
     let physical_input = relabel_timestamps_as_utc(physical_input, table_schema.as_ref())?;
     let physical_input = convert_uuid_write_input(physical_input, table_schema.as_ref())?;
     let logical_input_schema = Arc::new(logical_input.schema().as_arrow().clone());

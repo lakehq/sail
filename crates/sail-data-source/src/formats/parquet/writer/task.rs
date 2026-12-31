@@ -326,6 +326,7 @@ pub(super) struct FileFactory {
     /// Whether the files are in partition directories.
     partitioned: bool,
     schema: SchemaRef,
+    storage_schema: Option<SchemaRef>,
     props: WriterProperties,
     skip_arrow_metadata: bool,
     part_size: usize,
@@ -343,9 +344,16 @@ impl FileFactory {
         skip_partition_columns: bool,
         resources: Arc<EncodeResources>,
     ) -> Result<Self> {
-        let schema = file_schema(&schema);
-        let skip_arrow_metadata = task.options.global.skip_arrow_metadata;
-        let mut builder = build_writer_properties_builder(&task.options, Some(&schema))?;
+        let mut options = task.options;
+        let storage_schema = super::spark::spark_footer(&schema).and_then(|(footer, storage)| {
+            options
+                .key_value_metadata
+                .insert(super::super::SPARK_SCHEMA_KEY.to_owned(), Some(footer));
+            storage
+        });
+        let schema = file_schema(storage_schema.as_ref().unwrap_or(&schema));
+        let skip_arrow_metadata = options.global.skip_arrow_metadata;
+        let mut builder = build_writer_properties_builder(&options, Some(&schema))?;
         if let Some(sorting) = task
             .ordering
             .as_ref()
@@ -362,6 +370,7 @@ impl FileFactory {
             file_suffix: task.file_suffix,
             partitioned: !task.partition_columns.is_empty(),
             schema,
+            storage_schema,
             props: builder.build(),
             skip_arrow_metadata,
             part_size: task.part_size,
@@ -496,7 +505,10 @@ impl DirectoryWriter {
     /// Writes rows to the files of the directory. The rows have the data types
     /// of the files, or the values of dictionaries in place of the dictionaries.
     pub(super) async fn write(&mut self, factory: &FileFactory, batch: &RecordBatch) -> Result<()> {
-        let mut batch = batch.clone();
+        let mut batch = match &factory.storage_schema {
+            Some(schema) => super::spark::storage_batch(batch, schema)?,
+            None => batch.clone(),
+        };
         loop {
             let writer = self.open(factory)?;
             // The rows that the file cannot take are written to the next file,

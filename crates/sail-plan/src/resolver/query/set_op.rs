@@ -16,17 +16,21 @@ use datafusion_expr::{
 };
 use datafusion_functions::core::get_field;
 use sail_common::spec;
+use sail_common_datafusion::metadata::coerce_nested_type;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
+use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_logical_optimizer::type_coercion::TypeCoercion;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
 use crate::resolver::PlanResolver;
+use crate::resolver::data_type::is_orderable_field;
+use crate::resolver::expression::{align_set_operation_fields, cast_ansi_string_value};
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -112,6 +116,19 @@ impl PlanResolver<'_> {
         } = op;
         let left = self.resolve_query_plan(*left, state).await?;
         let right = self.resolve_query_plan(*right, state).await?;
+        if !(is_all && matches!(set_op_type, SetOpType::Union))
+            && let Some(field) = left
+                .schema()
+                .fields()
+                .iter()
+                .chain(right.schema().fields())
+                .find(|field| !is_orderable_field(field))
+        {
+            return Err(PlanError::analysis(format!(
+                "set operations comparing rows require orderable columns, got {}",
+                field.data_type()
+            )));
+        }
         match set_op_type {
             SetOpType::Union => {
                 let (left, right) = if by_name {
@@ -195,7 +212,7 @@ impl PlanResolver<'_> {
                 } else {
                     (left, right)
                 };
-                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
+                let (left, right) = self.coerce_set_operation_inputs(left, right)?;
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
@@ -220,64 +237,7 @@ impl PlanResolver<'_> {
                 } else {
                     JoinType::LeftAnti
                 };
-                let left_len = left.schema().fields().len();
-                let right_len = right.schema().fields().len();
-
-                if left_len != right_len {
-                    return Err(PlanError::invalid(format!(
-                        "`EXCEPT ALL` must have the same number of columns. Left has {left_len} columns, right has {right_len} columns."
-                    )));
-                }
-                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
-
-                let timezone = self.config.session_timezone_label();
-                let types = left
-                    .schema()
-                    .fields()
-                    .iter()
-                    .zip(right.schema().fields())
-                    .map(|(left, right)| {
-                        set_operation_coercion(
-                            left.data_type(),
-                            right.data_type(),
-                            self.config.ansi_mode,
-                            &timezone,
-                        )
-                        .ok_or_else(|| {
-                            PlanError::analysis(format!(
-                                "incompatible set operation types: {} and {}",
-                                left.data_type(),
-                                right.data_type()
-                            ))
-                        })
-                    })
-                    .collect::<PlanResult<Vec<_>>>()?;
-                let coerce = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
-                    let exprs = plan
-                        .schema()
-                        .columns()
-                        .into_iter()
-                        .zip(&types)
-                        .map(|(column, data_type)| {
-                            let value = Expr::Column(column.clone());
-                            let source_type = value.get_type(plan.schema())?;
-                            let value = self
-                                .rewrite_set_operation_temporal_cast(
-                                    &value,
-                                    &source_type,
-                                    data_type,
-                                    0,
-                                )?
-                                .unwrap_or(value)
-                                .cast_to(data_type, plan.schema())?;
-                            Ok(value.alias_qualified(column.relation, column.name))
-                        })
-                        .collect::<PlanResult<Vec<_>>>()?;
-                    Ok(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
-                };
-                let left = coerce(left)?;
-                let right = coerce(right)?;
-
+                let (left, right) = self.coerce_set_operation_inputs(left, right)?;
                 let mut join_keys = left
                     .schema()
                     .fields()
@@ -372,6 +332,89 @@ impl PlanResolver<'_> {
                 Ok(plan)
             }
         }
+    }
+
+    /// Resolve the common types before UNION, DISTINCT, or set membership can
+    /// merge rows. In ANSI mode, casting INT to FLOAT here would lose precision.
+    fn coerce_set_operation_inputs(
+        &self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+    ) -> PlanResult<(LogicalPlan, LogicalPlan)> {
+        let left_len = left.schema().fields().len();
+        let right_len = right.schema().fields().len();
+        if left_len != right_len {
+            return Err(PlanError::analysis(format!(
+                "set operation requires the same number of columns. Left has {left_len} columns, right has {right_len} columns."
+            )));
+        }
+        if left
+            .schema()
+            .fields()
+            .iter()
+            .zip(right.schema().fields())
+            .all(|(l, r)| l.data_type() == r.data_type())
+        {
+            return Ok((left, right));
+        }
+        let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
+        let timezone = self.config.session_timezone_label();
+        let mut left_exprs = Vec::with_capacity(left_len);
+        let mut right_exprs = Vec::with_capacity(right_len);
+        for ((lq, lf), (rq, rf)) in left.schema().iter().zip(right.schema().iter()) {
+            let lhs = lf.data_type();
+            let rhs = align_set_operation_fields(rf.data_type(), lhs, self.config.case_sensitive)?;
+            let target = set_operation_coercion(lhs, &rhs, self.config.ansi_mode, &timezone)
+                .ok_or_else(|| {
+                    PlanError::analysis(format!(
+                        "incompatible set operation types: {lhs} and {rhs}"
+                    ))
+                })?;
+            let target = coerce_nested_type(target, &[lhs, &rhs])?;
+            let coerce = |column: Column,
+                          source: &DataType,
+                          aligned: &DataType,
+                          schema: &DFSchema|
+             -> PlanResult<Expr> {
+                let mut value = Expr::Column(column.clone());
+                if source != aligned {
+                    value = ScalarUDF::from(StructRename::new(aligned.clone())).call(vec![value]);
+                } else if source == &target {
+                    return Ok(value);
+                }
+                let value = if self.config.ansi_mode
+                    && aligned.is_string()
+                    && (target.is_numeric() || target == DataType::Boolean)
+                {
+                    cast_ansi_string_value(value, aligned, &target, false)?
+                } else {
+                    self.rewrite_set_operation_temporal_cast(&value, aligned, &target, 0)?
+                        .unwrap_or(value)
+                        .cast_to(&target, schema)?
+                };
+                Ok(value.alias_qualified(column.relation, column.name))
+            };
+            left_exprs.push(coerce(
+                Column::from((lq, lf.as_ref())),
+                lhs,
+                lhs,
+                left.schema(),
+            )?);
+            right_exprs.push(coerce(
+                Column::from((rq, rf.as_ref())),
+                rf.data_type(),
+                &rhs,
+                right.schema(),
+            )?);
+        }
+        let apply = |plan, exprs: Vec<Expr>| -> PlanResult<LogicalPlan> {
+            if exprs.iter().all(|expr| matches!(expr, Expr::Column(_))) {
+                Ok(plan)
+            } else {
+                Ok(project(plan, exprs)?)
+            }
+        };
+        Ok((apply(left, left_exprs)?, apply(right, right_exprs)?))
     }
 
     /// Rewrite only the temporal conversions that differ from Arrow's cast.

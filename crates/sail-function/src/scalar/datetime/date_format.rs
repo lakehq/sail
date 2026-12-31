@@ -508,7 +508,7 @@ fn get_or_parse_format<'a>(
         .ok_or_else(|| exec_datafusion_err!("spark_date_format: missing cached format"))
 }
 
-pub(crate) fn format_timestamp_value(
+pub fn format_timestamp_value(
     value: i64,
     time_unit: &TimeUnit,
     tz: Option<&Arc<str>>,

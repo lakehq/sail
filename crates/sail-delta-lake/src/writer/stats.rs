@@ -356,6 +356,12 @@ fn stats_from_metadata(
         }
     }
 
+    if let Some(selected) = selection.selected_stats_columns {
+        for column in selected.iter().filter(|column| column.is_void) {
+            insert_count_stat(&mut null_count, column.physical_path.path(), num_rows)?;
+        }
+    }
+
     apply_variant_stats_from_footer(
         partition_values,
         schema_descriptor.as_ref(),

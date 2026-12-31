@@ -406,31 +406,29 @@ impl<'a> BinaryTypeCoercer<'a> {
     }
 }
 
-/// Coerces a mixed timezone-aware and timezone-naive timestamp pair to the
-/// session timezone and widens both operands to the finer of the two units.
-///
-/// A timezone-naive timestamp does not identify an instant on its own, so
-/// comparing it against a timezone-aware one has to read it in some zone.
-/// Postgres and DuckDB read it in the session timezone.
-fn timestamp_types_with_session_timezone(
+/// Dates and TIMESTAMP_NTZ values denote local wall-clock times when compared
+/// to TIMESTAMP. Keep the timestamp resolution so wide dates fit.
+fn timestamp_comparison_type(
     lhs: &DataType,
     rhs: &DataType,
     session_time_zone: Option<&str>,
-) -> Option<(DataType, DataType)> {
-    use DataType::Timestamp;
+) -> Option<DataType> {
+    use DataType::{Date32, Date64, Timestamp};
 
-    let session_time_zone = session_time_zone?;
-    let ((Timestamp(lhs_unit, Some(_)), Timestamp(rhs_unit, None))
-    | (Timestamp(lhs_unit, None), Timestamp(rhs_unit, Some(_)))) = (lhs, rhs)
-    else {
-        return None;
-    };
-    let data_type = Timestamp(
-        timeunit_coercion(lhs_unit, rhs_unit),
-        Some(Arc::from(session_time_zone)),
-    );
-
-    Some((data_type.clone(), data_type))
+    match (lhs, rhs) {
+        (Date32 | Date64, Timestamp(unit, zone)) | (Timestamp(unit, zone), Date32 | Date64) => {
+            let zone = zone
+                .as_ref()
+                .map(|z| session_time_zone.map_or_else(|| Arc::clone(z), Arc::from));
+            Some(Timestamp(*unit, zone))
+        }
+        (Timestamp(left, Some(_)), Timestamp(right, None))
+        | (Timestamp(left, None), Timestamp(right, Some(_))) => Some(Timestamp(
+            timeunit_coercion(left, right),
+            Some(Arc::from(session_time_zone?)),
+        )),
+        _ => None,
+    }
 }
 
 // TODO Move the rest inside of BinaryTypeCoercer
@@ -501,8 +499,6 @@ fn math_decimal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<(Da
             let coerced_type = get_wider_decimal_type_cross_variant(lhs_type, rhs_type)?;
             Some((coerced_type.clone(), coerced_type))
         }
-        // Unlike with comparison we don't coerce to a decimal in the case of floating point
-        // numbers, instead falling back to floating point arithmetic instead
         (Decimal32(_, _), Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64) => {
             Some((
                 lhs_type.clone(),
@@ -949,6 +945,18 @@ pub fn set_operation_coercion(
     ansi_mode: bool,
     session_timezone: &str,
 ) -> Option<DataType> {
+    wider_type(lhs_type, rhs_type, ansi_mode, session_timezone, true)
+}
+
+/// Spark's wider type for a pair of result values. Greatest and least disallow
+/// string promotion, including inside arrays and structs.
+pub fn wider_type(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    ansi_mode: bool,
+    session_timezone: &str,
+    promote_strings: bool,
+) -> Option<DataType> {
     use DataType::*;
 
     let string_other = match (lhs_type, rhs_type) {
@@ -957,6 +965,9 @@ pub fn set_operation_coercion(
         _ => None,
     };
     if let Some((string, other)) = string_other {
+        if !promote_strings && !other.is_string() && !other.is_null() {
+            return None;
+        }
         match other {
             _ if ansi_mode && other.is_integer() => return Some(Int64),
             _ if ansi_mode && other.is_numeric() => return Some(Float64),
@@ -973,6 +984,9 @@ pub fn set_operation_coercion(
         }
     }
     match (lhs_type, rhs_type) {
+        (Float32, other) | (other, Float32) if ansi_mode && other.is_signed_integer() => {
+            Some(Float64)
+        }
         (Date32 | Date64, Timestamp(_, timezone)) | (Timestamp(_, timezone), Date32 | Date64) => {
             Some(Timestamp(
                 Microsecond,
@@ -980,7 +994,7 @@ pub fn set_operation_coercion(
             ))
         }
         _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
-            set_operation_coercion(left, right, ansi_mode, session_timezone)
+            wider_type(left, right, ansi_mode, session_timezone, promote_strings)
         }),
     }
 }
@@ -1044,7 +1058,7 @@ fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Opti
 /// For type unification contexts (UNION, CASE THEN/ELSE), use
 /// [`type_union_coercion`] instead.
 pub fn comparison_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    comparison_coercion_inner(lhs_type, rhs_type, comparison_coercion)
+    comparison_coercion_with_session_timezone_inner(lhs_type, rhs_type, None)
 }
 
 fn comparison_coercion_inner<F>(
@@ -1080,17 +1094,11 @@ fn comparison_coercion_with_session_timezone_inner(
     rhs_type: &DataType,
     session_time_zone: Option<&str>,
 ) -> Option<DataType> {
-    timestamp_types_with_session_timezone(lhs_type, rhs_type, session_time_zone)
-        .map(|(lhs_type, _)| lhs_type)
-        .or_else(|| {
-            comparison_coercion_inner(lhs_type, rhs_type, |lhs_type, rhs_type| {
-                comparison_coercion_with_session_timezone_inner(
-                    lhs_type,
-                    rhs_type,
-                    session_time_zone,
-                )
-            })
+    timestamp_comparison_type(lhs_type, rhs_type, session_time_zone).or_else(|| {
+        comparison_coercion_inner(lhs_type, rhs_type, |lhs_type, rhs_type| {
+            comparison_coercion_with_session_timezone_inner(lhs_type, rhs_type, session_time_zone)
         })
+    })
 }
 
 /// Returns the common type for the non-binary comparison expressions
@@ -1198,7 +1206,13 @@ pub fn binary_numeric_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Opti
 pub fn decimal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
 
-    // Prefer decimal data type over floating point for comparison operation
+    // Spark compares fractional floating-point operands in DOUBLE. Converting the
+    // float to a fixed-scale decimal can round distinct join keys to the same value.
+    if (lhs_type.is_decimal() && rhs_type.is_floating())
+        || (rhs_type.is_decimal() && lhs_type.is_floating())
+    {
+        return Some(Float64);
+    }
     match (lhs_type, rhs_type) {
         // Same decimal types
         (lhs_type, rhs_type)
@@ -1306,10 +1320,8 @@ fn get_common_decimal_type(decimal_type: &DataType, other_type: &DataType) -> Op
     }
 }
 
-/// Returns a decimal [`DataType`] variant that can store any value from either
-/// `lhs_decimal_type` and `rhs_decimal_type`
-///
-/// The result decimal type is `(max(s1, s2) + max(p1-s1, p2-s2), max(s1, s2))`.
+/// Widen to `(max(s1, s2) + max(p1-s1, p2-s2), max(s1, s2))` within the
+/// precision limit of the decimal type.
 fn get_wider_decimal_type(lhs_decimal_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     match (lhs_decimal_type, rhs_type) {
         (DataType::Decimal32(p1, s1), DataType::Decimal32(p2, s2)) => {
@@ -1328,10 +1340,16 @@ fn get_wider_decimal_type(lhs_decimal_type: &DataType, rhs_type: &DataType) -> O
         }
         (DataType::Decimal128(p1, s1), DataType::Decimal128(p2, s2)) => {
             let s = *s1.max(s2);
-            Some(create_decimal128_type(
-                required_decimal_precision(*p1, *s1, *p2, *s2),
-                s,
-            ))
+            let precision = required_decimal_precision(*p1, *s1, *p2, *s2);
+            // Spark DecimalType.boundedPreferIntegralDigits preserves the integer
+            // range when both operands cannot fit at their original scales.
+            let scale = if precision > DECIMAL128_MAX_PRECISION {
+                let excess = precision - DECIMAL128_MAX_PRECISION;
+                s.saturating_sub_unsigned(excess).max(0)
+            } else {
+                s
+            };
+            Some(create_decimal128_type(precision, scale))
         }
         (DataType::Decimal256(p1, s1), DataType::Decimal256(p2, s2)) => {
             let s = *s1.max(s2);
@@ -1885,11 +1903,15 @@ fn coerce_list_children<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
+    let element = coerce_fn(lhs_field.data_type(), rhs_field.data_type())?;
+    // Spark's Cast.forceNullable also applies to array elements.
+    let nullable_cast = (element.is_numeric() || element == DataType::Boolean)
+        && (lhs_field.data_type().is_string() || rhs_field.data_type().is_string());
     Some(Arc::new(
         (**lhs_field)
             .clone()
-            .with_data_type(coerce_fn(lhs_field.data_type(), rhs_field.data_type())?)
-            .with_nullable(lhs_field.is_nullable() || rhs_field.is_nullable()),
+            .with_data_type(element)
+            .with_nullable(lhs_field.is_nullable() || rhs_field.is_nullable() || nullable_cast),
     ))
 }
 

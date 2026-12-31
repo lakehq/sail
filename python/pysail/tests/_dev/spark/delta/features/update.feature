@@ -348,7 +348,8 @@ Feature: Delta Lake Update
         | id | a  | b         |
         | 1  | 12 | reordered |
 
-    Scenario: UPDATE rejects incompatible assignment types before writing
+    Scenario: ANSI UPDATE rejects malformed integer strings without changing the table
+      Given config spark.sql.storeAssignmentPolicy = ANSI
       Given variable location for temporary directory delta_update_type_check
       Given final statement
         """
@@ -367,7 +368,7 @@ Feature: Delta Lake Update
         """
         UPDATE delta_update_type_check SET value = 'not-an-integer' WHERE id = 1
         """
-      Then query error CANNOT_SAFELY_CAST
+      Then query error (?i)(CAST_INVALID_INPUT|cannot cast string 'not-an-integer')
       When query
         """
         SELECT id, value FROM delta_update_type_check
