@@ -22,7 +22,7 @@ use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::provider::Namespace;
 
 use crate::provider::{normalize_location_for_comparison, raw_table_location, table_format};
-use crate::{GlueCatalogProvider, iceberg, no_retry_config};
+use crate::{GlueCatalogProvider, classify_definitive_mutation_error, iceberg, no_retry_config};
 
 pub(crate) async fn rename_glue_table(
     provider: &GlueCatalogProvider,
@@ -444,60 +444,6 @@ where
     CatalogError::External(message)
 }
 
-fn classify_definitive_mutation_error<E>(
-    error: &SdkError<E>,
-    missing_object: CatalogObject,
-    database: &str,
-    table: &str,
-    context: &str,
-) -> Option<CatalogError>
-where
-    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
-{
-    let message = format!("{context}: {}", DisplayErrorContext(error));
-    if matches!(error, SdkError::ConstructionFailure(_)) {
-        return Some(CatalogError::External(message));
-    }
-    let service = error.as_service_error()?;
-    match service.code() {
-        Some("AlreadyExistsException") => Some(CatalogError::AlreadyExists(
-            CatalogObject::Table,
-            table.into(),
-        )),
-        Some("EntityNotFoundException") => {
-            let name = if missing_object == CatalogObject::Database {
-                database
-            } else {
-                table
-            };
-            Some(CatalogError::NotFound(missing_object, name.into()))
-        }
-        Some("AccessDeniedException" | "AccessDenied") => Some(CatalogError::Forbidden(message)),
-        Some("InvalidInputException" | "ValidationException") => {
-            Some(CatalogError::InvalidArgument(message))
-        }
-        Some("ConcurrentModificationException") => Some(CatalogError::Conflict(message)),
-        Some("ResourceNumberLimitExceededException") => {
-            Some(CatalogError::ResourceExhausted(message))
-        }
-        Some(
-            "OperationTimeoutException"
-            | "RequestTimeout"
-            | "RequestTimeoutException"
-            | "ThrottlingException"
-            | "TooManyRequestsException",
-        ) => None,
-        _ if error.raw_response().is_some_and(|r| {
-            let status = r.status().as_u16();
-            (400..500).contains(&status) && status != 408 && status != 429
-        }) =>
-        {
-            Some(CatalogError::External(message))
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![expect(clippy::unwrap_used, clippy::panic)]
@@ -668,10 +614,7 @@ mod tests {
                                 .then(|| v.trim().to_string())
                         })
                         .unwrap_or_default();
-                    let action = target
-                        .strip_prefix("AWSGlue.")
-                        .unwrap_or(target.as_str())
-                        .to_string();
+                    let action = target.trim_prefix("AWSGlue.").to_string();
                     let body: Value =
                         serde_json::from_slice(&buf[header_end..]).unwrap_or_else(|_| json!({}));
 
@@ -2413,6 +2356,7 @@ mod tests {
                 expected_options: vec![],
             }],
             true,
+            None,
         );
         tokio::pin!(create_part_fut);
         assert!(
@@ -2466,6 +2410,7 @@ mod tests {
                     expected_options: vec![],
                 }],
                 true,
+                None,
             );
             tokio::pin!(create_part_fut);
             tokio::select! {

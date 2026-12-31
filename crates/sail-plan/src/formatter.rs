@@ -581,6 +581,11 @@ impl PlanFormatter for SparkPlanFormatter {
                 }
                 Ok(format!("{name}({arg})"))
             }
+            "from_avro" => {
+                let args = arguments.join(", ");
+                let default_options = if arguments.len() == 2 { ", NULL" } else { "" };
+                Ok(format!("{name}({args}{default_options})"))
+            }
             "from_csv" | "schema_of_csv" | "schema_of_json" | "schema_of_xml" | "to_csv"
             | "to_json" | "any_value" | "first_value" | "last_value" => {
                 let (arg, _) = arguments.at_least_one()?;

@@ -39,11 +39,11 @@ jobs:
           cache-key: rust-tests
           install-testing-tools: true
 
-      - name: Bootstrap Gold Data
+      - name: Bootstrap gold data
         run: |
           scripts/spark-gold-data/bootstrap.sh
 
-      - name: Update Gold Data
+      - name: Update gold data
         run: |
           env SAIL_UPDATE_GOLD_DATA=1 cargo nextest run
 

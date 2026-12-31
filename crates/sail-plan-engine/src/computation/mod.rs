@@ -14,10 +14,6 @@ pub use crate::computation::then::Then;
 pub use crate::computation::traverse::Traverse;
 pub use crate::computation::with_context::WithContext;
 
-/// Uninhabited suspension type for synchronous `Pure` computations.
-#[derive(Debug)]
-pub enum Never {}
-
 /// Outcome of advancing a computation synchronously.
 pub enum Progress<O, S> {
     Complete(O),

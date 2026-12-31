@@ -396,14 +396,48 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<(Vec<String>, Vec<expr::Expr>)> {
-        let mut names: Vec<String> = Vec::with_capacity(expressions.len());
-        let mut exprs: Vec<expr::Expr> = Vec::with_capacity(expressions.len());
+        self.resolve_arguments_and_names(expressions, None, schema, state)
+            .await
+    }
+
+    async fn resolve_arguments_and_names(
+        &self,
+        expressions: Vec<spec::Expr>,
+        mut kwargs: Option<&mut Vec<Option<String>>>,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(Vec<String>, Vec<expr::Expr>)> {
+        let mut names = Vec::with_capacity(expressions.len());
+        let mut exprs = Vec::with_capacity(expressions.len());
         for expression in expressions {
-            let NamedExpr { name, expr, .. } = self
+            let star = matches!(expression, spec::Expr::UnresolvedStar { .. });
+            let named = self
                 .resolve_named_expression(expression, schema, state)
                 .await?;
-            names.push(name.one()?);
-            exprs.push(expr);
+            if !star {
+                names.push(named.name.one()?);
+                exprs.push(named.expr);
+                continue;
+            }
+            // An expanded star supplies zero or more positional arguments. Keep
+            // any following Python keyword arguments aligned with their values.
+            let expanded = self.rewrite_multi_expr(vec![named])?;
+            let index = exprs.len();
+            if let Some(kwargs) = kwargs.as_deref_mut()
+                && expanded.len() != 1
+                && let Some(key) = kwargs.get(index)
+            {
+                if key.is_some() {
+                    return Err(PlanError::analysis(
+                        "a named argument requires a single expression",
+                    ));
+                }
+                kwargs.splice(index..=index, std::iter::repeat_n(None, expanded.len()));
+            }
+            for column in expanded {
+                names.push(column.name.one()?);
+                exprs.push(column.expr);
+            }
         }
         Ok((names, exprs))
     }

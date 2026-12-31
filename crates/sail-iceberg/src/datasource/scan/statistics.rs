@@ -440,6 +440,11 @@ struct SnapshotRowCounts {
     equality_deletes: u64,
 }
 
+pub(crate) fn snapshot_has_live_rows(snapshot: &Snapshot, format_version: FormatVersion) -> bool {
+    SnapshotRowCounts::extract(snapshot, format_version)
+        .is_some_and(|counts| counts.live_row_bounds().0 > 0)
+}
+
 impl SnapshotRowCounts {
     /// Signed difference `total_records - position_deletes`, which equals
     /// `logical_live_rows - dangling_position_deletes - duplicate_position_deletes`

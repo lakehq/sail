@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/hooks/GenerateSymlinkManifest.scala
-// SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/commands/DeltaGenerateCommand.scala
+// SPDX-FileAttributionText: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/hooks/GenerateSymlinkManifest.scala
+// SPDX-FileAttributionText: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/commands/DeltaGenerateCommand.scala
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -338,7 +338,7 @@ fn manifest_entry_uri(table_url: &Url, add_path: &str) -> Result<String> {
         {
             // Qualify before parsing: special URL schemes otherwise infer a host from the path.
             let mut qualified = table_url.clone();
-            qualified.set_path(&encode_path(rest.strip_prefix("//").unwrap_or(rest)));
+            qualified.set_path(&encode_path(rest.trim_prefix("//")));
             Ok(qualified)
         } else {
             Url::parse(&encoded)

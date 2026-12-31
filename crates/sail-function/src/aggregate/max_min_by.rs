@@ -186,7 +186,7 @@ impl AggregateUDFImpl for MaxBy {
 
             let null_filter = second_arg.clone().is_not_null();
             let filter = match aggr_func.params.filter {
-                Some(existing) => Some(Box::new((*existing).and(null_filter))),
+                Some(existing) => Some(Box::map(existing, |existing| existing.and(null_filter))),
                 None => Some(Box::new(null_filter)),
             };
 
@@ -299,7 +299,7 @@ impl AggregateUDFImpl for MinBy {
 
             let null_filter = second_arg.clone().is_not_null();
             let filter = match aggr_func.params.filter {
-                Some(existing) => Some(Box::new((*existing).and(null_filter))),
+                Some(existing) => Some(Box::map(existing, |existing| existing.and(null_filter))),
                 None => Some(Box::new(null_filter)),
             };
 

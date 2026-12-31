@@ -597,8 +597,7 @@ fn order_csv_directory_files(files: &mut Vec<ObjectMeta>, start: usize, root: &P
     fn relative<'a>(file: &'a ObjectMeta, root: &Path) -> &'a str {
         file.location
             .as_ref()
-            .strip_prefix(root.as_ref())
-            .unwrap_or(file.location.as_ref())
+            .trim_prefix(root.as_ref())
             .trim_start_matches('/')
     }
     if files[start..]

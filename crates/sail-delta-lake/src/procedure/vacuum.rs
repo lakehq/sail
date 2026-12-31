@@ -475,7 +475,7 @@ fn action_path(root: &Url, path: &str) -> Result<Option<Path>> {
         {
             // Qualify before parsing: special URL schemes otherwise infer a host from the path.
             let mut qualified = root.clone();
-            qualified.set_path(&encode_path(rest.strip_prefix("//").unwrap_or(rest)));
+            qualified.set_path(&encode_path(rest.trim_prefix("//")));
             Ok(qualified)
         } else {
             Url::parse(&encoded)

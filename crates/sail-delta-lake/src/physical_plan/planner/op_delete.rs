@@ -10,18 +10,19 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+use datafusion_common::Statistics;
 use sail_common_datafusion::datasource::{
     MERGE_ROW_INDEX_COLUMN, OPERATION_COLUMN, RowLevelCommand, RowLevelOperationType,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
+use sail_physical_plan::shared_cte::{SharedCte, SharedCteScanExec, share_ctes};
 
 use super::commit::assemble_commit_plan;
 use super::context::PlannerContext;
+use super::dml_metadata::build_dml_file_metadata;
 use super::metadata_predicate::{build_metadata_filter, predicate_requires_stats};
-use super::utils::{
-    LogReplayOptions, build_log_replay_pipeline_with_options, prepare_delta_writer_input,
-};
+use super::utils::prepare_delta_writer_input;
 use crate::datasource::{
     DeltaScanConfig, PATH_COLUMN, RowTrackingScanColumns, df_logical_schema,
     physical_predicate_uses_struct_value, rewrite_predicate_for_column_mapping,
@@ -32,6 +33,78 @@ use crate::physical_plan::{
     DeltaWriteContext, DeltaWriterExecOptions, prepare_delta_write_context,
 };
 use crate::spec::{ColumnMappingMode, DeltaOperation};
+use crate::table::DeltaSnapshot;
+
+/// Each branch needs its own reader, including when the scan is reset for CDC.
+/// Reusing a stateful plan directly can starve the remove branch on workers.
+struct DeleteCandidates {
+    cte: Arc<SharedCte>,
+    files: Arc<dyn ExecutionPlan>,
+}
+
+impl DeleteCandidates {
+    async fn new(
+        ctx: &PlannerContext<'_>,
+        snapshot: &DeltaSnapshot,
+        predicate: datafusion::logical_expr::Expr,
+        partition_only: bool,
+        extended: bool,
+    ) -> Result<Self> {
+        let metadata = build_dml_file_metadata(ctx, snapshot, extended).await?;
+        let filtered = build_metadata_filter(
+            ctx.session(),
+            metadata,
+            snapshot,
+            snapshot.schema(),
+            predicate,
+        )?;
+        let files: Arc<dyn ExecutionPlan> = Arc::new(DeltaDiscoveryExec::new(
+            filtered,
+            ctx.table_url().clone(),
+            snapshot.version(),
+            snapshot.metadata().partition_columns().clone(),
+            partition_only,
+        )?);
+        // Filtering can parallelize a single in-memory input. Keep the resulting
+        // partitions instead of gathering them back to one for every reader.
+        let partitions = ctx.session().config().target_partitions().max(1);
+        // Session CTE ids count up from zero. REPLACE ON uses usize::MAX.
+        let cte = Arc::new(
+            SharedCte::new(
+                usize::MAX - 1,
+                "delta_delete_candidates".to_string(),
+                Partitioning::UnknownPartitioning(partitions),
+            )
+            .with_plan(Arc::clone(&files)),
+        );
+        Ok(Self { cte, files })
+    }
+
+    fn scan(&self) -> Arc<dyn ExecutionPlan> {
+        let schema = self.files.schema();
+        Arc::new(SharedCteScanExec::new(
+            Arc::clone(&self.cte),
+            schema.clone(),
+            &Statistics::new_unknown(&schema),
+            None,
+        ))
+    }
+
+    // A single in-memory batch can describe many files. Distribute individual
+    // files, and use the same routing key as the deletion vector writer.
+    fn scan_by_path(&self, partitions: usize) -> Result<Arc<dyn ExecutionPlan>> {
+        let input = self.scan();
+        let path = DeltaDecodePath::expression(PATH_COLUMN, &input.schema())?;
+        Ok(Arc::new(RepartitionExec::try_new(
+            input,
+            Partitioning::Hash(vec![path], partitions),
+        )?))
+    }
+
+    fn share(self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        share_ctes(plan, vec![(self.cte, self.files)])
+    }
+}
 
 pub async fn build_delete_plan(
     ctx: &PlannerContext<'_>,
@@ -64,71 +137,24 @@ pub async fn build_delete_plan(
         .session()
         .create_physical_expr(retention_condition, &table_df_schema)?;
 
-    // Partition-only predicates can delete entire files without scanning data. In that case,
-    // build a visible metadata pipeline over a log-derived meta table.
     let partition_only = !predicate_requires_stats(&condition_expr, &partition_columns);
-    let log_replay_options = LogReplayOptions {
-        // `DeltaRemoveActionsExec` decodes Add.stats to report numTouchedRows, including
-        // for partition-only deletes where data-skipping itself does not need stats_json.
-        include_stats_json: true,
-        ..Default::default()
+    let candidates =
+        DeleteCandidates::new(ctx, snapshot_state, condition_expr, partition_only, false).await?;
+
+    let find_files_writer = if partition_only {
+        candidates.scan()
+    } else {
+        candidates.scan_by_path(ctx.session().config().target_partitions().max(1))?
     };
-
-    // Independent pipeline per branch: a shared Arc subtree starves the remove
-    // branch (zero rows) under distributed execution.
-    let meta_scan_w: Arc<dyn ExecutionPlan> =
-        build_log_replay_pipeline_with_options(ctx, snapshot_state, log_replay_options.clone())
-            .await?;
-    let meta_scan_w: Arc<dyn ExecutionPlan> = build_metadata_filter(
-        ctx.session(),
-        meta_scan_w,
-        snapshot_state,
-        snapshot_state.schema(),
-        condition_expr.clone(),
-    )?;
-    let find_files_writer: Arc<dyn ExecutionPlan> = Arc::new(DeltaDiscoveryExec::new(
-        meta_scan_w,
-        ctx.table_url().clone(),
-        version,
-        partition_columns.clone(),
-        partition_only,
-    )?);
-
-    let meta_scan_r: Arc<dyn ExecutionPlan> =
-        build_log_replay_pipeline_with_options(ctx, snapshot_state, log_replay_options).await?;
-    let meta_scan_r: Arc<dyn ExecutionPlan> = build_metadata_filter(
-        ctx.session(),
-        meta_scan_r,
-        snapshot_state,
-        snapshot_state.schema(),
-        condition_expr,
-    )?;
-    let find_files_remove: Arc<dyn ExecutionPlan> = Arc::new(DeltaDiscoveryExec::new(
-        meta_scan_r,
-        ctx.table_url().clone(),
-        version,
-        partition_columns.clone(),
-        partition_only,
-    )?);
-
-    // Spread Add actions across partitions so `DeltaScanByAddsExec` can scan files in parallel.
-    // TODO(adaptive-partitioning): Keep this aligned with `scan_planner.rs`.
-    let target_partitions = ctx.session().config().target_partitions().max(1);
-    let find_files_writer: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
-        find_files_writer,
-        Partitioning::RoundRobinBatch(target_partitions),
-    )?);
-    let find_files_remove: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
-        find_files_remove,
-        Partitioning::RoundRobinBatch(target_partitions),
-    )?);
-
     let tracking = if partition_only {
         None
     } else {
         RowTrackingScanColumns::rewrite_columns(snapshot_state)?
     };
-    let mut scan_config = DeltaScanConfig::default();
+    let mut scan_config = DeltaScanConfig {
+        hash_partition_files: !partition_only,
+        ..Default::default()
+    };
     let scan_schema = scan_config.enable_row_tracking(snapshot_state, &table_schema, &tracking);
     let scan_exec = Arc::new(DeltaScanByAddsExec::new(
         find_files_writer,
@@ -246,9 +272,9 @@ pub async fn build_delete_plan(
             )
         })
         .transpose()?;
-    assemble_commit_plan(
+    let commit = assemble_commit_plan(
         writer_input,
-        Some(find_files_remove),
+        Some(candidates.scan()),
         change_data_writer,
         Some(snapshot_state.physical_partition_columns()),
         ctx.table_url().clone(),
@@ -261,7 +287,8 @@ pub async fn build_delete_plan(
         write_context,
         ctx.lakehouse_table().cloned(),
         ctx.config().output,
-    )
+    )?;
+    candidates.share(commit)
 }
 
 /// Merge-on-Read DELETE: write deletion vectors instead of rewriting files.
@@ -315,35 +342,10 @@ pub async fn build_delete_plan_mor(
         return build_delete_plan(ctx, condition).await;
     }
 
-    let log_replay_options = LogReplayOptions {
-        include_stats_json: true,
-        include_extended_add_metadata: true,
-        ..Default::default()
-    };
-    let meta_scan =
-        build_log_replay_pipeline_with_options(ctx, snapshot_state, log_replay_options.clone())
-            .await?;
-    let meta_scan = build_metadata_filter(
-        ctx.session(),
-        meta_scan,
-        snapshot_state,
-        snapshot_state.schema(),
-        condition_expr.clone(),
-    )?;
-    let find_files: Arc<dyn ExecutionPlan> = Arc::new(DeltaDiscoveryExec::new(
-        meta_scan,
-        ctx.table_url().clone(),
-        version,
-        partition_columns.clone(),
-        false,
-    )?);
+    let candidates =
+        DeleteCandidates::new(ctx, snapshot_state, condition_expr, false, true).await?;
     let target_partitions = ctx.session().config().target_partitions().max(1);
-    // Assign files before scanning so matching rows stay with their metadata partition.
-    let discovery_path = DeltaDecodePath::expression(PATH_COLUMN, &find_files.schema())?;
-    let find_files = Arc::new(RepartitionExec::try_new(
-        find_files,
-        Partitioning::Hash(vec![discovery_path], target_partitions),
-    )?);
+    let find_files = candidates.scan_by_path(target_partitions)?;
     let scan_config = DeltaScanConfig {
         file_column_name: Some(PATH_COLUMN.to_string()),
         row_index_column_name: Some(MERGE_ROW_INDEX_COLUMN.to_string()),
@@ -443,20 +445,7 @@ pub async fn build_delete_plan_mor(
     let matches: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(positions, matches)?);
 
     // The writer consumes metadata and matching rows independently across workers.
-    let metadata =
-        build_log_replay_pipeline_with_options(ctx, snapshot_state, log_replay_options).await?;
-    let metadata = build_metadata_filter(
-        ctx.session(),
-        metadata,
-        snapshot_state,
-        snapshot_state.schema(),
-        condition_expr,
-    )?;
-    let metadata_path = DeltaDecodePath::expression(PATH_COLUMN, &metadata.schema())?;
-    let metadata = Arc::new(RepartitionExec::try_new(
-        metadata,
-        Partitioning::Hash(vec![metadata_path], target_partitions),
-    )?);
+    let metadata = candidates.scan_by_path(target_partitions)?;
     let dv_writer: Arc<dyn ExecutionPlan> = Arc::new(DeletionVectorRowsWriterExec::new(
         matches,
         metadata,
@@ -487,7 +476,7 @@ pub async fn build_delete_plan_mor(
         datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(dv_writer),
     );
 
-    Ok(Arc::new(
+    candidates.share(Arc::new(
         crate::physical_plan::DeltaCommitExec::new(
             coalesced,
             ctx.table_url().clone(),

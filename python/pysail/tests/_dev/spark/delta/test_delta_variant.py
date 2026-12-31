@@ -342,7 +342,9 @@ def test_delta_shredded_variant_nan_and_negative_zero_float_stats(spark, tmp_pat
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/TableFeature.scala#L817-L875
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/TableFeature.scala#L817-L875
 @pytest.mark.spark(version=">=4", reason="Uses VARIANT SQL type")
 @pytest.mark.parametrize(
     ("variant_feature", "shredding_feature"),
@@ -393,6 +395,9 @@ def test_unrelated_alter_preserves_variant_feature_choice(spark, tmp_path, varia
         assert set(upgraded["writerFeatures"]) == readers | added | {"appendOnly", "invariants"}
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.integration
@@ -529,3 +534,30 @@ def test_nested_variant_append_and_reopen(spark, delta_jvm_spark, tmp_path, shap
                 ).collect()
                 == expected
             )
+
+
+def test_shredded_variant_checkpoint_uses_parquet_statistics(spark, tmp_path):
+    path = tmp_path / "shredded"
+    for offset in (0, 10):
+        (
+            spark.range(offset, offset + 2, numPartitions=1)
+            .selectExpr("id", """parse_json(concat('{"a":', cast(id as string), '}')) as v""")
+            .write.format("delta")
+            .mode("append")
+            .option("delta.enableVariantShredding", "true")
+            .option("delta.checkpointInterval", "1")
+            .option("delta.checkpoint.writeStatsAsStruct", "true")
+            .save(str(path))
+        )
+
+    [checkpoint] = (path / "_delta_log").glob("*.checkpoint.parquet")
+    stats = pq.read_schema(checkpoint).field("add").type.field("stats_parsed").type
+    for name in ("minValues", "maxValues"):
+        bounds = stats.field(name).type
+        assert bounds.field("id").type == pa.int64()
+        # Z85 strings belong in JSON. Parquet Variant statistics may be omitted.
+        if bounds.get_field_index("v") >= 0:
+            assert pa.types.is_struct(bounds.field("v").type)
+    for replay in ("true", "false"):
+        frame = spark.read.format("delta").option("metadataAsDataRead", replay).load(str(path))
+        assert frame.filter("variant_get(v, '$.a', 'int') = 10").select("id").collect() == [(10,)]

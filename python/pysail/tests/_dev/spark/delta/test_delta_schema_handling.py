@@ -313,6 +313,22 @@ def test_delta_schema_read_with_custom_schema(spark, tmp_path):
     assert loaded_schema == schema, f"Schema mismatch: expected {schema}, got {loaded_schema}"
 
 
+def test_delta_project_added_array_field_from_older_files(spark, tmp_path):
+    path = str(tmp_path / "array_evolution")
+    old = spark.createDataFrame([(1, [(10,), None]), (2, None), (3, [])], "id LONG, s ARRAY<STRUCT<a: LONG>>")
+    old.coalesce(1).write.format("delta").save(path)
+    new = spark.createDataFrame([(4, [(20, "new")])], "id LONG, s ARRAY<STRUCT<a: LONG, b: STRING>>")
+    new.coalesce(1).write.format("delta").mode("append").option("mergeSchema", "true").save(path)
+
+    df = spark.read.format("delta").load(path)
+    assert df.selectExpr("id", "s.b").orderBy("id").collect() == [
+        (1, [None, None]),
+        (2, None),
+        (3, []),
+        (4, ["new"]),
+    ]
+
+
 def test_delta_schema_evolution_with_merge_schema(spark, tmp_path):
     """Test mergeSchema=true allows adding new columns during append."""
     delta_path = tmp_path / "delta_merge_schema"

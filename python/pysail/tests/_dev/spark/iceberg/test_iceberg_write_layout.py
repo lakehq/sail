@@ -436,6 +436,7 @@ def test_iceberg_rejects_invalid_overwrite_mode(spark, tmp_path):
         )
 
 
+@pytest.mark.suite(name="slow")
 def test_iceberg_row_group_sizing_honors_bytes_without_1m_row_cap(spark, tmp_path):
     name = "iceberg_row_group_bytes"
     ctas_name = "iceberg_row_group_bytes_ctas"

@@ -148,7 +148,9 @@ impl DeltaTable {
         .await
     }
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/SnapshotManagement.scala#L1648-L1682
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/SnapshotManagement.scala#L1648-L1682
     pub(crate) async fn check_time_travel_retention(
         &self,
         config: &SessionConfig,
@@ -175,6 +177,7 @@ impl DeltaTable {
         }
         Ok(())
     }
+    // SPDX-SnippetEnd
 
     /// Updates the DeltaTable to the latest version by incrementally applying newer versions.
     /// It assumes that the table is already updated to the current version `self.version`.
@@ -356,11 +359,27 @@ pub async fn create_delta_source(
             .await?,
         ));
     }
-    Ok(Arc::new(DeltaTableSource::try_new(
-        snapshot,
-        log_store,
-        scan_config,
-    )?))
+    // Replay flattens partition values and internal metadata into the same schema.
+    // Keep user columns such as `stats_parsed` distinct by loading the pinned files.
+    let snapshot = if !snapshot.load_config().require_files
+        && snapshot
+            .metadata()
+            .partition_columns()
+            .iter()
+            .any(|name| crate::physical_plan::is_reserved_replay_column(name))
+    {
+        let mut config = snapshot.load_config().clone();
+        config.require_files = true;
+        require_pinned_snapshot(&log_store, config, &snapshot).await?
+    } else {
+        snapshot
+    };
+    let mut source = DeltaTableSource::try_new(snapshot, log_store, scan_config)?;
+    // Time-travel views keep their original source even when the underlying table
+    // is replaced at the same path and version. Always replay their current log.
+    source.reuse_replay_batches =
+        read_options.version_as_of.is_none() && read_options.timestamp_as_of.is_none();
+    Ok(Arc::new(source))
 }
 
 /// Infers the Delta logical schema for planning without constructing a logical read source.
@@ -1446,6 +1465,23 @@ pub(crate) async fn reload_pinned_snapshot(
     }
 }
 
+async fn require_pinned_snapshot(
+    log_store: &LogStoreRef,
+    config: DeltaSnapshotConfig,
+    pinned: &DeltaSnapshot,
+) -> Result<Arc<DeltaSnapshot>> {
+    let cause = match reload_pinned_snapshot(log_store, config, pinned).await {
+        PinnedSnapshotReload::Matched(snapshot) => return Ok(snapshot),
+        PinnedSnapshotReload::Mismatched => None,
+        PinnedSnapshotReload::Unavailable(err) => Some(err),
+    };
+    Err(pinned_version_unavailable_error(
+        &log_store.config().location,
+        pinned.version(),
+        cause.as_ref(),
+    ))
+}
+
 pub(crate) fn pinned_version_unavailable_error(
     table_url: &Url,
     version: i64,
@@ -1506,23 +1542,7 @@ pub(crate) async fn load_delta_read_state(
             // pinned snapshot's catalog-managed commits without asking the catalog again.
             table_config.catalog_managed_commits =
                 pinned.load_config().catalog_managed_commits.clone();
-            let snapshot = match reload_pinned_snapshot(&log_store, table_config, &pinned).await {
-                PinnedSnapshotReload::Matched(snapshot) => snapshot,
-                PinnedSnapshotReload::Mismatched => {
-                    return Err(pinned_version_unavailable_error(
-                        &table_url,
-                        pinned.version(),
-                        None,
-                    ));
-                }
-                PinnedSnapshotReload::Unavailable(err) => {
-                    return Err(pinned_version_unavailable_error(
-                        &table_url,
-                        pinned.version(),
-                        Some(&err),
-                    ));
-                }
-            };
+            let snapshot = require_pinned_snapshot(&log_store, table_config, &pinned).await?;
             if pin_access.insert_on_miss()
                 && let (Some(pins), Some(pin_key)) = (pins, pin_key)
             {
@@ -1957,11 +1977,13 @@ pub(crate) async fn find_commit_for_timestamp(
     }
 
     let entries = list_delta_log_entries_from(store, 0).await?;
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L376-L428
     // Cleanup may leave JSON files older than the first replayable snapshot or
     // gaps before a checkpoint/compacted log. Only include the contiguous suffix
     // of replayable versions that have commit files so unreplayable commits cannot
     // skew timestamp normalization or be selected by timestamp lookup.
-    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L376-L428
     let earliest_version = earliest_searchable_version(&entries, catalog, latest_version)
         .ok_or(DeltaError::MissingVersion)?;
     let snapshot = table.snapshot()?;
@@ -1993,6 +2015,7 @@ pub(crate) async fn find_commit_for_timestamp(
     }
 
     binary_search_ict_timestamp(table, min_version, max_version, target_ts).await
+    // SPDX-SnippetEnd
 }
 
 async fn binary_search_ict_timestamp(

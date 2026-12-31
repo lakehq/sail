@@ -437,18 +437,18 @@ Feature: Delta Lake Deletion Vectors (Merge-on-Read)
         | operationMetrics.numDeletionVectorsAdded | 1     |
       When query
         """
+        EXPLAIN
+        SELECT name FROM delta_dv_read_metadata WHERE id >= 2
+        """
+      Then query plan matches snapshot
+      When query
+        """
         SELECT name FROM delta_dv_read_metadata WHERE id >= 2
         """
       Then query result collected
         | name  |
         | Gamma |
         | Delta |
-      When query
-        """
-        EXPLAIN
-        SELECT name FROM delta_dv_read_metadata WHERE id >= 2
-        """
-      Then query plan matches snapshot
 
   Rule: EXPLAIN plans for DV-enabled tables
     Background:

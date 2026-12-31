@@ -205,6 +205,27 @@ impl CatalogProvider for SnapshotCatalogProvider {
         self.inner.create_table(database, table, options).await
     }
 
+    async fn stage_table_replacement(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: sail_catalog::provider::StageTableOptions,
+    ) -> CatalogResult<Option<sail_catalog::lakehouse::StagedTableReplacement>> {
+        self.inner
+            .stage_table_replacement(database, table, options)
+            .await
+    }
+
+    async fn publish_table_replacement(
+        &self,
+        replacement: sail_common_datafusion::catalog::TableReplacement,
+        publication: sail_catalog::provider::TablePublication,
+    ) -> CatalogResult<()> {
+        self.inner
+            .publish_table_replacement(replacement, publication)
+            .await
+    }
+
     fn create_table_metadata_requirement(
         &self,
         options: &CreateTableOptions,

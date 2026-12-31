@@ -237,10 +237,12 @@ fn reused_column_id(previous: &DeltaSnapshot, source: &DeltaSnapshot) -> Result<
     Ok(None)
 }
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/actions/actions.scala#L461-L486
 /// CLONE infers implicit features from a complete, validated version pair.
 /// A legacy writer can imply at most reader version 2. Metadata features and
 /// both table protocols contribute their requirements independently.
-// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/actions/actions.scala#L461-L486
 fn normalize_clone_protocol_overrides(overrides: &mut HashMap<String, String>) -> Result<()> {
     const READER: &str = "delta.minReaderVersion";
     const WRITER: &str = "delta.minWriterVersion";
@@ -255,6 +257,7 @@ fn normalize_clone_protocol_overrides(overrides: &mut HashMap<String, String>) -
     }
     Ok(())
 }
+// SPDX-SnippetEnd
 
 fn validate_snapshot(snapshot: &DeltaSnapshot) -> Result<()> {
     if snapshot.protocol().is_catalog_managed()
@@ -509,8 +512,7 @@ pub(crate) async fn prepare(
     if let Some(key) = metadata.configuration().keys().find(|key| {
         is_user_forbidden_reserved_delta_property(key)
             || key
-                .strip_prefix("option.")
-                .unwrap_or(key)
+                .trim_prefix("option.")
                 .eq_ignore_ascii_case(CATALOG_TABLE_OPTION)
     }) {
         return plan_err!("Cannot set reserved table property '{key}'");

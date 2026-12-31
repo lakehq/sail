@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Field, SchemaRef};
 use moka::future::Cache;
 use moka::ops::compute::Op;
 use moka::policy::EvictionPolicy;
@@ -726,15 +726,28 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             .await
     }
 
+    async fn list_file_partition_values(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_columns: &[Field],
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        self.inner
+            .list_file_partition_values(database, table, partition_columns, partition_values)
+            .await
+    }
+
     async fn create_file_partitions(
         &self,
         database: &Namespace,
         table: &str,
         partitions: Vec<super::CreateFilePartitionOptions>,
         if_not_exists: bool,
+        expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         self.inner
-            .create_file_partitions(database, table, partitions, if_not_exists)
+            .create_file_partitions(database, table, partitions, if_not_exists, expected_table)
             .await
     }
 
@@ -2719,5 +2732,60 @@ mod tests {
             "alter_database cancellation should still invalidate database cache"
         );
         assert_eq!(mock.db_calls.load(Ordering::SeqCst), baseline + 1);
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_cascade_invalidates_nested_namespace_caches() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            table_cache_size: Some(10),
+            table_cache_ttl_secs: Some(60),
+            view_cache_type: sail_common::config::CacheType::Session,
+            view_cache_size: Some(10),
+            view_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let parent = Namespace::try_from(vec!["org"]).unwrap();
+        let child = Namespace::try_from(vec!["org", "team", "sub"]).unwrap();
+
+        // Prime both table and view caches for a nested descendant namespace.
+        let _ = provider.list_tables(&child).await.unwrap();
+        let _ = provider.list_views(&child).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 1);
+
+        // Non-cascade drop of parent only invalidates parent itself.
+        provider
+            .drop_database(
+                &parent,
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: false,
+                },
+            )
+            .await
+            .unwrap();
+        let _ = provider.list_tables(&child).await.unwrap();
+        let _ = provider.list_views(&child).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 1);
+
+        // Cascade drop of parent invalidates nested descendant caches as well.
+        provider
+            .drop_database(
+                &parent,
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: true,
+                },
+            )
+            .await
+            .unwrap();
+        let _ = provider.list_tables(&child).await.unwrap();
+        let _ = provider.list_views(&child).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 2);
     }
 }

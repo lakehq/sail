@@ -2,6 +2,12 @@ name: Rust Tests
 
 on:
   workflow_call:
+    inputs:
+      run_ignored_tests:
+        description: Whether to also run ignored Rust tests
+        type: boolean
+        required: false
+        default: false
     secrets:
       CODECOV_TOKEN:
         required: false
@@ -12,8 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Coverage environment variables
+      # Use `%4m` online profile merging (matching 4-vCPU runners) instead of `%p-%m`
+      # so `cargo nextest` does not emit thousands of per-PID `.profraw` files,
+      # reducing disk I/O and `grcov` merge time.
       RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/scripts/rustc-workspace-wrapper.sh
-      LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-unit/sail-%p-%m.profraw
+      LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-build/sail-%4m.profraw
     steps:
       - uses: actions/checkout@v7
 
@@ -30,21 +39,41 @@ jobs:
           cache-key: rust-tests
 
       - name: Prepare coverage directories
-        run: mkdir -p target/llvm-profiles/rust-unit
+        run: mkdir -p target/llvm-profiles/rust-build target/llvm-profiles/rust-tests target/llvm-profiles/rust-ignored-tests
 
-      - name: Run Cargo Test
+      - name: Build Cargo tests
+        run: cargo nextest run --no-run
+
+      - name: Run Cargo tests
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-tests/sail-%4m.profraw
         run: cargo nextest run --no-fail-fast
 
-      # Generate coverage report after unit tests (runs in PRs and pushes)
-      - name: Generate Rust unit coverage report
+      - name: Run Cargo tests (ignored tests)
+        if: ${{ inputs.run_ignored_tests }}
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-ignored-tests/sail-%4m.profraw
+        run: cargo nextest run --no-fail-fast --run-ignored only --no-tests warn
+
+      # Generate coverage report after Rust tests (runs in PRs, pushes, and scheduled builds)
+      - name: Generate Rust test coverage report
         run: |
           LLVM_PATH=$(.github/scripts/find-llvm-profdata.sh)
-          grcov target/llvm-profiles/rust-unit --binary-path target/debug/ -s . \
+          grcov target/llvm-profiles/rust-build target/llvm-profiles/rust-tests --binary-path target/debug/ -s . \
             --llvm-path "$LLVM_PATH" \
             -t lcov --branch --ignore-not-existing \
-            -o coverage-rust-unit.info
+            -o coverage-rust-tests.info
 
-      - name: Upload Rust unit coverage to Codecov
+      - name: Generate Rust test coverage report (ignored tests)
+        if: ${{ inputs.run_ignored_tests }}
+        run: |
+          LLVM_PATH=$(.github/scripts/find-llvm-profdata.sh)
+          grcov target/llvm-profiles/rust-ignored-tests --binary-path target/debug/ -s . \
+            --llvm-path "$LLVM_PATH" \
+            -t lcov --branch --ignore-not-existing \
+            -o coverage-rust-ignored-tests.info
+
+      - name: Upload Rust test coverage to Codecov
         # Dependabot does not operate from a fork of the repository, so a token
         # is required to upload coverage reports to Codecov. However, Dependabot
         # cannot access Actions secrets. Instead of configuring Dependabot secrets
@@ -54,8 +83,21 @@ jobs:
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage-rust-unit.info
-          flags: rust-unit-tests
-          name: rust-unit-tests
+          files: coverage-rust-tests.info
+          disable_search: true
+          flags: rust-tests
+          name: rust-tests
+          fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
+          env_vars: OS
+
+      - name: Upload Rust test coverage to Codecov (ignored tests)
+        if: ${{ inputs.run_ignored_tests && github.actor != 'dependabot[bot]' }}
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage-rust-ignored-tests.info
+          disable_search: true
+          flags: rust-ignored-tests
+          name: rust-ignored-tests
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
           env_vars: OS

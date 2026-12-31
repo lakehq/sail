@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 
 """
 Restore workspace timestamps when Git entry modes and blob/tree IDs match.

@@ -89,11 +89,14 @@ impl Actor for SessionManagerActor {
         message: Self::Message,
     ) -> ActorAction {
         match message {
-            SessionManagerMessage::GetOrCreateSession {
+            SessionManagerMessage::GetSession {
                 client_session_id,
                 user_id,
+                create_if_missing,
                 result,
-            } => self.handle_get_or_create_session(ctx, client_session_id, user_id, result),
+            } => {
+                self.handle_get_session(ctx, client_session_id, user_id, create_if_missing, result)
+            }
             SessionManagerMessage::CompleteSessionCreation {
                 session_id,
                 context,
@@ -101,10 +104,9 @@ impl Actor for SessionManagerActor {
                 activation,
             } => self
                 .handle_complete_session_creation(ctx, session_id, context, driver_id, activation),
-            SessionManagerMessage::ProbeIdleSession {
-                session_id,
-                instant,
-            } => self.handle_probe_idle_session(ctx, session_id, instant),
+            SessionManagerMessage::ProbeIdleSession { session_id } => {
+                self.handle_probe_idle_session(ctx, session_id)
+            }
             SessionManagerMessage::DeleteSession {
                 client_session_id,
                 user_id,

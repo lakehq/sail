@@ -2014,6 +2014,7 @@ mod tests {
 
     /// Checks every column type through every partitioning scheme and path of the write.
     #[tokio::test]
+    #[ignore = "slow test"]
     async fn shuffle_output_is_compact_for_every_type_and_path() -> Result<()> {
         let sizes: [&[usize]; 3] = [
             &[60; 10],

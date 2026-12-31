@@ -9,8 +9,10 @@ use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use sail_cache::file_listing_cache::MokaFileListingCache;
 use sail_cache::file_range_cache::MokaFileRangeCache;
+use sail_cache::scope::ParquetMetadataSingleFlight;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
+use sail_common_datafusion::session::iceberg::IcebergStatisticsSessionConfig;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
@@ -44,6 +46,7 @@ impl WorkerSessionFactory {
         runtime: &RuntimeHandle,
         base_runtime: &Arc<RuntimeEnv>,
         file_listing_cache: Option<Arc<MokaFileListingCache>>,
+        file_metadata_single_flight: Arc<ParquetMetadataSingleFlight>,
         file_range_cache: Option<Arc<MokaFileRangeCache>>,
         iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
     ) -> Result<SessionContext> {
@@ -63,18 +66,21 @@ impl WorkerSessionFactory {
             runtime_env,
             Some(multipart),
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             iceberg_metadata_cache,
             VendedRegistryTarget::Dynamic(registry),
         ))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn build_session(
         app_config: &AppConfig,
         runtime: &RuntimeHandle,
         runtime_env: Arc<RuntimeEnv>,
         multipart: Option<Arc<MultipartStoreProvider>>,
         file_listing_cache: Option<Arc<MokaFileListingCache>>,
+        file_metadata_single_flight: Arc<ParquetMetadataSingleFlight>,
         file_range_cache: Option<Arc<MokaFileRangeCache>>,
         iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
         registry_target: VendedRegistryTarget,
@@ -94,6 +100,9 @@ impl WorkerSessionFactory {
             .with_extension(Arc::new(VendedObjectStores::new(
                 runtime.clone(),
                 registry_target,
+            )))
+            .with_extension(Arc::new(IcebergStatisticsSessionConfig::new(
+                app_config.execution.iceberg_statistics.clone(),
             )));
         if let Some(multipart) = multipart {
             config.set_extension(multipart);
@@ -101,6 +110,7 @@ impl WorkerSessionFactory {
         if let Some(cache) = file_listing_cache {
             config.set_extension(cache);
         }
+        config.set_extension(file_metadata_single_flight);
         if let Some(cache) = file_range_cache {
             config.set_extension(cache);
         }
@@ -131,6 +141,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             delta_snapshot_cache: _,
             iceberg_metadata_cache,
@@ -142,6 +153,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             iceberg_metadata_cache,
             registry_target,
@@ -183,6 +195,22 @@ mod tests {
         assert!(provider.multipart_store(memory.as_ref())?.is_some());
         let file = ObjectStoreUrl::local_filesystem();
         assert!(provider.multipart_store(file.as_ref())?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_has_iceberg_statistics_config() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = AppConfig::load()?;
+        config.execution.iceberg_statistics.collect_on_write = true;
+        config
+            .execution
+            .iceberg_statistics
+            .collect_on_write_min_rows = 42;
+        let session = worker_session(config)?;
+        let context = session.task_ctx();
+        let stats = context.extension::<IcebergStatisticsSessionConfig>()?;
+        assert!(stats.config().collect_on_write);
+        assert_eq!(stats.config().collect_on_write_min_rows, 42);
         Ok(())
     }
 

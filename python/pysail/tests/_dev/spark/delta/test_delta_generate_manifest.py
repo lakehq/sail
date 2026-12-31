@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/test/scala/org/apache/spark/sql/delta/DeltaGenerateSymlinkManifestSuite.scala
+# SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/test/scala/org/apache/spark/sql/delta/DeltaGenerateSymlinkManifestSuite.scala
 
 from __future__ import annotations
 

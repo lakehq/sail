@@ -30,7 +30,7 @@ use sail_common_datafusion::catalog::{
 use super::commit::{is_delta_derived_property, legacy_delta_properties};
 use super::credentials::select_storage_credentials;
 use super::delta_api::{
-    DeltaCommitApi, ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol,
+    DeltaStagingApi, ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol,
     delta_schema_wire_json, is_delta_already_exists_error,
 };
 use super::{
@@ -66,7 +66,7 @@ fn validate_user_supplied_unity_delta_properties(
     is_managed: bool,
 ) -> CatalogResult<()> {
     for (key, value) in properties {
-        let bare = key.strip_prefix("option.").unwrap_or(key.as_str()).trim();
+        let bare = key.trim_prefix("option.").trim();
         if is_user_forbidden_reserved_delta_property(bare) || is_unity_table_id_key(bare) {
             return Err(CatalogError::InvalidArgument(format!(
                 "Table property `{key}` is reserved by Unity Catalog and cannot be specified"
@@ -191,8 +191,9 @@ impl UnityCatalogProvider {
         if request.options.format.eq_ignore_ascii_case("delta") && !request.options.is_external {
             let ignore_if_exists = request.options.mode.ignore_if_exists();
             let is_write_precondition = request.options.is_write_precondition;
-            if let ResolvedDeltaCommitApi::V1 { .. } =
+            if let ResolvedDeltaCommitApi::V1 { capabilities, .. } =
                 self.resolve_delta_commit_api(&catalog_name, None).await?
+                && capabilities.supports_v1_staging()
             {
                 let Some(DeltaStagedTable {
                     table_id,
@@ -230,7 +231,7 @@ impl UnityCatalogProvider {
                 plan.table.initial_credentials = initial_credentials;
                 plan.staged = Some(Box::new(StagedTableCreate {
                     staging_table_id: Some(table_id),
-                    staging_context: Some(DeltaCommitApi::V1.staging_context().to_string()),
+                    staging_context: Some(DeltaStagingApi::V1.staging_context().to_string()),
                     properties,
                     required_properties,
                     required_protocol,
@@ -285,7 +286,7 @@ impl UnityCatalogProvider {
             plan.table.execution.table_identity.table_uri = Some(location);
             plan.staged = Some(Box::new(StagedTableCreate {
                 staging_table_id: Some(table_id),
-                staging_context: Some(DeltaCommitApi::Preview.staging_context().to_string()),
+                staging_context: Some(DeltaStagingApi::Preview.staging_context().to_string()),
                 properties,
                 required_properties: BTreeMap::new(),
                 required_protocol: None,
@@ -676,8 +677,8 @@ impl UnityCatalogProvider {
                     .to_string(),
             ));
         };
-        match DeltaCommitApi::from_staging_context(staging_context)? {
-            DeltaCommitApi::V1 => {
+        match DeltaStagingApi::from_staging_context(staging_context)? {
+            DeltaStagingApi::V1 => {
                 self.register_staged_delta_table_v1(
                     database,
                     &catalog_name,
@@ -687,7 +688,7 @@ impl UnityCatalogProvider {
                 )
                 .await
             }
-            DeltaCommitApi::Preview => {
+            DeltaStagingApi::Preview => {
                 self.register_staged_delta_table_preview(
                     database,
                     &catalog_name,
@@ -758,31 +759,37 @@ impl UnityCatalogProvider {
         // since only the creator of the staging table can finalize it.
         if status.is_none_or(|s| s.is_server_error() || s == reqwest::StatusCode::REQUEST_TIMEOUT)
             && !staging_table_id.is_empty()
-            && let Ok(Ok(response)) = self
-                .send_delta_with_resends(|client| {
-                    let catalog_name = catalog_name.to_string();
-                    let schema_name = schema_name.to_string();
-                    let table = table.to_string();
-                    async move { client.load_table(catalog_name, schema_name, table).await }
-                })
-                .await
-            && response
-                .inner
-                .metadata
-                .table_uuid
-                .eq_ignore_ascii_case(&staging_table_id)
         {
-            return self.delta_load_table_to_table_status(
-                StagedTableTarget {
-                    catalog_name,
-                    schema_name,
-                    table,
-                    fallback_location: location,
-                    fallback_comment: comment,
-                },
-                &create_commit,
-                response.inner.metadata,
-            );
+            if self
+                .cached_delta_capabilities(catalog_name)
+                .is_some_and(|capabilities| !capabilities.supports_load_table())
+            {
+                if let Some(status) = self
+                    .confirmed_staged_table(database, table, &staging_table_id)
+                    .await
+                {
+                    return Ok(status);
+                }
+            } else if let Ok(Ok(response)) = self
+                .load_table_or_probed(None, catalog_name, schema_name, table)
+                .await
+                && response
+                    .metadata
+                    .table_uuid
+                    .eq_ignore_ascii_case(&staging_table_id)
+            {
+                return self.delta_load_table_to_table_status(
+                    StagedTableTarget {
+                        catalog_name,
+                        schema_name,
+                        table,
+                        fallback_location: location,
+                        fallback_comment: comment,
+                    },
+                    &create_commit,
+                    response.metadata,
+                );
+            }
         }
         if is_delta_already_exists_error(&error) {
             if if_not_exists {
@@ -874,10 +881,9 @@ impl UnityCatalogProvider {
         // staging table ID before surfacing the error.
         if status.is_none_or(|s| s.is_server_error() || s == reqwest::StatusCode::REQUEST_TIMEOUT)
             && !staging_table_id.is_empty()
-            && let Ok(table_status) = self.get_table(database, table).await
-            && table_status
-                .catalog_metadata_value("table_id")
-                .is_some_and(|id| id.eq_ignore_ascii_case(&staging_table_id))
+            && let Some(table_status) = self
+                .confirmed_staged_table(database, table, &staging_table_id)
+                .await
         {
             return Ok(table_status);
         }
@@ -895,6 +901,19 @@ impl UnityCatalogProvider {
             legacy_error_code(&error).as_deref(),
             format!("Failed to create table: {error}"),
         ))
+    }
+
+    async fn confirmed_staged_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        staging_table_id: &str,
+    ) -> Option<TableStatus> {
+        let status = self.get_table(database, table).await.ok()?;
+        status
+            .catalog_metadata_value("table_id")
+            .is_some_and(|id| id.eq_ignore_ascii_case(staging_table_id))
+            .then_some(status)
     }
 
     fn delta_load_table_to_table_status(

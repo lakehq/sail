@@ -48,6 +48,158 @@ fn install_one(
         .unwrap()
 }
 
+fn azure_sas(token: &str) -> TableStorageCredentials {
+    TableStorageCredentials {
+        credential: StorageCredential::AzureSas {
+            token: format!("sig={token}"),
+        },
+        expires_at_ms: None,
+        access: StorageAccess::Read,
+    }
+}
+
+#[tokio::test]
+async fn onelake_sas_alias_requires_an_unambiguous_workspace_and_storage_host() {
+    let (driver, _) = provider_stores();
+    for location in [
+        "https://onelake.dfs.fabric.microsoft.com/",
+        "https://onelake.blob.fabric.microsoft.com/ws%5Cother/lh/t",
+        "https://ws@onelake.blob.fabric.microsoft.com/ws/lh/t",
+        "https://ws.invalid.dfs.fabric.microsoft.com/ws/lh/t",
+        "abfss://onelake.dfs.fabric.microsoft.com/lh/t",
+        "abfss://ws%2Fother@onelake.dfs.fabric.microsoft.com/lh/t",
+        "abfss://ws%5Cother@onelake.dfs.fabric.microsoft.com/lh/t",
+        "abfss://ws@onelake.dfs.fabric.microsoft.com:8443/lh/t",
+        "abfss://ws@account.dfs.core.windows.net/lh/t",
+    ] {
+        let (_, target) = target_of(location);
+        install_one(
+            &driver,
+            &owner("items"),
+            &target,
+            azure_sas("root"),
+            counting_fetch(None).0,
+        );
+        assert_eq!(driver.routes().unwrap().routes.len(), 1, "{location}");
+    }
+}
+
+#[tokio::test]
+async fn onelake_sas_routes_cover_equivalent_manifest_paths_on_workers() {
+    fn target(location: &str) -> StorageRouteTarget {
+        let url = Url::parse(location).unwrap();
+        let path = crate::iceberg_url_to_object_path(&url).unwrap();
+        StorageRouteTarget::from_url_and_prefix(&url, path).unwrap()
+    }
+    let abfs = "abfss://My%20WS%40%3A%2520%26%2B@onelake.dfs.fabric.microsoft.com/lh/Tables/t%3D1";
+    let https = "https://onelake.dfs.fabric.microsoft.com/My%20WS@:%2520&+/lh/Tables/t%3D1";
+    let abfs_blob =
+        "abfss://My%20WS%40%3A%2520%26%2B@onelake.blob.fabric.microsoft.com/lh/Tables/t%3D1";
+    let https_blob = "https://onelake.blob.fabric.microsoft.com/My%20WS@:%2520&+/lh/Tables/t%3D1";
+    let raw_abfs = abfs.replace("%26%2B", "&+");
+    let wasb = abfs.replace("abfss:", "wasbs:");
+    let wasb_blob = abfs_blob.replace("abfss:", "wasbs:");
+    for root in [abfs, https_blob, &wasb_blob] {
+        let (driver, _) = provider_stores();
+        let (worker, _) = provider_stores();
+        let table = owner("items");
+        let fetch: StorageCredentialFetch =
+            Arc::new(|_| Box::pin(async { Ok(azure_sas("fresh")) }));
+        let expired = TableStorageCredentials {
+            expires_at_ms: Some(0),
+            ..azure_sas("expired")
+        };
+        driver
+            .install_all(
+                &table,
+                vec![
+                    ScopedRouteInstall::new(target(root), expired, Arc::clone(&fetch)),
+                    ScopedRouteInstall::new(
+                        target(&format!("{root}/private")),
+                        azure_sas("child"),
+                        fetch,
+                    ),
+                ],
+            )
+            .unwrap();
+        let routes = driver.routes().unwrap();
+        assert_eq!(routes.routes.len(), 12);
+        worker
+            .apply_routes(&routes, &session_fetch(&driver))
+            .unwrap();
+        let request = |location: &str| StorageCredentialsRequest {
+            token: Arc::from(routes.token.as_slice()),
+            owner: table.clone(),
+            target: target(location),
+            access: StorageAccess::Read,
+        };
+        for alias in [
+            abfs, &raw_abfs, https, abfs_blob, https_blob, &wasb, &wasb_blob,
+        ] {
+            assert!(worker.contains_access(&table, &target(alias), StorageAccess::Read));
+            for (path, expected) in [("data/a.parquet", "fresh"), ("private/a.parquet", "child")] {
+                let file = format!("{alias}/{path}");
+                assert_eq!(
+                    driver.credentials(&request(&file)).await.unwrap(),
+                    azure_sas(expected)
+                );
+            }
+            for other in [
+                alias.replace("onelake.", "other."),
+                alias.replace("My%20WS", "other"),
+                alias.replace("t%3D1", "t=1"),
+                format!("{alias}0"),
+            ] {
+                assert!(matches!(
+                    driver.credentials(&request(&other)).await,
+                    Err(StorageCredentialsError::Unavailable(_))
+                ));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn onelake_sas_routes_prefer_explicit_then_same_host_credentials() {
+    let (driver, _) = provider_stores();
+    let table = owner("items");
+    let (_, dfs) = target_of("abfss://ws@item.z28.dfs.fabric.microsoft.com/lh/t");
+    let (_, blob) = target_of("https://item.z28.blob.fabric.microsoft.com/ws/lh/t");
+    let (_, dfs_https) = target_of("https://item.z28.dfs.fabric.microsoft.com/ws/lh/t");
+    let (_, blob_abfs) = target_of("abfss://ws@item.z28.blob.fabric.microsoft.com/lh/t");
+    let fetch = counting_fetch(None).0;
+    driver
+        .install_all(
+            &table,
+            vec![
+                ScopedRouteInstall::default_store(blob_abfs.clone()),
+                ScopedRouteInstall::new(dfs.clone(), azure_sas("dfs"), Arc::clone(&fetch)),
+                ScopedRouteInstall::new(blob.clone(), azure_sas("blob"), fetch),
+            ],
+        )
+        .unwrap();
+    let routes = driver.routes().unwrap();
+    assert_eq!(routes.routes.len(), 6);
+    assert!(
+        routes
+            .routes
+            .iter()
+            .any(|route| route.target == blob_abfs && route.mode == StorageRouteMode::DefaultStore)
+    );
+    for (target, expected) in [(dfs, "dfs"), (blob, "blob"), (dfs_https, "dfs")] {
+        let request = StorageCredentialsRequest {
+            token: Arc::from(routes.token.as_slice()),
+            owner: table.clone(),
+            target,
+            access: StorageAccess::Read,
+        };
+        assert_eq!(
+            driver.credentials(&request).await.unwrap(),
+            azure_sas(expected)
+        );
+    }
+}
+
 #[tokio::test]
 async fn storage_credentials_are_only_given_to_the_workers_of_the_session() {
     let (_, location_target) = target_of("memory:///warehouse/items");

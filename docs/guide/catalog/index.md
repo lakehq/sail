@@ -93,49 +93,59 @@ HMS refers to [Hive Metastore](./hms).
 | `CREATE TABLE` with identity columns                                    | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
 | `CREATE TABLE` with `NOT NULL` columns                                  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
 | `CREATE TABLE` with table/column comments                               | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
-| `REPLACE TABLE` / `CREATE OR REPLACE TABLE`                             | :white_check_mark: |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `REPLACE TABLE ... AS SELECT` / `CREATE OR REPLACE TABLE ... AS SELECT` | :white_check_mark: |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `CREATE TABLE ... LIKE`                                                 |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
+| `REPLACE TABLE` / `CREATE OR REPLACE TABLE`                             | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: |     :warning:      | :construction: |
+| `REPLACE TABLE ... AS SELECT` / `CREATE OR REPLACE TABLE ... AS SELECT` | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: |     :warning:      | :construction: |
+| `CREATE TABLE ... LIKE`                                                 | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
 | `DROP TABLE [IF EXISTS]`                                                | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
-| `DROP TABLE ... PURGE` (delete data)                                    |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `TRUNCATE TABLE`                                                        | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
-| `ALTER TABLE ... RENAME TO`                                             |     :warning:      | :white_check_mark: |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... ADD COLUMNS`                                           |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... DROP COLUMNS`                                          |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... RENAME COLUMN`                                         |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... REPLACE COLUMNS`                                       |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER/CHANGE COLUMN ... TYPE`                                          | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: |     :warning:      | :construction: |
-| `ALTER/CHANGE COLUMN ... TYPE` (nested field)                           | :white_check_mark: |   :construction:   |   :construction:   | :construction: | :white_check_mark: |     :warning:      | :construction: |
-| `ALTER COLUMN ... SET DEFAULT`                                          | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: |     :warning:      | :construction: |
-| `ALTER COLUMN ... DROP DEFAULT`                                         | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: |     :warning:      | :construction: |
-| `ALTER/CHANGE COLUMN ... COMMENT`                                       |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER/CHANGE COLUMN ... FIRST/AFTER`                                   |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER COLUMN ... SET/DROP NOT NULL`                                    |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER COLUMN ... SYNC IDENTITY`                                        |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... ADD CONSTRAINT ... CHECK`                              | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |   :construction:   |     :warning:      | :construction: |
-| `ALTER TABLE ... DROP CONSTRAINT`                                       |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... SET TBLPROPERTIES`                                     | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: |     :warning:      | :construction: |
-| `ALTER TABLE ... UNSET TBLPROPERTIES [IF EXISTS]`                       | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: |     :warning:      | :construction: |
-| `ALTER TABLE ... SET LOCATION`                                          |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `COMMENT ON TABLE/COLUMN`                                               |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `CREATE/ALTER TABLE ... CLUSTER BY`                                     |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
+| `DROP TABLE ... PURGE` (delete data)                                    |     :warning:      |     :warning:      |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
+| `TRUNCATE TABLE` / `TRUNCATE TABLE ... PARTITION`                       | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... RENAME TO`                                             |     :warning:      | :white_check_mark: | :white_check_mark: | :construction: |     :warning:      |     :warning:      | :construction: |
+| `ALTER TABLE ... ADD COLUMNS`                                           | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... DROP COLUMNS`                                          | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... RENAME COLUMN`                                         | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... REPLACE COLUMNS`                                       | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER/CHANGE COLUMN ... TYPE`                                          | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER/CHANGE COLUMN ... TYPE` (nested field)                           | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER COLUMN ... SET DEFAULT`                                          | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER COLUMN ... DROP DEFAULT`                                         | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER/CHANGE COLUMN ... COMMENT`                                       | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER/CHANGE COLUMN ... FIRST/AFTER`                                   | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER COLUMN ... SET/DROP NOT NULL`                                    |     :warning:      |     :warning:      |     :warning:      | :construction: |     :warning:      |     :warning:      | :construction: |
+| `ALTER COLUMN ... SYNC IDENTITY`                                        | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... ADD CONSTRAINT ... CHECK`                              | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... DROP CONSTRAINT`                                       | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... SET TBLPROPERTIES`                                     | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... UNSET TBLPROPERTIES [IF EXISTS]`                       | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... SET LOCATION`                                          |     :warning:      |     :warning:      |     :warning:      | :construction: |   :construction:   |   :construction:   | :construction: |
+| `COMMENT ON TABLE/COLUMN`                                               | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
+| `CREATE/ALTER TABLE ... CLUSTER BY`                                     | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER TABLE ... DROP FEATURE [TRUNCATE HISTORY]`                       |     :warning:      |     :warning:      |     :warning:      | :construction: |   :construction:   |     :warning:      | :construction: |
 | `CREATE [OR REPLACE] TABLE ... SHALLOW CLONE`                           |     :warning:      |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
-| `CONVERT TO DELTA`                                                      |   :construction:   |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
+| `CONVERT TO DELTA`                                                      | :white_check_mark: |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 
-`DROP FEATURE` also supports path targets. See [Dropping a table feature](../sources/delta/features#dropping-a-table-feature) for supported features and retention requirements.
-
-Shallow clone also supports path targets. Source and destination must share a storage authority. See the [Delta Lake feature matrix](../sources/delta/features#dml-operations) for protocol limits.
+`DROP FEATURE`, `SYNC IDENTITY`, `SHALLOW CLONE`, and `CONVERT TO DELTA` also support path targets (`` delta.`path` ``, `` parquet.`path` ``). See [Dropping a table feature](../sources/delta/features#dropping-a-table-feature) and the [Delta Lake feature matrix](../sources/delta/features#dml-operations) for protocol, retention, and storage-authority requirements.
 
 Delta type widening requires `delta.enableTypeWidening=true` and a supported type
-promotion. Memory and Unity support nested type changes. HMS and Glue
-support top-level type changes. Column defaults target top-level columns. Identity
-columns must be non-partition `BIGINT` columns with a nonzero step.
+promotion. Memory, HMS, Glue, and Unity all support nested type widening. Column
+defaults target top-level columns in HMS and Glue. `DROP COLUMNS` and `RENAME COLUMN`
+require Delta column mapping. `ALTER COLUMN ... DROP NOT NULL` is supported, while
+`SET NOT NULL` cannot tighten an existing nullable column. Identity columns must be
+non-partition `BIGINT` columns with a nonzero step. `SET LOCATION` repoints the catalog
+to an existing Delta table with matching schema and partition columns without moving
+data.
 
-For external Delta tables in Unity, `ALTER TABLE` updates the Delta log, but
-`DESCRIBE` and `SHOW TBLPROPERTIES` can still show the schema and properties recorded
-when the table was registered. Managed Delta tables support schema and property
-changes, but do not support `ADD CONSTRAINT`.
+`ALTER TABLE ... RENAME TO` is same-database only on Memory and same-catalog,
+same-schema only on Unity Catalog. On AWS Glue, rename uses metadata-only
+`CreateTable` followed by `DeleteTable` and rejects tables with registered Glue
+partitions.
+
+For external Delta tables in Unity Catalog, `ALTER TABLE`, `COMMENT ON`, `CLUSTER BY`,
+and constraint updates sync metadata to Unity Catalog when the server supports external
+table updates through the Unity Catalog Delta API, falling back to Delta-log-only
+commits on servers without that support. External Unity `REPLACE TABLE` is in-place at
+the same location and requires unchanged schema and partitioning. Classic
+(non-`catalogManaged`) Unity managed tables also reject schema or partitioning changes
+during `REPLACE TABLE`.
 
 ### Iceberg
 
@@ -150,27 +160,28 @@ changes, but do not support `ADD CONSTRAINT`.
 | `CREATE TABLE` with table/column comments                               | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `REPLACE TABLE` / `CREATE OR REPLACE TABLE`                             | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `REPLACE TABLE ... AS SELECT` / `CREATE OR REPLACE TABLE ... AS SELECT` | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
-| `CREATE TABLE ... LIKE`                                                 |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
+| `CREATE TABLE ... LIKE`                                                 | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `DROP TABLE [IF EXISTS]`                                                | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
-| `DROP TABLE ... PURGE` (delete data)                                    |   :construction:   |   :construction:   |   :construction:   |     :warning:      | :construction: |
+| `DROP TABLE ... PURGE` (delete data)                                    |     :warning:      |     :warning:      |   :construction:   |     :warning:      | :construction: |
 | `TRUNCATE TABLE`                                                        | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
-| `ALTER TABLE ... RENAME TO`                                             |     :warning:      | :white_check_mark: |   :construction:   | :white_check_mark: | :construction: |
-| `ALTER TABLE ... ADD COLUMN(S)`                                         |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... DROP COLUMN(S)`                                        |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... RENAME COLUMN`                                         |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
-| `ALTER TABLE ... REPLACE COLUMNS`                                       |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
+| `TRUNCATE TABLE ... PARTITION`                                          |     :warning:      |     :warning:      |     :warning:      |     :warning:      | :construction: |
+| `ALTER TABLE ... RENAME TO`                                             |     :warning:      | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... ADD COLUMN(S)`                                         | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... DROP COLUMN(S)`                                        | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... RENAME COLUMN`                                         | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER TABLE ... REPLACE COLUMNS`                                       | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER/CHANGE COLUMN ... TYPE`                                          | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
-| `ALTER/CHANGE COLUMN ... TYPE` (nested field)                           | :white_check_mark: |   :construction:   |   :construction:   | :white_check_mark: | :construction: |
+| `ALTER/CHANGE COLUMN ... TYPE` (nested field)                           | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER COLUMN ... SET DEFAULT`                                          | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER COLUMN ... DROP DEFAULT`                                         | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
-| `ALTER COLUMN ... COMMENT`                                              |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
-| `ALTER COLUMN ... FIRST/AFTER`                                          |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
-| `ALTER COLUMN ... DROP NOT NULL`                                        |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
+| `ALTER COLUMN ... COMMENT`                                              | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER COLUMN ... FIRST/AFTER`                                          | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
+| `ALTER COLUMN ... DROP NOT NULL`                                        | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER TABLE ... SET TBLPROPERTIES`                                     | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER TABLE ... UNSET TBLPROPERTIES [IF EXISTS]`                       | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER TABLE ... SET TBLPROPERTIES ('format-version' = ...)` (upgrade)  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
-| `ALTER TABLE ... SET LOCATION`                                          |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
-| `COMMENT ON TABLE/COLUMN`                                               |   :construction:   |   :construction:   |   :construction:   |   :construction:   | :construction: |
+| `ALTER TABLE ... SET LOCATION`                                          |   :construction:   | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
+| `COMMENT ON TABLE/COLUMN`                                               | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER TABLE ... ADD PARTITION FIELD`                                   | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER TABLE ... DROP PARTITION FIELD`                                  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 | `ALTER TABLE ... REPLACE PARTITION FIELD`                               | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
@@ -183,15 +194,19 @@ changes, but do not support `ADD CONSTRAINT`.
 | `ALTER TABLE ... CREATE/REPLACE/DROP TAG`                               | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: | :construction: |
 
 Iceberg type promotions permit `INT` to `BIGINT`, `FLOAT` to `DOUBLE`, and decimal
-precision increases at the same scale. Memory and Iceberg REST support nested type
-changes. HMS and Glue restrict type and default changes to top-level columns.
-Column defaults require format version 3 and typed literals.
+precision increases at the same scale. Memory, HMS, Glue, and Iceberg REST all support
+nested type promotion; HMS and Glue restrict column default changes to top-level
+columns. Column defaults require format version 3 and typed literals.
+`TRUNCATE TABLE ... PARTITION` supports identity partition columns (including nested
+struct identity partitions) and rejects transformed partition fields.
+`ALTER TABLE ... SET LOCATION` requires a catalog-coordinated Iceberg table (HMS, Glue,
+or Iceberg REST) and is not supported for path-based Iceberg tables in Memory.
 
 For [OneLake](./onelake) with `api="iceberg"`, use the Iceberg REST column. OneLake forwards catalog operations to its REST endpoint. Atomic replacement requires the endpoint to accept the staged create or replacement commit.
 
 Iceberg REST operations require server support for the requested endpoints and
 format version. See [Iceberg REST table DDL](./iceberg-rest#table-ddl) for registration,
-format-version, and data-deletion requirements.
+namespace/view DDL, format-version, and data-deletion requirements.
 Branch/tag rows include the `IF NOT EXISTS` and `CREATE OR REPLACE` variants and
 retention options. See [Writing to an Audit Branch](../sources/iceberg/examples#writing-to-an-audit-branch) for branch-targeted writes.
 
@@ -202,5 +217,8 @@ without a column list. The location must be accessible to Sail. Unity location
 registration applies to external Delta tables. Native Iceberg DDL uses an Iceberg
 REST catalog connection instead of the Unity table API.
 
-Memory and HMS drop table registrations without deleting the data, including when
-`PURGE` is supplied. Glue and Unity reject `PURGE`.
+For `DROP TABLE ... PURGE`, Memory deletes local managed table directories (respecting
+Iceberg `gc.enabled`) while leaving external table data intact and rejecting non-local
+managed locations. HMS passes `delete_data=true` with `ifPurge=TRUE`, purging managed
+tables or tables marked `external.table.purge=TRUE`, while Sail-created `EXTERNAL_TABLE`
+entries drop metadata only. Glue and Unity reject `PURGE`.

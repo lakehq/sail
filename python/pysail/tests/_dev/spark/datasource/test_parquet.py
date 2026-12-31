@@ -2308,3 +2308,134 @@ def test_parquet_struct_field_is_read_below_filter(spark, tmp_path):
     # The filter must not keep the scan from decoding only the accessed leaf.
     assert "get_field(s@" in projection, plan
     assert not re.search(r"(^|, )s(@\d+)?( as [^,]+)?(, |$)", projection), plan
+
+
+def _bytes_scanned(plan):
+    matches = re.findall(r"bytes_scanned=([^,\]]+)", plan)
+    assert matches, plan
+    scale = {"B": 1.0, "KB": 1024.0, "MB": 1024.0**2, "GB": 1024.0**3}
+    return sum(float(value) * scale[unit] for value, unit in (metric.split() for metric in matches))
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Inspects Sail Parquet scan metrics")
+@pytest.mark.parametrize(
+    ("fmt", "mapping"), [("parquet", None), ("iceberg", None), ("delta", None), ("delta", "name"), ("delta", "id")]
+)
+def test_indexed_array_field_prunes_parquet_leaves(spark, tmp_path, fmt, mapping):
+    location = escape_sql_string_literal(str(tmp_path / fmt))
+    properties = f" TBLPROPERTIES ('delta.columnMapping.mode'='{mapping}')" if mapping else ""
+    spark.sql(
+        f"CREATE TABLE nested_items (id BIGINT, a ARRAY<STRUCT<x: BIGINT, y: STRING>>) "
+        f"USING {fmt} LOCATION '{location}'{properties}"
+    )
+    try:
+        # A high-cardinality payload makes reading the unused sibling measurable even with compression.
+        spark.sql(
+            "INSERT INTO nested_items SELECT /*+ COALESCE(1) */ id, "
+            "array(named_struct('x', id, 'y', sha2(cast(id as string), 512))) FROM range(8192)"
+        )
+        leaf = "SELECT sum(a[0].x) FROM nested_items"
+        both = "SELECT sum(a[0].x), sum(length(a[0].y)) FROM nested_items"
+        total = sum(range(8192))
+        assert spark.sql(leaf).collect() == [(total,)]
+        assert spark.sql(both).collect() == [(total, 8192 * 128)]
+
+        def scanned(query):
+            plan = "\n".join(row[0] for row in spark.sql(f"EXPLAIN ANALYZE {query}").collect())
+            return _bytes_scanned(plan)
+
+        full = scanned(both)
+        assert 0 < scanned(leaf) < full / 4
+        assert 0 < scanned(leaf + " WHERE id > 0") < full / 4
+    finally:
+        spark.sql("DROP TABLE nested_items")
+
+
+def test_indexed_array_field_with_empty_name(spark, tmp_path):
+    pq.write_table(pa.table({"a": [[{"": 7, "other": 9}]]}), tmp_path / "items.parquet")
+    df = spark.read.parquet(str(tmp_path))
+    assert df.select(df.a[0].getField("")).collect() == [(7,)]
+
+
+def test_indexed_array_field_validity_and_bounds(spark, tmp_path):
+    items = [[{"x": 3, "y": "a"}, {"x": 9, "y": "b"}], [None], None, [{"x": None, "y": "c"}], []]
+    pq.write_table(pa.table({"id": range(len(items)), "a": items}), tmp_path / "items.parquet")
+    df = spark.read.parquet(str(tmp_path))
+    valid = df.where("id < 4")
+    assert valid.orderBy("id").selectExpr("a[0].x", "a[0].y").collect() == [
+        (3, "a"),
+        (None, None),
+        (None, None),
+        (None, "c"),
+    ]
+    assert valid.selectExpr("sum(a[0].x)").collect() == [(3,)]
+    assert df.selectExpr("sum(get(a, 1).x)").collect() == [(9,)]
+    assert df.where("id = 0").selectExpr("a", "a[0].x").collect() == [([Row(x=3, y="a"), Row(x=9, y="b")], 3)]
+    with pytest.raises(Exception, match="INVALID_ARRAY_INDEX"):
+        df.selectExpr("sum(a[0].x)").collect()
+    previous = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        assert df.selectExpr("sum(a[1].x)").collect() == [(9,)]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", previous)
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Inspects Sail Parquet scan metrics")
+def test_parquet_array_field_inside_struct(spark, tmp_path):
+    path = tmp_path / "orders.parquet"
+    rows = [{"items": [{"product": {"price": i, "description": "x" * 512}}]} for i in range(1024)]
+    pq.write_table(pa.table({"orders": rows}), path, use_dictionary=False, compression=None)
+    query = f"SELECT sum(orders.items[0].product.price) FROM parquet.`{escape_sql_identifier(str(path))}`"  # noqa: S608
+    assert spark.sql(query).collect() == [(sum(range(1024)),)]
+    plan = "\n".join(row[0] for row in spark.sql(f"EXPLAIN ANALYZE {query}").collect())
+    assert 0 < _bytes_scanned(plan) < path.stat().st_size / 4
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Inspects Sail EXPLAIN ANALYZE Parquet page-index metrics")
+def test_parquet_multi_row_group_page_index_cached_across_opens(spark, tmp_path):
+    """Multi-row-group predicated scans cache the page index once instead of re-reading it per row group."""
+    path = tmp_path / "multi_rg_page_index.parquet"
+    num_rgs = 16
+    rows_per_rg = 4_000
+    k_vals = list(range(rows_per_rg))
+    cols = {"k": pa.array(k_vals, type=pa.int64())}
+    for idx in range(6):
+        cols[f"s{idx}"] = pa.array([f"val_{idx}_{i:05d}" for i in range(rows_per_rg)], type=pa.string())
+    schema = pa.schema([(name, arr.type) for name, arr in cols.items()])
+    batch = pa.RecordBatch.from_pydict(cols, schema=schema)
+    with pq.ParquetWriter(
+        str(path),
+        schema,
+        compression="snappy",
+        write_statistics=True,
+        write_page_index=True,
+        data_page_size=8 * 1024,
+        use_dictionary=False,
+    ) as writer:
+        for _ in range(num_rgs):
+            writer.write_batch(batch)
+
+    def parse_count(metric_str: str) -> float:
+        value, _, unit = metric_str.partition(" ")
+        return float(value) * {"": 1, "K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}[unit]
+
+    count = r"(\d+(?:\.\d+)?(?: [KMBT])?)"
+    pruning = re.compile(rf"page_index_rows_pruned={count} total → {count} matched")
+    escaped = escape_sql_identifier(str(path))
+    # Unpredicated scan succeeds without loading page indexes.
+    assert spark.sql(f"SELECT count(*) FROM parquet.`{escaped}`").collect()[0][0] == num_rgs * rows_per_rg  # noqa: S608
+
+    # Predicated scans prune pages across all row groups and keep bytes_scanned bounded
+    # (far below num_rgs * page_index_span).
+    explain_sql = f"EXPLAIN ANALYZE SELECT count(k) FROM parquet.`{escaped}` WHERE k = 42"  # noqa: S608
+    scanned = []
+    for _ in range(2):
+        plan = "\n".join(row[0] for row in spark.sql(explain_sql).collect())
+        scanned.append(_bytes_scanned(plan))
+        assert any(parse_count(total) > parse_count(matched) for total, matched in pruning.findall(plan)), plan
+
+    assert scanned[0] < 256 * 1024, f"expected cached page index with bounded bytes_scanned, got {scanned}"
+    assert scanned[1] == scanned[0], f"expected stable warm bytes_scanned, got {scanned}"
+    assert spark.sql(f"SELECT count(k) FROM parquet.`{escaped}` WHERE k = 42").collect()[0][0] == num_rgs  # noqa: S608
+    assert spark.read.option("enable_page_index", "false").parquet(str(path)).where("k = 42").count() == num_rgs
