@@ -238,7 +238,7 @@ macro_rules! series {
                         index,
                         MetricPoint {
                             timestamp,
-                            value: MetricPointValues::from_buf([value]),
+                            value: MetricPointValues::inline([value]),
                         },
                     ),
                 }
