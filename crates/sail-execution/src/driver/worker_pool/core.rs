@@ -140,6 +140,7 @@ impl WorkerPool {
                     heartbeat_at: Instant::now(),
                     idle_timer: Default::default(),
                     heartbeat_timer: Default::default(),
+                    lifetime: tokio::sync::watch::channel(()).0,
                     client: None,
                 };
                 Self::schedule_lost_worker_probe(ctx, worker_id, worker, &self.options);
@@ -547,12 +548,19 @@ impl WorkerPool {
                 return None;
             }
         };
+        let WorkerState::Running { lifetime, .. } = &worker.state else {
+            return None;
+        };
+        let mut stopped = lifetime.subscribe();
         let (tx, rx) = oneshot::channel();
         ctx.spawn(async move {
-            if let Err(e) = client.clean_up_job(job_id, stage).await {
-                Self::log_worker_control_error("clean up job", worker_id, &e);
+            tokio::select! {
+                _ = stopped.changed() => {}
+                result = client.clean_up_job(job_id, stage) => match result {
+                    Ok(()) => { let _ = tx.send(()); }
+                    Err(e) => Self::log_worker_control_error("clean up job", worker_id, &e),
+                }
             }
-            let _ = tx.send(());
         });
         Some(rx)
     }

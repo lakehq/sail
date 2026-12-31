@@ -118,6 +118,8 @@ fn commit(url: &Url, file: DataFile) -> IcebergCommitInfo {
         commit_target: Default::default(),
         schema: None,
         partition_spec: None,
+        write_statistics_min_rows: None,
+        write_table_sketches: Default::default(),
     }
 }
 

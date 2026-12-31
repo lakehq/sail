@@ -15,7 +15,7 @@ use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
 use datafusion::parquet::errors::{ParquetError, Result as ParquetResult};
 use datafusion::parquet::file::metadata::{
-    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
+    PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
 };
 use datafusion_common::{DataFusionError, Result};
 use futures::future::BoxFuture;
@@ -182,7 +182,7 @@ pub async fn load_parquet_scan_metadata_with_validation(
     metadata_fetcher: &(impl ParquetMetadataFetcher + ?Sized),
     metadata_size_hint: Option<usize>,
     concurrency: usize,
-    validate: impl Fn(&mut PartitionedFile, &FileMetaData) -> Result<()> + Sync,
+    validate: impl Fn(&mut PartitionedFile, &ParquetMetaData) -> Result<()> + Sync,
 ) -> Result<Vec<FileGroup>> {
     let validate = &validate;
     let (mut files, statistics): (Vec<_>, Vec<_>) = file_groups
@@ -204,7 +204,7 @@ pub async fn load_parquet_scan_metadata_with_validation(
                     Some(PageIndexPolicy::Skip),
                 )
                 .await?;
-            validate(file, metadata.file_metadata())?;
+            validate(file, &metadata)?;
             let row_groups = metadata
                 .row_groups()
                 .iter()

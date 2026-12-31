@@ -78,6 +78,9 @@ pub struct IcebergWriteContext {
     pub requirements: Vec<TableRequirement>,
     pub variant_shredding: VariantShreddingConfig,
     pub sort_order: crate::spec::SortOrder,
+    /// Optional coordinator-planned write-time Puffin NDV collection plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_on_write: Option<crate::procedure::stats::WriteStatisticsPlan>,
 }
 
 impl IcebergWriteContext {
@@ -370,6 +373,7 @@ pub fn prepare_iceberg_write_context(
             })
             .cloned()
             .unwrap_or_else(crate::spec::SortOrder::unsorted_order),
+        collect_on_write: None,
     })
 }
 

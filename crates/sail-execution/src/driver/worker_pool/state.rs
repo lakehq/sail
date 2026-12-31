@@ -33,6 +33,8 @@ pub enum WorkerState {
         heartbeat_at: Instant,
         idle_timer: ActorTimer,
         heartbeat_timer: ActorTimer,
+        /// Dropped on worker loss or shutdown to unblock outstanding cleanup RPCs.
+        lifetime: tokio::sync::watch::Sender<()>,
         /// The gRPC client to communicate with the worker if the connection is established.
         client: Option<WorkerClientSet>,
     },
