@@ -370,7 +370,7 @@ fn trim_function(
 /// accepts any atomic type for a string). A value is cast like `CAST(value AS STRING)`, and binary
 /// is cast like it is for `upper` and `lower`. Nested values are left as they are, so the function
 /// signature rejects them like Spark does.
-fn implicit_string_argument(
+pub(in crate::function) fn implicit_string_argument(
     arg: expr::Expr,
     function_context: &FunctionContextInput,
 ) -> PlanResult<expr::Expr> {

@@ -6,20 +6,24 @@ use datafusion::arrow::array::{ListArray, new_empty_array};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::logical_expr::expr::NullTreatment;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams, WindowFunctionParams};
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
-    AggregateUDF, BinaryExpr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, WindowFrame,
-    WindowFunctionDefinition, WindowUDF, cast, expr, lit,
+    AggregateUDF, BinaryExpr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, Volatility,
+    WindowFrame, WindowFunctionDefinition, WindowUDF, cast, expr, lit,
 };
+use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
+use sail_python_udf::udf::expr_contains_python_udf;
 
 use crate::config::PlanConfig;
 use crate::error::{IntoPlanResult, PlanError, PlanResult};
@@ -535,6 +539,61 @@ pub(crate) fn theta_args_with_default_lg(
             "{function_name} requires 1 or 2 arguments, got {count}"
         ))),
     }
+}
+
+/// Whether an expression is a constant that is independent of the input and only calls functions
+/// up to the given volatility.
+pub(crate) fn is_foldable(
+    expr: &expr::Expr,
+    max_volatility: Volatility,
+) -> datafusion_common::Result<bool> {
+    let depends_on_context = expr.exists(|node| {
+        Ok(match node {
+            expr::Expr::ScalarFunction(f) => f.func.signature().volatility > max_volatility,
+            expr::Expr::HigherOrderFunction(f) => f.func.signature().volatility > max_volatility,
+            expr::Expr::Column(_)
+            | expr::Expr::OuterReferenceColumn(..)
+            | expr::Expr::ScalarVariable(..)
+            | expr::Expr::InSubquery(_)
+            | expr::Expr::ScalarSubquery(_)
+            | expr::Expr::Exists(_)
+            | expr::Expr::SetComparison(_)
+            | expr::Expr::Placeholder(_) => true,
+            _ => false,
+        })
+    })?;
+    Ok(!depends_on_context && !expr_contains_python_udf(expr)?)
+}
+
+/// Evaluates a function argument that Spark requires to be a constant during analysis. Functions
+/// such as `current_date` are constants here, since their value is fixed for the query. The caller
+/// must pass the result to the function, so that the execution uses the same value.
+///
+/// The function must be listed in [`has_constant_arguments`], so that the values of query
+/// parameters are known here.
+///
+/// [`has_constant_arguments`]: crate::function::signature::has_constant_arguments
+pub(crate) fn evaluate_constant_argument(
+    argument: &expr::Expr,
+    argument_name: &str,
+    function_name: &str,
+    function_context: &FunctionContextInput,
+) -> PlanResult<ScalarValue> {
+    if !is_foldable(argument, Volatility::Stable)? {
+        return Err(PlanError::AnalysisError(format!(
+            "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] The {argument_name} of `{function_name}` must be a constant"
+        )));
+    }
+    let schema = function_context.schema;
+    let session = function_context.session_context.state();
+    let context = SimplifyContext::builder()
+        .with_schema(Arc::clone(schema))
+        .with_config_options(Arc::clone(session.config_options()))
+        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+        .build();
+    let simplifier = ExprSimplifier::new(context);
+    let argument = simplifier.simplify(simplifier.coerce(argument.clone(), schema)?)?;
+    Ok(LiteralEvaluator::new().evaluate(&argument)?)
 }
 
 // TODO: Match Catalyst constant folding and NullPropagation before extracting opaque

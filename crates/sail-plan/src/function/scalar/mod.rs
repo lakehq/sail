@@ -21,7 +21,7 @@ mod map;
 mod math;
 mod misc;
 mod predicate;
-mod string;
+pub(super) mod string;
 mod r#struct;
 mod url;
 mod variant;

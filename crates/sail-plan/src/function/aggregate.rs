@@ -45,6 +45,9 @@ use sail_function::aggregate::schema_of_variant_agg::SchemaOfVariantAgg;
 use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
+use sail_function::aggregate::tuple_sketch::{
+    TupleSketchAggDouble, parse_lg_nom_entries, parse_mode,
+};
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
@@ -54,11 +57,12 @@ use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
-    AggFunction, AggFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
-    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
-    theta_args_with_default_lg,
+    AggFunction, AggFunctionInput, FunctionContextInput, coalesce_to_empty_array,
+    count_min_sketch_args, evaluate_constant_argument, get_arguments_and_null_treatment,
+    get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    normalize_distinct_floats, theta_args_with_default_lg,
 };
+use crate::function::scalar::string::implicit_string_argument;
 use crate::function::transform_count_star_wildcard_expr;
 
 lazy_static! {
@@ -145,7 +149,7 @@ fn spark_sum(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     } = input;
     let supports_linear_rewrite =
         !distinct && ignore_nulls.is_none() && filter.is_none() && order_by.is_empty();
-    let arguments = coerce_string_sum_arguments(
+    let arguments = coerce_string_arguments_to_double(
         arguments,
         filter.as_deref(),
         function_context.schema.as_ref(),
@@ -174,7 +178,10 @@ fn spark_sum(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
-pub(super) fn coerce_string_sum_arguments(
+/// Converts string arguments to doubles like the implicit cast of Spark, and leaves other
+/// arguments unchanged. A malformed string is NULL without ANSI mode. In ANSI mode it is an
+/// error, unless `filter` excludes the row.
+pub(super) fn coerce_string_arguments_to_double(
     arguments: Vec<expr::Expr>,
     filter: Option<&expr::Expr>,
     schema: &DFSchema,
@@ -993,6 +1000,72 @@ fn theta_sketch_agg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
+/// Applies the implicit casts of `tuple_sketch_agg_double` that depend on the session: datetime
+/// and interval keys are hashed as strings in the session time zone, and a malformed string
+/// summary follows the ANSI mode. The aggregate function coerces all other types itself.
+///
+/// Like Spark, this also validates the constant arguments, even if there are no input rows.
+pub(super) fn tuple_sketch_agg_double_args(
+    mut arguments: Vec<expr::Expr>,
+    filter: Option<&expr::Expr>,
+    function_context: &FunctionContextInput,
+) -> PlanResult<Vec<expr::Expr>> {
+    let schema = function_context.schema;
+    if arguments.len() < 2 {
+        return Ok(arguments);
+    }
+    let mut options = arguments.split_off(2);
+    let evaluate = |argument: &expr::Expr, name: &str| {
+        evaluate_constant_argument(argument, name, "tuple_sketch_agg_double", function_context)
+    };
+    if let Some(lg_nom_entries) = options.first_mut() {
+        let value = evaluate(lg_nom_entries, "lgNomEntries")?;
+        let value = parse_lg_nom_entries(&value, function_context.plan_config.ansi_mode)?;
+        *lg_nom_entries = lit(i32::from(value));
+    }
+    if let Some(mode) = options.get_mut(1) {
+        let value = evaluate(mode, "mode")?;
+        parse_mode(&value)?;
+        *mode = lit(value);
+    }
+    let (key, summary) = arguments.two()?;
+    // TODO: Cast boolean and date keys to strings here as well, instead of in the type coercion
+    //  of the aggregate function, so that one place decides which keys are hashed as strings.
+    let key = match key.get_type(schema)? {
+        DataType::Timestamp(_, _)
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Duration(_)
+        | DataType::Interval(_) => implicit_string_argument(key, function_context)?,
+        _ => key,
+    };
+    let summary = coerce_string_arguments_to_double(
+        vec![summary],
+        filter,
+        schema,
+        function_context.plan_config.ansi_mode,
+    )?;
+    Ok([vec![key], summary, options].concat())
+}
+
+fn tuple_sketch_agg_double(input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    let args = tuple_sketch_agg_double_args(
+        input.arguments,
+        input.filter.as_deref(),
+        &input.function_context,
+    )?;
+    Ok(expr::Expr::AggregateFunction(AggregateFunction {
+        func: Arc::new(AggregateUDF::from(TupleSketchAggDouble::new())),
+        params: AggregateFunctionParams {
+            args,
+            distinct: input.distinct,
+            filter: input.filter,
+            order_by: input.order_by,
+            null_treatment: get_null_treatment(input.ignore_nulls),
+        },
+    }))
+}
+
 fn theta_union_agg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     let args = theta_args_with_default_lg(input.arguments, "theta_union_agg")?;
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
@@ -1155,7 +1228,7 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ),
         (
             "tuple_sketch_agg_double",
-            F::unknown("tuple_sketch_agg_double"),
+            F::custom(tuple_sketch_agg_double),
         ),
         (
             "tuple_sketch_agg_integer",
@@ -1435,11 +1508,15 @@ mod tests {
         for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
             let schema = sum_test_schema(data_type)?;
             let ansi_arguments =
-                coerce_string_sum_arguments(vec![col("value")], None, schema.as_ref(), true)?;
+                coerce_string_arguments_to_double(vec![col("value")], None, schema.as_ref(), true)?;
             assert_eq!(ansi_arguments, vec![cast(col("value"), DataType::Float64)]);
 
-            let legacy_arguments =
-                coerce_string_sum_arguments(vec![col("value")], None, schema.as_ref(), false)?;
+            let legacy_arguments = coerce_string_arguments_to_double(
+                vec![col("value")],
+                None,
+                schema.as_ref(),
+                false,
+            )?;
             assert_eq!(
                 legacy_arguments,
                 vec![try_cast(col("value"), DataType::Float64)]

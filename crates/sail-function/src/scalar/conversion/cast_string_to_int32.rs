@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, Int32Array};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
-use datafusion_common::{Result, internal_err};
+use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -93,6 +93,24 @@ fn parse_string_values<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Int
 /// This is the BIGINT parse narrowed to INT, since both truncate the fraction and reject overflow.
 fn parse_spark_legacy_string_to_i32(value: &str) -> Option<i32> {
     parse_spark_legacy_string_to_i64(value).and_then(|value| i32::try_from(value).ok())
+}
+
+/// Spark's non-ANSI cast of a numeric or string constant to INT, where integers and decimals wrap
+/// around, floating-point values are limited to the range, and malformed strings are null.
+pub fn cast_spark_legacy_constant_to_int32(value: &ScalarValue) -> Result<ScalarValue> {
+    let value = match value {
+        ScalarValue::Int64(Some(value)) => Some(*value as i32),
+        ScalarValue::Float32(Some(value)) => Some(*value as i32),
+        ScalarValue::Float64(Some(value)) => Some(*value as i32),
+        ScalarValue::Decimal128(Some(value), _, scale) if *scale >= 0 => {
+            Some((value / 10_i128.pow(*scale as u32)) as i32)
+        }
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::LargeUtf8(Some(value))
+        | ScalarValue::Utf8View(Some(value)) => parse_spark_legacy_string_to_i32(value),
+        value => return value.cast_to(&DataType::Int32),
+    };
+    Ok(ScalarValue::Int32(value))
 }
 
 /// Spark's non-ANSI string to BIGINT cast.

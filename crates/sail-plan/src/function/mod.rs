@@ -20,6 +20,7 @@ pub(crate) mod datetime_utils;
 mod generator;
 mod metadata;
 mod scalar;
+pub(crate) mod signature;
 mod table;
 mod window;
 
