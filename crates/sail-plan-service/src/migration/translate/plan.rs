@@ -1659,6 +1659,18 @@ fn extract_cast_preserved_alias(expr: &spec::Expr) -> Option<&str> {
     let preserves_name = matches!(
         cast_to_type,
         spec::DataType::Uuid | spec::DataType::UserDefined { .. }
+    ) || matches!(
+        cast_to_type,
+        spec::DataType::Time64 {
+            time_unit: spec::TimeUnit::Microsecond,
+            precision: Some(p),
+        } if *p < 6
+    ) || matches!(
+        cast_to_type,
+        spec::DataType::Time64 {
+            time_unit: spec::TimeUnit::Nanosecond,
+            precision: Some(p),
+        } if *p < 9
     );
     match naming {
         spec::CastNaming::Cast => None,

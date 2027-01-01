@@ -730,6 +730,26 @@ fn is_date_data_type(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Date32 | DataType::Date64)
 }
 
+fn extract_time_unit(data_type: &DataType) -> Option<TimeUnit> {
+    match data_type {
+        DataType::Time32 { unit } | DataType::Time64 { unit } => Some(*unit),
+        _ => None,
+    }
+}
+
+fn time_type_for_unit(unit: TimeUnit) -> DataType {
+    match unit {
+        TimeUnit::Second | TimeUnit::Millisecond => DataType::Time32 { unit },
+        TimeUnit::Microsecond | TimeUnit::Nanosecond => DataType::Time64 { unit },
+    }
+}
+
+fn try_widen_time_pair(left: Option<TimeUnit>, right: Option<TimeUnit>) -> Option<DataType> {
+    let left_unit = left?;
+    let right_unit = right?;
+    Some(time_type_for_unit(max_time_unit(left_unit, right_unit)))
+}
+
 fn extract_timestamp_parts(data_type: &DataType) -> Option<(TimeUnit, TimestampZone)> {
     match data_type {
         DataType::Timestamp { unit, zone } => Some((*unit, *zone)),
@@ -767,6 +787,9 @@ fn widen_utf8_with_other(other: &DataType, ansi_mode: bool) -> DataType {
             zone: normalize_timestamp_zone(zone),
         };
     }
+    if let Some(unit) = extract_time_unit(other) {
+        return time_type_for_unit(unit);
+    }
     DataType::Utf8
 }
 
@@ -800,6 +823,11 @@ fn try_widen_date_and_timestamp(
 }
 
 fn widen_spark_compatible(left: &DataType, right: &DataType, ansi_mode: bool) -> Option<DataType> {
+    let left_time = extract_time_unit(left);
+    let right_time = extract_time_unit(right);
+    if let Some(widened) = try_widen_time_pair(left_time, right_time) {
+        return Some(widened);
+    }
     let left_timestamp = extract_timestamp_parts(left);
     let right_timestamp = extract_timestamp_parts(right);
     if let Some(widened) = try_widen_timestamp_pair(left_timestamp, right_timestamp) {

@@ -23,7 +23,8 @@ use crate::analysis::type_check::coercion::{
 use crate::analysis::type_check::lambda::find_known_lambda_parameter;
 use crate::analysis::type_check::{
     TypeCheckRelationRewriter, clone_expression_field, find_known_attribute,
-    remap_typecheck_subquery, require_expression_properties, strip_column_metadata,
+    reconcile_time_precision_metadata, remap_typecheck_subquery, require_expression_properties,
+    strip_column_metadata,
 };
 
 struct BinaryOperands {
@@ -456,6 +457,28 @@ impl TypeCheckRelationRewriter {
             return Err(PlanError::TypeMismatch { origin });
         };
 
+        let mut branch_fields = Vec::with_capacity(when_then.len() + 1);
+        let mut branch_idx = 0usize;
+        while branch_idx < when_then.len() {
+            if let Some(&(_, then_expr)) = when_then.get(branch_idx)
+                && let Some(then_field) = graph.expression_field(then_expr)
+            {
+                branch_fields.push(then_field.clone());
+            }
+            branch_idx += 1;
+        }
+        if let Some(else_expr) = else_expression
+            && let Some(else_field) = graph.expression_field(else_expr)
+        {
+            branch_fields.push(else_field.clone());
+        }
+        let result_metadata = reconcile_time_precision_metadata(
+            graph,
+            result_type,
+            &Metadata::empty(),
+            branch_fields.as_slice(),
+        )?;
+
         let coerced_when_then =
             self.coerce_case_branches(graph, operand, when_then.as_slice(), result_type, origin)?;
         let else_expression = match else_expression {
@@ -481,7 +504,9 @@ impl TypeCheckRelationRewriter {
                 when_then: coerced_when_then,
                 else_expression,
             }),
-            field: Deferred::Ready(Field::new(self.default_name, result_type, nullable)),
+            field: Deferred::Ready(
+                Field::new(self.default_name, result_type, nullable).with_metadata(result_metadata),
+            ),
             properties: Deferred::Ready(properties),
             origin,
         })

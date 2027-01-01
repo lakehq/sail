@@ -327,7 +327,7 @@ fn align_plan_names(
         .fields()
         .iter()
         .zip(expected_schema.fields().iter())
-        .any(|(a, e)| a.name() != e.name());
+        .any(|(a, e)| a.name() != e.name() || a.metadata() != e.metadata());
     if !needs_rename {
         return Ok(plan);
     }

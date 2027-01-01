@@ -256,7 +256,43 @@ fn session_timestamp_type(session_timezone: &str) -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(label.as_ref())))
 }
 
-/// A variadic function whose TIMESTAMP_NTZ and TIMESTAMP arguments are cast to their common type.
+fn coerce_mixed_time_values(arguments: Vec<BoundExpr>) -> PlanFunctionResult<Vec<BoundExpr>> {
+    let mut common: Option<DataType> = None;
+    let mut has_mixed = false;
+    for arg in &arguments {
+        let dt = arg.data_type()?;
+        if dt.is_null() {
+            continue;
+        }
+        if !matches!(dt, DataType::Time32(_) | DataType::Time64(_)) {
+            return Ok(arguments);
+        }
+        common = match common {
+            None => Some(dt),
+            Some(prev) if prev == dt => Some(prev),
+            Some(prev) => {
+                has_mixed = true;
+                crate::kernel::scalar::widen_time_pair(&prev, &dt)
+            }
+        };
+    }
+    let Some(target) = common.filter(|_| has_mixed) else {
+        return Ok(arguments);
+    };
+    arguments
+        .into_iter()
+        .map(|arg| {
+            let dt = arg.data_type()?;
+            if dt.is_null() || dt == target {
+                Ok(arg)
+            } else {
+                Ok(cast(arg, target.clone()))
+            }
+        })
+        .collect()
+}
+
+/// A variadic function whose TIMESTAMP_NTZ, TIMESTAMP, and mixed TIME arguments are cast to their common type.
 pub(crate) fn with_timestamp_ntz_coercion<F>(
     f: F,
 ) -> impl Fn(ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> + Send + Sync + 'static
@@ -271,6 +307,7 @@ where
             arguments,
             &function_context,
         )?;
+        let arguments = coerce_mixed_time_values(arguments)?;
         Ok(f(coerce_timestamp_ntz_values(
             arguments,
             &function_context.plan_config.session_timezone,

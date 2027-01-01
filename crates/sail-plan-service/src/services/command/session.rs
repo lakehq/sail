@@ -13,12 +13,13 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
 use datafusion::prelude::SessionContext;
-use datafusion_common::Result as DataFusionResult;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::{DataFusionError, Result as DataFusionResult};
 use datafusion_expr::{LogicalPlan, ResetVariable, SetVariable, Statement};
 use educe::Educe;
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_catalog::command;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_physical_plan::remote_checkpoint::{
     RemoteCheckpointCommitExec, RemoteCheckpointWriteExec, checkpoint_storage_schema,
@@ -77,11 +78,19 @@ pub(crate) fn resolve(
             CommandEffects::session_only(),
         )?,
         SessionCommand::SetVariable(c) => {
+            let variable = symbol_string(graph, c.variable)?;
+            let raw_value = symbol_string(graph, c.value)?;
+            let normalized = normalize_session_variable_name(variable.clone());
+            if normalized == DATAFUSION_TIME_ZONE_KEY {
+                let parsed =
+                    parse_native_config_value(&raw_value).unwrap_or_else(|_| raw_value.clone());
+                SparkTimeZone::parse(&parsed)?;
+            }
             let schema = Arc::new(Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(SetVariableBuilder {
                 context: context.clone(),
-                variable: symbol_string(graph, c.variable)?,
-                value: Some(symbol_string(graph, c.value)?),
+                variable,
+                value: Some(raw_value),
             });
             (schema, CommandEffects::session_only(), builder)
         }
@@ -260,6 +269,10 @@ impl ExecutionPlan for SetVariableExec {
                     let normalized = normalize_session_variable_name(variable);
                     if normalized.starts_with("datafusion.") {
                         let parsed = parse_native_config_value(&val).unwrap_or(val);
+                        if normalized == DATAFUSION_TIME_ZONE_KEY {
+                            SparkTimeZone::parse(&parsed)
+                                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                        }
                         Some(LogicalPlan::Statement(Statement::SetVariable(
                             SetVariable {
                                 variable: normalized,
@@ -298,9 +311,14 @@ impl ExecutionPlan for SetVariableExec {
     }
 }
 
+const DATAFUSION_TIME_ZONE_KEY: &str = "datafusion.execution.time_zone";
+
 fn normalize_session_variable_name(variable: String) -> String {
-    if variable.eq_ignore_ascii_case("timezone") || variable.eq_ignore_ascii_case("time.zone") {
-        "datafusion.execution.time_zone".to_string()
+    if variable.eq_ignore_ascii_case("timezone")
+        || variable.eq_ignore_ascii_case("time.zone")
+        || variable.eq_ignore_ascii_case(DATAFUSION_TIME_ZONE_KEY)
+    {
+        DATAFUSION_TIME_ZONE_KEY.to_string()
     } else {
         variable
     }

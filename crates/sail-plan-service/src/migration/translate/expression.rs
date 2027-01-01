@@ -730,25 +730,37 @@ impl SpecTranslator<'_> {
                 ))
             }
             spec::Expr::UnresolvedTime { value } => {
-                if let Ok((nanoseconds, frac_digits)) =
-                    sail_common::datetime::parse::parse_time_string_with_precision(value)
-                    && frac_digits > 6
-                {
-                    let literal = spec::Literal::Time64Nanosecond {
+                let (nanoseconds, frac_digits) =
+                    sail_common::datetime::parse::parse_time_string_with_precision(value).map_err(
+                        |err| match err {
+                            sail_common::datetime::parse::TimeParseError::InvalidPrecision(_) => {
+                                PlanServiceError::InvalidInput(format!(
+                                    "[INVALID_TIME_LITERAL_PRECISION] The time literal '{value}' \
+                                    has more than 9 fractional-second digits. The maximum \
+                                    supported fractional-second precision of a time literal is 9 \
+                                    (nanoseconds)."
+                                ))
+                            }
+                            sail_common::datetime::parse::TimeParseError::InvalidSyntax => {
+                                PlanServiceError::InvalidInput(format!(
+                                    "[INVALID_TYPED_LITERAL] The value of the typed literal \
+                                    \"TIME\" is invalid: '{value}'."
+                                ))
+                            }
+                        },
+                    )?;
+                let literal = if frac_digits > 6 {
+                    spec::Literal::Time64Nanosecond {
                         nanoseconds: Some(nanoseconds),
                         precision: (frac_digits != 9).then_some(frac_digits),
-                    };
-                    return self.translate_literal(&literal, plan_id);
-                }
-                let origin = self.origins.record("UnresolvedTime", plan_id);
-                let sym = self.intern(value)?;
-                self.add_expression(Expression::new(
-                    ExpressionKind::UnresolvedTemporal {
-                        kind: TemporalLiteralKind::Time,
-                        value: sym,
-                    },
-                    origin,
-                ))
+                    }
+                } else {
+                    spec::Literal::Time64Microsecond {
+                        microseconds: Some(nanoseconds / 1_000),
+                        precision: None,
+                    }
+                };
+                self.translate_literal(&literal, plan_id)
             }
             spec::Expr::UnresolvedTimestamp {
                 value,

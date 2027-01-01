@@ -11,7 +11,9 @@ use sail_plan_core::graph::{
 
 use crate::analysis::helpers::flatten_grouping_expressions;
 use crate::analysis::type_check::coercion::find_common_type;
-use crate::analysis::type_check::{clone_expression_field, strip_column_metadata};
+use crate::analysis::type_check::{
+    clone_expression_field, reconcile_time_precision_metadata, strip_column_metadata,
+};
 
 pub(crate) fn compute_set_op_columns(
     graph: &mut PlanGraph,
@@ -68,13 +70,20 @@ fn compute_single_set_op_column(
         Some(attribute) => attribute.id,
         None => graph.allocate_attribute_id()?,
     };
+    let branch_fields = [left_attribute.field.clone(), right_attribute.field.clone()];
+    let metadata = reconcile_time_precision_metadata(
+        graph,
+        common,
+        &left_attribute.field.metadata,
+        branch_fields.as_slice(),
+    )?;
     let out_attribute = Attribute {
         id: out_id,
         field: Field {
             name: left_attribute.field.name,
             data_type: common,
             nullable: left_attribute.field.nullable || right_attribute.field.nullable,
-            metadata: left_attribute.field.metadata.clone(),
+            metadata,
         },
     };
     Ok((
@@ -141,12 +150,12 @@ fn step_value_column_type(
 }
 
 pub(crate) fn build_value_row_attributes(
-    graph: &PlanGraph,
+    graph: &mut PlanGraph,
     rows: &[Vec<ExpressionId>],
     existing_attributes: &[Attribute],
     column_types: &[DataTypeId],
     column_nullable: &[bool],
-) -> Vec<Attribute> {
+) -> PlanResult<Vec<Attribute>> {
     let mut attributes = Vec::with_capacity(existing_attributes.len());
     let mut col_idx = 0usize;
     while col_idx < existing_attributes.len() {
@@ -157,26 +166,38 @@ pub(crate) fn build_value_row_attributes(
             col_idx,
             column_types[col_idx],
             column_nullable[col_idx],
-        ));
+        )?);
         col_idx += 1;
     }
-    attributes
+    Ok(attributes)
 }
 
 fn build_single_value_row_attribute(
-    graph: &PlanGraph,
+    graph: &mut PlanGraph,
     rows: &[Vec<ExpressionId>],
     existing: &Attribute,
     column_index: usize,
     data_type: DataTypeId,
     nullable: bool,
-) -> Attribute {
+) -> PlanResult<Attribute> {
     let metadata = if existing.field.metadata.entries.is_empty() {
-        common_value_column_type_metadata(graph, rows, column_index)
+        let base = common_value_column_type_metadata(graph, rows, column_index);
+        let mut cell_fields = Vec::new();
+        let mut row_index = 0usize;
+        while row_index < rows.len() {
+            if let Some(row) = rows.get(row_index)
+                && let Some(&expr_id) = row.get(column_index)
+                && let Some(field) = graph.expression_field(expr_id)
+            {
+                cell_fields.push(field.clone());
+            }
+            row_index += 1;
+        }
+        reconcile_time_precision_metadata(graph, data_type, &base, cell_fields.as_slice())?
     } else {
         existing.field.metadata.clone()
     };
-    Attribute {
+    Ok(Attribute {
         id: existing.id,
         field: Field {
             name: existing.field.name,
@@ -184,7 +205,7 @@ fn build_single_value_row_attribute(
             nullable,
             metadata,
         },
-    }
+    })
 }
 
 fn metadata_entries_equal(left: &Metadata, right: &Metadata) -> bool {

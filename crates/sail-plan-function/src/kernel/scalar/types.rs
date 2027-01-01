@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, FieldRef};
+use arrow_schema::{DataType, FieldRef, TimeUnit};
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{AggregateUDF, Operator, ScalarUDF, WindowUDF};
 use datafusion_expr_common::type_coercion::binary::{
@@ -81,6 +81,36 @@ pub(crate) fn binary_result_type(
         .map_err(PlanFunctionError::DataFusionError)
 }
 
+fn time_unit_of(dt: &DataType) -> Option<TimeUnit> {
+    match dt {
+        DataType::Time32(unit) | DataType::Time64(unit) => Some(*unit),
+        _ => None,
+    }
+}
+
+fn time_unit_rank(unit: TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 2,
+        TimeUnit::Microsecond => 3,
+        TimeUnit::Nanosecond => 4,
+    }
+}
+
+pub(crate) fn widen_time_pair(left: &DataType, right: &DataType) -> Option<DataType> {
+    let left_unit = time_unit_of(left)?;
+    let right_unit = time_unit_of(right)?;
+    let widest = if time_unit_rank(left_unit) >= time_unit_rank(right_unit) {
+        left_unit
+    } else {
+        right_unit
+    };
+    Some(match widest {
+        TimeUnit::Second | TimeUnit::Millisecond => DataType::Time32(widest),
+        TimeUnit::Microsecond | TimeUnit::Nanosecond => DataType::Time64(widest),
+    })
+}
+
 pub(crate) fn binary_coercion_targets(
     left_dt: &DataType,
     op: Operator,
@@ -89,6 +119,20 @@ pub(crate) fn binary_coercion_targets(
 ) -> PlanFunctionResult<(DataType, DataType)> {
     if matches!(op, Operator::And | Operator::Or) {
         return Ok((DataType::Boolean, DataType::Boolean));
+    }
+    if matches!(
+        op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+    ) && let Some(common) = widen_time_pair(left_dt, right_dt)
+    {
+        return Ok((common.clone(), common));
     }
     let mut coercer = BinaryTypeCoercer::new(left_dt, &op, right_dt);
     if !session_timezone.is_empty() {
@@ -113,15 +157,21 @@ pub(crate) fn common_branch_type(
         acc = Some(match acc {
             None => dt.clone(),
             Some(prev) if prev == *dt => prev,
-            Some(prev) => match comparison_coercion_with_session_timezone(&prev, dt, tz) {
-                Some(common) => common,
-                None if same_data_type_ignoring_inner_field_flags(&prev, dt) => prev,
-                None => {
-                    return Err(PlanFunctionError::invalid(format!(
-                        "cannot coerce branch types {prev} and {dt} to a common type"
-                    )));
+            Some(prev) => {
+                if let Some(common) = widen_time_pair(&prev, dt) {
+                    common
+                } else {
+                    match comparison_coercion_with_session_timezone(&prev, dt, tz) {
+                        Some(common) => common,
+                        None if same_data_type_ignoring_inner_field_flags(&prev, dt) => prev,
+                        None => {
+                            return Err(PlanFunctionError::invalid(format!(
+                                "cannot coerce branch types {prev} and {dt} to a common type"
+                            )));
+                        }
+                    }
                 }
-            },
+            }
         });
     }
     Ok(acc.unwrap_or(DataType::Null))

@@ -873,3 +873,35 @@ def test_lambda_nested_nullability_and_dict_struct_same_name_coercion(spark, tmp
         Row(id=0, arr=[Row(x=42), Row(x=7)]),
         Row(id=1, arr=[None, Row(x=7)]),
     ]
+
+    # 3. Struct<x: Dictionary<Int32, nullable Utf8>> with an unreferenced invalid entry ("not_an_int")
+    #    coerced to Struct<x: Int64> across UNION ALL, array(), and CAST.
+    dict_leaf = pa.DictionaryArray.from_arrays(
+        pa.array([0, None], type=pa.int32()),
+        pa.array(["42", "not_an_int"], type=pa.string()),
+    )
+    struct_with_dict_leaf = pa.StructArray.from_arrays(
+        [dict_leaf],
+        fields=[pa.field("x", dict_leaf.type, nullable=True)],
+    )
+    dict_leaf_path = tmp_path / "struct_dict_leaf_unreferenced.arrow"
+    dict_leaf_tbl = pa.table({"id": pa.array([0, 1], type=pa.int32()), "s": struct_with_dict_leaf})
+    with pa.ipc.new_file(str(dict_leaf_path), dict_leaf_tbl.schema) as writer:
+        writer.write_table(dict_leaf_tbl)
+
+    leaf_df = spark.read.format("arrow").load(str(dict_leaf_path))
+    assert leaf_df.unionAll(right_df).orderBy("id").collect() == [
+        Row(id=0, s=Row(x=42)),
+        Row(id=1, s=Row(x=None)),
+        Row(id=2, s=Row(x=7)),
+    ]
+    assert leaf_df.selectExpr("id", "array(s, named_struct('x', CAST(7 AS BIGINT))) AS arr").orderBy(
+        "id"
+    ).collect() == [
+        Row(id=0, arr=[Row(x=42), Row(x=7)]),
+        Row(id=1, arr=[Row(x=None), Row(x=7)]),
+    ]
+    assert leaf_df.selectExpr("id", "CAST(s AS STRUCT<x: BIGINT>) AS c").orderBy("id").collect() == [
+        Row(id=0, c=Row(x=42)),
+        Row(id=1, c=Row(x=None)),
+    ]

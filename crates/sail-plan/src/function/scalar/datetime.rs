@@ -943,11 +943,12 @@ fn timestamp_with_try(
     if input.arguments.len() == 1 {
         let expr = input.arguments.one()?;
         let expr_type = expr.get_type(input.function_context.schema)?;
-        if expr_type.is_string() || (!timestamp_ntz && expr_type.is_numeric()) {
+        let leaf_type = unwrap_dictionary_and_ree(&expr_type);
+        if leaf_type.is_string() || (!timestamp_ntz && leaf_type.is_numeric()) {
             let udf = ScalarUDF::from(Timestamp::try_new(timezone, ansi_mode, is_try)?);
             Ok(udf.call(vec![expr]))
         } else {
-            match (&expr_type, &data_type) {
+            match (leaf_type, &data_type) {
                 (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
                     return Ok(cast_timestamp_ltz_to_ntz(
                         expr,
@@ -981,8 +982,9 @@ fn timestamp_with_try(
         let value = &input.arguments[0];
         let schema = input.function_context.schema;
         let value_type = value.get_type(schema)?;
+        let value_leaf = unwrap_dictionary_and_ree(&value_type);
         if matches!(
-            value_type,
+            value_leaf,
             DataType::Timestamp(_, _) | DataType::Date32 | DataType::Date64
         ) {
             // Spark's GetTimestamp takes the stored microseconds for either timestamp type and
@@ -991,7 +993,7 @@ fn timestamp_with_try(
                 coerce_datetime_format("to_timestamp", input.arguments[1].clone(), schema)?;
             let nullable =
                 is_try || !ansi_mode || value.nullable(schema)? || format.nullable(schema)?;
-            let value = match value_type {
+            let value = match value_leaf {
                 DataType::Timestamp(_, _) => value.clone(),
                 _ => cast_local_to_ltz_bijective(
                     value.clone(),
@@ -1045,7 +1047,8 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
 fn unix_time_unit(input: ScalarFunctionInput, time_unit: TimeUnit) -> PlanResult<Expr> {
     let arg = input.arguments.one()?;
-    let arg = if arg.get_type(input.function_context.schema)?.is_string() {
+    let arg_type = arg.get_type(input.function_context.schema)?;
+    let arg = if unwrap_dictionary_and_ree(&arg_type).is_string() {
         ScalarUDF::from(Timestamp::try_new(
             Some(input.function_context.plan_config.session_timezone.clone()),
             input.function_context.plan_config.ansi_mode,
@@ -1184,11 +1187,6 @@ fn ntz_timestamp_and_unit(
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             let unit = TimeUnit::Microsecond;
-            let ts = if &raw_type == leaf {
-                ts
-            } else {
-                cast(ts, leaf.clone())
-            };
             let ts = ScalarUDF::from(Timestamp::try_new(None, ansi_mode, false)?).call(vec![ts]);
             Ok((ts, unit))
         }
@@ -1267,11 +1265,6 @@ fn utc_ntz_timestamp_and_unit(
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             let unit = TimeUnit::Microsecond;
-            let ts = if &raw_type == leaf {
-                ts
-            } else {
-                cast(ts, leaf.clone())
-            };
             let ts = ScalarUDF::from(Timestamp::try_new(
                 Some(session_tz.clone()),
                 ansi_mode,

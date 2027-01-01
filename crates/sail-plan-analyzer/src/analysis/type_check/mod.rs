@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
     AttributeId, CommandId, DataType, DataTypeId, Deferred, ExpressionId, ExpressionKind,
-    ExpressionProperties, ExpressionScope, ExpressionUseContext, Field, LambdaId, Metadata, Origin,
-    PlanGraph, RelationId, RelationSchema, SymbolId,
+    ExpressionProperties, ExpressionScope, ExpressionUseContext, Field, LambdaId, Metadata,
+    MetadataEntry, Origin, PlanGraph, RelationId, RelationSchema, SymbolId, TimeUnit,
 };
 use sail_plan_core::rewrite::{
     require_mapped_relation, rewrite_relations, rewrite_relations_without_compact,
@@ -397,12 +397,133 @@ pub(crate) fn require_expression_properties(
     Ok(properties)
 }
 
+const SPARK_TIME_PRECISION_KEY: &str = "SPARK::time::precision";
+
 fn is_type_metadata_key(key: &str) -> bool {
     key == "SAIL::spark::interval"
         || key == "SAIL::spark::udt"
-        || key == "SPARK::time::precision"
+        || key == SPARK_TIME_PRECISION_KEY
         || key == "ARROW:extension:name"
         || key == "ARROW:extension:metadata"
+}
+
+fn time_precision_for_graph_type(graph: &PlanGraph, data_type: DataTypeId) -> Option<u8> {
+    let dt = graph.data_type(data_type)?;
+    match dt {
+        DataType::Time32 {
+            unit: TimeUnit::Second,
+        } => Some(0),
+        DataType::Time32 {
+            unit: TimeUnit::Millisecond,
+        } => Some(3),
+        DataType::Time64 {
+            unit: TimeUnit::Microsecond,
+        } => Some(6),
+        DataType::Time64 {
+            unit: TimeUnit::Nanosecond,
+        } => Some(9),
+        _ => None,
+    }
+}
+
+fn parse_single_digit_precision(text: &str) -> Option<u8> {
+    match text {
+        "0" => Some(0),
+        "1" => Some(1),
+        "2" => Some(2),
+        "3" => Some(3),
+        "4" => Some(4),
+        "5" => Some(5),
+        "6" => Some(6),
+        "7" => Some(7),
+        "8" => Some(8),
+        "9" => Some(9),
+        _ => None,
+    }
+}
+
+fn precision_digit_str(precision: u8) -> &'static str {
+    match precision {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        _ => "9",
+    }
+}
+
+fn field_time_precision_in_graph(graph: &PlanGraph, field: &Field) -> Option<u8> {
+    let default_p = time_precision_for_graph_type(graph, field.data_type)?;
+    let mut i = 0usize;
+    while i < field.metadata.entries.len() {
+        if let Some(entry) = field.metadata.entries.get(i)
+            && let Some(key) = graph.symbols().get(entry.key)
+            && key == SPARK_TIME_PRECISION_KEY
+            && let Some(val) = graph.symbols().get(entry.value)
+            && let Some(p) = parse_single_digit_precision(val)
+            && p <= default_p
+        {
+            return Some(p);
+        }
+        i += 1;
+    }
+    Some(default_p)
+}
+
+pub(crate) fn reconcile_time_precision_metadata(
+    graph: &mut PlanGraph,
+    output_type: DataTypeId,
+    base_metadata: &Metadata,
+    branch_fields: &[Field],
+) -> PlanResult<Metadata> {
+    let mut entries = Vec::new();
+    let mut i = 0usize;
+    while i < base_metadata.entries.len() {
+        if let Some(entry) = base_metadata.entries.get(i) {
+            let is_time_prec = match graph.symbols().get(entry.key) {
+                Some(key) => key == SPARK_TIME_PRECISION_KEY,
+                None => false,
+            };
+            if !is_time_prec {
+                entries.push(*entry);
+            }
+        }
+        i += 1;
+    }
+    if let Some(default_p) = time_precision_for_graph_type(graph, output_type) {
+        let mut max_p: Option<u8> = None;
+        let mut j = 0usize;
+        while j < branch_fields.len() {
+            if let Some(branch) = branch_fields.get(j)
+                && let Some(branch_p) = field_time_precision_in_graph(graph, branch)
+            {
+                max_p = match max_p {
+                    None => Some(branch_p),
+                    Some(prev) => {
+                        if branch_p > prev {
+                            Some(branch_p)
+                        } else {
+                            Some(prev)
+                        }
+                    }
+                };
+            }
+            j += 1;
+        }
+        if let Some(p) = max_p
+            && p < default_p
+        {
+            let key = graph.intern_symbol(SPARK_TIME_PRECISION_KEY)?;
+            let value = graph.intern_symbol(precision_digit_str(p))?;
+            entries.push(MetadataEntry { key, value });
+        }
+    }
+    Ok(Metadata { entries })
 }
 
 pub(crate) fn strip_column_metadata(graph: &PlanGraph, metadata: &Metadata) -> Metadata {

@@ -23,5 +23,5 @@ pub(crate) use crate::kernel::scalar::operator::{
     binary, case_expr, in_list, is_null, like, lit, not, or, when,
 };
 pub(crate) use crate::kernel::scalar::types::{
-    coerce_aggregate_udf_fields, coerce_window_udf_fields, common_branch_type,
+    coerce_aggregate_udf_fields, coerce_window_udf_fields, common_branch_type, widen_time_pair,
 };

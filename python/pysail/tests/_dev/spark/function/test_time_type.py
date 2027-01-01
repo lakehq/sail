@@ -4128,3 +4128,155 @@ def test_time_partition_value_sub_precision_truncation(spark, tmp_path):
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def _assert_time_coercion_precision_and_display(session, tmp_path):
+    # 1. Mixed TIME(0..6) vs TIME(7..9) comparisons, IN, and Parquet filter pushdown.
+    cmp_row = session.sql(
+        """
+        SELECT
+            TIME '12:34:56.123456' = TIME '12:34:56.123456000',
+            TIME '12:34:56.123456' < TIME '12:34:56.123456789',
+            CAST(TIME '12:34:56.12' AS TIME(2)) IN (TIME '12:34:56.1200000', TIME '01:02:03.0000001')
+        """
+    ).collect()[0]
+    assert tuple(cmp_row) == (True, True, True)
+
+    pq_path = tmp_path / "mixed_time_filter.parquet"
+    t6_ticks = (12 * 3_600 + 34 * 60 + 56) * 1_000_000 + 123_456
+    pq.write_table(
+        pa.table({"id": pa.array([1, 2], type=pa.int32()), "t6": pa.array([t6_ticks, 0], type=pa.time64("us"))}),
+        pq_path,
+        version="2.6",
+    )
+    filt_rows = (
+        session.read.parquet(str(pq_path))
+        .where("t6 = TIME '12:34:56.123456000' OR t6 < TIME '00:00:00.0000001'")
+        .select("id")
+        .orderBy("id")
+        .collect()
+    )
+    assert [tuple(r) for r in filt_rows] == [(1,), (2,)]
+
+    # 2. Precision widening across UNION ALL, IF, IFF, NVL2, COALESCE, NVL, IFNULL, NULLIF, GREATEST, LEAST, CASE, VALUES.
+    prec_row = session.sql(
+        """
+        SELECT
+            typeof(IF(true, CAST(TIME '01:02:03' AS TIME(2)), CAST(TIME '01:02:03' AS TIME(4)))),
+            typeof(IF(true, CAST(TIME '01:02:03' AS TIME(2)), TIME '01:02:03')),
+            typeof(NVL2(1, CAST(TIME '01:02:03' AS TIME(2)), TIME '01:02:03.1234567')),
+            typeof(COALESCE(NULL, CAST(TIME '01:02:03' AS TIME(2)), CAST(TIME '01:02:03' AS TIME(4)))),
+            typeof(NVL(CAST(TIME '01:02:03' AS TIME(2)), TIME '01:02:03.123456789')),
+            typeof(IFNULL(TIME '01:02:03.1234567', TIME '01:02:03.123456789')),
+            typeof(NULLIF(CAST(TIME '01:02:03' AS TIME(2)), TIME '01:02:03.1234567')),
+            typeof(GREATEST(CAST(TIME '01:02:03' AS TIME(2)), CAST(TIME '01:02:03' AS TIME(4)))),
+            typeof(LEAST(CAST(TIME '01:02:03' AS TIME(2)), TIME '01:02:03.1234567')),
+            typeof(CASE WHEN true THEN CAST(TIME '01:02:03' AS TIME(2)) ELSE CAST(TIME '01:02:03' AS TIME(4)) END),
+            typeof(CASE WHEN true THEN TIME '01:02:03.1234567' ELSE TIME '01:02:03.123456789' END)
+        """
+    ).collect()[0]
+    assert tuple(prec_row) == (
+        "time(4)",
+        "time(6)",
+        "time(7)",
+        "time(4)",
+        "time(9)",
+        "time(9)",
+        "time(2)",
+        "time(4)",
+        "time(7)",
+        "time(4)",
+        "time(9)",
+    )
+
+    union_2_6 = session.sql("SELECT CAST(TIME '01:02:03' AS TIME(2)) AS t UNION ALL SELECT TIME '01:02:03' AS t")
+    assert union_2_6.dtypes == [("t", "time(6)")]
+    assert union_2_6.selectExpr("typeof(t)").distinct().collect() == [(("time(6)",))]
+
+    union_7_9 = session.sql("SELECT TIME '01:02:03.1234567' AS t UNION ALL SELECT TIME '01:02:03.123456789' AS t")
+    assert union_7_9.dtypes == [("t", "time(9)")]
+    assert union_7_9.selectExpr("typeof(t)").distinct().collect() == [(("time(9)",))]
+
+    union_2_7 = session.sql(
+        "SELECT CAST(TIME '01:02:03' AS TIME(2)) AS t UNION ALL SELECT TIME '01:02:03.1234567' AS t"
+    )
+    assert union_2_7.dtypes == [("t", "time(7)")]
+    assert union_2_7.selectExpr("typeof(t)").distinct().collect() == [(("time(7)",))]
+
+    values_2_4 = session.sql(
+        "SELECT typeof(t) FROM VALUES (CAST(TIME '01:02:03' AS TIME(2))), (CAST(TIME '01:02:03' AS TIME(4))) AS v(t)"
+    )
+    assert {r[0] for r in values_2_4.collect()} == {"time(4)"}
+
+    # 3. Column naming for CAST(x AS TIME(2)), DataFrame cast, TIME(7) literal, and CAST(... AS TIME(9)).
+    df_col = session.sql("SELECT TIME '14:30:45.123456' AS x")
+    assert df_col.selectExpr("CAST(x AS TIME(2))").columns == ["x"]
+    assert df_col.select(F.col("x").cast("time(2)")).columns == ["x"]
+    assert session.sql("SELECT TIME '14:30:45.1234567'").columns == ["TIME '14:30:45.1234567'"]
+    assert session.sql("SELECT CAST('14:30:45.123456789' AS TIME(9))").columns == [
+        "CAST(14:30:45.123456789 AS TIME(9))"
+    ]
+
+    # 4. TIME literal validation errors (>9 fractional digits and invalid syntax).
+    with pytest.raises(Exception, match="INVALID_TIME_LITERAL_PRECISION"):
+        session.sql("SELECT TIME '14:30:45.1234567890'").collect()
+    with pytest.raises(Exception, match="INVALID_TYPED_LITERAL"):
+        session.sql("SELECT TIME 'not-a-time'").collect()
+
+    # 5. Sub-unit TIME(2) truncation on top-level string/time and nested STRUCT<t: TIME(2)> casts.
+    trunc_row = session.sql(
+        """
+        SELECT
+            CAST(CAST('12:34:56.789123' AS TIME(2)) AS STRING),
+            CAST(CAST(NAMED_STRUCT('t', TIME '12:34:56.789123') AS STRUCT<t: TIME(2)>).t AS STRING)
+        """
+    ).collect()[0]
+    assert tuple(trunc_row) == ("12:34:56.78", "12:34:56.78")
+
+    # 6. Dictionary<Int32, Timestamp(us, tz)> -> TIME(2) under non-UTC session timezone.
+    prev_tz = session.conf.get("spark.sql.session.timeZone")
+    dict_ts = pa.DictionaryArray.from_arrays(
+        pa.array([0, None], type=pa.int32()),
+        pa.array([1_721_046_600_789_123], type=pa.timestamp("us", tz="UTC")),
+    )
+    ts_path = tmp_path / "dict_ts_to_time.arrow"
+    ts_tbl = pa.table({"id": pa.array([0, 1], type=pa.int32()), "ts": dict_ts})
+    with pa.ipc.new_file(str(ts_path), ts_tbl.schema) as writer:
+        writer.write_table(ts_tbl)
+    try:
+        session.conf.set("spark.sql.session.timeZone", "America/New_York")
+        ts_rows = (
+            session.read.format("arrow")
+            .load(str(ts_path))
+            .selectExpr("id", "typeof(CAST(ts AS TIME(2)))", "CAST(CAST(ts AS TIME(2)) AS STRING)")
+            .orderBy("id")
+            .collect()
+        )
+        assert [tuple(r) for r in ts_rows] == [
+            (0, "time(2)", "08:30:00.78"),
+            (1, "time(2)", None),
+        ]
+    finally:
+        session.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers TIME(0..9) coercion, precision widening, display names, Variant truncation, and Dictionary Timestamp cast",
+)
+def test_time_coercion_precision_display_and_encoded_cast(spark, tmp_path):
+    _assert_time_coercion_precision_and_display(spark, tmp_path)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Verifies unified planner TIME(0..9) coercion, precision widening, display names, literal errors, Variant truncation, and encoded Timestamp cast",
+)
+def test_unified_planner_time_precision_and_coercion(tmp_path):
+    with (
+        spark_connect_server(envs={"SAIL_PLANNER": "unified"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        unified_spark = sessions.create()
+        unified_spark.conf.set("spark.sql.timeType.enabled", "true")
+        _assert_time_coercion_precision_and_display(unified_spark, tmp_path)

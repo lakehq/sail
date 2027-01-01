@@ -12,6 +12,8 @@ use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, inte
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common_datafusion::array::encoding::unpack_encoded_columnar;
+use sail_common_datafusion::data_type::{logical_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -414,8 +416,11 @@ impl ScalarUDFImpl for Timestamp {
             true
         } else {
             match args.arg_fields {
-                [field] if field.data_type().is_numeric() => {
-                    field.is_nullable() || field.data_type().is_floating()
+                [field] if unwrap_dictionary_and_ree(field.data_type()).is_numeric() => {
+                    let leaf = unwrap_dictionary_and_ree(field.data_type());
+                    field.is_nullable()
+                        || logical_values_nullable(field.data_type())
+                        || leaf.is_floating()
                 }
                 _ => true,
             }
@@ -428,6 +433,13 @@ impl ScalarUDFImpl for Timestamp {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let Some(first) = arg_types.first() else {
+            return Err(invalid_arg_count_exec_err(
+                self.name(),
+                (1, 2),
+                arg_types.len(),
+            ));
+        };
         if !matches!(arg_types.len(), 1 | 2) {
             return Err(invalid_arg_count_exec_err(
                 self.name(),
@@ -435,7 +447,7 @@ impl ScalarUDFImpl for Timestamp {
                 arg_types.len(),
             ));
         }
-        match &arg_types[0] {
+        match unwrap_dictionary_and_ree(first) {
             dt if dt.is_numeric() && arg_types.len() == 1 && self.timezone.is_some() => {}
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {}
             other => {
@@ -448,10 +460,14 @@ impl ScalarUDFImpl for Timestamp {
         }
         let mut coerced = arg_types.to_vec();
         if let Some(format) = arg_types.get(1) {
-            match format {
+            match unwrap_dictionary_and_ree(format) {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
                 // A NULL format yields a NULL result; coerce it to a Utf8 null.
-                DataType::Null => coerced[1] = DataType::Utf8,
+                DataType::Null => {
+                    if let Some(slot) = coerced.get_mut(1) {
+                        *slot = DataType::Utf8;
+                    }
+                }
                 other => {
                     return Err(unsupported_data_type_exec_err(self.name(), "STRING", other));
                 }
@@ -462,21 +478,6 @@ impl ScalarUDFImpl for Timestamp {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs { args, .. } = args;
-        if let [arg] = args.as_slice()
-            && arg.data_type().is_numeric()
-            && let Some(zone) = &self.timezone
-        {
-            let safe = self.safe();
-            return match arg {
-                ColumnarValue::Array(array) => {
-                    numeric::timestamp_from_seconds(array, zone, safe).map(ColumnarValue::Array)
-                }
-                ColumnarValue::Scalar(scalar) => {
-                    let result = numeric::timestamp_from_seconds(&scalar.to_array()?, zone, safe)?;
-                    ScalarValue::try_from_array(&result, 0).map(ColumnarValue::Scalar)
-                }
-            };
-        }
         let (arg, format) = match args.len() {
             1 => (args.one()?, None),
             2 => {
@@ -485,6 +486,23 @@ impl ScalarUDFImpl for Timestamp {
             }
             _ => return exec_err!("spark_timestamp requires 1 or 2 arguments"),
         };
+        let arg = unpack_encoded_columnar(arg)?;
+        let format = format.map(unpack_encoded_columnar).transpose()?;
+        if format.is_none()
+            && arg.data_type().is_numeric()
+            && let Some(zone) = &self.timezone
+        {
+            let safe = self.safe();
+            return match arg {
+                ColumnarValue::Array(array) => {
+                    numeric::timestamp_from_seconds(&array, zone, safe).map(ColumnarValue::Array)
+                }
+                ColumnarValue::Scalar(scalar) => {
+                    let result = numeric::timestamp_from_seconds(&scalar.to_array()?, zone, safe)?;
+                    ScalarValue::try_from_array(&result, 0).map(ColumnarValue::Scalar)
+                }
+            };
+        }
         let safe = self.safe();
         match (arg, format) {
             (ColumnarValue::Array(array), Some(ColumnarValue::Array(format_array))) => {

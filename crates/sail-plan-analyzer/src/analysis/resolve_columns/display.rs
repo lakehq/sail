@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
     BinaryOperator, CastNaming, ColumnReference, DataType, DataTypeId, Deferred, ExpressionId,
-    ExpressionKind, Field, FunctionCall, PlanGraph, RelationSchema, SymbolId, TimestampZone,
-    TypedValue, UnaryOperator, Value,
+    ExpressionKind, Field, FunctionCall, PlanGraph, RelationSchema, SymbolId, TimeUnit,
+    TimestampZone, TypedValue, UnaryOperator, Value,
 };
 
 #[expect(clippy::needless_as_bytes, clippy::redundant_as_str)]
@@ -354,6 +354,20 @@ fn uuid_cast_display_prefix(graph: &PlanGraph, call: &FunctionCall) -> Option<&'
     }
 }
 
+fn time_literal_precision_arg(graph: &PlanGraph, call: &FunctionCall) -> Option<ExpressionId> {
+    if call.arguments.len() != 3 {
+        return None;
+    }
+    let raw_name = function_call_display_name(graph, call);
+    if raw_name == "spark_cast_to_time"
+        && let Some(first) = call.arguments.first()
+    {
+        Some(first.expression)
+    } else {
+        None
+    }
+}
+
 fn time_cast_display_parts(
     graph: &PlanGraph,
     call: &FunctionCall,
@@ -384,6 +398,10 @@ fn push_format_function_call_work(
         work.push(FormatWork::Static(" AS UUID)"));
         work.push(FormatWork::Expr(call.arguments[0].expression));
         work.push(FormatWork::Static(prefix));
+        return;
+    }
+    if let Some(expr_id) = time_literal_precision_arg(graph, call) {
+        work.push(FormatWork::Expr(expr_id));
         return;
     }
     if let Some((prefix, expr_id, prec_id)) = time_cast_display_parts(graph, call) {
@@ -486,8 +504,84 @@ fn format_literal_name(graph: &PlanGraph, typed_value: TypedValue, out: &mut Str
                 out.push_str(text);
             }
         }
+        Value::Time32(ticks) => {
+            if let Some(DataType::Time32 { unit }) = graph.data_type(typed_value.data_type) {
+                format_time_literal_name(*ticks as i64, *unit, out);
+            }
+        }
+        Value::Time64(ticks) => {
+            if let Some(DataType::Time64 { unit }) = graph.data_type(typed_value.data_type) {
+                format_time_literal_name(*ticks, *unit, out);
+            }
+        }
         _ => {}
     }
+}
+
+fn push_two_digits(out: &mut String, value: u64) {
+    out.push_str(decimal_digit_str(((value / 10) % 10) as usize));
+    out.push_str(decimal_digit_str((value % 10) as usize));
+}
+
+#[expect(clippy::single_char_add_str)]
+fn format_time_literal_name(ticks: i64, unit: TimeUnit, out: &mut String) {
+    out.push_str("TIME '");
+    if ticks < 0 {
+        out.push_str("ERROR'");
+        return;
+    }
+    let raw = ticks as u64;
+    let (secs, frac, width): (u64, u64, usize) = match unit {
+        TimeUnit::Second => (raw, 0, 0),
+        TimeUnit::Millisecond => (raw / 1_000, raw % 1_000, 3),
+        TimeUnit::Microsecond => (raw / 1_000_000, raw % 1_000_000, 6),
+        TimeUnit::Nanosecond => (raw / 1_000_000_000, raw % 1_000_000_000, 9),
+    };
+    if secs >= 86_400 {
+        out.push_str("ERROR'");
+        return;
+    }
+    let hour = secs / 3_600;
+    let minute = (secs % 3_600) / 60;
+    let second = secs % 60;
+    push_two_digits(out, hour);
+    out.push_str(":");
+    push_two_digits(out, minute);
+    out.push_str(":");
+    push_two_digits(out, second);
+    if frac > 0 && width > 0 {
+        let mut digits = vec![0usize; width];
+        let mut rem = frac;
+        let mut pos = width;
+        while pos > 0 {
+            pos -= 1;
+            if let Some(slot) = digits.get_mut(pos) {
+                *slot = (rem % 10) as usize;
+            }
+            rem /= 10;
+        }
+        let mut trimmed_len = width;
+        while trimmed_len > 0 {
+            if let Some(&d) = digits.get(trimmed_len - 1)
+                && d == 0
+            {
+                trimmed_len -= 1;
+            } else {
+                break;
+            }
+        }
+        if trimmed_len > 0 {
+            out.push_str(".");
+            let mut k = 0usize;
+            while k < trimmed_len {
+                if let Some(&d) = digits.get(k) {
+                    out.push_str(decimal_digit_str(d));
+                }
+                k += 1;
+            }
+        }
+    }
+    out.push_str("'");
 }
 
 #[expect(clippy::single_char_add_str)]
@@ -674,6 +768,12 @@ fn format_spark_sql_type(graph: &PlanGraph, type_id: DataTypeId, out: &mut Strin
                     | DataType::BinaryView
                     | DataType::FixedSizeBinary { .. } => out.push_str("BINARY"),
                     DataType::Date32 | DataType::Date64 => out.push_str("DATE"),
+                    DataType::Time32 { unit } | DataType::Time64 { unit } => match unit {
+                        TimeUnit::Second => out.push_str("TIME(0)"),
+                        TimeUnit::Millisecond => out.push_str("TIME(3)"),
+                        TimeUnit::Microsecond => out.push_str("TIME(6)"),
+                        TimeUnit::Nanosecond => out.push_str("TIME(9)"),
+                    },
                     DataType::Timestamp { zone, .. } => match zone {
                         TimestampZone::Local | TimestampZone::Named(_) => {
                             out.push_str("TIMESTAMP");

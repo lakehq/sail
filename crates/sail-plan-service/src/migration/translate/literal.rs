@@ -64,6 +64,8 @@ impl SpecTranslator<'_> {
                 },
                 plan_id,
             )?;
+            let is_literal =
+                self.translate_literal(&spec::Literal::Boolean { value: Some(true) }, plan_id)?;
             let fn_name = self.intern("spark_cast_to_time")?;
             return self
                 .graph
@@ -77,6 +79,10 @@ impl SpecTranslator<'_> {
                         CallArgument {
                             name: None,
                             expression: prec_lit,
+                        },
+                        CallArgument {
+                            name: None,
+                            expression: is_literal,
                         },
                     ],
                     false,

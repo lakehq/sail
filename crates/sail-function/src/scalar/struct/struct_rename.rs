@@ -241,70 +241,33 @@ fn data_type_contains_struct(dt: &DataType) -> bool {
     }
 }
 
-fn is_encoded_to_unencoded_struct_cast(from: &DataType, to: &DataType) -> bool {
-    let incompatible_encoding = match (from, to) {
-        (DataType::Dictionary(..), DataType::Dictionary(..)) => false,
-        (DataType::RunEndEncoded(..), DataType::RunEndEncoded(..)) => false,
-        (DataType::Dictionary(..) | DataType::RunEndEncoded(..), _) => true,
-        _ => false,
-    };
-    incompatible_encoding && data_type_contains_struct(to)
-}
-
 fn all_nested_structs_native_castable(
     from: &DataType,
     to: &DataType,
     allow_reorder_by_name: bool,
 ) -> bool {
-    all_nested_structs_native_castable_inner(from, to, allow_reorder_by_name, false)
-}
-
-fn all_nested_structs_native_castable_inner(
-    from: &DataType,
-    to: &DataType,
-    mut allow_reorder_by_name: bool,
-    inside_nested: bool,
-) -> bool {
-    if is_encoded_to_unencoded_struct_cast(from, to) {
-        if inside_nested {
-            return false;
-        }
-        // DataFusion's `requires_nested_struct_cast` is `false` when `from` is `Dictionary` or
-        // `RunEndEncoded`, so Arrow unpacks and casts `Struct` fields positionally rather than by name.
-        allow_reorder_by_name = false;
-    }
     if let (DataType::Dictionary(_, a), DataType::Dictionary(_, b)) = (from, to) {
-        return all_nested_structs_native_castable_inner(
-            a,
-            b,
-            allow_reorder_by_name,
-            inside_nested,
-        );
+        return all_nested_structs_native_castable(a, b, allow_reorder_by_name);
     }
     if let (DataType::RunEndEncoded(_, a), DataType::RunEndEncoded(_, b)) = (from, to) {
-        return all_nested_structs_native_castable_inner(
+        return all_nested_structs_native_castable(
             a.data_type(),
             b.data_type(),
             allow_reorder_by_name,
-            inside_nested,
         );
     }
     if matches!(from, DataType::Dictionary(..) | DataType::RunEndEncoded(..)) {
         return false;
     }
-    match (
-        unwrap_dictionary_and_ree(from),
-        unwrap_dictionary_and_ree(to),
-    ) {
+    match (from, unwrap_dictionary_and_ree(to)) {
         (DataType::Struct(a), DataType::Struct(b)) => {
             if !allow_reorder_by_name || struct_names_aligned_and_unique(a, b) {
                 struct_names_aligned_and_unique(a, b)
                     && a.iter().zip(b.iter()).all(|(fa, fb)| {
-                        all_nested_structs_native_castable_inner(
+                        all_nested_structs_native_castable(
                             fa.data_type(),
                             fb.data_type(),
                             allow_reorder_by_name,
-                            true,
                         )
                     })
             } else if struct_names_same_unique_set(a, b) {
@@ -312,11 +275,10 @@ fn all_nested_structs_native_castable_inner(
                     b.iter().map(|f| (f.name().as_str(), f)).collect();
                 a.iter().all(|fa| {
                     b_by_name.get(fa.name().as_str()).is_some_and(|fb| {
-                        all_nested_structs_native_castable_inner(
+                        all_nested_structs_native_castable(
                             fa.data_type(),
                             fb.data_type(),
                             allow_reorder_by_name,
-                            true,
                         )
                     })
                 })
@@ -329,37 +291,29 @@ fn all_nested_structs_native_castable_inner(
             if let (Some(a), Some(b)) =
                 (list_element_field(from_list), list_element_field(to_list)) =>
         {
-            all_nested_structs_native_castable_inner(
-                a.data_type(),
-                b.data_type(),
-                allow_reorder_by_name,
-                true,
-            )
+            all_nested_structs_native_castable(a.data_type(), b.data_type(), allow_reorder_by_name)
         }
         (DataType::Map(a, a_sorted), DataType::Map(b, b_sorted)) => {
             if let (DataType::Struct(akv), DataType::Struct(bkv)) = (a.data_type(), b.data_type())
                 && let ([ak, av], [bk, bv]) = (akv.as_ref(), bkv.as_ref())
             {
                 a_sorted == b_sorted
-                    && all_nested_structs_native_castable_inner(
+                    && all_nested_structs_native_castable(
                         ak.data_type(),
                         bk.data_type(),
                         allow_reorder_by_name,
-                        true,
                     )
-                    && all_nested_structs_native_castable_inner(
+                    && all_nested_structs_native_castable(
                         av.data_type(),
                         bv.data_type(),
                         allow_reorder_by_name,
-                        true,
                     )
             } else {
                 a_sorted == b_sorted
-                    && all_nested_structs_native_castable_inner(
+                    && all_nested_structs_native_castable(
                         a.data_type(),
                         b.data_type(),
                         allow_reorder_by_name,
-                        true,
                     )
             }
         }
@@ -485,17 +439,9 @@ fn build_rename_target_type_with_mode(
                 mode,
             )),
         ),
-        (DataType::Dictionary(_, src_val), orig_tgt, uniq_tgt)
-            if data_type_contains_struct(orig_tgt) =>
-        {
+        (DataType::Dictionary(_, src_val), orig_tgt, uniq_tgt) => {
             build_rename_target_type_with_mode(src_val, orig_tgt, uniq_tgt, mode)
         }
-        (DataType::Dictionary(k, src_val), orig_tgt, uniq_tgt) => DataType::Dictionary(
-            k.clone(),
-            Box::new(build_rename_target_type_with_mode(
-                src_val, orig_tgt, uniq_tgt, mode,
-            )),
-        ),
         (
             DataType::RunEndEncoded(re, src_val),
             DataType::RunEndEncoded(_, orig_tgt_val),
@@ -803,13 +749,16 @@ fn unpacked_source_struct_type_for_target(from: &DataType, to: &DataType) -> (Da
                 .with_nullable(nullable),
         )
     };
-    if is_encoded_to_unencoded_struct_cast(from, to)
-        || (matches!(from, DataType::RunEndEncoded(..))
-            && !matches!(to, DataType::RunEndEncoded(..)))
-    {
-        let leaf = unwrap_dictionary_and_ree(from);
-        let (inner, _) = unpacked_source_struct_type_for_target(leaf, to);
-        return (inner, true);
+    match (from, to) {
+        (DataType::Dictionary(_, sv), tgt) if !matches!(tgt, DataType::Dictionary(..)) => {
+            let (inner, _) = unpacked_source_struct_type_for_target(sv, tgt);
+            return (inner, true);
+        }
+        (DataType::RunEndEncoded(_, sv), tgt) if !matches!(tgt, DataType::RunEndEncoded(..)) => {
+            let (inner, _) = unpacked_source_struct_type_for_target(sv.data_type(), tgt);
+            return (inner, true);
+        }
+        _ => {}
     }
     match (from, to) {
         (DataType::Dictionary(k, sv), DataType::Dictionary(_, tv)) => {
