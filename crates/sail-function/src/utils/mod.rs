@@ -2,6 +2,7 @@
 
 pub(crate) mod count_min_sketch;
 pub(crate) mod hll_sketch;
+pub(crate) mod kll_sketch;
 pub(crate) mod nested;
 pub(crate) mod schema_inference;
 pub(crate) mod string;

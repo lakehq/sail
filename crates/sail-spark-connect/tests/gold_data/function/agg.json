@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_bigint"
+        "success": "ok"
       }
     },
     {
@@ -41,7 +41,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_bigint"
+        "success": "ok"
       }
     },
     {
@@ -63,7 +63,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -85,7 +85,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -107,7 +107,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_float"
+        "success": "ok"
       }
     },
     {
@@ -129,7 +129,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_float"
+        "success": "ok"
       }
     },
     {
@@ -1499,7 +1499,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_bigint"
+        "success": "ok"
       }
     },
     {
@@ -1521,7 +1521,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -1543,7 +1543,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_float"
+        "success": "ok"
       }
     },
     {

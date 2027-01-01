@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_bigint"
+        "success": "ok"
       }
     },
     {
@@ -41,7 +41,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_bigint"
+        "success": "ok"
       }
     },
     {
@@ -63,7 +63,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -85,7 +85,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -107,7 +107,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_float"
+        "success": "ok"
       }
     },
     {
@@ -129,7 +129,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_float"
+        "success": "ok"
       }
     },
     {
@@ -279,7 +279,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_bigint"
+        "success": "ok"
       }
     },
     {
@@ -301,7 +301,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -323,7 +323,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_float"
+        "success": "ok"
       }
     },
     {
@@ -345,7 +345,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_bigint"
+        "success": "ok"
       }
     },
     {
@@ -367,7 +367,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -389,7 +389,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_float"
+        "success": "ok"
       }
     },
     {
@@ -411,7 +411,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_bigint"
+        "success": "ok"
       }
     },
     {
@@ -433,7 +433,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_double"
+        "failure": "error in DataFusion: Execution error: kll_sketch_get_rank_double does not support the argument type Decimal128(2, 1)"
       }
     },
     {
@@ -455,7 +455,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: kll_sketch_agg_float"
+        "failure": "error in DataFusion: Execution error: kll_sketch_get_rank_float does not support the argument type Decimal128(2, 1)"
       }
     },
     {

@@ -107,77 +107,77 @@
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_get_n_bigint",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_get_n_double",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_get_n_float",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_get_quantile_bigint",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_get_quantile_double",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_get_quantile_float",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_get_rank_bigint",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_get_rank_double",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_get_rank_float",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_merge_bigint",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_merge_double",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_merge_float",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_to_string_bigint",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_to_string_double",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_to_string_float",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
