@@ -8,8 +8,7 @@ use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, field_time_precision,
-    field_with_time_precision, time_data_type_for_precision, widen_mixed_time_arguments,
+    TYPE_METADATA_KEYS, cast_with_type_metadata, widen_mixed_time_arguments,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
@@ -24,7 +23,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     cast_to_session_timestamp, coerce_date_timestamp_values, coerce_time_comparison_operands,
-    coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
+    coerce_time_values, coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
 };
 
 fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -105,6 +104,11 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         &function_context.plan_config.session_timezone,
     )?;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
+    let arguments = coerce_time_values(
+        arguments,
+        function_context.schema,
+        function_context.plan_config.ansi_mode,
+    )?;
     let arguments = widen_mixed_time_arguments(arguments, function_context.schema);
     Ok(ScalarUDF::from(CoalesceFunc::new()).call(arguments))
 }
@@ -251,29 +255,6 @@ fn coerce_string_temporal_values(
                     }
                 })
                 .collect()
-        } else if function_context.plan_config.ansi_mode
-            && has_time
-            && data_types
-                .iter()
-                .all(|dt| dt.is_null() || is_string_type(dt) || is_time_type(dt))
-            && let Some(widest_p) = arg_fields
-                .iter()
-                .filter_map(|f| field_time_precision(f.as_ref()))
-                .max()
-        {
-            let target_dt = time_data_type_for_precision(widest_p);
-            let target_field =
-                field_with_time_precision(Field::new("cast", target_dt, true), widest_p);
-            arguments
-                .into_iter()
-                .zip(arg_fields)
-                .map(|(arg, src_field)| {
-                    if src_field.data_type().is_null() {
-                        return Ok(arg);
-                    }
-                    Ok(cast_expr_to_field(arg, src_field.as_ref(), &target_field))
-                })
-                .collect::<PlanResult<Vec<_>>>()?
         } else if let Some(temporal_type) = temporal_type
             && !has_time
         {

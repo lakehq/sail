@@ -5158,3 +5158,380 @@ def test_ree_string_to_time_safe_cast_and_cross_tier_nested_collections(spark, t
             assert tuple(ct) == ("map<struct<t:time(7)>,int>", "array<struct<t:time(7)>>")
     finally:
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+def test_map_concat_array_insert_duplicate_struct_and_non_ansi_time_string(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        # 1. map_concat and array_insert on ARRAY<TIME(p)> (metadata-preserving list concat).
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            row = spark.sql(
+                """
+                SELECT
+                    typeof(mc_val), CAST(mc_val AS STRING),
+                    typeof(mc_key), CAST(mc_key AS STRING),
+                    typeof(mc_mix), CAST(mc_mix AS STRING),
+                    typeof(mc_empty), CAST(mc_empty AS STRING),
+                    CAST(mc_null AS STRING),
+                    typeof(mc_one), CAST(mc_one AS STRING),
+                    typeof(mc_three), CAST(mc_three AS STRING)
+                FROM (
+                    SELECT
+                        map_concat(
+                            map(1, array(CAST('12:00:00.10' AS TIME(2)))),
+                            map(2, array(CAST('13:00:00.20' AS TIME(2))))
+                        ) AS mc_val,
+                        map_concat(
+                            map(array(CAST('12:00:00.10' AS TIME(2))), 1),
+                            map(array(CAST('13:00:00.20' AS TIME(2))), 2)
+                        ) AS mc_key,
+                        map_concat(
+                            map(1, array(CAST('12:00:00.10' AS TIME(2)))),
+                            map(2, array(CAST('13:00:00.1234' AS TIME(4))))
+                        ) AS mc_mix,
+                        map_concat(
+                            map(),
+                            map(1, array(CAST('12:00:00.10' AS TIME(2))))
+                        ) AS mc_empty,
+                        map_concat(
+                            CAST(NULL AS MAP<INT, ARRAY<TIME(2)>>),
+                            map(1, array(CAST('12:00:00.10' AS TIME(2))))
+                        ) AS mc_null,
+                        map_concat(
+                            map(1, array(CAST('12:00:00.10' AS TIME(2))))
+                        ) AS mc_one,
+                        map_concat(
+                            map(1, array(CAST('12:00:00.10' AS TIME(2)))),
+                            map(2, array(CAST('13:00:00.1234' AS TIME(4)))),
+                            map(3, array(CAST('14:00:00.3' AS TIME(1))))
+                        ) AS mc_three
+                )
+                """
+            ).first()
+            assert tuple(row) == (
+                "map<int,array<time(2)>>",
+                "{1 -> [12:00:00.1], 2 -> [13:00:00.2]}",
+                "map<array<time(2)>,int>",
+                "{[12:00:00.1] -> 1, [13:00:00.2] -> 2}",
+                "map<int,array<time(4)>>",
+                "{1 -> [12:00:00.1], 2 -> [13:00:00.1234]}",
+                "map<int,array<time(2)>>",
+                "{1 -> [12:00:00.1]}",
+                None,
+                "map<int,array<time(2)>>",
+                "{1 -> [12:00:00.1]}",
+                "map<int,array<time(4)>>",
+                "{1 -> [12:00:00.1], 2 -> [13:00:00.1234], 3 -> [14:00:00.3]}",
+            )
+
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        mc_ansi_arr = spark.sql(
+            """
+            SELECT typeof(m), CAST(m AS STRING)
+            FROM (
+                SELECT map_concat(
+                    map(1, array('12:00:00.123')),
+                    map(2, array(CAST('13:00:00.20' AS TIME(2))))
+                ) AS m
+            )
+            """
+        ).first()
+        assert tuple(mc_ansi_arr) == ("map<int,array<time(2)>>", "{1 -> [12:00:00.12], 2 -> [13:00:00.2]}")
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql("SELECT map_concat(map(1, 1), map(2, 'x'))").collect()
+
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        mc_nonansi_int_str = spark.sql(
+            "SELECT typeof(m), CAST(m AS STRING) FROM (SELECT map_concat(map(1, 1), map(2, 'x')) AS m)"
+        ).first()
+        assert tuple(mc_nonansi_int_str) == ("map<int,string>", "{1 -> 1, 2 -> x}")
+
+        # Scalar map_concat evaluated across multiple rows and array_insert padding/middle/NULL paths.
+        multi_mc = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT id, CAST(map_concat(
+                    map(1, array(CAST('12:00:00.10' AS TIME(2)))),
+                    map(2, array(CAST('13:00:00.20' AS TIME(2))))
+                ) AS STRING)
+                FROM range(3)
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert multi_mc == [(i, "{1 -> [12:00:00.1], 2 -> [13:00:00.2]}") for i in range(3)]
+
+        ai_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT id, typeof(res), CAST(res AS STRING)
+                FROM (
+                    SELECT id, array_insert(a, p, e) AS res
+                    FROM VALUES
+                        (1, array(array(CAST('12:00:00.10' AS TIME(2)))), 3, array(CAST('13:00:00.20' AS TIME(2)))),
+                        (2, array(array(CAST('12:00:00.10' AS TIME(2)))), -3, array(CAST('13:00:00.20' AS TIME(2)))),
+                        (3, array(array(CAST('12:00:00.10' AS TIME(2))), array(CAST('14:00:00.30' AS TIME(2)))), 2, array(CAST('13:00:00.20' AS TIME(2)))),
+                        (4, array(array(CAST('12:00:00.10' AS TIME(2)))), 3, NULL),
+                        (5, NULL, 3, array(CAST('13:00:00.20' AS TIME(2))))
+                    AS t(id, a, p, e)
+                )
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert ai_rows == [
+            (1, "array<array<time(2)>>", "[[12:00:00.1], null, [13:00:00.2]]"),
+            (2, "array<array<time(2)>>", "[[13:00:00.2], null, [12:00:00.1]]"),
+            (3, "array<array<time(2)>>", "[[12:00:00.1], [13:00:00.2], [14:00:00.3]]"),
+            (4, "array<array<time(2)>>", "[[12:00:00.1], null, null]"),
+            (5, "array<array<time(2)>>", None),
+        ]
+
+        # 2. Duplicate-field STRUCT with TIME(p) across array_* and map_* without field corruption.
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        dup_ansi = spark.sql(
+            """
+            SELECT
+                CAST(map_concat(
+                    map(1, named_struct('a', CAST('12:34:56.12' AS TIME(2)), 'a', CAST('01:02:03.456' AS TIME(3)))),
+                    map(2, named_struct('a', CAST('02:03:04.1234' AS TIME(4)), 'a', CAST('05:06:07.89012' AS TIME(5))))
+                ) AS STRING),
+                CAST(map_concat(
+                    map(1, named_struct('a', CAST('12:34:56.12' AS TIME(2)), 'a', CAST('01:02:03.456' AS TIME(3)))),
+                    map(2, named_struct('a', '02:03:04.567', 'a', '05:06:07.8912'))
+                ) AS STRING),
+                CAST(map_concat(
+                    map(1, named_struct('a', CAST('12:00:00.10' AS TIME(2)), 'a', 1)),
+                    map(2, named_struct('a', CAST('13:00:00.1234' AS TIME(4)), 'a', 2L))
+                ) AS STRING)
+            """
+        ).first()
+        assert tuple(dup_ansi) == (
+            "{1 -> {12:34:56.12, 01:02:03.456}, 2 -> {02:03:04.1234, 05:06:07.89012}}",
+            "{1 -> {12:34:56.12, 01:02:03.456}, 2 -> {02:03:04.56, 05:06:07.891}}",
+            "{1 -> {12:00:00.1, 1}, 2 -> {13:00:00.1234, 2}}",
+        )
+
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        dup_nonansi = spark.sql(
+            """
+            SELECT
+                CAST(map_concat(
+                    map(1, named_struct('a', CAST('12:34:56.12' AS TIME(2)), 'a', CAST('01:02:03.456' AS TIME(3)))),
+                    map(2, named_struct('a', 'x', 'a', 'y'))
+                ) AS STRING),
+                CAST(map_concat(
+                    map(1, named_struct('a', CAST('12:00:00.10' AS TIME(2)), 'a', 1)),
+                    map(2, named_struct('a', '13:00:00', 'a', 2))
+                ) AS STRING)
+            """
+        ).first()
+        assert tuple(dup_nonansi) == (
+            "{1 -> {12:34:56.12, 01:02:03.456}, 2 -> {x, y}}",
+            "{1 -> {12:00:00.1, 1}, 2 -> {13:00:00, 2}}",
+        )
+
+        # 3. Non-ANSI and ANSI TIME -> STRING formatting and nested STRUCT<TIME> + STRUCT<STRING>.
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        nonansi_row = spark.sql(
+            """
+            SELECT
+                CAST(array(CAST(TIME '12:34:56.12' AS TIME(2)), 'hello') AS STRING),
+                CAST(map(1, CAST(TIME '12:34:56.12' AS TIME(2)), 2, 'hello') AS STRING),
+                typeof(arr_st), CAST(arr_st AS STRING),
+                typeof(case_st), CAST(case_st AS STRING),
+                typeof(if_st), CAST(if_st AS STRING),
+                typeof(coal_st), CAST(coal_st AS STRING)
+            FROM (
+                SELECT
+                    array(
+                        named_struct('t', CAST(TIME '12:34:56.12' AS TIME(2))),
+                        named_struct('t', 'hello')
+                    ) AS arr_st,
+                    CASE WHEN true THEN named_struct('t', CAST(TIME '12:34:56.12' AS TIME(2)))
+                         ELSE named_struct('t', 'hello') END AS case_st,
+                    IF(true, named_struct('t', CAST(TIME '12:34:56.12' AS TIME(2))),
+                       named_struct('t', 'hello')) AS if_st,
+                    coalesce(
+                        named_struct('t', CAST(TIME '12:34:56.12' AS TIME(2))),
+                        named_struct('t', 'hello')
+                    ) AS coal_st
+            )
+            """
+        ).first()
+        assert tuple(nonansi_row) == (
+            "[12:34:56.12, hello]",
+            "{1 -> 12:34:56.12, 2 -> hello}",
+            "array<struct<t:string>>",
+            "[{12:34:56.12}, {hello}]",
+            "struct<t:string>",
+            "{12:34:56.12}",
+            "struct<t:string>",
+            "{12:34:56.12}",
+            "struct<t:string>",
+            "{12:34:56.12}",
+        )
+
+        union_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT id, typeof(s), CAST(s AS STRING)
+                FROM (
+                    SELECT 1 AS id, named_struct('t', CAST(TIME '12:34:56.12' AS TIME(2))) AS s
+                    UNION ALL
+                    SELECT 2 AS id, named_struct('t', 'hello') AS s
+                )
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert union_rows == [
+            (1, "struct<t:string>", "{12:34:56.12}"),
+            (2, "struct<t:string>", "{hello}"),
+        ]
+
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        ansi_row = spark.sql(
+            """
+            SELECT
+                typeof(arr_t), CAST(arr_t AS STRING),
+                typeof(arr_st), CAST(arr_st AS STRING),
+                typeof(case_st), CAST(case_st AS STRING),
+                typeof(map_k), CAST(map_k AS STRING),
+                typeof(coal_t), CAST(coal_t AS STRING)
+            FROM (
+                SELECT
+                    array(CAST(TIME '12:34:56.12' AS TIME(2)), '13:00:00.5') AS arr_t,
+                    array(
+                        named_struct('t', CAST(TIME '12:34:56.12' AS TIME(2))),
+                        named_struct('t', '13:00:00.5')
+                    ) AS arr_st,
+                    CASE WHEN true THEN named_struct('t', CAST(TIME '12:34:56.12' AS TIME(2)))
+                         ELSE named_struct('t', '13:00:00.5') END AS case_st,
+                    map(CAST(TIME '12:34:56.12' AS TIME(2)), 1, '13:00:00', 2) AS map_k,
+                    coalesce(CAST(TIME '12:34:56.12' AS TIME(2)), '13:00:00.5') AS coal_t
+            )
+            """
+        ).first()
+        assert tuple(ansi_row) == (
+            "array<time(2)>",
+            "[12:34:56.12, 13:00:00.5]",
+            "array<struct<t:time(2)>>",
+            "[{12:34:56.12}, {13:00:00.5}]",
+            "struct<t:time(2)>",
+            "{12:34:56.12}",
+            "map<time(2),int>",
+            "{12:34:56.12 -> 1, 13:00:00 -> 2}",
+            "time(2)",
+            "12:34:56.12",
+        )
+        with pytest.raises(Exception, match=r"CAST_INVALID_INPUT.*TIME\(2\)"):
+            spark.sql("SELECT array(CAST('12:34:56.12' AS TIME(2)), 'hello')").collect()
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail duplicate-field struct widening in array_*/map_contains_key and Arrow LargeList/REE/Dictionary TIME coercion",
+)
+def test_duplicate_struct_array_ops_and_arrow_large_list_time_coercion(spark, tmp_path):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        dup_arr = spark.sql(
+            """
+            SELECT
+                CAST(array_except(
+                    array(named_struct('a', CAST('12:00:00' AS TIME(6)), 'a', CAST('13:00:00' AS TIME(6)))),
+                    array(named_struct('a', CAST('12:00:00' AS TIME(9)), 'a', CAST('13:00:00' AS TIME(9))))
+                ) AS STRING),
+                map_contains_key(
+                    map(named_struct('a', CAST('12:00:00.12' AS TIME(2)), 'a', CAST('13:00:00.345' AS TIME(3))), 1),
+                    named_struct('a', CAST('12:00:00.12' AS TIME(4)), 'a', CAST('13:00:00.345' AS TIME(5)))
+                ),
+                CAST(array_append(
+                    array(named_struct('a', CAST('12:00:00.10' AS TIME(2)), 'a', 1)),
+                    named_struct('a', CAST('13:00:00.1234' AS TIME(4)), 'a', 2L)
+                ) AS STRING),
+                CAST(array_prepend(
+                    array(named_struct('a', CAST('12:00:00.10' AS TIME(2)), 'a', 1)),
+                    named_struct('a', CAST('13:00:00.1234' AS TIME(4)), 'a', 2L)
+                ) AS STRING),
+                CAST(array_insert(
+                    array(named_struct('a', CAST('12:00:00.10' AS TIME(2)), 'a', 1)),
+                    3,
+                    named_struct('a', CAST('13:00:00.1234' AS TIME(4)), 'a', 2L)
+                ) AS STRING),
+                CAST(array_union(
+                    array(named_struct('a', CAST('12:00:00.10' AS TIME(2)), 'a', 1)),
+                    array(named_struct('a', CAST('13:00:00.1234' AS TIME(4)), 'a', 2L))
+                ) AS STRING)
+            """
+        ).first()
+        assert tuple(dup_arr) == (
+            "[]",
+            True,
+            "[{12:00:00.1, 1}, {13:00:00.1234, 2}]",
+            "[{13:00:00.1234, 2}, {12:00:00.1, 1}]",
+            "[{12:00:00.1, 1}, null, {13:00:00.1234, 2}]",
+            "[{12:00:00.1, 1}, {13:00:00.1234, 2}]",
+        )
+
+        # Arrow LargeList<LargeList<TIME(2)>> through array_insert padding and Dictionary/REE TIME -> STRING.
+        t2_field = pa.field("item", pa.time64("us"), nullable=True, metadata={b"SPARK::time::precision": b"2"})
+        inner_ll = pa.large_list(t2_field)
+        outer_ll = pa.large_list(inner_ll)
+        ll_arr = pa.array([[[43_200_100_000]]], type=outer_ll)
+        ll_elem = pa.array([[46_800_200_000]], type=inner_ll)
+        dict_t2 = pa.DictionaryArray.from_arrays(
+            pa.array([0], type=pa.int32()),
+            pa.array([45_296_120_000], type=pa.time64("us")),
+        )
+        ree_s = pa.StructArray.from_arrays(
+            [
+                pa.RunEndEncodedArray.from_arrays(
+                    pa.array([1], type=pa.int32()),
+                    pa.array(["bad"], type=pa.string()),
+                ),
+                pa.array([7], type=pa.int32()),
+            ],
+            fields=[
+                pa.field("r", pa.run_end_encoded(pa.int32(), pa.string()), nullable=False),
+                pa.field("x", pa.int32(), nullable=False),
+            ],
+        )
+        tbl = pa.table(
+            {
+                "ll": ll_arr,
+                "le": ll_elem,
+                "dt": dict_t2,
+                "rs": ree_s,
+            }
+        )
+        ipc_path = tmp_path / "large_list_and_ree_time.arrow"
+        with pa_ipc.new_file(ipc_path, tbl.schema) as writer:
+            writer.write_table(tbl)
+
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        arrow_row = (
+            spark.read.format("arrow")
+            .load(str(ipc_path))
+            .selectExpr(
+                "CAST(array_insert(ll, 3, le) AS STRING)",
+                "CAST(array(dt, 'hello') AS STRING)",
+                "CAST(TRY_CAST(rs AS STRUCT<r: TIME(2), x: BIGINT>) AS STRING)",
+            )
+            .first()
+        )
+        assert tuple(arrow_row) == (
+            "[[12:00:00.1], null, [13:00:00.2]]",
+            "[12:34:56.12, hello]",
+            "{null, 7}",
+        )
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)

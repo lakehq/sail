@@ -25,7 +25,8 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
-    case_result_type, cast_case_result_value, cast_nested_value, coerce_expr_to_target_field,
+    case_result_type_with_ansi, cast_case_result_value, cast_nested_value,
+    coerce_expr_to_target_field,
 };
 
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
@@ -639,9 +640,10 @@ pub(super) fn coerce_ansi_float_widening(
 pub(super) fn coerce_conditional_values(
     expression: expr::Expr,
     schema: &DFSchemaRef,
+    ansi_mode: bool,
 ) -> DataFusionResult<expr::Expr> {
     match expression {
-        expr::Expr::Case(case) => coerce_case_result_values(case, schema.as_ref()),
+        expr::Expr::Case(case) => coerce_case_result_values(case, schema.as_ref(), ansi_mode),
         // DataFusion simplifies its `coalesce` function to a CASE expression.
         expr::Expr::ScalarFunction(function) if function.name() == "coalesce" => {
             Ok(cast_nested_coalesce_arguments(function, schema.as_ref()))
@@ -656,6 +658,7 @@ pub(super) fn coerce_conditional_values(
 fn coerce_case_result_values(
     mut case: expr::Case,
     schema: &DFSchema,
+    ansi_mode: bool,
 ) -> DataFusionResult<expr::Expr> {
     // Leave values that are not typed yet, such as `grouping_id()`, to the analyzer.
     let Ok(then_fields) = case
@@ -680,7 +683,9 @@ fn coerce_case_result_values(
         .collect::<Vec<_>>();
     let else_type = else_field.as_ref().map(|f| f.data_type().clone());
     // The analyzer reports the error if there is no common type.
-    let Some(raw_common_type) = case_result_type(&then_types, else_type.as_ref()) else {
+    let Some(raw_common_type) =
+        case_result_type_with_ansi(&then_types, else_type.as_ref(), ansi_mode)
+    else {
         return Ok(expr::Expr::Case(case));
     };
     let branch_refs = then_fields
@@ -1595,15 +1600,18 @@ mod tests {
                 let Some(common_type) = case_result_type(std::slice::from_ref(first), Some(second))
                 else {
                     // The analyzer reports the error for values without a common type.
-                    assert_eq!(coerce_conditional_values(case.clone(), &schema)?, case);
+                    assert_eq!(
+                        coerce_conditional_values(case.clone(), &schema, true)?,
+                        case
+                    );
                     continue;
                 };
                 if !can_cast_types(first, &common_type) || !can_cast_types(second, &common_type) {
                     // The analyzer reports the same error for values that cannot be cast.
-                    assert!(coerce_conditional_values(case, &schema).is_err());
+                    assert!(coerce_conditional_values(case, &schema, true).is_err());
                     continue;
                 }
-                let case = coerce_conditional_values(case, &schema)?;
+                let case = coerce_conditional_values(case, &schema, true)?;
                 assert_eq!(
                     case.get_type(schema.as_ref())?,
                     common_type,
@@ -1614,7 +1622,10 @@ mod tests {
                     let cast = *data_type != common_type || common_type.is_nested();
                     assert_eq!(matches!(value, Expr::Cast(_)), cast, "{value}");
                 }
-                assert_eq!(coerce_conditional_values(case.clone(), &schema)?, case);
+                assert_eq!(
+                    coerce_conditional_values(case.clone(), &schema, true)?,
+                    case
+                );
             }
         }
         Ok(())
@@ -1648,8 +1659,11 @@ mod tests {
                 true,
             ),
         ])?;
-        let case =
-            coerce_conditional_values(when(col("c"), col("a")).otherwise(col("b"))?, &schema)?;
+        let case = coerce_conditional_values(
+            when(col("c"), col("a")).otherwise(col("b"))?,
+            &schema,
+            true,
+        )?;
         let DataType::List(item) = case.get_type(schema.as_ref())? else {
             return internal_err!("not a list");
         };
@@ -1661,7 +1675,7 @@ mod tests {
         assert_eq!(fields[1].data_type(), &DataType::Int64);
         // NULL values are cast to the common type by the analyzer.
         let case = when(col("c"), lit(ScalarValue::Null)).otherwise(col("b"))?;
-        let case = coerce_conditional_values(case, &schema)?;
+        let case = coerce_conditional_values(case, &schema, true)?;
         assert_eq!(values(&case)?[0], &lit(ScalarValue::Null));
         Ok(())
     }
@@ -1680,15 +1694,21 @@ mod tests {
             _ => internal_err!("not a function: {expr}"),
         };
         let expr = ScalarUDF::from(CoalesceFunc::new()).call(vec![col("a"), col("b"), col("c2")]);
-        let expr = coerce_conditional_values(expr, &schema)?;
+        let expr = coerce_conditional_values(expr, &schema, true)?;
         let args = arguments(&expr)?;
         // The analyzer casts the argument whose type differs from the coerced type.
         assert!(matches!(args[0], Expr::Cast(_)));
         assert!(matches!(args[1], Expr::Cast(_)));
         assert_eq!(args[2], col("c2"));
-        assert_eq!(coerce_conditional_values(expr.clone(), &schema)?, expr);
+        assert_eq!(
+            coerce_conditional_values(expr.clone(), &schema, true)?,
+            expr
+        );
         let expr = ScalarUDF::from(CoalesceFunc::new()).call(vec![col("d"), lit(1)]);
-        assert_eq!(coerce_conditional_values(expr.clone(), &schema)?, expr);
+        assert_eq!(
+            coerce_conditional_values(expr.clone(), &schema, true)?,
+            expr
+        );
         Ok(())
     }
 }

@@ -449,6 +449,41 @@ pub enum StructMatchMode {
     Coercion,
 }
 
+/// Returns `true` when two list container types use different Arrow list shells (e.g. `List` vs
+/// `LargeList`, `ListView`, `LargeListView`, or `FixedSizeList`), in which case `arrow-cast`
+/// handles nested struct conversions directly rather than DataFusion's `nested_struct::cast_column`.
+pub fn is_cross_shell_list_pair(source: &DataType, target: &DataType) -> bool {
+    !matches!(
+        (source, target),
+        (DataType::List(_), DataType::List(_))
+            | (DataType::LargeList(_), DataType::LargeList(_))
+            | (DataType::ListView(_), DataType::ListView(_))
+            | (DataType::LargeListView(_), DataType::LargeListView(_))
+            | (DataType::FixedSizeList(_, _), DataType::FixedSizeList(_, _))
+    )
+}
+
+/// Returns `true` when `arrow-cast`'s unaligned positional struct fallback applies inside
+/// `(source -> target)` (either inherited from an enclosing container or triggered by `Union`,
+/// `RunEndEncoded`, or an asymmetric `Dictionary` boundary).
+pub fn allows_arrow_positional_struct_fallback(
+    source: &DataType,
+    target: &DataType,
+    inherited: bool,
+) -> bool {
+    inherited
+        || matches!(
+            source,
+            DataType::RunEndEncoded(_, _) | DataType::Union(_, _)
+        )
+        || matches!(
+            target,
+            DataType::RunEndEncoded(_, _) | DataType::Union(_, _)
+        )
+        || (matches!(source, DataType::Dictionary(_, _))
+            != matches!(target, DataType::Dictionary(_, _)))
+}
+
 impl StructMatchMode {
     /// Returns `true` when struct fields should be matched positionally rather than by name.
     ///

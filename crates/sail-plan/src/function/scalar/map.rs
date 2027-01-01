@@ -1,46 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::compute::can_cast_types;
-use datafusion::arrow::datatypes::{DataType, Field, Fields};
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
-use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit, when};
-use datafusion_functions::core::get_field;
-use sail_common_datafusion::data_type::{
-    has_aligned_field_names, has_unique_field_names, list_element_field,
-    struct_names_same_unique_set, unwrap_dictionary_and_ree,
-};
+use datafusion_expr::{ExprSchemable, ScalarUDF, expr, lit, when};
+use sail_common_datafusion::data_type::{list_element_field, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerced_type_field,
-    data_type_contains_time, field_has_type_metadata, fields_have_same_logical_type,
-    widen_mixed_time_arguments,
+    data_type_contains_time, fields_have_same_logical_type, widen_mixed_time_arguments,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    comparison_coercion, time_coercion,
+    comparison_coercion, set_operation_coercion,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
-use sail_function::scalar::array::array_transform::ArrayTransform;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
+use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::{MapFromArrays, MapFromEntries};
 use sail_function::scalar::map::map_keys::MapKeys;
 use sail_function::scalar::map::str_to_map::StrToMap;
-use sail_function::scalar::map::transform_keys::TransformKeys;
-use sail_function::scalar::map::transform_values::TransformValues;
-use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
-use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::r#struct::struct_rename::can_cast_struct_for_coercion;
 
 use super::array::widen_time_array_element;
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
-    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
+    TimeStringCoercion, cast_expr_preserving_structs, coerce_time_values,
+    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values, widen_time_types,
 };
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -60,7 +49,8 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .iter()
         .map(|[key, value]| (key.clone(), value.clone()))
         .unzip();
-    let (keys, values) = if input.function_context.plan_config.ansi_mode {
+    let ansi_mode = input.function_context.plan_config.ansi_mode;
+    let (keys, values) = if ansi_mode {
         (
             coerce_ansi_map_strings(keys, schema)?,
             coerce_ansi_map_strings(values, schema)?,
@@ -71,6 +61,8 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let timezone = &input.function_context.plan_config.session_timezone;
     let keys = coerce_timestamp_ntz_values(keys, schema, timezone)?;
     let values = coerce_timestamp_ntz_values(values, schema, timezone)?;
+    let keys = coerce_time_values(keys, schema, ansi_mode)?;
+    let values = coerce_time_values(values, schema, ansi_mode)?;
     let keys = widen_mixed_time_arguments(keys, schema);
     let values = widen_mixed_time_arguments(values, schema);
 
@@ -192,487 +184,106 @@ fn map_keys_expr(map: expr::Expr) -> expr::Expr {
     ScalarUDF::from(MapKeys::new()).call(vec![map])
 }
 
-/// Computes Spark's `findWiderTypeForTwo` for `map_concat` when at least one side contains
-/// `TIME(0..9)`:
-/// - Non-ANSI mode promotes `STRING + TIME(p)` to `STRING`.
-/// - ANSI mode promotes `STRING + TIME(p)` to `TIME(p)`, except on direct `Map` keys where
-///   `Cast.forceNullable(StringType, TimeType) == true` rejects the coercion.
-fn wider_map_concat_time_type(
-    left: &DataType,
-    right: &DataType,
-    ansi_mode: bool,
-) -> Option<DataType> {
-    let l = unwrap_dictionary_and_ree(left);
-    let r = unwrap_dictionary_and_ree(right);
-    if l == r {
-        return Some(l.clone());
-    }
-    if l.is_null() {
-        return Some(r.clone());
-    }
-    if r.is_null() {
-        return Some(l.clone());
-    }
-    match (l, r) {
-        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
-            time_coercion(l, r)
-        }
-        (s, t @ (DataType::Time32(_) | DataType::Time64(_)))
-        | (t @ (DataType::Time32(_) | DataType::Time64(_)), s)
-            if s.is_string() =>
-        {
-            Some(if ansi_mode { t.clone() } else { s.clone() })
-        }
-        (l_list, r_list)
-            if let (Some(lf), Some(rf)) =
-                (list_element_field(l_list), list_element_field(r_list)) =>
-        {
-            if let (DataType::FixedSizeList(_, ls), DataType::FixedSizeList(_, rs)) =
-                (l_list, r_list)
-                && ls != rs
-            {
-                return None;
-            }
-            let elem = wider_map_concat_time_type(lf.data_type(), rf.data_type(), ansi_mode)?;
-            let force_null =
-                ansi_mode && (lf.data_type().is_string() != rf.data_type().is_string());
-            let field = Arc::new(Field::new(
-                lf.name(),
-                elem,
-                lf.is_nullable() || rf.is_nullable() || force_null,
-            ));
-            Some(match (l_list, r_list) {
-                (DataType::LargeList(_), _) | (_, DataType::LargeList(_)) => {
-                    DataType::LargeList(field)
-                }
-                (DataType::LargeListView(_), _) | (_, DataType::LargeListView(_)) => {
-                    DataType::LargeListView(field)
-                }
-                (DataType::ListView(_), DataType::ListView(_)) => DataType::ListView(field),
-                (DataType::FixedSizeList(_, sz), DataType::FixedSizeList(_, _)) => {
-                    DataType::FixedSizeList(field, *sz)
-                }
-                _ => DataType::List(field),
-            })
-        }
-        (DataType::Struct(lf), DataType::Struct(rf))
-            if lf.len() == rf.len()
-                && (has_aligned_field_names(lf, rf) || struct_names_same_unique_set(lf, rf)) =>
-        {
-            let aligned = has_aligned_field_names(lf, rf);
-            let fields = lf
-                .iter()
-                .enumerate()
-                .map(|(i, l_child)| {
-                    let r_child = if aligned {
-                        rf.get(i)?
-                    } else {
-                        rf.iter().find(|r| r.name() == l_child.name())?
-                    };
-                    let dt = wider_map_concat_time_type(
-                        l_child.data_type(),
-                        r_child.data_type(),
-                        ansi_mode,
-                    )?;
-                    let force_null = ansi_mode
-                        && (l_child.data_type().is_string() != r_child.data_type().is_string());
-                    Some(Arc::new(Field::new(
-                        l_child.name(),
-                        dt,
-                        l_child.is_nullable() || r_child.is_nullable() || force_null,
-                    )))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            Some(DataType::Struct(fields.into()))
-        }
-        (DataType::Map(le, l_sorted), DataType::Map(re, r_sorted)) => {
-            let (DataType::Struct(lkv), DataType::Struct(rkv)) = (le.data_type(), re.data_type())
-            else {
-                return None;
-            };
-            let ([lk, lv], [rk, rv]) = (lkv.as_ref(), rkv.as_ref()) else {
-                return None;
-            };
-            let k = wider_map_concat_time_type(lk.data_type(), rk.data_type(), ansi_mode)?;
-            if ansi_mode
-                && matches!(
-                    unwrap_dictionary_and_ree(&k),
-                    DataType::Time32(_) | DataType::Time64(_)
-                )
-                && (unwrap_dictionary_and_ree(lk.data_type()).is_string()
-                    || unwrap_dictionary_and_ree(rk.data_type()).is_string())
-            {
-                return None;
-            }
-            let v = wider_map_concat_time_type(lv.data_type(), rv.data_type(), ansi_mode)?;
-            let val_force_null =
-                ansi_mode && (lv.data_type().is_string() != rv.data_type().is_string());
-            let entries = Field::new(
-                le.name(),
-                DataType::Struct(
-                    vec![
-                        Arc::new(Field::new(lk.name(), k, false)),
-                        Arc::new(Field::new(
-                            lv.name(),
-                            v,
-                            lv.is_nullable() || rv.is_nullable() || val_force_null,
-                        )),
-                    ]
-                    .into(),
-                ),
-                false,
-            );
-            Some(DataType::Map(Arc::new(entries), *l_sorted && *r_sorted))
-        }
-        _ if !data_type_contains_time(l) && !data_type_contains_time(r) => {
-            if !ansi_mode
-                && (l.is_string() || r.is_string())
-                && !l.is_nested()
-                && !r.is_nested()
-                && !matches!(
-                    l,
-                    DataType::Boolean
-                        | DataType::Binary
-                        | DataType::LargeBinary
-                        | DataType::BinaryView
-                )
-                && !matches!(
-                    r,
-                    DataType::Boolean
-                        | DataType::Binary
-                        | DataType::LargeBinary
-                        | DataType::BinaryView
-                )
-            {
-                Some(DataType::Utf8)
-            } else {
-                comparison_coercion(l, r)
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Rewrites `TIME -> STRING` leaves inside `expr` using Spark's `ToUtf8` family so
-/// non-ANSI `map_concat` formats `TIME(0..9)` without Arrow's 3-digit fractional zero padding.
-fn rewrite_time_to_string_cast(
-    expr: &expr::Expr,
-    source_type: &DataType,
-    source_nullable: bool,
-    target_type: &DataType,
-    depth: usize,
-) -> PlanResult<Option<expr::Expr>> {
-    if !data_type_contains_time(source_type) {
-        return Ok(None);
-    }
-    let source_leaf = unwrap_dictionary_and_ree(source_type);
-    let target_leaf = unwrap_dictionary_and_ree(target_type);
-    let unpacked = || {
-        if source_type == source_leaf {
-            expr.clone()
-        } else {
-            cast(expr.clone(), source_leaf.clone())
-        }
-    };
-    let rewritten = match (source_leaf, target_leaf) {
-        (
-            DataType::Time32(_) | DataType::Time64(_),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        ) => {
-            let udf = match target_leaf {
-                DataType::LargeUtf8 => ScalarUDF::from(ToLargeUtf8::new()),
-                DataType::Utf8View => ScalarUDF::from(ToUtf8View::new()),
-                _ => ScalarUDF::from(ToUtf8::new()),
-            };
-            udf.call(vec![unpacked()])
-        }
-        (s_list, t_list)
-            if let (Some(sf), Some(tf)) =
-                (list_element_field(s_list), list_element_field(t_list)) =>
-        {
-            let param_name = format!("__sail_map_concat_elem_{depth}");
-            let param_expr = expr::Expr::LambdaVariable(LambdaVariable::new(
-                param_name.clone(),
-                Some(Arc::clone(sf)),
-            ));
-            let Some(body) = rewrite_time_to_string_cast(
-                &param_expr,
-                sf.data_type(),
-                sf.is_nullable(),
-                tf.data_type(),
-                depth + 1,
-            )?
-            else {
-                return Ok(None);
-            };
-            let list_expr = match s_list {
-                DataType::List(_) | DataType::LargeList(_) => unpacked(),
-                DataType::LargeListView(_) => cast(unpacked(), DataType::LargeList(Arc::clone(sf))),
-                _ => cast(unpacked(), DataType::List(Arc::clone(sf))),
-            };
-            expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
-                Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
-                vec![
-                    list_expr,
-                    expr::Expr::Lambda(Lambda::new(vec![param_name], body)),
-                ],
-            ))
-        }
-        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => {
-            let unpacked_val = unpacked();
-            let by_name = !has_aligned_field_names(sf, tf) && struct_names_same_unique_set(sf, tf);
-            let (extract_base, extract_names) = if by_name || has_unique_field_names(sf) {
-                let names = sf.iter().map(|f| f.name().clone()).collect::<Vec<_>>();
-                (unpacked_val.clone(), names)
-            } else {
-                let unique_names = (0..sf.len())
-                    .map(|idx| format!("__sail_map_concat_field_{depth}_{idx}"))
-                    .collect::<Vec<_>>();
-                let unique_fields = sf
-                    .iter()
-                    .zip(&unique_names)
-                    .map(|(f, name)| Arc::new(f.as_ref().clone().with_name(name)))
-                    .collect::<Vec<_>>();
-                let renamed = ScalarUDF::from(StructRename::new(DataType::Struct(Fields::from(
-                    unique_fields,
-                ))))
-                .call(vec![unpacked_val.clone()]);
-                (renamed, unique_names)
-            };
-            let targets_by_name: HashMap<&str, _> = if by_name {
-                tf.iter().map(|f| (f.name().as_str(), f)).collect()
-            } else {
-                HashMap::new()
-            };
-            let mut changed = false;
-            let mut children = Vec::with_capacity(sf.len());
-            for (idx, (field, extract_name)) in sf.iter().zip(&extract_names).enumerate() {
-                let child = get_field().call(vec![extract_base.clone(), lit(extract_name.clone())]);
-                let matched_target = if by_name {
-                    targets_by_name.get(field.name().as_str()).copied()
-                } else {
-                    tf.get(idx)
-                };
-                let rewritten = match matched_target {
-                    Some(target_field) => rewrite_time_to_string_cast(
-                        &child,
-                        field.data_type(),
-                        field.is_nullable(),
-                        target_field.data_type(),
-                        depth + 1,
-                    )?,
-                    None => None,
-                };
-                changed |= rewritten.is_some();
-                children.push(rewritten.unwrap_or(child));
-            }
-            if !changed {
-                return Ok(None);
-            }
-            let names = sf.iter().map(|f| f.name().clone()).collect();
-            let rebuilt = ScalarUDF::from(StructFromFields::new(names)).call(children);
-            if source_nullable {
-                when(unpacked_val.is_null(), lit(ScalarValue::Null)).otherwise(rebuilt)?
-            } else {
-                rebuilt
-            }
-        }
-        (DataType::Map(se, _), DataType::Map(te, _)) => {
-            let (DataType::Struct(skv), DataType::Struct(tkv)) = (se.data_type(), te.data_type())
-            else {
-                return Ok(None);
-            };
-            let ([sk, sv], [tk, tv]) = (skv.as_ref(), tkv.as_ref()) else {
-                return Ok(None);
-            };
-            let key_param = format!("__sail_map_concat_k_{depth}");
-            let val_param = format!("__sail_map_concat_v_{depth}");
-            let key_expr = expr::Expr::LambdaVariable(LambdaVariable::new(
-                key_param.clone(),
-                Some(Arc::clone(sk)),
-            ));
-            let val_expr = expr::Expr::LambdaVariable(LambdaVariable::new(
-                val_param.clone(),
-                Some(Arc::clone(sv)),
-            ));
-            let key_body = rewrite_time_to_string_cast(
-                &key_expr,
-                sk.data_type(),
-                sk.is_nullable(),
-                tk.data_type(),
-                depth + 1,
-            )?;
-            let val_body = rewrite_time_to_string_cast(
-                &val_expr,
-                sv.data_type(),
-                sv.is_nullable(),
-                tv.data_type(),
-                depth + 1,
-            )?;
-            if key_body.is_none() && val_body.is_none() {
-                return Ok(None);
-            }
-            let mut map_expr = unpacked();
-            if let Some(val_body) = val_body {
-                map_expr = expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
-                    Arc::new(HigherOrderUDF::new_from_impl(TransformValues::new())),
-                    vec![
-                        map_expr,
-                        expr::Expr::Lambda(Lambda::new(
-                            vec![key_param.clone(), val_param.clone()],
-                            val_body,
-                        )),
-                    ],
-                ));
-            }
-            if let Some(key_body) = key_body {
-                map_expr = expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
-                    Arc::new(HigherOrderUDF::new_from_impl(
-                        TransformKeys::new_preserving_duplicates(),
-                    )),
-                    vec![
-                        map_expr,
-                        expr::Expr::Lambda(Lambda::new(vec![key_param, val_param], key_body)),
-                    ],
-                ));
-            }
-            map_expr
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(rewritten))
+fn map_concat_diff_types_err() -> PlanError {
+    PlanError::analysis(
+        "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input to `map_concat` should all be the same type.",
+    )
 }
 
 fn concat_map_lists_preserving_metadata(
     lists: Vec<expr::Expr>,
     schema: &DFSchemaRef,
     ansi_mode: bool,
+    session_timezone: &str,
     is_key: bool,
 ) -> PlanResult<expr::Expr> {
     let fields = lists
         .iter()
         .map(|list| list.to_field(schema.as_ref()).map(|(_, f)| f))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut elem_fields: Vec<&Field> = Vec::with_capacity(fields.len());
+    let mut use_large_list = false;
+    for f in &fields {
+        let dt = unwrap_dictionary_and_ree(f.data_type());
+        if matches!(dt, DataType::LargeList(_) | DataType::LargeListView(_)) {
+            use_large_list = true;
+        }
+        let Some(elem) = list_element_field(dt) else {
+            return Err(map_concat_diff_types_err());
+        };
+        elem_fields.push(elem.as_ref());
+    }
     let any_time = fields
         .iter()
         .any(|f| data_type_contains_time(f.data_type()));
-    let lists = if any_time {
-        let mut elem_fields: Vec<&Field> = Vec::with_capacity(fields.len());
-        let mut use_large_list = false;
-        for f in &fields {
-            if f.data_type().is_null() {
-                continue;
+    let needs_unification = any_time || {
+        let mut non_null = elem_fields.iter().filter(|f| !f.data_type().is_null());
+        non_null.next().is_some_and(|first| {
+            non_null.any(|f| !f.data_type().equals_datatype(first.data_type()))
+        })
+    };
+    let lists = if needs_unification {
+        let string_mode = if ansi_mode {
+            TimeStringCoercion::PromoteToTime {
+                reject_nullable_map_key: true,
             }
-            let dt = unwrap_dictionary_and_ree(f.data_type());
-            if matches!(dt, DataType::LargeList(_) | DataType::LargeListView(_)) {
-                use_large_list = true;
-            }
-            let Some(elem) = list_element_field(dt) else {
-                return Err(PlanError::analysis(
-                    "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input to `map_concat` should all be \
-                     the same type.",
-                ));
-            };
-            elem_fields.push(elem.as_ref());
-        }
-        if let Some(common_elem_dt) = elem_fields
+        } else {
+            TimeStringCoercion::PromoteToString
+        };
+        let common_elem_dt = elem_fields
             .iter()
             .try_fold(None::<DataType>, |acc, f| match acc {
                 None => Some(Some(f.data_type().clone())),
-                Some(prev) => wider_map_concat_time_type(&prev, f.data_type(), ansi_mode).map(Some),
+                Some(prev) if any_time => {
+                    widen_time_types(&prev, f.data_type(), string_mode).map(Some)
+                }
+                Some(prev) => {
+                    set_operation_coercion(&prev, f.data_type(), ansi_mode, session_timezone)
+                        .map(Some)
+                }
             })
             .flatten()
+            .ok_or_else(map_concat_diff_types_err)?;
+        if any_time
+            && is_key
+            && ansi_mode
+            && matches!(
+                unwrap_dictionary_and_ree(&common_elem_dt),
+                DataType::Time32(_) | DataType::Time64(_)
+            )
+            && elem_fields
+                .iter()
+                .any(|f| unwrap_dictionary_and_ree(f.data_type()).is_string())
         {
-            if is_key
-                && ansi_mode
-                && matches!(
-                    unwrap_dictionary_and_ree(&common_elem_dt),
-                    DataType::Time32(_) | DataType::Time64(_)
-                )
-                && elem_fields
-                    .iter()
-                    .any(|f| unwrap_dictionary_and_ree(f.data_type()).is_string())
-            {
-                return Err(PlanError::analysis(
-                    "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input to `map_concat` should all be \
-                     the same type.",
-                ));
-            }
-            let elem_nullable = !is_key || elem_fields.iter().any(|f| f.is_nullable());
-            let target_elem = coerced_type_field(
-                &Field::new("item", common_elem_dt, elem_nullable),
-                &elem_fields,
-            )?;
-            let target_list_dt = if use_large_list {
-                DataType::LargeList(Arc::new(target_elem))
-            } else {
-                DataType::List(Arc::new(target_elem))
-            };
-            lists
-                .into_iter()
-                .zip(fields.iter())
-                .map(|(list, f)| {
-                    if f.data_type().is_null() || f.data_type() == &target_list_dt {
-                        return Ok(list);
-                    }
-                    let list = if !ansi_mode
-                        && let Some(rewritten) = rewrite_time_to_string_cast(
-                            &list,
-                            f.data_type(),
-                            f.is_nullable(),
-                            &target_list_dt,
-                            0,
-                        )? {
-                        rewritten
-                    } else {
-                        list
-                    };
-                    let (_, cur_field) = list.to_field(schema.as_ref())?;
-                    if cur_field.data_type() != &target_list_dt
-                        && can_cast_types(cur_field.data_type(), &target_list_dt)
-                    {
-                        Ok(cast(list, target_list_dt.clone()))
-                    } else {
-                        Ok(list)
-                    }
-                })
-                .collect::<PlanResult<Vec<_>>>()?
-        } else {
-            return Err(PlanError::analysis(
-                "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input to `map_concat` should all be \
-                 the same type.",
-            ));
+            return Err(map_concat_diff_types_err());
         }
+        let elem_nullable = !is_key || elem_fields.iter().any(|f| f.is_nullable());
+        let target_elem = coerced_type_field(
+            &Field::new("item", common_elem_dt, elem_nullable),
+            &elem_fields,
+        )?;
+        let target_list_dt = if use_large_list {
+            DataType::LargeList(Arc::new(target_elem))
+        } else {
+            DataType::List(Arc::new(target_elem))
+        };
+        lists
+            .into_iter()
+            .zip(fields.iter())
+            .map(|(list, f)| {
+                if f.data_type() == &target_list_dt
+                    || !can_cast_struct_for_coercion(f.data_type(), &target_list_dt)
+                {
+                    Ok(list)
+                } else {
+                    cast_expr_preserving_structs(list, target_list_dt.clone(), schema.as_ref())
+                }
+            })
+            .collect::<PlanResult<Vec<_>>>()?
     } else {
         lists
     };
-    let concatenated = expr_fn::array_concat(lists);
-    let post_fields = if any_time {
-        match &concatenated {
-            expr::Expr::ScalarFunction(sf) => sf
-                .args
-                .iter()
-                .map(|list| list.to_field(schema.as_ref()).map(|(_, f)| f))
-                .collect::<Result<Vec<_>, _>>()?,
-            _ => fields,
-        }
-    } else {
-        fields
-    };
-    if !post_fields
-        .iter()
-        .any(|f| field_has_type_metadata(f.as_ref()))
-    {
-        return Ok(concatenated);
-    }
-    let post_refs: Vec<&Field> = post_fields.iter().map(AsRef::as_ref).collect();
-    let (_, concat_field) = concatenated.to_field(schema.as_ref())?;
-    let target_field = coerced_type_field(concat_field.as_ref(), &post_refs)?;
-    if target_field.data_type() == concat_field.data_type() {
-        Ok(concatenated)
-    } else {
-        Ok(cast(concatenated, target_field.data_type().clone()))
-    }
+    Ok(ScalarUDF::from(Concat::new()).call(lists))
 }
 
 fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -699,12 +310,19 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .unzip();
 
     let ansi_mode = input.function_context.plan_config.ansi_mode;
-    let keys =
-        concat_map_lists_preserving_metadata(keys, input.function_context.schema, ansi_mode, true)?;
+    let session_timezone = input.function_context.plan_config.session_timezone_label();
+    let keys = concat_map_lists_preserving_metadata(
+        keys,
+        input.function_context.schema,
+        ansi_mode,
+        &session_timezone,
+        true,
+    )?;
     let values = concat_map_lists_preserving_metadata(
         values,
         input.function_context.schema,
         ansi_mode,
+        &session_timezone,
         false,
     )?;
     let last_value_wins =

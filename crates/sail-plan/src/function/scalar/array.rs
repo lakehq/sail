@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::functions::expr_fn::nvl;
 use datafusion::functions_nested::expr_fn;
@@ -14,16 +13,10 @@ use datafusion_expr::{
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
-use sail_common_datafusion::data_type::{
-    has_aligned_field_names, list_element_field, struct_names_same_unique_set,
-    unwrap_dictionary_and_ree,
-};
+use sail_common_datafusion::data_type::{list_element_field, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{
-    cast_expr_to_field, coerced_type_field, data_type_contains_time, field_has_type_metadata,
-    field_with_type_metadata, widen_mixed_time_arguments,
-};
-use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    comparison_coercion, time_coercion,
+    coerced_type_field, data_type_contains_time, field_has_type_metadata, field_with_type_metadata,
+    widen_mixed_time_arguments,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_compact::ArrayCompact;
@@ -34,19 +27,24 @@ use sail_function::scalar::array::array_position::ArrayPosition;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::array::shuffle::Shuffle;
+use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::string::btrim::BTrimFunc;
+use sail_function::scalar::r#struct::struct_rename::can_cast_struct_for_coercion;
+use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use sail_python_udf::udf::expr_contains_python_udf;
 
 use super::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
+    TimeStringCoercion, cast_expr_preserving_structs, coerce_time_values,
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, coerce_timestamp_ntz_values,
+    widen_time_types,
 };
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -79,11 +77,16 @@ fn array_repeat_with_nullable_element(
 ) -> PlanResult<expr::Expr> {
     let element_type = make_nullable_array_type(&element.get_type(schema.as_ref())?);
     // A CASE without ELSE keeps the value but makes DataFusion plan it as nullable.
-    let nullable_element = when(lit(true), cast(element, element_type)).end()?;
-    Ok(cast(
+    let nullable_element = when(
+        lit(true),
+        cast_expr_preserving_structs(element, element_type, schema.as_ref())?,
+    )
+    .end()?;
+    cast_expr_preserving_structs(
         expr_fn::array_repeat(nullable_element, count),
         output_type,
-    ))
+        schema.as_ref(),
+    )
 }
 
 fn array_compact(array: expr::Expr) -> expr::Expr {
@@ -124,10 +127,11 @@ fn slice_expr(
     let start = cast(start, DataType::Int64);
     let length = cast(length, DataType::Int64);
     let end = start.clone() + length - lit(1_i64);
-    Ok(cast(
+    cast_expr_preserving_structs(
         expr_fn::array_slice(array, start, end, None),
         output_type,
-    ))
+        schema.as_ref(),
+    )
 }
 
 fn sort_array(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -173,7 +177,11 @@ fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (array, element) = widen_time_array_element(array, element, schema, "array_append")?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &element, schema)?;
-    let appended = cast(expr_fn::array_append(array_input, element), output_type);
+    let appended = cast_expr_preserving_structs(
+        expr_fn::array_append(array_input, element),
+        output_type,
+        schema.as_ref(),
+    )?;
     Ok(when(array.is_not_null(), appended).end()?)
 }
 
@@ -189,7 +197,11 @@ fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (array, element) = widen_time_array_element(array, element, schema, "array_prepend")?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &element, schema)?;
-    let prepended = cast(expr_fn::array_prepend(element, array_input), output_type);
+    let prepended = cast_expr_preserving_structs(
+        expr_fn::array_prepend(element, array_input),
+        output_type,
+        schema.as_ref(),
+    )?;
     Ok(when(array.is_not_null(), prepended).end()?)
 }
 
@@ -220,7 +232,8 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (array, value) = widen_time_array_element(array, value, schema, "array_insert")?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &value, schema)?;
-    let array_input = cast(array_input, output_type.clone());
+    let array_input =
+        cast_expr_preserving_structs(array_input, output_type.clone(), schema.as_ref())?;
     let array_len = cast(expr_fn::array_length(array.clone()), DataType::Int64);
 
     let pos_from_zero = when(position.clone().gt(lit(0)), position.clone() - lit(1))
@@ -230,19 +243,26 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         )
         .end()?;
 
-    let zero_index_error = cast(ScalarUDF::from(RaiseError::new()).call(vec![lit(
-        "array_insert: the index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1)"
-    )]), output_type.clone());
+    let zero_index_error = cast_expr_preserving_structs(
+        ScalarUDF::from(RaiseError::new()).call(vec![lit(
+            "array_insert: the index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1)"
+        )]),
+        output_type.clone(),
+        schema.as_ref(),
+    )?;
 
-    let cast_out = |branch: expr::Expr| cast(branch, output_type.clone());
+    let concat_lists = |lists: Vec<expr::Expr>| ScalarUDF::from(Concat::new()).call(lists);
+    let cast_out = |branch: expr::Expr| {
+        cast_expr_preserving_structs(branch, output_type.clone(), schema.as_ref())
+    };
     Ok(when(
         array.clone().is_null(),
-        cast(array.clone(), output_type.clone()),
+        cast_expr_preserving_structs(array.clone(), output_type.clone(), schema.as_ref())?,
     )
     .when(pos_from_zero.clone().is_null(), zero_index_error)
     .when(
         pos_from_zero.clone().lt(lit(0)),
-        cast_out(expr_fn::array_concat(vec![
+        cast_out(concat_lists(vec![
             array_repeat_with_nullable_element(value.clone(), lit(1), output_type.clone(), schema)?,
             array_repeat_with_nullable_element(
                 lit(ScalarValue::Null),
@@ -251,17 +271,17 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                 schema,
             )?,
             array_input.clone(),
-        ])),
+        ]))?,
     )
     .when(
         pos_from_zero.clone().eq(lit(0)),
-        cast_out(expr_fn::array_prepend(value.clone(), array_input.clone())),
+        cast_out(expr_fn::array_prepend(value.clone(), array_input.clone()))?,
     )
     .when(
         pos_from_zero
             .clone()
             .between(lit(1), array_len.clone() - lit(1)),
-        cast_out(expr_fn::array_concat(vec![
+        cast_out(concat_lists(vec![
             expr_fn::array_slice(array_input.clone(), lit(1), pos_from_zero.clone(), None),
             array_repeat_with_nullable_element(value.clone(), lit(1), output_type.clone(), schema)?,
             expr_fn::array_slice(
@@ -270,15 +290,15 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                 array_len.clone(),
                 None,
             ),
-        ])),
+        ]))?,
     )
     .when(
         pos_from_zero.clone().eq(array_len.clone()),
-        cast_out(expr_fn::array_append(array_input.clone(), value.clone())),
+        cast_out(expr_fn::array_append(array_input.clone(), value.clone()))?,
     )
     .when(
         pos_from_zero.clone().gt(array_len.clone()),
-        cast_out(expr_fn::array_concat(vec![
+        cast_out(concat_lists(vec![
             array_input,
             array_repeat_with_nullable_element(
                 lit(ScalarValue::Null),
@@ -287,7 +307,7 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                 schema,
             )?,
             array_repeat_with_nullable_element(value, lit(1), output_type.clone(), schema)?,
-        ])),
+        ]))?,
     )
     .end()?)
 }
@@ -494,116 +514,6 @@ fn sequence(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     ))
 }
 
-/// Widens two data types strictly across `TIME(0..9)` precisions (and matching container
-/// structures / `Null`), never coercing `STRING` or incompatible types into `TIME`.
-pub(super) fn widen_time_types_strict(left: &DataType, right: &DataType) -> Option<DataType> {
-    let l = unwrap_dictionary_and_ree(left);
-    let r = unwrap_dictionary_and_ree(right);
-    if l == r {
-        return Some(l.clone());
-    }
-    if l.is_null() {
-        return Some(r.clone());
-    }
-    if r.is_null() {
-        return Some(l.clone());
-    }
-    match (l, r) {
-        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
-            time_coercion(l, r)
-        }
-        (l_list, r_list)
-            if let (Some(lf), Some(rf)) =
-                (list_element_field(l_list), list_element_field(r_list)) =>
-        {
-            if let (DataType::FixedSizeList(_, ls), DataType::FixedSizeList(_, rs)) =
-                (l_list, r_list)
-                && ls != rs
-            {
-                return None;
-            }
-            let elem = widen_time_types_strict(lf.data_type(), rf.data_type())?;
-            let field = Arc::new(Field::new(
-                lf.name(),
-                elem,
-                lf.is_nullable() || rf.is_nullable(),
-            ));
-            Some(match (l_list, r_list) {
-                (DataType::LargeList(_), _) | (_, DataType::LargeList(_)) => {
-                    DataType::LargeList(field)
-                }
-                (DataType::LargeListView(_), _) | (_, DataType::LargeListView(_)) => {
-                    DataType::LargeListView(field)
-                }
-                (DataType::ListView(_), DataType::ListView(_)) => DataType::ListView(field),
-                (DataType::FixedSizeList(_, sz), DataType::FixedSizeList(_, _)) => {
-                    DataType::FixedSizeList(field, *sz)
-                }
-                _ => DataType::List(field),
-            })
-        }
-        (DataType::Struct(lf), DataType::Struct(rf))
-            if lf.len() == rf.len()
-                && (has_aligned_field_names(lf, rf) || struct_names_same_unique_set(lf, rf)) =>
-        {
-            let aligned = has_aligned_field_names(lf, rf);
-            let fields = lf
-                .iter()
-                .enumerate()
-                .map(|(i, l_child)| {
-                    let r_child = if aligned {
-                        rf.get(i)?
-                    } else {
-                        rf.iter().find(|r| r.name() == l_child.name())?
-                    };
-                    let dt = widen_time_types_strict(l_child.data_type(), r_child.data_type())?;
-                    Some(Arc::new(Field::new(
-                        l_child.name(),
-                        dt,
-                        l_child.is_nullable() || r_child.is_nullable(),
-                    )))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            Some(DataType::Struct(fields.into()))
-        }
-        (DataType::Map(le, l_sorted), DataType::Map(re, r_sorted)) => {
-            let (DataType::Struct(lkv), DataType::Struct(rkv)) = (le.data_type(), re.data_type())
-            else {
-                return None;
-            };
-            let ([lk, lv], [rk, rv]) = (lkv.as_ref(), rkv.as_ref()) else {
-                return None;
-            };
-            let k = widen_time_types_strict(lk.data_type(), rk.data_type())?;
-            let v = widen_time_types_strict(lv.data_type(), rv.data_type())?;
-            let entries = Field::new(
-                le.name(),
-                DataType::Struct(
-                    vec![
-                        Arc::new(Field::new(lk.name(), k, false)),
-                        Arc::new(Field::new(
-                            lv.name(),
-                            v,
-                            lv.is_nullable() || rv.is_nullable(),
-                        )),
-                    ]
-                    .into(),
-                ),
-                false,
-            );
-            Some(DataType::Map(Arc::new(entries), *l_sorted && *r_sorted))
-        }
-        _ if !data_type_contains_time(l)
-            && !data_type_contains_time(r)
-            && !l.is_string()
-            && !r.is_string() =>
-        {
-            comparison_coercion(l, r)
-        }
-        _ => None,
-    }
-}
-
 pub(super) fn widen_time_array_element(
     array: expr::Expr,
     element: expr::Expr,
@@ -627,9 +537,11 @@ pub(super) fn widen_time_array_element(
     {
         return Ok((array, element));
     }
-    let Some(common_elem_dt) =
-        widen_time_types_strict(array_elem.data_type(), element_field.data_type())
-    else {
+    let Some(common_elem_dt) = widen_time_types(
+        array_elem.data_type(),
+        element_field.data_type(),
+        TimeStringCoercion::RejectString,
+    ) else {
         let error_class = if fn_name == "map_contains_key" {
             "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES"
         } else {
@@ -656,16 +568,21 @@ pub(super) fn widen_time_array_element(
         _ => return Ok((array, element)),
     };
     let array = if array_field.data_type() != &target_list_dt
-        && can_cast_types(array_field.data_type(), &target_list_dt)
+        && can_cast_struct_for_coercion(array_field.data_type(), &target_list_dt)
     {
-        cast(array, target_list_dt)
+        cast_expr_preserving_structs(array, target_list_dt, schema.as_ref())?
     } else {
         array
     };
     let element = if element_field.data_type() != target_elem.data_type()
-        && can_cast_types(element_field.data_type(), target_elem.data_type())
+        && can_cast_struct_for_coercion(element_field.data_type(), target_elem.data_type())
     {
-        cast_expr_to_field(element, element_field.as_ref(), &target_elem)
+        coerce_expr_to_target_field(
+            element,
+            element_field.as_ref(),
+            &target_elem,
+            schema.as_ref(),
+        )?
     } else {
         element
     };
@@ -691,8 +608,11 @@ fn widen_time_array_pair(
     {
         return Ok((left, right));
     }
-    let Some(common_dt) = widen_time_types_strict(left_field.data_type(), right_field.data_type())
-    else {
+    let Some(common_dt) = widen_time_types(
+        left_field.data_type(),
+        right_field.data_type(),
+        TimeStringCoercion::RejectString,
+    ) else {
         return Err(PlanError::analysis(format!(
             "[DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES] Input to function `{fn_name}` should \
              have been two \"ARRAY\"s with same element type, but it's [{}, {}]",
@@ -706,20 +626,34 @@ fn widen_time_array_pair(
     )?;
     let target_dt = target_field.data_type();
     let left = if left_field.data_type() != target_dt
-        && can_cast_types(left_field.data_type(), target_dt)
+        && can_cast_struct_for_coercion(left_field.data_type(), target_dt)
     {
-        cast(left, target_dt.clone())
+        cast_expr_preserving_structs(left, target_dt.clone(), schema.as_ref())?
     } else {
         left
     };
     let right = if right_field.data_type() != target_dt
-        && can_cast_types(right_field.data_type(), target_dt)
+        && can_cast_struct_for_coercion(right_field.data_type(), target_dt)
     {
-        cast(right, target_dt.clone())
+        cast_expr_preserving_structs(right, target_dt.clone(), schema.as_ref())?
     } else {
         right
     };
     Ok((left, right))
+}
+
+fn apply_list_element_metadata(data_type: DataType, sources: &[&Field]) -> PlanResult<DataType> {
+    let apply_meta = |field: &FieldRef| -> PlanResult<FieldRef> {
+        Ok(Arc::new(coerced_type_field(field.as_ref(), sources)?))
+    };
+    Ok(match data_type {
+        DataType::List(field) => DataType::List(apply_meta(&field)?),
+        DataType::LargeList(field) => DataType::LargeList(apply_meta(&field)?),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(apply_meta(&field)?, size),
+        DataType::ListView(field) => DataType::ListView(apply_meta(&field)?),
+        DataType::LargeListView(field) => DataType::LargeListView(apply_meta(&field)?),
+        other => other,
+    })
 }
 
 fn array_update_output_type(
@@ -732,9 +666,9 @@ fn array_update_output_type(
     let updated = expr_fn::array_append(array.clone(), element.clone());
     let base_type = with_list_value_nullability(&updated.get_type(schema.as_ref())?, true);
     let array_elem = list_element_field(unwrap_dictionary_and_ree(array_field.data_type()));
-    let has_meta = array_elem.is_some_and(|f| field_has_type_metadata(f.as_ref()))
-        || field_has_type_metadata(element_field.as_ref());
-    if !has_meta {
+    if !array_elem.is_some_and(|f| field_has_type_metadata(f.as_ref()))
+        && !field_has_type_metadata(element_field.as_ref())
+    {
         return Ok(base_type);
     }
     let mut sources: Vec<&Field> = Vec::with_capacity(2);
@@ -742,17 +676,7 @@ fn array_update_output_type(
         sources.push(elem.as_ref());
     }
     sources.push(element_field.as_ref());
-    let apply_meta = |field: &FieldRef| -> PlanResult<FieldRef> {
-        Ok(Arc::new(coerced_type_field(field.as_ref(), &sources)?))
-    };
-    Ok(match base_type {
-        DataType::List(field) => DataType::List(apply_meta(&field)?),
-        DataType::LargeList(field) => DataType::LargeList(apply_meta(&field)?),
-        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(apply_meta(&field)?, size),
-        DataType::ListView(field) => DataType::ListView(apply_meta(&field)?),
-        DataType::LargeListView(field) => DataType::LargeListView(apply_meta(&field)?),
-        other => other,
-    })
+    apply_list_element_metadata(base_type, &sources)
 }
 
 fn preserve_array_element_metadata(
@@ -764,9 +688,9 @@ fn preserve_array_element_metadata(
     let (_, array_field) = array.to_field(schema.as_ref())?;
     let (_, element_field) = element.to_field(schema.as_ref())?;
     let array_elem = list_element_field(unwrap_dictionary_and_ree(array_field.data_type()));
-    let has_meta = array_elem.is_some_and(|f| field_has_type_metadata(f.as_ref()))
-        || field_has_type_metadata(element_field.as_ref());
-    if !has_meta {
+    if !array_elem.is_some_and(|f| field_has_type_metadata(f.as_ref()))
+        && !field_has_type_metadata(element_field.as_ref())
+    {
         return Ok(result);
     }
     let (_, result_field) = result.to_field(schema.as_ref())?;
@@ -775,21 +699,11 @@ fn preserve_array_element_metadata(
         sources.push(elem.as_ref());
     }
     sources.push(element_field.as_ref());
-    let apply_meta = |field: &FieldRef| -> PlanResult<FieldRef> {
-        Ok(Arc::new(coerced_type_field(field.as_ref(), &sources)?))
-    };
-    let target_dt = match result_field.data_type() {
-        DataType::List(field) => DataType::List(apply_meta(field)?),
-        DataType::LargeList(field) => DataType::LargeList(apply_meta(field)?),
-        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(apply_meta(field)?, *size),
-        DataType::ListView(field) => DataType::ListView(apply_meta(field)?),
-        DataType::LargeListView(field) => DataType::LargeListView(apply_meta(field)?),
-        other => other.clone(),
-    };
+    let target_dt = apply_list_element_metadata(result_field.data_type().clone(), &sources)?;
     if &target_dt == result_field.data_type() {
         Ok(result)
     } else {
-        Ok(cast(result, target_dt))
+        cast_expr_preserving_structs(result, target_dt, schema.as_ref())
     }
 }
 
@@ -814,7 +728,7 @@ fn preserve_array_pair_metadata(
     if target_field.data_type() == result_field.data_type() {
         Ok(result)
     } else {
-        Ok(cast(result, target_field.data_type().clone()))
+        cast_expr_preserving_structs(result, target_field.data_type().clone(), schema.as_ref())
     }
 }
 
@@ -828,7 +742,7 @@ fn cast_list_value_nullability(
     if target_type == data_type {
         Ok(expr)
     } else {
-        Ok(cast(expr, target_type))
+        cast_expr_preserving_structs(expr, target_type, schema.as_ref())
     }
 }
 
@@ -967,6 +881,11 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
                     input.arguments,
                     schema,
                     &input.function_context.plan_config.session_timezone,
+                )?;
+                let arguments = coerce_time_values(
+                    arguments,
+                    schema,
+                    input.function_context.plan_config.ansi_mode,
                 )?;
                 let arguments = widen_mixed_time_arguments(arguments, schema);
                 Ok(ScalarUDF::from(ArrayFromValues::new()).call(arguments))

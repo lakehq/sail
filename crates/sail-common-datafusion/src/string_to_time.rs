@@ -24,7 +24,10 @@ use sail_common::datetime::calendar::{
 };
 use sail_common::datetime::parse::parse_time_nanoseconds;
 
-use crate::array::container_walk::{StructMatchMode, WalkConfig, walk_arrow_array};
+use crate::array::container_walk::{
+    StructMatchMode, WalkConfig, allows_arrow_positional_struct_fallback, is_cross_shell_list_pair,
+    walk_arrow_array,
+};
 use crate::data_type::{
     has_aligned_field_names, list_element_field, normalize_map_entries_nullability,
     unpacked_values_nullable, unwrap_encoded_field,
@@ -304,17 +307,6 @@ pub fn field_has_string_to_time_leaf(
     field_has_string_to_time_leaf_inner(source, target, struct_matching, false)
 }
 
-fn is_cross_shell_list_pair(source: &DataType, target: &DataType) -> bool {
-    !matches!(
-        (source, target),
-        (DataType::List(_), DataType::List(_))
-            | (DataType::LargeList(_), DataType::LargeList(_))
-            | (DataType::ListView(_), DataType::ListView(_))
-            | (DataType::LargeListView(_), DataType::LargeListView(_))
-            | (DataType::FixedSizeList(_, _), DataType::FixedSizeList(_, _))
-    )
-}
-
 fn field_has_string_to_time_leaf_inner(
     source: &Field,
     target: &Field,
@@ -326,17 +318,11 @@ fn field_has_string_to_time_leaf_inner(
     {
         return false;
     }
-    let arrow_fallback = allow_arrow_positional_fallback
-        || matches!(
-            source.data_type(),
-            DataType::RunEndEncoded(_, _) | DataType::Union(_, _)
-        )
-        || matches!(
-            target.data_type(),
-            DataType::RunEndEncoded(_, _) | DataType::Union(_, _)
-        )
-        || (matches!(source.data_type(), DataType::Dictionary(_, _))
-            != matches!(target.data_type(), DataType::Dictionary(_, _)));
+    let arrow_fallback = allows_arrow_positional_struct_fallback(
+        source.data_type(),
+        target.data_type(),
+        allow_arrow_positional_fallback,
+    );
     let src_leaf = unwrap_encoded_field(source);
     let tgt_leaf = unwrap_encoded_field(target);
     if src_leaf.data_type().is_string()
@@ -1154,6 +1140,117 @@ fn only_widened_union_or_ree_nullability(expected: &DataType, actual: &DataType)
     }
 }
 
+/// Preserves `RunEndEncoded` and `Union` child nullability widened by safe `StringToTimeCast`
+/// inside `widened` while retaining `target`'s schema for all remaining outer conversions.
+fn merge_widened_union_or_ree_nullability(
+    target: &DataType,
+    widened: &DataType,
+    allow_arrow_positional_fallback: bool,
+) -> DataType {
+    if target == widened {
+        return target.clone();
+    }
+    let arrow_fallback =
+        allows_arrow_positional_struct_fallback(widened, target, allow_arrow_positional_fallback);
+    let merge_child = |t: &FieldRef, w: &FieldRef, widen_nullable: bool, fallback: bool| {
+        let dt = merge_widened_union_or_ree_nullability(t.data_type(), w.data_type(), fallback);
+        let nullable = if widen_nullable {
+            t.is_nullable() || w.is_nullable()
+        } else {
+            t.is_nullable()
+        };
+        if &dt == t.data_type() && nullable == t.is_nullable() {
+            Arc::clone(t)
+        } else {
+            Arc::new(
+                t.as_ref()
+                    .clone()
+                    .with_data_type(dt)
+                    .with_nullable(nullable),
+            )
+        }
+    };
+    match (target, widened) {
+        (DataType::Union(tf, tm), DataType::Union(wf, wm))
+            if tm == wm
+                && tf.len() == wf.len()
+                && tf.iter().zip(wf.iter()).all(|((l, _), (r, _))| l == r) =>
+        {
+            let (ids, fields): (Vec<i8>, Vec<FieldRef>) = tf
+                .iter()
+                .zip(wf.iter())
+                .map(|((tid, tc), (_, wc))| (tid, merge_child(tc, wc, true, true)))
+                .unzip();
+            UnionFields::try_new(ids, fields)
+                .map(|uf| DataType::Union(uf, *tm))
+                .unwrap_or_else(|_| target.clone())
+        }
+        (DataType::RunEndEncoded(tr, tv), DataType::RunEndEncoded(_, wv)) => {
+            DataType::RunEndEncoded(Arc::clone(tr), merge_child(tv, wv, true, arrow_fallback))
+        }
+        (DataType::Dictionary(tk, tv), DataType::Dictionary(_, wv)) => DataType::Dictionary(
+            tk.clone(),
+            Box::new(merge_widened_union_or_ree_nullability(
+                tv,
+                wv,
+                arrow_fallback,
+            )),
+        ),
+        (DataType::Struct(tf), DataType::Struct(wf)) => {
+            let use_positional = StructMatchMode::ArrowCast.uses_positional(wf, tf);
+            let fields: Fields = tf
+                .iter()
+                .enumerate()
+                .map(|(idx, t_child)| {
+                    let matched_w = if use_positional {
+                        if (!arrow_fallback && !has_aligned_field_names(wf, tf))
+                            || wf.len() != tf.len()
+                        {
+                            None
+                        } else {
+                            wf.get(idx)
+                        }
+                    } else {
+                        wf.iter().find(|w| w.name() == t_child.name())
+                    };
+                    match matched_w {
+                        Some(w_child) => merge_child(t_child, w_child, false, arrow_fallback),
+                        None => Arc::clone(t_child),
+                    }
+                })
+                .collect();
+            DataType::Struct(fields)
+        }
+        (t_dt, w_dt)
+            if let (Some(tf), Some(wf)) = (list_element_field(t_dt), list_element_field(w_dt)) =>
+        {
+            if let (DataType::FixedSizeList(_, ts), DataType::FixedSizeList(_, ws)) = (t_dt, w_dt)
+                && ts != ws
+            {
+                return target.clone();
+            }
+            let elem = merge_child(
+                tf,
+                wf,
+                false,
+                arrow_fallback || is_cross_shell_list_pair(w_dt, t_dt),
+            );
+            match t_dt {
+                DataType::List(_) => DataType::List(elem),
+                DataType::LargeList(_) => DataType::LargeList(elem),
+                DataType::ListView(_) => DataType::ListView(elem),
+                DataType::LargeListView(_) => DataType::LargeListView(elem),
+                DataType::FixedSizeList(_, sz) => DataType::FixedSizeList(elem, *sz),
+                _ => target.clone(),
+            }
+        }
+        (DataType::Map(te, ts), DataType::Map(we, _)) => {
+            DataType::Map(merge_child(te, we, false, arrow_fallback), *ts)
+        }
+        _ => target.clone(),
+    }
+}
+
 /// Lowers every `Expr::Cast` / `Expr::TryCast` in `expr` whose source-to-target conversion
 /// contains any `STRING -> TIME(p)` leaf into [`StringToTimeCast`], leaving any remaining outer
 /// cast intact for non-string-to-time leaves, struct evolution, or session timezone lowering.
@@ -1221,21 +1318,29 @@ pub fn rewrite_string_to_time_casts_in_expr(
             return Ok(Transformed::yes(stt_expr));
         }
         let outer_nullable = target_nullable || out_field.is_nullable();
-        let outer_field = if is_type_only_cast_field(&field)
+        let outer_dt = if safe {
+            merge_widened_union_or_ree_nullability(
+                effective_field.data_type(),
+                out_field.data_type(),
+                false,
+            )
+        } else {
+            effective_field.data_type().clone()
+        };
+        let dt_widened = &outer_dt != effective_field.data_type();
+        let outer_field = if !dt_widened
+            && is_type_only_cast_field(&field)
             && effective_field.metadata().is_empty()
             && (!outer_nullable || out_field.is_nullable())
         {
             field
-        } else if effective_field.is_nullable() == outer_nullable
+        } else if !dt_widened
+            && effective_field.is_nullable() == outer_nullable
             && !is_type_only_cast_field(&effective_field)
         {
             effective_field
         } else {
-            explicit_cast_target_field(
-                effective_field.data_type().clone(),
-                outer_nullable,
-                effective_field.metadata().clone(),
-            )
+            explicit_cast_target_field(outer_dt, outer_nullable, effective_field.metadata().clone())
         };
         let outer = if is_try {
             Expr::TryCast(TryCast::new_from_field(Box::new(stt_expr), outer_field))

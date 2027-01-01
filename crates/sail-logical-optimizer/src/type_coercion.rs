@@ -82,10 +82,10 @@ use sail_common_datafusion::data_type::{
 use sail_common_datafusion::metadata::{
     SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, cast_expr_to_field,
     cast_output_nullable, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
-    contains_time_precision_metadata, data_type_contains_ree_time, explicit_cast_target_field,
-    field_has_type_metadata, field_time_precision, field_with_time_precision,
-    fields_have_same_logical_type, overlay_type_metadata, sync_top_level_type_metadata,
-    unwrap_time_encodings,
+    contains_time_precision_metadata, data_type_contains_ree_time, data_type_contains_time,
+    explicit_cast_target_field, field_has_type_metadata, field_time_precision,
+    field_with_time_precision, fields_have_same_logical_type, overlay_type_metadata,
+    sync_top_level_type_metadata, unwrap_time_encodings,
 };
 use sail_common_datafusion::session::time_zone::session_time_zone;
 use sail_common_datafusion::string_to_time::field_has_string_to_time_leaf;
@@ -95,7 +95,7 @@ use sail_common_datafusion::time_truncate::{
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     BinaryTypeCoercer, comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
-    type_union_coercion,
+    type_union_coercion, type_union_coercion_with_ansi,
 };
 use sail_function::scalar::array::array_aggregate::ArrayAggregate;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -180,6 +180,7 @@ fn coerce_plan_and_subqueries(plan: LogicalPlan, config: &ConfigOptions) -> Resu
         .as_ref()
         .map(|zone| zone.as_str());
     let spark_session_time_zone = session_time_zone(config);
+    let ansi_mode = config.execution.enable_ansi_mode;
 
     plan.transform_down_up_with_subqueries(
         |plan| match plan {
@@ -212,6 +213,7 @@ fn coerce_plan_and_subqueries(plan: LogicalPlan, config: &ConfigOptions) -> Resu
                 plan,
                 session_time_zone_label,
                 spark_session_time_zone,
+                ansi_mode,
             )
         },
     )
@@ -264,6 +266,7 @@ fn analyze_internal(
     plan: LogicalPlan,
     session_time_zone: Option<&str>,
     spark_session_time_zone: Option<&str>,
+    ansi_mode: bool,
 ) -> Result<Transformed<LogicalPlan>> {
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
@@ -297,7 +300,8 @@ fn analyze_internal(
 
     let mut expr_rewrite = TypeCoercionRewriter::new(&schema)
         .with_session_time_zone(session_time_zone)
-        .with_spark_session_time_zone(spark_session_time_zone);
+        .with_spark_session_time_zone(spark_session_time_zone)
+        .with_ansi_mode(ansi_mode);
 
     let name_preserver = NamePreserver::new(&plan);
     let mut coerce_expr = |expr: Expr| {
@@ -337,6 +341,7 @@ pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
     session_time_zone: Option<&'a str>,
     spark_session_time_zone: Option<&'a str>,
+    ansi_mode: bool,
 }
 
 impl<'a> TypeCoercionRewriter<'a> {
@@ -347,6 +352,7 @@ impl<'a> TypeCoercionRewriter<'a> {
             schema,
             session_time_zone: None,
             spark_session_time_zone: None,
+            ansi_mode: false,
         }
     }
 
@@ -360,6 +366,11 @@ impl<'a> TypeCoercionRewriter<'a> {
         spark_session_time_zone: Option<&'a str>,
     ) -> Self {
         self.spark_session_time_zone = spark_session_time_zone;
+        self
+    }
+
+    pub(crate) fn with_ansi_mode(mut self, ansi_mode: bool) -> Self {
+        self.ansi_mode = ansi_mode;
         self
     }
 
@@ -801,6 +812,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     Arc::unwrap_or_clone(subquery),
                     self.session_time_zone,
                     self.spark_session_time_zone,
+                    self.ansi_mode,
                 )?
                 .data;
                 Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
@@ -815,6 +827,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
                     self.spark_session_time_zone,
+                    self.ansi_mode,
                 )?
                 .data;
                 Ok(Transformed::yes(Expr::Exists(Exists {
@@ -836,6 +849,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
                     self.spark_session_time_zone,
+                    self.ansi_mode,
                 )?
                 .data;
                 let new_subquery = Subquery {
@@ -895,6 +909,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
                     self.spark_session_time_zone,
+                    self.ansi_mode,
                 )?
                 .data;
                 let expr_type = expr.get_type(self.schema)?;
@@ -1181,8 +1196,12 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 }
             }
             Expr::Case(case) => {
-                let (case, coerced_target) =
-                    coerce_case_expression(case, self.schema, self.session_time_zone)?;
+                let (case, coerced_target) = coerce_case_expression_with_ansi(
+                    case,
+                    self.schema,
+                    self.session_time_zone,
+                    self.ansi_mode,
+                )?;
                 let case_expr = Expr::Case(case);
                 if TYPE_METADATA_KEYS
                     .iter()
@@ -1746,7 +1765,13 @@ pub fn coerce_expr_to_target_field(
     let has_duplicate_names =
         unique_struct_field_names(target_field.data_type()) != *target_field.data_type();
     let casted = if current_field.data_type() != target_field.data_type() {
-        cast_preserving_time_precision(expr, target_field.data_type(), schema)?
+        if unwrap_dictionary_and_ree(current_field.data_type()).is_string()
+            && is_time_data_type(unwrap_dictionary_and_ree(target_field.data_type()))
+        {
+            cast_expr_to_field(expr, current_field.as_ref(), target_field)
+        } else {
+            cast_preserving_time_precision(expr, target_field.data_type(), schema)?
+        }
     } else {
         expr
     };
@@ -1833,7 +1858,9 @@ fn cast_needs_session_timezone(from: &DataType, to: &DataType) -> bool {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
             DataType::Timestamp(_, Some(_)),
         ) => true,
-        (_, dst) if dst.is_string() => contains_timestamp_ltz(from),
+        (_, dst) if dst.is_string() => {
+            contains_timestamp_ltz(from) || data_type_contains_time(from)
+        }
         (DataType::Struct(sf), DataType::Struct(tf)) => {
             if sf.len() == tf.len() && sf.iter().zip(tf.iter()).all(|(l, r)| l.name() == r.name()) {
                 sf.iter()
@@ -1931,10 +1958,20 @@ fn coerce_scalar_function_argument(
     cast_preserving_time_precision(Expr::Literal(value, metadata), data_type, schema)
 }
 
+#[cfg(test)]
 fn coerce_case_expression(
     case: Case,
     schema: &DFSchema,
     session_time_zone: Option<&str>,
+) -> Result<(Case, Field)> {
+    coerce_case_expression_with_ansi(case, schema, session_time_zone, true)
+}
+
+fn coerce_case_expression_with_ansi(
+    case: Case,
+    schema: &DFSchema,
+    session_time_zone: Option<&str>,
+    ansi_mode: bool,
 ) -> Result<(Case, Field)> {
     // Given expressions like:
     //
@@ -2016,8 +2053,8 @@ fn coerce_case_expression(
             })
         })
         .transpose()?;
-    let raw_then_else_type =
-        case_result_type(&then_types, else_type.as_ref()).ok_or_else(|| {
+    let raw_then_else_type = case_result_type_with_ansi(&then_types, else_type.as_ref(), ansi_mode)
+        .ok_or_else(|| {
             if let Some(else_type) = &else_type {
                 plan_datafusion_err!(
                     "Failed to coerce then ({}) and else ({else_type}) \
@@ -2109,6 +2146,16 @@ fn coerce_case_expression(
 //  precision instead of their integral digits, and it is DECIMAL rather than DOUBLE for FLOAT or
 //  DOUBLE with DECIMAL values. The type coercion of `coalesce` and UNION shares this.
 pub fn case_result_type(then_types: &[DataType], else_type: Option<&DataType>) -> Option<DataType> {
+    case_result_type_with_ansi(then_types, else_type, true)
+}
+
+/// ANSI-aware variant of [`case_result_type`]: in non-ANSI mode, `TIME(0..9)` mixed with `STRING`
+/// (top-level or nested) promotes to `STRING` matching Spark; in ANSI mode it promotes to `TIME`.
+pub fn case_result_type_with_ansi(
+    then_types: &[DataType],
+    else_type: Option<&DataType>,
+    ansi_mode: bool,
+) -> Option<DataType> {
     let (first_type, other_types) = match else_type {
         Some(else_type) => (else_type, then_types),
         None => then_types.split_first()?,
@@ -2116,7 +2163,7 @@ pub fn case_result_type(then_types: &[DataType], else_type: Option<&DataType>) -
     let common_type = other_types
         .iter()
         .try_fold(first_type.clone(), |common_type, data_type| {
-            type_union_coercion(&common_type, data_type)
+            type_union_coercion_with_ansi(&common_type, data_type, ansi_mode)
         })?;
     let common_type = if data_type_contains_ree_time(&common_type) {
         unwrap_time_encodings(&common_type)

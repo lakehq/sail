@@ -10,8 +10,8 @@ use datafusion_common::{DFSchema, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::{
-    has_unique_field_names, struct_fields_by_name, struct_names_same_unique_set,
-    unwrap_dictionary_and_ree, unwrap_encoded_field,
+    has_aligned_field_names, has_unique_field_names, list_element_field, struct_fields_by_name,
+    struct_names_same_unique_set, unwrap_dictionary_and_ree, unwrap_encoded_field,
 };
 use sail_common_datafusion::metadata::{
     cast_output_nullable, coerced_type_field, data_type_contains_time, explicit_cast_target_field,
@@ -20,7 +20,9 @@ use sail_common_datafusion::metadata::{
 };
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
-use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion_with_session_timezone;
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    comparison_coercion, comparison_coercion_with_session_timezone, string_coercion, time_coercion,
+};
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ntz_to_ltz, session_wall_clock,
@@ -1061,4 +1063,285 @@ pub(crate) fn coerce_map_lookup_key(
         &target_key_field,
         schema,
     )?)
+}
+
+/// Controls how [`widen_time_types`] handles `STRING` mixed with `TIME(0..9)` or other non-nested
+/// scalars across collection functions and constructors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimeStringCoercion {
+    /// Strict `TIME` widening only: never coerces `STRING` with `TIME` or other scalars.
+    RejectString,
+    /// Non-ANSI Spark `findWiderTypeForTwo`: promotes `STRING + TIME(p)` (and `STRING` with
+    /// compatible non-nested atomic types) to `STRING`.
+    PromoteToString,
+    /// ANSI Spark `findWiderTypeForTwo`: promotes `STRING + TIME(p)` to `TIME(p)` (marking nested
+    /// container elements nullable; rejecting direct `Map` keys when `reject_nullable_map_key`).
+    PromoteToTime { reject_nullable_map_key: bool },
+}
+
+/// Widens two data types across `TIME(0..9)` precisions and matching container structures
+/// (`List`/`LargeList`/`FixedSizeList`/`ListView`/`LargeListView`, `Struct`, `Map`, `Null`) under
+/// `string_mode`.
+pub(crate) fn widen_time_types(
+    left: &DataType,
+    right: &DataType,
+    string_mode: TimeStringCoercion,
+) -> Option<DataType> {
+    let l = unwrap_dictionary_and_ree(left);
+    let r = unwrap_dictionary_and_ree(right);
+    if l == r {
+        return Some(l.clone());
+    }
+    if l.is_null() {
+        return Some(r.clone());
+    }
+    if r.is_null() {
+        return Some(l.clone());
+    }
+    let promote_to_time = matches!(string_mode, TimeStringCoercion::PromoteToTime { .. });
+    match (l, r) {
+        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
+            time_coercion(l, r)
+        }
+        (s, t @ (DataType::Time32(_) | DataType::Time64(_)))
+        | (t @ (DataType::Time32(_) | DataType::Time64(_)), s)
+            if s.is_string() =>
+        {
+            match string_mode {
+                TimeStringCoercion::RejectString => None,
+                TimeStringCoercion::PromoteToString => Some(s.clone()),
+                TimeStringCoercion::PromoteToTime { .. } => Some(t.clone()),
+            }
+        }
+        (l_list, r_list)
+            if let (Some(lf), Some(rf)) =
+                (list_element_field(l_list), list_element_field(r_list)) =>
+        {
+            if let (DataType::FixedSizeList(_, ls), DataType::FixedSizeList(_, rs)) =
+                (l_list, r_list)
+                && ls != rs
+            {
+                return None;
+            }
+            let elem = widen_time_types(lf.data_type(), rf.data_type(), string_mode)?;
+            let force_null =
+                promote_to_time && (lf.data_type().is_string() != rf.data_type().is_string());
+            let field = Arc::new(Field::new(
+                lf.name(),
+                elem,
+                lf.is_nullable() || rf.is_nullable() || force_null,
+            ));
+            Some(match (l_list, r_list) {
+                (DataType::LargeList(_), _) | (_, DataType::LargeList(_)) => {
+                    DataType::LargeList(field)
+                }
+                (DataType::LargeListView(_), _) | (_, DataType::LargeListView(_)) => {
+                    DataType::LargeListView(field)
+                }
+                (DataType::ListView(_), DataType::ListView(_)) => DataType::ListView(field),
+                (DataType::FixedSizeList(_, sz), DataType::FixedSizeList(_, _)) => {
+                    DataType::FixedSizeList(field, *sz)
+                }
+                _ => DataType::List(field),
+            })
+        }
+        (DataType::Struct(lf), DataType::Struct(rf))
+            if lf.len() == rf.len()
+                && (has_aligned_field_names(lf, rf) || struct_names_same_unique_set(lf, rf)) =>
+        {
+            let aligned = has_aligned_field_names(lf, rf);
+            let fields = lf
+                .iter()
+                .enumerate()
+                .map(|(i, l_child)| {
+                    let r_child = if aligned {
+                        rf.get(i)?
+                    } else {
+                        rf.iter().find(|r| r.name() == l_child.name())?
+                    };
+                    let dt =
+                        widen_time_types(l_child.data_type(), r_child.data_type(), string_mode)?;
+                    let force_null = promote_to_time
+                        && (l_child.data_type().is_string() != r_child.data_type().is_string());
+                    Some(Arc::new(Field::new(
+                        l_child.name(),
+                        dt,
+                        l_child.is_nullable() || r_child.is_nullable() || force_null,
+                    )))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(DataType::Struct(fields.into()))
+        }
+        (DataType::Map(le, l_sorted), DataType::Map(re, r_sorted)) => {
+            let (DataType::Struct(lkv), DataType::Struct(rkv)) = (le.data_type(), re.data_type())
+            else {
+                return None;
+            };
+            let ([lk, lv], [rk, rv]) = (lkv.as_ref(), rkv.as_ref()) else {
+                return None;
+            };
+            let k = widen_time_types(lk.data_type(), rk.data_type(), string_mode)?;
+            if matches!(
+                string_mode,
+                TimeStringCoercion::PromoteToTime {
+                    reject_nullable_map_key: true
+                }
+            ) && matches!(
+                unwrap_dictionary_and_ree(&k),
+                DataType::Time32(_) | DataType::Time64(_)
+            ) && (unwrap_dictionary_and_ree(lk.data_type()).is_string()
+                || unwrap_dictionary_and_ree(rk.data_type()).is_string())
+            {
+                return None;
+            }
+            let v = widen_time_types(lv.data_type(), rv.data_type(), string_mode)?;
+            let val_force_null =
+                promote_to_time && (lv.data_type().is_string() != rv.data_type().is_string());
+            let entries = Field::new(
+                le.name(),
+                DataType::Struct(
+                    vec![
+                        Arc::new(Field::new(lk.name(), k, false)),
+                        Arc::new(Field::new(
+                            lv.name(),
+                            v,
+                            lv.is_nullable() || rv.is_nullable() || val_force_null,
+                        )),
+                    ]
+                    .into(),
+                ),
+                false,
+            );
+            Some(DataType::Map(Arc::new(entries), *l_sorted && *r_sorted))
+        }
+        _ if !data_type_contains_time(l) && !data_type_contains_time(r) => {
+            if let Some(s) = string_coercion(l, r) {
+                return Some(s);
+            }
+            match string_mode {
+                TimeStringCoercion::RejectString => (!l.is_string() && !r.is_string())
+                    .then(|| comparison_coercion(l, r))
+                    .flatten(),
+                TimeStringCoercion::PromoteToString => {
+                    if (l.is_string() || r.is_string())
+                        && !l.is_nested()
+                        && !r.is_nested()
+                        && !matches!(
+                            l,
+                            DataType::Boolean
+                                | DataType::Binary
+                                | DataType::LargeBinary
+                                | DataType::BinaryView
+                        )
+                        && !matches!(
+                            r,
+                            DataType::Boolean
+                                | DataType::Binary
+                                | DataType::LargeBinary
+                                | DataType::BinaryView
+                        )
+                    {
+                        Some(if l.is_string() { l.clone() } else { r.clone() })
+                    } else {
+                        comparison_coercion(l, r)
+                    }
+                }
+                TimeStringCoercion::PromoteToTime { .. } => comparison_coercion(l, r),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Casts `expr` to `target_type`, routing any struct-bearing conversion through
+/// [`cast_struct_for_coercion_to_field`] so duplicate-field or reordered structs never suffer
+/// silent field corruption from DataFusion's name-based struct cast.
+pub(crate) fn cast_expr_preserving_structs(
+    expr: expr::Expr,
+    target_type: DataType,
+    schema: &DFSchema,
+) -> PlanResult<expr::Expr> {
+    let (_, src_field) = expr.to_field(schema)?;
+    if src_field.data_type() == &target_type {
+        return Ok(expr);
+    }
+    let preserved_meta = sync_top_level_type_metadata(src_field.metadata(), &Default::default());
+    let target_field = explicit_cast_target_field(
+        target_type.clone(),
+        cast_output_nullable(src_field.as_ref(), &target_type),
+        preserved_meta,
+    );
+    Ok(cast_struct_for_coercion_to_field(
+        expr,
+        src_field.data_type(),
+        target_field,
+        false,
+    ))
+}
+
+/// Coerces variadic values (such as `array(...)`, `map(...)`, or `coalesce(...)` arguments) when
+/// at least one value contains `TIME(0..9)` and values differ in logical type (e.g. mixed
+/// `TIME(p)` precisions or `STRUCT<TIME> + STRUCT<STRING>` in ANSI or non-ANSI mode).
+pub(crate) fn coerce_time_values(
+    arguments: Vec<expr::Expr>,
+    schema: &DFSchema,
+    ansi_mode: bool,
+) -> PlanResult<Vec<expr::Expr>> {
+    let fields = arguments
+        .iter()
+        .map(|arg| arg.to_field(schema).map(|(_, f)| f))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !fields
+        .iter()
+        .any(|f| data_type_contains_time(f.data_type()))
+    {
+        return Ok(arguments);
+    }
+    let non_null: Vec<&Field> = fields
+        .iter()
+        .filter(|f| !f.data_type().is_null())
+        .map(AsRef::as_ref)
+        .collect();
+    let Some((first, rest)) = non_null.split_first() else {
+        return Ok(arguments);
+    };
+    if rest.iter().all(|f| fields_have_same_logical_type(f, first)) {
+        return Ok(arguments);
+    }
+    let string_mode = if ansi_mode {
+        TimeStringCoercion::PromoteToTime {
+            reject_nullable_map_key: false,
+        }
+    } else {
+        TimeStringCoercion::PromoteToString
+    };
+    let Some(common_dt) = rest.iter().try_fold(first.data_type().clone(), |acc, f| {
+        widen_time_types(&acc, f.data_type(), string_mode)
+    }) else {
+        return Ok(arguments);
+    };
+    if !non_null
+        .iter()
+        .all(|f| can_cast_struct_for_coercion(f.data_type(), &common_dt))
+    {
+        return Ok(arguments);
+    }
+    let target_field = coerced_type_field(&Field::new("cast", common_dt, true), &non_null)?;
+    arguments
+        .into_iter()
+        .zip(fields)
+        .map(|(arg, src_field)| {
+            if src_field.data_type().is_null()
+                || fields_have_same_logical_type(src_field.as_ref(), &target_field)
+            {
+                return Ok(arg);
+            }
+            Ok(coerce_expr_to_target_field(
+                arg,
+                src_field.as_ref(),
+                &target_field,
+                schema,
+            )?)
+        })
+        .collect()
 }

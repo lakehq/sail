@@ -256,7 +256,7 @@ impl PlanResolver<'_> {
         };
         let func = coerce_comparison_predicate(func, schema, &self.config)?;
         let func = coerce_ansi_float_widening(func, schema, &self.config)?;
-        let func = coerce_conditional_values(func, schema)?;
+        let func = coerce_conditional_values(func, schema, self.config.ansi_mode)?;
 
         // DataFusion lambda variables carry no type until resolved against the schema.
         // Sail bypasses the DataFusion SQL planner, so resolution happens here — but

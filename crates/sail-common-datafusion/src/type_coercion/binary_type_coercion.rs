@@ -939,6 +939,32 @@ pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
     type_union_coercion_inner(lhs_type, rhs_type, type_union_coercion)
 }
 
+/// ANSI-aware variant of [`type_union_coercion`]: in non-ANSI mode, `TIME(0..9)` mixed with
+/// `STRING` (top-level or nested inside containers) promotes to `STRING` per Spark's
+/// `TypeCoercion.stringPromotion`, whereas in ANSI mode it promotes to `TIME(0..9)`.
+pub fn type_union_coercion_with_ansi(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    ansi_mode: bool,
+) -> Option<DataType> {
+    if !ansi_mode {
+        match (lhs_type, rhs_type) {
+            (
+                string @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View),
+                DataType::Time32(_) | DataType::Time64(_),
+            )
+            | (
+                DataType::Time32(_) | DataType::Time64(_),
+                string @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View),
+            ) => return Some(string.clone()),
+            _ => {}
+        }
+    }
+    type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
+        type_union_coercion_with_ansi(left, right, ansi_mode)
+    })
+}
+
 /// Spark set operations unify numeric/string pairs numerically in ANSI mode and
 /// keep timestamps in microseconds, including inside arrays and structs. LTZ/NTZ
 /// inputs must first be aligned using the session's timestamp cast semantics.

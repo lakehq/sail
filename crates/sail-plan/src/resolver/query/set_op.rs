@@ -724,11 +724,7 @@ impl PlanResolver<'_> {
             )?)
             .call(vec![unpacked()]),
             (
-                DataType::Date32
-                | DataType::Date64
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Timestamp(_, _),
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _),
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
             ) => {
                 let timezone = Some(Arc::clone(&self.config.session_timezone));

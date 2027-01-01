@@ -18,11 +18,13 @@ use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, Volatility, cast, lit,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::array::container_walk::StructMatchMode;
+use sail_common_datafusion::array::container_walk::{
+    StructMatchMode, allows_arrow_positional_struct_fallback, is_cross_shell_list_pair,
+};
 use sail_common_datafusion::data_type::{
     has_aligned_field_names, list_element_field, unwrap_dictionary_and_ree,
 };
-use sail_common_datafusion::metadata::effective_cast_target_field;
+use sail_common_datafusion::metadata::{data_type_contains_time, effective_cast_target_field};
 use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
@@ -200,8 +202,11 @@ impl Rewriter<'_> {
         let target_meta = effective_field.metadata();
 
         // Scalar functions may acquire string casts during type coercion, after the Spark
-        // resolver has handled explicit casts. Render their timestamps in the same zone.
-        if field.data_type().is_string() && has_timestamp(value_type) {
+        // resolver has handled explicit casts. Render their timestamps in the same zone and
+        // format `TIME(0..9)` without Arrow's 3-digit fractional zero padding.
+        if field.data_type().is_string()
+            && (has_timestamp(value_type) || data_type_contains_time(value_type))
+        {
             let timezone = Some(Arc::from(self.session_timezone));
             let udf = match field.data_type() {
                 DataType::LargeUtf8 => ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone)),
@@ -300,7 +305,12 @@ impl Rewriter<'_> {
             }
         }
 
-        if (value_leaf.is_nested() || unwrap_dictionary_and_ree(field.data_type()).is_nested())
+        if (value_leaf.is_nested()
+            || unwrap_dictionary_and_ree(field.data_type()).is_nested()
+            || matches!(
+                field.data_type(),
+                DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+            ))
             && check_nested_session_cast(
                 value_type,
                 field.data_type(),
@@ -431,8 +441,8 @@ fn is_in_chrono_datetime_range(ticks: i64, unit: TimeUnit) -> bool {
     }
 }
 
-/// Whether the plan node has a cast to TIMESTAMP / TIMESTAMP_NTZ, STRING, DATE, or TIME that may
-/// depend on the session time zone.
+/// Whether the plan node has a cast to TIMESTAMP / TIMESTAMP_NTZ, STRING (top-level or nested),
+/// DATE, or TIME that may depend on the session time zone or Spark `TIME -> STRING` formatting.
 fn has_timestamp_cast(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
     plan.apply_expressions(|expr| {
@@ -441,7 +451,7 @@ fn has_timestamp_cast(plan: &LogicalPlan) -> Result<bool> {
                 expr,
                 Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. })
                     if has_any_timestamp(field.data_type())
-                        || field.data_type().is_string()
+                        || has_any_string(field.data_type())
                         || matches!(
                             field.data_type(),
                             DataType::Date32
@@ -458,6 +468,26 @@ fn has_timestamp_cast(plan: &LogicalPlan) -> Result<bool> {
         })
     })?;
     Ok(found)
+}
+
+/// Whether the type is or contains any `Utf8` / `LargeUtf8` / `Utf8View` values.
+fn has_any_string(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
+        DataType::Dictionary(_, inner) => has_any_string(inner),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => has_any_string(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| has_any_string(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| has_any_string(field.data_type())),
+        _ => false,
+    }
 }
 
 /// Whether the type is or contains `TIMESTAMP_LTZ` (`Timestamp(_, Some(_))`) values.
@@ -541,21 +571,10 @@ fn validate_encoding_layers(dt: &DataType) -> bool {
     }
 }
 
-fn is_cross_shell_list_pair(from: &DataType, to: &DataType) -> bool {
-    !matches!(
-        (from, to),
-        (DataType::List(_), DataType::List(_))
-            | (DataType::LargeList(_), DataType::LargeList(_))
-            | (DataType::ListView(_), DataType::ListView(_))
-            | (DataType::LargeListView(_), DataType::LargeListView(_))
-            | (DataType::FixedSizeList(_, _), DataType::FixedSizeList(_, _))
-    )
-}
-
 /// Checks whether `(from -> to)` is structurally compatible for [`ConvertTz`]'s single-pass
 /// container walker and returns `Some(true)` when at least one matched leaf requires timezone
-/// conversion or a `Union` container changes child types (which `arrow::compute::cast` cannot
-/// execute directly).
+/// conversion, Spark `TIME -> STRING` formatting, or a `Union` container changes child types
+/// (which `arrow::compute::cast` cannot execute directly).
 fn check_nested_session_cast(
     from: &DataType,
     to: &DataType,
@@ -572,10 +591,8 @@ fn check_nested_session_cast(
     {
         return None;
     }
-    let arrow_fallback = allow_arrow_positional_fallback
-        || matches!(from, DataType::RunEndEncoded(_, _) | DataType::Union(_, _))
-        || matches!(to, DataType::RunEndEncoded(_, _) | DataType::Union(_, _))
-        || (matches!(from, DataType::Dictionary(_, _)) != matches!(to, DataType::Dictionary(_, _)));
+    let arrow_fallback =
+        allows_arrow_positional_struct_fallback(from, to, allow_arrow_positional_fallback);
 
     match (
         unwrap_dictionary_and_ree(from),
@@ -586,6 +603,10 @@ fn check_nested_session_cast(
             DataType::Timestamp(_, Some(label)),
         ) if label.as_ref() == session_tz_label => Some(converts),
         (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => Some(converts),
+        (
+            DataType::Time32(_) | DataType::Time64(_),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) => Some(true),
         (DataType::Null, _) => Some(false),
         (DataType::Struct(sf), DataType::Struct(tf)) => {
             let use_positional = StructMatchMode::ArrowCast.uses_positional(sf, tf);
