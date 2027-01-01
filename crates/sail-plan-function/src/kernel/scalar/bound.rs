@@ -74,6 +74,14 @@ impl BoundExpr {
         lambda_parameters: Option<Vec<String>>,
         env: KernelEnv,
     ) -> Self {
+        let expression: Arc<dyn PhysicalExpr> = if expression.downcast_ref::<Literal>().is_none()
+            && let Some(ref scalar) = constant
+            && scalar.data_type() == *field.data_type()
+        {
+            Arc::new(Literal::new(scalar.clone()))
+        } else {
+            expression
+        };
         Self::ok(BoundExprValue {
             expression,
             field,
@@ -409,7 +417,8 @@ impl BoundExpr {
         None
     }
 
-    /// Checks whether a `CastExpr` inside this expression has an invalid Arrow cast target.
+    /// Checks whether any `CastExpr` or `TryCastExpr` inside this expression has an invalid
+    /// Arrow cast target.
     pub(crate) fn validate_cast_chain(&self) -> PlanFunctionResult<()> {
         let val = self.value_ref()?;
         let schema = if let Some(env) = val.env.as_ref() {
@@ -417,16 +426,26 @@ impl BoundExpr {
         } else {
             empty_arrow_schema()
         };
-        let mut cur: &Arc<dyn PhysicalExpr> = &val.expression;
-        while let Some(c) = cur.downcast_ref::<CastExpr>() {
-            let from = c.expr().data_type(schema)?;
-            let to = c.cast_type();
-            if !datafusion_common::arrow::compute::can_cast_types(&from, to) {
-                return Err(PlanFunctionError::invalid(format!(
-                    "cannot cast {from} to {to}"
-                )));
+        let mut invalid: Option<String> = None;
+        let _ = val.expression.apply(|node| {
+            if let Some(c) = node.downcast_ref::<CastExpr>() {
+                if let Ok(from) = c.expr().data_type(schema)
+                    && !datafusion_common::arrow::compute::can_cast_types(&from, c.cast_type())
+                {
+                    invalid = Some(format!("cannot cast {from} to {}", c.cast_type()));
+                    return Ok(datafusion_common::tree_node::TreeNodeRecursion::Stop);
+                }
+            } else if let Some(c) = node.downcast_ref::<TryCastExpr>()
+                && let Ok(from) = c.expr().data_type(schema)
+                && !datafusion_common::arrow::compute::can_cast_types(&from, c.cast_type())
+            {
+                invalid = Some(format!("cannot cast {from} to {}", c.cast_type()));
+                return Ok(datafusion_common::tree_node::TreeNodeRecursion::Stop);
             }
-            cur = c.expr();
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        });
+        if let Some(msg) = invalid {
+            return Err(PlanFunctionError::invalid(msg));
         }
         Ok(())
     }

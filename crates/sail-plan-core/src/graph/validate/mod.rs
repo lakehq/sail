@@ -127,6 +127,9 @@ impl PlanGraph {
             DataType::Dictionary { key, value } => {
                 (key.0 as usize) < max_rank && (value.0 as usize) < max_rank
             }
+            DataType::RunEndEncoded { run_ends, values } => {
+                self.is_valid_field(run_ends, max_rank) && self.is_valid_field(values, max_rank)
+            }
         }
     }
 
@@ -151,11 +154,14 @@ impl PlanGraph {
             | Value::Date64(_)
             | Value::Time32(_)
             | Value::Time64(_)
-            | Value::Timestamp(_)
             | Value::Duration(_)
             | Value::IntervalYearMonth(_)
             | Value::IntervalDayTime { .. }
             | Value::IntervalMonthDayNano { .. } => true,
+            Value::Timestamp { display, .. } => match display {
+                Some(symbol) => self.symbols.contains(*symbol),
+                None => true,
+            },
             Value::Utf8(symbol) => self.symbols.contains(*symbol),
             Value::List(items) | Value::Struct(items) => {
                 self.are_value_children_valid(items.as_slice(), max_rank)

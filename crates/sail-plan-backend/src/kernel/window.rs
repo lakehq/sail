@@ -5,15 +5,21 @@ use std::sync::Arc;
 use arrow_schema::{Field, Schema};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::config::ConfigOptions;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::windows::WindowAggExec;
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+use datafusion::physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, InputOrderMode, Partitioning,
+};
 use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_expr::{ScalarUDF, WindowFrame, WindowFrameBound, WindowFrameUnits};
 use datafusion_physical_expr::expressions::{Column, Literal};
-use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
+use datafusion_physical_expr::{
+    Distribution, LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr,
+};
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_plan_core::graph::{
     Deferred, ExpressionId, ExpressionKind, FunctionKind, FunctionPrimitiveKey, PlanGraph,
@@ -112,7 +118,7 @@ pub fn build_window_execution_plan(
         let (staged_input, mut combined) = stage_seeded_random_calls(staged_input, combined)?;
         current = staged_input;
         let staged_schema = current.schema();
-        let argument_expressions: Vec<_> = combined.drain(part_len + sort_len..).collect();
+        let mut argument_expressions: Vec<_> = combined.drain(part_len + sort_len..).collect();
         let sort_exprs: Vec<PhysicalSortExpr> = combined
             .drain(part_len..)
             .zip(sort_options)
@@ -126,6 +132,26 @@ pub fn build_window_execution_plan(
             .map(|expr| normalize_float_window_key(expr, &staged_schema))
             .collect::<PlanBackendResult<Vec<_>>>()?;
 
+        // Ensure rows belonging to the same window partition are co-located before sorting.
+        let part_count = current.output_partitioning().partition_count();
+        if part_count > 1 {
+            if part_exprs.is_empty() {
+                current = Arc::new(CoalescePartitionsExec::new(current));
+            } else {
+                let required_dist = Distribution::KeyPartitioned(part_exprs.clone());
+                let satisfied = current
+                    .output_partitioning()
+                    .satisfaction(&required_dist, current.equivalence_properties(), false)
+                    .is_satisfied();
+                if !satisfied {
+                    current = Arc::new(RepartitionExec::try_new(
+                        current,
+                        Partitioning::Hash(part_exprs.clone(), part_count),
+                    )?);
+                }
+            }
+        }
+
         // Sort input by partition keys + order keys so WindowAggExec receives contiguous partitions.
         let mut required_sort = Vec::with_capacity(part_exprs.len() + sort_exprs.len());
         for p in &part_exprs {
@@ -135,8 +161,13 @@ pub fn build_window_execution_plan(
             });
         }
         required_sort.extend(sort_exprs.iter().cloned());
-        if let Some(lex) = LexOrdering::new(required_sort) {
-            current = Arc::new(SortExec::new(lex, current));
+        if let Some(lex) = LexOrdering::new(required_sort)
+            && !current
+                .equivalence_properties()
+                .ordering_satisfy(lex.clone())?
+        {
+            let preserve = current.output_partitioning().partition_count() > 1;
+            current = Arc::new(SortExec::new(lex, current).with_preserve_partitioning(preserve));
         }
         let sorted_schema = current.schema();
         let Deferred::Ready(function_id) = call.function else {
@@ -191,17 +222,58 @@ pub fn build_window_execution_plan(
             let arrow_field = field_to_arrow(graph.symbols(), graph.data_types(), f)?;
             argument_names.push(arrow_field.name().clone());
             argument_fields.push(Arc::new(arrow_field));
-            let constant = match &arg_node.kind {
+            let mut constant = match &arg_node.kind {
                 ExpressionKind::Literal(tv) => Some(typed_value_to_scalar(graph, *tv)?),
                 _ => match call.argument_constants.get(arg_idx).and_then(|v| *v) {
                     Some(tv) => Some(typed_value_to_scalar(graph, tv)?),
                     None => None,
                 },
             };
+            if arg_idx < argument_expressions.len()
+                && argument_expressions[arg_idx]
+                    .downcast_ref::<Literal>()
+                    .is_none()
+            {
+                let expr_dt = argument_expressions[arg_idx].data_type(&staged_schema).ok();
+                if let Some(scalar) = &constant
+                    && expr_dt.as_ref() == Some(&scalar.data_type())
+                {
+                    argument_expressions[arg_idx] = Arc::new(Literal::new(scalar.clone()));
+                } else if datafusion_physical_expr::utils::collect_columns(
+                    &argument_expressions[arg_idx],
+                )
+                .is_empty()
+                    && let Ok(batch) =
+                        datafusion::arrow::record_batch::RecordBatch::try_new_with_options(
+                            Arc::new(arrow_schema::Schema::empty()),
+                            Vec::new(),
+                            &datafusion::arrow::record_batch::RecordBatchOptions::new()
+                                .with_row_count(Some(1)),
+                        )
+                    && let Ok(cv) = argument_expressions[arg_idx].evaluate(&batch)
+                    && let Ok(scalar) = match cv {
+                        datafusion_expr::ColumnarValue::Scalar(s) => Ok(s),
+                        datafusion_expr::ColumnarValue::Array(arr) => {
+                            ScalarValue::try_from_array(&arr, 0)
+                        }
+                    }
+                {
+                    argument_expressions[arg_idx] = Arc::new(Literal::new(scalar.clone()));
+                    constant = Some(scalar);
+                }
+            }
             argument_constants.push(constant);
         }
+        let has_partition_by = !part_exprs.is_empty();
         let has_order_by = !sort_exprs.is_empty();
-        let window_frame = build_window_frame(graph, frame.as_ref(), has_order_by)?;
+        let window_frame = build_window_frame(
+            graph,
+            frame.as_ref(),
+            &sort_exprs,
+            &sorted_schema,
+            kernels,
+            bound_functions,
+        )?;
         let bound_function = if let Some(bound_id) = parse_leased_udaf_id(&primitive_name) {
             let implementation = bound_functions.bound_function(bound_id).ok_or_else(|| {
                 PlanBackendError::MissingBinding(format!(
@@ -247,11 +319,25 @@ pub fn build_window_execution_plan(
         match kernel.window_expression {
             Some(window_expression) => {
                 let prev_cols = current.schema().fields().len();
-                current = Arc::new(WindowAggExec::try_new(
-                    vec![window_expression],
-                    current,
-                    has_order_by,
-                )?);
+                current = if window_expression.uses_bounded_memory() {
+                    let input_order_mode = if has_partition_by {
+                        InputOrderMode::Sorted
+                    } else {
+                        InputOrderMode::Linear
+                    };
+                    Arc::new(BoundedWindowAggExec::try_new(
+                        vec![window_expression],
+                        current,
+                        input_order_mode,
+                        has_partition_by,
+                    )?)
+                } else {
+                    Arc::new(WindowAggExec::try_new(
+                        vec![window_expression],
+                        current,
+                        has_order_by,
+                    )?)
+                };
                 if let Some(post_expression) = kernel.post_expression {
                     let win_schema = current.schema();
                     let win_col: Arc<dyn PhysicalExpr> =
@@ -318,11 +404,100 @@ pub fn build_window_execution_plan(
     Ok(current)
 }
 
+/// Builds a `PartitionedTopKExec` for a per-partition top-K window relation.
+pub fn build_partitioned_topk_execution_plan(
+    graph: &PlanGraph,
+    top_k: &sail_plan_core::graph::PartitionedTopK,
+    expected_schema: &arrow_schema::Schema,
+    input: Arc<dyn ExecutionPlan>,
+    kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
+    use sail_plan_core::graph::WindowTopNKind;
+
+    let input_schema = input.schema();
+    let mut sort_exprs = Vec::with_capacity(top_k.partition_by.len() + top_k.order_by.len());
+    for &part in &top_k.partition_by {
+        let expr = build_physical_expression(graph, part, &input_schema, kernels, bound_functions)?;
+        sort_exprs.push(PhysicalSortExpr {
+            expr,
+            options: SortOptions::default(),
+        });
+    }
+    let order_exprs = build_physical_sort_exprs(
+        graph,
+        &top_k.order_by,
+        &input_schema,
+        kernels,
+        bound_functions,
+    )?;
+    sort_exprs.extend(order_exprs);
+    let Some(lex) = LexOrdering::new(sort_exprs) else {
+        return Err(PlanBackendError::Admission(
+            "PartitionedTopK requires at least one partition or order expression".to_string(),
+        ));
+    };
+    let fn_kind = match top_k.function {
+        WindowTopNKind::RowNumber => WindowFnKind::RowNumber,
+        WindowTopNKind::Rank => WindowFnKind::Rank,
+        WindowTopNKind::DenseRank => WindowFnKind::DenseRank,
+    };
+    let mut exec = PartitionedTopKExec::try_new(
+        input,
+        lex,
+        top_k.partition_by.len(),
+        top_k.fetch as usize,
+        fn_kind,
+    )?;
+    if top_k.emit_rank_column.is_some()
+        && let Some(rank_field) = expected_schema.fields().last()
+    {
+        let u64_rank_field = Arc::new(arrow_schema::Field::new(
+            rank_field.name(),
+            arrow_schema::DataType::UInt64,
+            false,
+        ));
+        exec = exec.with_ranking_field(u64_rank_field)?;
+        let exec_plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
+        if rank_field.data_type() != &arrow_schema::DataType::UInt64 {
+            let schema = exec_plan.schema();
+            let last_idx = schema.fields().len() - 1;
+            let mut proj_exprs = Vec::with_capacity(schema.fields().len());
+            for (i, f) in schema.fields().iter().enumerate() {
+                let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(f.name(), i));
+                if i == last_idx {
+                    let cast: Arc<dyn PhysicalExpr> =
+                        Arc::new(datafusion_physical_expr::expressions::CastExpr::new(
+                            col,
+                            rank_field.data_type().clone(),
+                            None,
+                        ));
+                    proj_exprs.push(ProjectionExpr::new(cast, rank_field.name().clone()));
+                } else {
+                    proj_exprs.push(ProjectionExpr::new(col, f.name().clone()));
+                }
+            }
+            return Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+                proj_exprs,
+                exec_plan,
+                expected_schema,
+            )?));
+        }
+        return Ok(exec_plan);
+    }
+    Ok(Arc::new(exec))
+}
+
 fn build_window_frame(
     graph: &PlanGraph,
     frame: Option<&PlanWindowFrame>,
-    has_order_by: bool,
+    order_by: &[PhysicalSortExpr],
+    schema: &Schema,
+    kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<WindowFrame> {
+    let has_order_by = !order_by.is_empty();
     let Some(frame) = frame else {
         return Ok(if has_order_by {
             WindowFrame::new_bounds(
@@ -342,15 +517,132 @@ fn build_window_frame(
         WindowFrameKind::Rows => WindowFrameUnits::Rows,
         WindowFrameKind::Range => WindowFrameUnits::Range,
     };
-    let start = build_frame_bound(graph, &frame.lower, units)?;
-    let end = build_frame_bound(graph, &frame.upper, units)?;
+    let range_order_type = if units == WindowFrameUnits::Range && order_by.len() == 1 {
+        order_by[0].expr.data_type(schema).ok()
+    } else {
+        None
+    };
+    let start = build_frame_bound(
+        graph,
+        &frame.lower,
+        units,
+        range_order_type.as_ref(),
+        kernels,
+        bound_functions,
+    )?;
+    let end = build_frame_bound(
+        graph,
+        &frame.upper,
+        units,
+        range_order_type.as_ref(),
+        kernels,
+        bound_functions,
+    )?;
     Ok(WindowFrame::new_bounds(units, start, end))
+}
+
+fn extract_interval_metadata(
+    graph: &PlanGraph,
+    expr_id: sail_plan_core::graph::ExpressionId,
+) -> Option<sail_common::metadata::SparkIntervalMetadata> {
+    if let Some(field) = graph.expression_field(expr_id) {
+        for entry in &field.metadata.entries {
+            if let Some(k) = graph.symbols().get(entry.key)
+                && k == sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY
+                && let Some(v) = graph.symbols().get(entry.value)
+            {
+                return sail_common::metadata::SparkIntervalMetadata::from_json(v).ok();
+            }
+        }
+    }
+    if let Some(expr) = graph.expression(expr_id)
+        && let ExpressionKind::FunctionCall(call) = &expr.kind
+        && call.arguments.len() == 2
+        && let Deferred::Ready(function_id) = call.function
+        && let Some(def) = graph.resources().function(function_id)
+        && let Some(prim) = graph.symbols().get(def.primitive.name)
+    {
+        let short = prim.strip_prefix("spark.scalar.").unwrap_or(prim);
+        if matches!(
+            short,
+            "spark_cast_to_day_time_interval"
+                | "spark_try_cast_to_day_time_interval"
+                | "spark_cast_to_year_month_interval"
+                | "spark_try_cast_to_year_month_interval"
+        ) && let Some(meta_expr) = graph.expression(call.arguments[1].expression)
+            && let ExpressionKind::Literal(tv) = &meta_expr.kind
+            && let Some(val_id) = tv.value
+            && let Some(sail_plan_core::graph::Value::Utf8(sym)) = graph.value(val_id)
+            && let Some(v) = graph.symbols().get(*sym)
+        {
+            return sail_common::metadata::SparkIntervalMetadata::from_json(v).ok();
+        }
+    }
+    None
+}
+
+fn date_range_frame_invalid_type() -> PlanBackendError {
+    PlanBackendError::InvalidArgument(
+        "[DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE] The data type \"DATE\" used in the order \
+         specification does not match the data type of the range frame offset: a RANGE frame \
+         over a DATE takes an INT or an INTERVAL DAY."
+            .to_string(),
+    )
+}
+
+fn coerce_range_bound_scalar(
+    val: ScalarValue,
+    interval: Option<sail_common::metadata::SparkIntervalMetadata>,
+    order_type: Option<&arrow_schema::DataType>,
+) -> PlanBackendResult<ScalarValue> {
+    let Some(dt) = order_type else {
+        return Ok(val);
+    };
+    if dt.is_numeric() {
+        return Ok(val.cast_to(dt)?);
+    }
+    if *dt == arrow_schema::DataType::Date32 {
+        const MICROS_PER_DAY: i64 = 86_400_000_000;
+        return match val {
+            ScalarValue::Int32(Some(days)) => Ok(ScalarValue::IntervalMonthDayNano(Some(
+                arrow::datatypes::IntervalMonthDayNano::new(0, days, 0),
+            ))),
+            ScalarValue::Int32(None) => Ok(ScalarValue::Int32(None)),
+            ScalarValue::DurationMicrosecond(micros) => {
+                let day_field = matches!(
+                    interval,
+                    Some(sail_common::metadata::SparkIntervalMetadata::DayTime {
+                        start_field: sail_common::metadata::DayTimeIntervalField::Day,
+                        end_field: sail_common::metadata::DayTimeIntervalField::Day,
+                    }) | None
+                );
+                match (day_field, micros) {
+                    (false, _) => Err(date_range_frame_invalid_type()),
+                    (true, None) => Ok(ScalarValue::IntervalMonthDayNano(None)),
+                    (true, Some(m)) if m % MICROS_PER_DAY == 0 => {
+                        let days = i32::try_from(m / MICROS_PER_DAY)
+                            .map_err(|_| date_range_frame_invalid_type())?;
+                        Ok(ScalarValue::IntervalMonthDayNano(Some(
+                            arrow::datatypes::IntervalMonthDayNano::new(0, days, 0),
+                        )))
+                    }
+                    (true, Some(_)) => Err(date_range_frame_invalid_type()),
+                }
+            }
+            value if value.data_type().is_integer() => Err(date_range_frame_invalid_type()),
+            other => Ok(other),
+        };
+    }
+    Ok(val)
 }
 
 fn build_frame_bound(
     graph: &PlanGraph,
     bound: &WindowFrameBoundary,
     units: WindowFrameUnits,
+    range_order_type: Option<&arrow_schema::DataType>,
+    kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<WindowFrameBound> {
     let unbounded_val = match units {
         WindowFrameUnits::Rows | WindowFrameUnits::Groups => ScalarValue::UInt64(None),
@@ -361,15 +653,28 @@ fn build_frame_bound(
         WindowFrameBoundary::UnboundedPreceding => Ok(WindowFrameBound::Preceding(unbounded_val)),
         WindowFrameBoundary::UnboundedFollowing => Ok(WindowFrameBound::Following(unbounded_val)),
         WindowFrameBoundary::Preceding(expr_id) => {
-            let val = extract_bound_scalar(graph, *expr_id, units)?;
+            let val = extract_bound_scalar(graph, *expr_id, units, kernels, bound_functions)?;
+            let interval = extract_interval_metadata(graph, *expr_id);
+            let val = if units == WindowFrameUnits::Range {
+                coerce_range_bound_scalar(val, interval, range_order_type)?
+            } else {
+                val
+            };
             Ok(WindowFrameBound::Preceding(val))
         }
         WindowFrameBoundary::Following(expr_id) => {
-            let val = extract_bound_scalar(graph, *expr_id, units)?;
+            let val = extract_bound_scalar(graph, *expr_id, units, kernels, bound_functions)?;
+            let interval = extract_interval_metadata(graph, *expr_id);
+            let val = if units == WindowFrameUnits::Range {
+                coerce_range_bound_scalar(val, interval, range_order_type)?
+            } else {
+                val
+            };
             Ok(WindowFrameBound::Following(val))
         }
         WindowFrameBoundary::Value(expr_id) => {
-            let scalar = extract_raw_scalar(graph, *expr_id)?;
+            let scalar = extract_raw_scalar(graph, *expr_id, kernels, bound_functions)?;
+            let interval = extract_interval_metadata(graph, *expr_id);
             match scalar {
                 ScalarValue::Int64(Some(n)) if n == i64::MIN => {
                     Ok(WindowFrameBound::Preceding(unbounded_val))
@@ -386,7 +691,11 @@ fn build_frame_bound(
                         WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
                             ScalarValue::UInt64(Some(abs))
                         }
-                        WindowFrameUnits::Range => ScalarValue::Int64(Some(-n)),
+                        WindowFrameUnits::Range => coerce_range_bound_scalar(
+                            ScalarValue::Int64(Some(-n)),
+                            interval,
+                            range_order_type,
+                        )?,
                     };
                     Ok(WindowFrameBound::Preceding(val))
                 }
@@ -395,7 +704,11 @@ fn build_frame_bound(
                         WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
                             ScalarValue::UInt64(Some(n as u64))
                         }
-                        WindowFrameUnits::Range => ScalarValue::Int64(Some(n)),
+                        WindowFrameUnits::Range => coerce_range_bound_scalar(
+                            ScalarValue::Int64(Some(n)),
+                            interval,
+                            range_order_type,
+                        )?,
                     };
                     Ok(WindowFrameBound::Following(val))
                 }
@@ -405,7 +718,11 @@ fn build_frame_bound(
                         WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
                             ScalarValue::UInt64(Some(abs))
                         }
-                        WindowFrameUnits::Range => ScalarValue::Int32(Some(-n)),
+                        WindowFrameUnits::Range => coerce_range_bound_scalar(
+                            ScalarValue::Int32(Some(-n)),
+                            interval,
+                            range_order_type,
+                        )?,
                     };
                     Ok(WindowFrameBound::Preceding(val))
                 }
@@ -414,11 +731,22 @@ fn build_frame_bound(
                         WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
                             ScalarValue::UInt64(Some(n as u64))
                         }
-                        WindowFrameUnits::Range => ScalarValue::Int32(Some(n)),
+                        WindowFrameUnits::Range => coerce_range_bound_scalar(
+                            ScalarValue::Int32(Some(n)),
+                            interval,
+                            range_order_type,
+                        )?,
                     };
                     Ok(WindowFrameBound::Following(val))
                 }
-                other => Ok(WindowFrameBound::Following(other)),
+                other => {
+                    let val = if units == WindowFrameUnits::Range {
+                        coerce_range_bound_scalar(other, interval, range_order_type)?
+                    } else {
+                        other
+                    };
+                    Ok(WindowFrameBound::Following(val))
+                }
             }
         }
     }
@@ -428,8 +756,10 @@ fn extract_bound_scalar(
     graph: &PlanGraph,
     expr_id: ExpressionId,
     units: WindowFrameUnits,
+    kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<ScalarValue> {
-    let raw = extract_raw_scalar(graph, expr_id)?;
+    let raw = extract_raw_scalar(graph, expr_id, kernels, bound_functions)?;
     if matches!(units, WindowFrameUnits::Rows | WindowFrameUnits::Groups) {
         match raw {
             ScalarValue::Int64(Some(n)) if n >= 0 => Ok(ScalarValue::UInt64(Some(n as u64))),
@@ -442,55 +772,33 @@ fn extract_bound_scalar(
     }
 }
 
-fn extract_raw_scalar(graph: &PlanGraph, expr_id: ExpressionId) -> PlanBackendResult<ScalarValue> {
+fn extract_raw_scalar(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
+) -> PlanBackendResult<ScalarValue> {
     let expr = graph.expression(expr_id).ok_or_else(|| {
         PlanBackendError::Admission(format!("invalid window frame bound expr {}", expr_id.0))
     })?;
-    match &expr.kind {
-        ExpressionKind::Literal(tv) => typed_value_to_scalar(graph, *tv),
-        ExpressionKind::FunctionCall(call)
-            if call.arguments.len() == 2 && matches!(call.function, Deferred::Ready(_)) =>
-        {
-            let Deferred::Ready(function_id) = call.function else {
-                unreachable!()
-            };
-            let def = graph.resources().function(function_id).ok_or_else(|| {
-                PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
-            })?;
-            if def.kind != FunctionKind::Scalar {
-                return Err(PlanBackendError::Admission(format!(
-                    "expected scalar function kind in window frame boundary, got {:?}",
-                    def.kind
-                )));
-            }
-            let primitive_name = require_symbol(graph.symbols(), def.primitive.name)?;
-            if def.primitive.version != FunctionPrimitiveKey::DEFAULT_VERSION {
-                return Err(PlanBackendError::MissingKernel {
-                    name: primitive_name,
-                    version: def.primitive.version,
-                });
-            }
-            let short = primitive_name
-                .strip_prefix("spark.scalar.")
-                .unwrap_or(primitive_name.as_str());
-            let is_interval_metadata_wrapper = matches!(
-                short,
-                "spark_cast_to_day_time_interval"
-                    | "spark_try_cast_to_day_time_interval"
-                    | "spark_cast_to_year_month_interval"
-                    | "spark_try_cast_to_year_month_interval"
-            );
-            if is_interval_metadata_wrapper {
-                extract_raw_scalar(graph, call.arguments[0].expression)
-            } else {
-                Err(PlanBackendError::Unsupported(
-                    "non-literal window frame boundary".to_string(),
-                ))
-            }
-        }
-        _ => Err(PlanBackendError::Unsupported(
+    if let ExpressionKind::Literal(tv) = &expr.kind {
+        return typed_value_to_scalar(graph, *tv);
+    }
+    let empty_schema = Arc::new(Schema::empty());
+    let phys = build_physical_expression(graph, expr_id, &empty_schema, kernels, bound_functions)?;
+    if !datafusion_physical_expr::utils::collect_columns(&phys).is_empty() {
+        return Err(PlanBackendError::Unsupported(
             "non-literal window frame boundary".to_string(),
-        )),
+        ));
+    }
+    let batch = datafusion::arrow::record_batch::RecordBatch::try_new_with_options(
+        empty_schema,
+        Vec::new(),
+        &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    match phys.evaluate(&batch)? {
+        datafusion_expr::ColumnarValue::Scalar(s) => Ok(s),
+        datafusion_expr::ColumnarValue::Array(arr) => Ok(ScalarValue::try_from_array(&arr, 0)?),
     }
 }
 

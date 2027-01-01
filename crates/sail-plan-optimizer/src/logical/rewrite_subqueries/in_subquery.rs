@@ -15,8 +15,12 @@ use crate::logical::rewrite_subqueries::exists::{
     build_exists_marker_relation, build_marker_check_expr, conjoin_pair_exprs,
 };
 use crate::logical::rewrite_subqueries::filter::strip_outer_filter;
+use crate::logical::rewrite_subqueries::grouping::{
+    build_null_safe_domain_join_keys, try_seed_correlated_global_aggregate,
+};
 use crate::logical::rewrite_subqueries::helpers::{
-    SubqueryRewriteContext, build_join_schema, project_subquery_equi_keys,
+    SubqueryRewriteContext, all_equi_keys_non_nullable, build_join_schema,
+    build_left_mark_check_expr, is_opt_expr_none, project_subquery_equi_keys,
 };
 use crate::logical::rewrite_subqueries::join::split_join_equi_keys;
 use crate::logical::rewrite_subqueries::offset::{
@@ -51,17 +55,27 @@ pub(crate) fn rewrite_in_subquery(
         return Ok(handled);
     }
     let effective_sub = effective_subquery_after_top_sort(subquery, &top);
-    let (clean_sub, corr_filter) = strip_outer_filter(graph, effective_sub, ctx)?;
-    let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
-    let (mut equi_keys, mut residual_filter) = split_join_equi_keys(
-        graph,
-        corr_filter,
-        &left_schema,
-        &sub_schema,
-        ctx.boolean_type,
-        ctx.and_name,
-        origin,
-    )?;
+    let (clean_sub, mut equi_keys, mut residual_filter) =
+        if let Some((seeded_rel, domain_attrs, outer_attrs)) =
+            try_seed_correlated_global_aggregate(graph, left, &left_schema, effective_sub, ctx)?
+        {
+            let keys =
+                build_null_safe_domain_join_keys(graph, &outer_attrs, &domain_attrs, origin)?;
+            (seeded_rel, keys, None)
+        } else {
+            let (clean_sub, corr_filter) = strip_outer_filter(graph, effective_sub, ctx)?;
+            let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
+            let (equi_keys, residual_filter) = split_join_equi_keys(
+                graph,
+                corr_filter,
+                &left_schema,
+                &sub_schema,
+                ctx.boolean_type,
+                ctx.and_name,
+                origin,
+            )?;
+            (clean_sub, equi_keys, residual_filter)
+        };
     let in_keys = build_in_subquery_key_pairs(graph, left_expr, &orig_sub_schema, origin)?;
     let use_multi_key_null_aware_filter = negated && in_keys.len() > 1;
     let null_aware = if use_multi_key_null_aware_filter {
@@ -171,17 +185,28 @@ pub(crate) fn rewrite_value_in_subquery(
     let origin = ctx.origin;
     let left_schema = graph.require_relation_schema(*current, origin)?.clone();
     let orig_sub_schema = graph.require_relation_schema(subquery, origin)?.clone();
-    let (clean_sub, corr_filter) = strip_outer_filter(graph, subquery, ctx)?;
-    let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
-    let (equi_keys, residual_filter) = split_join_equi_keys(
-        graph,
-        corr_filter,
-        &left_schema,
-        &sub_schema,
-        ctx.boolean_type,
-        ctx.and_name,
-        origin,
-    )?;
+    let (clean_sub, sub_schema, equi_keys, residual_filter) =
+        if let Some((seeded_rel, domain_attrs, outer_attrs)) =
+            try_seed_correlated_global_aggregate(graph, *current, &left_schema, subquery, ctx)?
+        {
+            let keys =
+                build_null_safe_domain_join_keys(graph, &outer_attrs, &domain_attrs, origin)?;
+            let seeded_schema = graph.require_relation_schema(seeded_rel, origin)?.clone();
+            (seeded_rel, seeded_schema, keys, None)
+        } else {
+            let (clean_sub, corr_filter) = strip_outer_filter(graph, subquery, ctx)?;
+            let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
+            let (equi_keys, residual_filter) = split_join_equi_keys(
+                graph,
+                corr_filter,
+                &left_schema,
+                &sub_schema,
+                ctx.boolean_type,
+                ctx.and_name,
+                origin,
+            )?;
+            (clean_sub, sub_schema, equi_keys, residual_filter)
+        };
     let in_keys = build_in_subquery_key_pairs(graph, left_expr, &orig_sub_schema, origin)?;
     let (equi_keys, residual_filter) =
         merge_in_subquery_keys(graph, equi_keys, residual_filter, in_keys, negated, ctx)?;
@@ -190,9 +215,48 @@ pub(crate) fn rewrite_value_in_subquery(
         clean_sub,
         sub_schema,
         equi_keys,
-        residual_filter.is_some(),
+        !is_opt_expr_none(residual_filter),
         origin,
     )?;
+    if !negated
+        && is_opt_expr_none(residual_filter)
+        && !equi_keys.is_empty()
+        && (!nullable || all_equi_keys_non_nullable(graph, equi_keys.as_slice()))
+    {
+        let mark_name = graph.intern_symbol("__sail_subquery_mark")?;
+        let mark_attr = Attribute {
+            id: graph.allocate_attribute_id()?,
+            field: Field::new(mark_name, ctx.boolean_type, false),
+        };
+        let mut out_attrs = left_schema.attributes.clone();
+        out_attrs.push(mark_attr.clone());
+        let out_schema = RelationSchema::new(out_attrs);
+        let joined = graph.add_relation_detached(Relation {
+            kind: RelationKind::Join(Join {
+                left: *current,
+                right: dedup_sub,
+                kind: JoinKind::LeftMark,
+                condition: Deferred::Ready(JoinCondition {
+                    equi_keys,
+                    filter: None,
+                    null_aware: false,
+                }),
+                join_data_type: None,
+                strategy: Deferred::pending(),
+            }),
+            schema: Deferred::Ready(out_schema),
+            origin,
+        })?;
+        *current = joined;
+        return build_left_mark_check_expr(
+            graph,
+            mark_attr,
+            negated,
+            ctx.boolean_type,
+            nullable,
+            origin,
+        );
+    }
     let (marked_sub, mark_attr) =
         build_exists_marker_relation(graph, dedup_sub, &dedup_schema, ctx.boolean_type, origin)?;
     let marked_schema = graph.require_relation_schema(marked_sub, origin)?.clone();

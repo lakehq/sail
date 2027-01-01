@@ -25,4 +25,5 @@ pub use partition::{
     parse_partition_value as parse_hive_partition_value,
 };
 pub use partition_write::format_partition_scalar_value;
+pub use planner::{ListingPhysicalPlanner, plan_listing_table_scan};
 pub use registered::RegisteredTableSource;

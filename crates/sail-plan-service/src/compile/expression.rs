@@ -317,6 +317,10 @@ fn remap_portable_data_type(
             key: type_map[key.0 as usize],
             value: type_map[value.0 as usize],
         },
+        DataType::RunEndEncoded { run_ends, values } => DataType::RunEndEncoded {
+            run_ends: remap_portable_field(run_ends, sym_map, type_map),
+            values: remap_portable_field(values, sym_map, type_map),
+        },
         other => other.clone(),
     }
 }

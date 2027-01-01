@@ -4,15 +4,17 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    ColumnReference, Expression, ExpressionComparePolicy, ExpressionId, ExpressionKind,
-    GroupingSetExpression, Origin, PlanGraph, SelectItem, SymbolId, SymbolTable, Value,
+    CallArgument, ColumnReference, Expression, ExpressionComparePolicy, ExpressionId,
+    ExpressionKind, GroupingSetExpression, Origin, PlanGraph, SelectItem, SortOrderExpression,
+    SymbolId, SymbolTable, Value,
 };
 use sail_plan_core::rewrite::{
-    ExpressionRewriter, ExpressionVisitor, WalkControl, rewrite_expression, walk_expression_unique,
+    ExpressionRewriter, ExpressionVisitor, WalkControl, require_mapped_expression,
+    rewrite_expression, walk_expression_unique,
 };
 
 use crate::analysis::desugar::DesugarPlanRelationRewriter;
-use crate::analysis::desugar::aggregate::expression_contains_aggregate;
+use crate::analysis::desugar::aggregate::{expression_contains_aggregate, is_aggregate_call};
 use crate::analysis::desugar::helpers::{
     derive_expression_name, desugar_exprs_equal, make_indexed_unresolved_col, strip_top_alias_expr,
     symbol_list_contains,
@@ -51,26 +53,82 @@ pub(crate) struct HavingAliasContext<'a> {
 
 struct SubstituteHavingAliasesRewriter<'a> {
     context: HavingAliasContext<'a>,
+    changed: bool,
+}
+
+fn remap_having_call_arguments(
+    graph: &PlanGraph,
+    arguments: &mut [CallArgument],
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < arguments.len() {
+        let orig_arg = arguments[i].expression;
+        let mapped_arg = require_mapped_expression(mapped, orig_arg, origin)?;
+        if arguments[i].name.is_none()
+            && mapped_arg != orig_arg
+            && let Some(orig_expr) = graph.expression(orig_arg)
+            && let ExpressionKind::Column(ColumnReference::Unresolved(ref u)) = orig_expr.kind
+            && u.qualifier.is_empty()
+            && u.plan_id.is_none()
+        {
+            arguments[i].name = Some(u.name);
+        }
+        arguments[i].expression = mapped_arg;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn remap_having_call_order_by(
+    order_by: &mut [SortOrderExpression],
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut j = 0usize;
+    while j < order_by.len() {
+        order_by[j].expression = require_mapped_expression(mapped, order_by[j].expression, origin)?;
+        j += 1;
+    }
+    Ok(())
 }
 
 impl ExpressionRewriter for SubstituteHavingAliasesRewriter<'_> {
     fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
-        _id: ExpressionId,
+        id: ExpressionId,
         expression: Expression,
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        if let Some(unresolved) = expression.kind.as_unresolved_column()
-            && unresolved.qualifier.is_empty()
-            && unresolved.resolved_index.is_none()
-            && unresolved.plan_id.is_none()
-            && let Some(target) = resolve_having_alias_target(graph, unresolved.name, self.context)
-        {
-            return Ok(target);
+        if is_aggregate_call(graph, id) {
+            return Ok(id);
         }
-        rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
+        match expression.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(ref unresolved))
+                if unresolved.qualifier.is_empty() && unresolved.plan_id.is_none() =>
+            {
+                if let Some(target) =
+                    resolve_having_alias_target(graph, unresolved.name, self.context)
+                {
+                    self.changed = true;
+                    Ok(target)
+                } else {
+                    rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
+                }
+            }
+            ExpressionKind::FunctionCall(mut call) => {
+                remap_having_call_arguments(graph, call.arguments.as_mut_slice(), mapped, origin)?;
+                if let Some(f) = call.filter {
+                    call.filter = Some(require_mapped_expression(mapped, f, origin)?);
+                }
+                remap_having_call_order_by(call.order_by.as_mut_slice(), mapped, origin)?;
+                graph.add_expression(Expression::new(ExpressionKind::FunctionCall(call), origin))
+            }
+            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        }
     }
 }
 
@@ -174,8 +232,23 @@ pub(crate) fn substitute_having_select_aliases(
     having: ExpressionId,
     context: HavingAliasContext<'_>,
 ) -> PlanResult<ExpressionId> {
-    let mut rewriter = SubstituteHavingAliasesRewriter { context };
-    rewrite_expression(graph, having, false, &mut rewriter)
+    let mut current = having;
+    let raw_rounds = context.explicit_aliases.len().saturating_add(1);
+    let max_rounds = if raw_rounds < 32 { raw_rounds } else { 32 };
+    let mut round = 0usize;
+    while round < max_rounds {
+        let mut rewriter = SubstituteHavingAliasesRewriter {
+            context,
+            changed: false,
+        };
+        let next = rewrite_expression(graph, current, false, &mut rewriter)?;
+        current = next;
+        if !rewriter.changed {
+            break;
+        }
+        round += 1;
+    }
+    Ok(current)
 }
 
 pub(crate) fn replace_grouping_exprs_with_indexed_cols(
@@ -619,7 +692,10 @@ fn expand_grouping_atom(
     }
 }
 
-fn extract_desugar_positive_ordinal(graph: &PlanGraph, id: ExpressionId) -> Option<usize> {
+pub(crate) fn extract_desugar_positive_ordinal(
+    graph: &PlanGraph,
+    id: ExpressionId,
+) -> Option<usize> {
     let expr = graph.expression(id)?;
     let ExpressionKind::Literal(typed_value) = &expr.kind else {
         return None;
@@ -686,10 +762,11 @@ fn flat_grouping_has_unqualified_col(
     let mut found = false;
     let mut i = 0usize;
     while i < flat_grouping.len() && !found {
-        if let Some(grouping_symbol) = extract_desugar_unqualified_col(graph, flat_grouping[i])
-            && graph
-                .symbols()
-                .matches(grouping_symbol, name, case_sensitive)
+        if let Some(expr) = graph.expression(flat_grouping[i])
+            && let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind
+            && u.qualifier.is_empty()
+            && u.plan_id.is_none()
+            && graph.symbols().matches(u.name, name, case_sensitive)
         {
             found = true;
         }

@@ -228,6 +228,12 @@ impl DataSource for DeltaLakeSource {
         Some(self)
     }
 
+    fn metadata_rewriter(
+        &self,
+    ) -> Option<Box<dyn sail_common_datafusion::logical_rewriter::LogicalRewriter>> {
+        Some(Box::new(crate::logical::DeltaMetadataAggregateRewriter))
+    }
+
     async fn create_source(
         &self,
         ctx: &dyn Session,
@@ -449,6 +455,7 @@ impl DataSource for DeltaLakeSource {
             Some(path) => path,
             None => match &info.mode {
                 SinkMode::CreateStagedTable { info: create, .. } => create.path.clone(),
+                SinkMode::ReplaceTable { replacement, .. } => replacement.location.clone(),
                 _ => return plan_err!("missing path in Delta table options"),
             },
         };
@@ -456,6 +463,7 @@ impl DataSource for DeltaLakeSource {
             input,
             identity_columns_to_track,
             delta_append_predicate,
+            delta_retry_validation_error,
             sql_insert,
             metadata_only,
             mode,
@@ -469,9 +477,6 @@ impl DataSource for DeltaLakeSource {
             overwrite_static_partition: _,
             catalog_commit: _,
         } = info;
-        if matches!(mode, SinkMode::ReplaceTable { .. }) {
-            return plan_err!("staged table replacement is not supported for Delta format");
-        }
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Delta format");
         }
@@ -479,6 +484,32 @@ impl DataSource for DeltaLakeSource {
             return not_impl_err!("partition transforms for Delta format");
         }
         match &mode {
+            SinkMode::ReplaceTable {
+                replacement,
+                replace_metadata,
+                ..
+            } => {
+                if replacement
+                    .partition_by
+                    .iter()
+                    .any(|field| field.transform.is_some())
+                {
+                    return not_impl_err!("partition transforms for Delta format");
+                }
+                let (clean_options, _, _) = split_delta_write_option_layers(options.clone(), None)?;
+                let delta_options = DeltaWriteOptions::resolve(ctx, clean_options)?;
+                if *replace_metadata {
+                    if delta_options.replace_where.is_some() {
+                        return not_impl_err!("replaceWhere with staged Delta table replacement");
+                    }
+                    reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+                    if delta_options.overwrite_schema.is_none() {
+                        validate_replace_overwrite_schema_properties(
+                            &replacement.property_updates,
+                        )?;
+                    }
+                }
+            }
             SinkMode::ReplaceTableDefinition(replace) => {
                 if replace
                     .partition_by
@@ -533,7 +564,7 @@ impl DataSource for DeltaLakeSource {
         let node_options = DeltaWriteNodeOptions {
             replace_where_check,
             append_predicate: delta_append_predicate,
-            retry_validation_error: None,
+            retry_validation_error: delta_retry_validation_error,
             identity_columns_to_track,
             output: if sql_insert {
                 CommandOutput::Empty

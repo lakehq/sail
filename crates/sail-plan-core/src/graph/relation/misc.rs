@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::graph::command::CommandEffects;
+use crate::graph::expression::SortOrderExpression;
 use crate::graph::id::{ExpressionId, RelationId, SiteId, SymbolId};
 
 /// Inline table of row expressions (`VALUES (...), (...)`).
@@ -28,6 +29,7 @@ pub struct Range {
 pub struct LocalRelation {
     pub site: SiteId,
     pub binding_id: SymbolId,
+    pub byte_size: Option<u64>,
 }
 
 /// Generator expansion operator (`EXPLODE`, `POSEXPLODE`, `INLINE`, `STACK`, `LATERAL VIEW`).
@@ -45,9 +47,66 @@ pub struct Generate {
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum RepartitionKind {
+    /// Explicit user-requested round-robin repartition (`ExplicitRepartitionExec`).
     RoundRobin,
+    /// Explicit user-requested coalesce (`ExplicitRepartitionExec`).
     Coalesce,
+    /// Explicit user-requested hash repartition (`ExplicitRepartitionExec`).
     Hash(Vec<ExpressionId>),
+    /// Explicit user-requested range repartition (`RangeRepartitionExec`).
+    Range { order: Vec<SortOrderExpression> },
+    /// Optimizer-inserted round-robin repartition (`RepartitionExec`).
+    OptimizerRoundRobin,
+    /// Optimizer-inserted hash repartition (`RepartitionExec`).
+    OptimizerHash {
+        keys: Vec<ExpressionId>,
+        preserve_order: bool,
+    },
+    /// Lowered multi-partition coalesce (`CoalesceExec`).
+    LoweredCoalesce,
+    /// Single-partition coalesce (`CoalescePartitionsExec`) with optional `fetch`.
+    Single { fetch: Option<u64> },
+    /// Sort-preserving merge to single partition (`SortPreservingMergeExec`).
+    SortPreservingMerge {
+        order: Vec<SortOrderExpression>,
+        fetch: Option<u64>,
+    },
+    /// Key distribution requirement (`KeyDistributionExec`).
+    KeyDistribution(Vec<ExpressionId>),
+}
+
+/// Probe-side buffering operator (`BufferExec`) inserted by `HashJoinBuffering`.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct Buffer {
+    pub input: RelationId,
+    pub capacity: u64,
+}
+
+/// Cooperative multitasking boundary (`CooperativeExec`) inserted by `EnsureCooperative`.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct Cooperative {
+    pub input: RelationId,
+}
+
+/// Distribution requirement carried on a temporary `OutputRequirement` boundary.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
+pub enum OutputRequirementDistribution {
+    Unspecified,
+    Single,
+}
+
+/// Temporary physical optimizer boundary recording output ordering and distribution requirements.
+/// Inserted by `OutputRequirements(Add)` and removed by `OutputRequirements(Remove)`.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct OutputRequirement {
+    pub input: RelationId,
+    pub ordering: Vec<SortOrderExpression>,
+    pub distribution: OutputRequirementDistribution,
+    pub fetch: Option<u64>,
 }
 
 /// Explicit repartitioning operator.
@@ -87,13 +146,20 @@ pub struct SparkPartitionId {
     pub column_name: SymbolId,
 }
 
-/// Appends a deterministic seeded random value column at a fixed evaluation site.
-#[derive(Clone, Copy)]
+/// Single expression column evaluated once per partition by `SeededRandom`.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct SeededRandomColumn {
+    pub name: SymbolId,
+    pub expression: ExpressionId,
+}
+
+/// Appends deterministic seeded random expression columns evaluated once per partition.
+#[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SeededRandom {
     pub input: RelationId,
-    pub column_name: SymbolId,
-    pub seed: i64,
+    pub columns: Vec<SeededRandomColumn>,
 }
 
 /// Pivots input columns into a schema summary table.
@@ -115,4 +181,5 @@ pub struct RelationExtension {
     pub payload_id: u32,
     pub inputs: Vec<RelationId>,
     pub effect: CommandEffects,
+    pub volatile: bool,
 }

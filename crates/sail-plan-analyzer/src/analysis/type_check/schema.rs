@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Attribute, DataType, DataTypeId, Deferred, ExpressionComparePolicy, ExpressionId,
     ExpressionKind, Field, FunctionId, FunctionSyntax, GeneratorOutputShape, JoinKind, Metadata,
-    Origin, PlanGraph, RelationSchema, expressions_equal_bound_display_key,
+    MetadataEntry, Origin, PlanGraph, RelationSchema, SymbolId,
+    expressions_equal_bound_display_key,
 };
 
 use crate::analysis::helpers::flatten_grouping_expressions;
-use crate::analysis::type_check::coercion::find_common_type;
+use crate::analysis::type_check::coercion::{
+    find_common_type, find_common_type_with_options, symbol_equals_bytes,
+};
 use crate::analysis::type_check::{clone_expression_field, strip_column_metadata};
 
 pub(crate) fn compute_set_op_columns(
@@ -18,6 +23,7 @@ pub(crate) fn compute_set_op_columns(
     left_attributes: &[Attribute],
     right_attributes: &[Attribute],
     existing_attributes: &[Attribute],
+    allow_missing_struct_fields: bool,
     origin: Origin,
 ) -> PlanResult<(Vec<DataTypeId>, Vec<Attribute>, bool, bool)> {
     let mut common_types = Vec::with_capacity(left_attributes.len());
@@ -30,6 +36,7 @@ pub(crate) fn compute_set_op_columns(
             &left_attributes[i],
             &right_attributes[i],
             existing_attributes.get(i),
+            allow_missing_struct_fields,
             origin,
         )?;
         if left_cast {
@@ -54,14 +61,25 @@ fn compute_single_set_op_column(
     left_attribute: &Attribute,
     right_attribute: &Attribute,
     existing: Option<&Attribute>,
+    allow_missing_struct_fields: bool,
     origin: Origin,
 ) -> PlanResult<(DataTypeId, Attribute, bool, bool)> {
-    let Some(common) = find_common_type(
-        graph,
-        left_attribute.field.data_type,
-        right_attribute.field.data_type,
-    )?
-    else {
+    let common_opt = if allow_missing_struct_fields {
+        find_common_type_with_options(
+            graph,
+            left_attribute.field.data_type,
+            right_attribute.field.data_type,
+            false,
+            true,
+        )?
+    } else {
+        find_common_type(
+            graph,
+            left_attribute.field.data_type,
+            right_attribute.field.data_type,
+        )?
+    };
+    let Some(common) = common_opt else {
         return Err(PlanError::TypeMismatch { origin });
     };
     let out_id = match existing {
@@ -141,12 +159,12 @@ fn step_value_column_type(
 }
 
 pub(crate) fn build_value_row_attributes(
-    graph: &PlanGraph,
+    graph: &mut PlanGraph,
     rows: &[Vec<ExpressionId>],
     existing_attributes: &[Attribute],
     column_types: &[DataTypeId],
     column_nullable: &[bool],
-) -> Vec<Attribute> {
+) -> PlanResult<Vec<Attribute>> {
     let mut attributes = Vec::with_capacity(existing_attributes.len());
     let mut col_idx = 0usize;
     while col_idx < existing_attributes.len() {
@@ -157,26 +175,26 @@ pub(crate) fn build_value_row_attributes(
             col_idx,
             column_types[col_idx],
             column_nullable[col_idx],
-        ));
+        )?);
         col_idx += 1;
     }
-    attributes
+    Ok(attributes)
 }
 
 fn build_single_value_row_attribute(
-    graph: &PlanGraph,
+    graph: &mut PlanGraph,
     rows: &[Vec<ExpressionId>],
     existing: &Attribute,
     column_index: usize,
     data_type: DataTypeId,
     nullable: bool,
-) -> Attribute {
+) -> PlanResult<Attribute> {
     let metadata = if existing.field.metadata.entries.is_empty() {
-        common_value_column_type_metadata(graph, rows, column_index)
+        common_value_column_type_metadata(graph, rows, column_index)?
     } else {
         existing.field.metadata.clone()
     };
-    Attribute {
+    Ok(Attribute {
         id: existing.id,
         field: Field {
             name: existing.field.name,
@@ -184,7 +202,7 @@ fn build_single_value_row_attribute(
             nullable,
             metadata,
         },
-    }
+    })
 }
 
 fn metadata_entries_equal(left: &Metadata, right: &Metadata) -> bool {
@@ -235,11 +253,227 @@ fn step_value_column_type_metadata(
     }
 }
 
-fn common_value_column_type_metadata(
+fn bytes_match_at(haystack: &[u8], needle: &[u8], offset: usize) -> bool {
+    let mut j = 0usize;
+    while j < needle.len() {
+        if haystack[offset + j] != needle[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn bytes_contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return needle.is_empty();
+    }
+    let limit = haystack.len() - needle.len();
+    let mut i = 0usize;
+    while i <= limit {
+        if bytes_match_at(haystack, needle, i) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_spark_interval_json_bounds(raw: &str) -> Option<(bool, u8, u8)> {
+    let raw_bytes = raw.as_bytes();
+    let is_day_time = if bytes_contains_subslice(raw_bytes, b"\"dayTime\"") {
+        true
+    } else if bytes_contains_subslice(raw_bytes, b"\"yearMonth\"") {
+        false
+    } else {
+        return None;
+    };
+    let start = extract_interval_field_rank(raw_bytes, b"\"startField\"")?;
+    let end = extract_interval_field_rank(raw_bytes, b"\"endField\"")?;
+    Some((is_day_time, start, end))
+}
+
+fn match_interval_field_rank_bytes(val: &[u8]) -> Option<u8> {
+    if val == b"year" {
+        return Some(0);
+    }
+    if val == b"month" {
+        return Some(1);
+    }
+    if val == b"day" {
+        return Some(2);
+    }
+    if val == b"hour" {
+        return Some(3);
+    }
+    if val == b"minute" {
+        return Some(4);
+    }
+    if val == b"second" {
+        return Some(5);
+    }
+    None
+}
+
+fn extract_interval_field_rank(bytes: &[u8], kbytes: &[u8]) -> Option<u8> {
+    let mut i = 0usize;
+    while i + kbytes.len() <= bytes.len() {
+        if bytes_match_at(bytes, kbytes, i) {
+            let mut k = i + kbytes.len();
+            while k < bytes.len() && bytes[k] != b':' {
+                k += 1;
+            }
+            if k >= bytes.len() {
+                return None;
+            }
+            k += 1;
+            while k < bytes.len() && bytes[k] != b'"' {
+                k += 1;
+            }
+            if k >= bytes.len() {
+                return None;
+            }
+            let val_start = k + 1;
+            let mut val_end = val_start;
+            while val_end < bytes.len() && bytes[val_end] != b'"' {
+                val_end += 1;
+            }
+            return match_interval_field_rank_bytes(&bytes[val_start..val_end]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn interval_rank_name(rank: u8) -> &'static str {
+    match rank {
+        0 => "year",
+        1 => "month",
+        2 => "day",
+        3 => "hour",
+        4 => "minute",
+        _ => "second",
+    }
+}
+
+fn push_json_str_field(out: &mut String, key: &str, value: &str, leading_comma: bool) {
+    if leading_comma {
+        out.push(',');
+    }
+    out.push('"');
+    out.push_str(key);
+    out.push('"');
+    out.push(':');
+    out.push('"');
+    out.push_str(value);
+    out.push('"');
+}
+
+fn format_spark_interval_json(is_day_time: bool, start: u8, end: u8) -> String {
+    let mut out = String::from("{");
+    let unit = if is_day_time { "dayTime" } else { "yearMonth" };
+    push_json_str_field(&mut out, "unit", unit, false);
+    push_json_str_field(&mut out, "startField", interval_rank_name(start), true);
+    push_json_str_field(&mut out, "endField", interval_rank_name(end), true);
+    out.push('}');
+    out
+}
+
+fn find_spark_interval_metadata_value(graph: &PlanGraph, field: &Field) -> Option<SymbolId> {
+    let mut e = 0usize;
+    while e < field.metadata.entries.len() {
+        let entry = field.metadata.entries[e];
+        if symbol_equals_bytes(graph, entry.key, b"SAIL::spark::interval") {
+            return Some(entry.value);
+        }
+        e += 1;
+    }
+    None
+}
+
+#[expect(clippy::question_mark)]
+fn extract_row_interval_bounds(
     graph: &PlanGraph,
+    row: &[ExpressionId],
+    col_idx: usize,
+) -> Option<Option<(bool, u8, u8)>> {
+    if col_idx >= row.len() {
+        return Some(None);
+    }
+    let expr_id = row[col_idx];
+    let Some(field) = graph.expression_field(expr_id) else {
+        return Some(None);
+    };
+    let Some(dt) = graph.data_type(field.data_type) else {
+        return Some(None);
+    };
+    if matches!(dt, DataType::Null) {
+        return Some(None);
+    }
+    let Some(val_sym) = find_spark_interval_metadata_value(graph, field) else {
+        return None;
+    };
+    let Some(raw) = graph.symbols().get(val_sym) else {
+        return None;
+    };
+    let Some(bounds) = parse_spark_interval_json_bounds(raw) else {
+        return None;
+    };
+    Some(Some(bounds))
+}
+
+#[expect(clippy::question_mark)]
+fn combine_interval_bounds(
+    rows: &[Vec<ExpressionId>],
+    graph: &PlanGraph,
+    col_idx: usize,
+) -> Option<(bool, u8, u8)> {
+    let mut combined: Option<(bool, u8, u8)> = None;
+    let mut r = 0usize;
+    while r < rows.len() {
+        let Some(row_bounds) = extract_row_interval_bounds(graph, rows[r].as_slice(), col_idx)
+        else {
+            return None;
+        };
+        if let Some((is_dt, s, en)) = row_bounds {
+            combined = match combined {
+                None => Some((is_dt, s, en)),
+                Some((prev_dt, prev_s, prev_e)) => {
+                    if prev_dt != is_dt {
+                        return None;
+                    }
+                    let min_s = if s < prev_s { s } else { prev_s };
+                    let max_e = if en > prev_e { en } else { prev_e };
+                    Some((is_dt, min_s, max_e))
+                }
+            };
+        }
+        r += 1;
+    }
+    combined
+}
+
+fn try_widen_value_column_interval_metadata(
+    graph: &mut PlanGraph,
+    rows: &[Vec<ExpressionId>],
+    col_idx: usize,
+) -> PlanResult<Option<Metadata>> {
+    let Some((is_dt, s, en)) = combine_interval_bounds(rows, graph, col_idx) else {
+        return Ok(None);
+    };
+    let key = graph.intern_symbol("SAIL::spark::interval")?;
+    let json = format_spark_interval_json(is_dt, s, en);
+    let value = graph.intern_symbol(json.as_str())?;
+    Ok(Some(Metadata {
+        entries: vec![MetadataEntry { key, value }],
+    }))
+}
+
+fn common_value_column_type_metadata(
+    graph: &mut PlanGraph,
     rows: &[Vec<ExpressionId>],
     column_index: usize,
-) -> Metadata {
+) -> PlanResult<Metadata> {
     let mut candidate = None;
     let mut conflict = false;
     let mut row_index = 0usize;
@@ -252,12 +486,16 @@ fn common_value_column_type_metadata(
         row_index += 1;
     }
     if conflict {
-        Metadata::empty()
+        if let Some(widened) = try_widen_value_column_interval_metadata(graph, rows, column_index)?
+        {
+            return Ok(widened);
+        }
+        Ok(Metadata::empty())
     } else {
-        match candidate {
+        Ok(match candidate {
             Some(metadata) => metadata,
             None => Metadata::empty(),
-        }
+        })
     }
 }
 

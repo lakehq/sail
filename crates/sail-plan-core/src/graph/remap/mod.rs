@@ -559,6 +559,20 @@ impl<'a> GraphIdMaps<'a> {
         }
     }
 
+    pub fn opt_metadata_list(
+        self,
+        items: &[Option<Metadata>],
+        origin: Origin,
+    ) -> PlanResult<Vec<Option<Metadata>>> {
+        let mut out = Vec::with_capacity(items.len());
+        let mut i = 0usize;
+        while i < items.len() {
+            out.push(self.opt_metadata(&items[i], origin)?);
+            i += 1;
+        }
+        Ok(out)
+    }
+
     pub fn field(self, field: &Field, origin: Origin) -> PlanResult<Field> {
         Ok(Field {
             name: self.symbol(field.name, origin)?,
@@ -738,6 +752,10 @@ pub fn remap_data_type(
             key: maps.data_type(*key, origin)?,
             value: maps.data_type(*value, origin)?,
         }),
+        DataType::RunEndEncoded { run_ends, values } => Ok(DataType::RunEndEncoded {
+            run_ends: maps.field(run_ends, origin)?,
+            values: maps.field(values, origin)?,
+        }),
         other => Ok(other.clone()),
     }
 }
@@ -746,6 +764,10 @@ pub fn remap_data_type(
 pub fn remap_value(value: &Value, maps: GraphIdMaps<'_>, origin: Origin) -> PlanResult<Value> {
     match value {
         Value::Utf8(symbol) => Ok(Value::Utf8(maps.symbol(*symbol, origin)?)),
+        Value::Timestamp { value, display } => Ok(Value::Timestamp {
+            value: *value,
+            display: maps.opt_symbol(*display, origin)?,
+        }),
         Value::List(items) => Ok(Value::List(maps.opt_value_list(items.as_slice(), origin)?)),
         Value::Struct(items) => Ok(Value::Struct(
             maps.opt_value_list(items.as_slice(), origin)?,

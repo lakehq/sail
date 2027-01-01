@@ -6,9 +6,11 @@ use crate::graph::PlanGraph;
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{
     CallArgument, ColumnReference, Expression, ExpressionKind, GroupingSetExpression,
-    LambdaParameter, SortOrderExpression, WindowFrame, WindowFrameBoundary, WindowSpec,
+    LambdaParameter, SortOrderExpression, WildcardOptions, WindowFrame, WindowFrameBoundary,
+    WindowSpec,
 };
 use crate::graph::id::ExpressionId;
+use crate::graph::metadata::Metadata;
 use crate::graph::value::TypedValue;
 
 impl PlanGraph {
@@ -111,6 +113,7 @@ impl PlanGraph {
                             None => true,
                         };
                         self.are_symbols_valid(syntax.name.as_slice())
+                            && self.are_symbols_valid(syntax.output_field_names.as_slice())
                             && filter_valid
                             && self.are_sort_orders_below(
                                 syntax.order_by.as_slice(),
@@ -127,6 +130,7 @@ impl PlanGraph {
                     && self.are_sort_orders_below(call.order_by.as_slice(), max_expression_rank)
                     && self.are_call_arguments_valid(call.arguments.as_slice(), max_expression_rank)
                     && self.are_optional_typed_values_valid(call.argument_constants.as_slice())
+                    && self.are_optional_metadata_valid(call.argument_metadata.as_slice())
             }
             ExpressionKind::Window(window) => {
                 (window.function.0 as usize) < max_expression_rank
@@ -157,7 +161,15 @@ impl PlanGraph {
                 (child.0 as usize) < max_expression_rank
                     && (subquery.0 as usize) < self.relations.len()
             }
-            ExpressionKind::Wildcard { qualifier } => self.are_symbols_valid(qualifier.as_slice()),
+            ExpressionKind::Wildcard { qualifier, options } => {
+                let options_valid = match options {
+                    Some(options) => {
+                        self.is_valid_wildcard_options_below(options, max_expression_rank)
+                    }
+                    None => true,
+                };
+                self.are_symbols_valid(qualifier.as_slice()) && options_valid
+            }
             ExpressionKind::TableArgument { relation } => {
                 (relation.0 as usize) < self.relations.len()
             }
@@ -324,6 +336,59 @@ impl PlanGraph {
             }
         }
         true
+    }
+
+    fn are_optional_metadata_valid(&self, items: &[Option<Metadata>]) -> bool {
+        let mut i = 0usize;
+        while i < items.len() {
+            if let Some(metadata) = &items[i]
+                && !self.is_valid_metadata(metadata)
+            {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn is_valid_wildcard_options_below(
+        &self,
+        options: &WildcardOptions,
+        max_expression_rank: usize,
+    ) -> bool {
+        let ilike_valid = match options.ilike_pattern {
+            Some(pattern) => self.symbols.contains(pattern),
+            None => true,
+        };
+        let exclude_valid = match &options.exclude_columns {
+            Some(columns) => self.are_symbols_valid(columns.as_slice()),
+            None => true,
+        };
+        let except_valid = match &options.except_columns {
+            Some(columns) => self.are_symbols_valid(columns.as_slice()),
+            None => true,
+        };
+        let replace_valid = match &options.replace_columns {
+            Some(replaces) => {
+                let mut ok = true;
+                let mut i = 0usize;
+                while ok && i < replaces.len() {
+                    if !self.symbols.contains(replaces[i].column_name)
+                        || (replaces[i].expression.0 as usize) >= max_expression_rank
+                    {
+                        ok = false;
+                    }
+                    i += 1;
+                }
+                ok
+            }
+            None => true,
+        };
+        let rename_valid = match &options.rename_columns {
+            Some(renames) => self.are_symbol_pairs_valid(renames.as_slice()),
+            None => true,
+        };
+        ilike_valid && exclude_valid && except_valid && replace_valid && rename_valid
     }
 
     fn are_grouping_sets_below(

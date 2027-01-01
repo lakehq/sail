@@ -33,6 +33,18 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
         Ok(TreeNodeRecursion::Continue)
     })?;
 
+    input_files_from_sources(ctx, scans).await
+}
+
+/// Deduplicated, percent-encoded URIs of listing files referenced by `(TableSource, filters)` pairs.
+pub async fn input_files_from_sources(
+    ctx: &SessionContext,
+    scans: Vec<(
+        Arc<dyn datafusion::logical_expr::TableSource>,
+        Vec<datafusion::logical_expr::Expr>,
+    )>,
+) -> Result<Vec<String>> {
+    let state = ctx.state();
     let mut files: Vec<String> = vec![];
     // List each path with the same options once, even when a scan is repeated.
     let mut listed = HashSet::new();
@@ -45,6 +57,7 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
     let mut tasks = Vec::new();
 
     for (source, filters) in scans {
+        let filters = unnormalize_cols(filters);
         let source = if let Some(registered) = source.downcast_ref::<RegisteredTableSource>() {
             let Some(resolved) = registered.resolve(&state, &filters).await? else {
                 continue;

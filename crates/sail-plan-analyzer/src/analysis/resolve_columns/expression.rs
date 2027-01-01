@@ -6,9 +6,10 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Attribute, AttributeId, CastExpression, ColumnReference, DataType, DataTypeId, Expression,
-    ExpressionId, ExpressionKind, Field, GetStructField, Origin, PlanGraph, RelationId,
-    RelationSchema, SymbolId, SymbolTable, TypedValue, UnresolvedColumn, Value,
+    Attribute, AttributeId, CastExpression, ColumnReference, DataType, DataTypeId, Deferred,
+    Expression, ExpressionId, ExpressionKind, Field, GetStructField, Origin, PlanGraph, RelationId,
+    RelationKind, RelationSchema, SelectItem, SymbolId, SymbolTable, TypedValue, UnresolvedColumn,
+    Value,
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, require_mapped_expression, rewrite_expression};
 
@@ -191,8 +192,9 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                         return Err(PlanError::UnresolvedColumn { origin });
                     }
                     // If a bound `plan_id` reference failed to match in desugaring (e.g. across an
-                    // explicit alias boundary), do not silently bind to an unrelated column by name.
-                    if unresolved.plan_id.is_some() && unresolved.qualifier.is_empty() {
+                    // explicit alias or set-operation boundary), do not silently bind to an
+                    // unrelated column by name.
+                    if unresolved.plan_id.is_some() {
                         if self.allow_deferred_outer {
                             return graph.add_expression(Expression::new(
                                 ExpressionKind::Column(ColumnReference::Unresolved(unresolved)),
@@ -234,6 +236,7 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                         unresolved.qualifier.as_slice(),
                         unresolved.name,
                         self.case_sensitive,
+                        self.allow_deferred_outer,
                         origin,
                     )? {
                         return Ok(struct_expression);
@@ -261,22 +264,7 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                             origin,
                         ));
                     }
-                    if self.strict_qualifiers {
-                        return Err(PlanError::UnresolvedColumn { origin });
-                    }
-                    // Otherwise strip qualifier and try column name lookup.
-                    if let Some(attribute_id) = find_column_optional(
-                        graph,
-                        self.input_schema,
-                        unresolved.name,
-                        self.case_sensitive,
-                        origin,
-                    )? {
-                        return graph.add_expression(Expression::new(
-                            ExpressionKind::Column(ColumnReference::Resolved(attribute_id)),
-                            origin,
-                        ));
-                    }
+                    let _ = self.strict_qualifiers;
                     Err(PlanError::UnresolvedColumn { origin })
                 }
                 ColumnReference::Resolved(attribute_id) => {
@@ -568,6 +556,7 @@ fn try_resolve_struct_path(
     qualifier: &[SymbolId],
     leaf: SymbolId,
     case_sensitive: bool,
+    allow_deferred_outer: bool,
     origin: Origin,
 ) -> PlanResult<Option<ExpressionId>> {
     if qualifier.is_empty() {
@@ -602,7 +591,20 @@ fn try_resolve_struct_path(
         let expression = build_extract_value_chain(graph, root_expr, path.as_slice(), origin)?;
         return Ok(Some(expression));
     }
+    // When `qualifier[0]` resolved to a struct column in scope (e.g. `_metadata`),
+    // a missing field on that struct must NOT fall through to stripping the
+    // qualifier onto an unrelated column with the same leaf name (e.g. `row_id`).
+    if !allow_deferred_outer && is_struct_data_type(graph, root_type) {
+        return Err(PlanError::UnresolvedColumn { origin });
+    }
     Ok(None)
+}
+
+fn is_struct_data_type(graph: &PlanGraph, dt: DataTypeId) -> bool {
+    let Some(t) = graph.data_type(dt) else {
+        return false;
+    };
+    matches!(t, DataType::Struct { .. })
 }
 
 fn append_extract_value_step(
@@ -683,6 +685,8 @@ fn try_resolve_literal_function(
     let text = graph.require_symbol(name, origin)?;
     let canonical = if text.eq_ignore_ascii_case("current_date") {
         Some("current_date")
+    } else if text.eq_ignore_ascii_case("current_time") {
+        Some("current_time")
     } else if text.eq_ignore_ascii_case("current_timestamp") {
         Some("current_timestamp")
     } else if text.eq_ignore_ascii_case("current_user")
@@ -717,7 +721,7 @@ fn is_hidden_metadata_key(graph: &PlanGraph, key: SymbolId) -> bool {
     }
 }
 
-fn is_hidden_metadata_field(graph: &PlanGraph, field: &Field) -> bool {
+pub(crate) fn is_hidden_metadata_field(graph: &PlanGraph, field: &Field) -> bool {
     let mut i = 0usize;
     while i < field.metadata.entries.len() {
         let key = field.metadata.entries[i].key;
@@ -727,6 +731,325 @@ fn is_hidden_metadata_field(graph: &PlanGraph, field: &Field) -> bool {
         i += 1;
     }
     false
+}
+
+pub(crate) fn symbol_equals_bytes(graph: &PlanGraph, sym: SymbolId, target: &[u8]) -> bool {
+    let Some(s) = graph.symbols().get(sym) else {
+        return false;
+    };
+    s.as_bytes() == target
+}
+
+pub(crate) fn is_unbound_project_metadata_field(graph: &PlanGraph, field: &Field) -> bool {
+    let mut i = 0usize;
+    while i < field.metadata.entries.len() {
+        let entry = &field.metadata.entries[i];
+        if is_hidden_metadata_key(graph, entry.key) {
+            return symbol_equals_bytes(graph, entry.value, b"project");
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_attribute_id(ids: &[AttributeId], target: AttributeId) -> bool {
+    sail_plan_core::graph::remap::slice_contains(ids, &target)
+}
+
+fn collect_direct_resolved_attrs_no_subqueries(
+    graph: &PlanGraph,
+    roots: &[ExpressionId],
+    out: &mut Vec<AttributeId>,
+) {
+    let mut stack = roots.to_vec();
+    let mut visited = vec![false; graph.expressions().len()];
+    while let Some(id) = stack.pop() {
+        let idx = id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::Column(ColumnReference::Resolved(attr_id)) => {
+                if !contains_attribute_id(out.as_slice(), *attr_id) {
+                    out.push(*attr_id);
+                }
+            }
+            ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => {}
+            ExpressionKind::InSubquery { expression, .. } => {
+                stack.push(*expression);
+            }
+            _ => expr.push_children(&mut stack),
+        }
+    }
+}
+
+pub(crate) fn upgrade_bound_project_metadata_in_schema(
+    graph: &mut PlanGraph,
+    schema: &mut RelationSchema,
+    direct_exprs: &[ExpressionId],
+) -> PlanResult<()> {
+    let mut has_unbound = false;
+    let mut i = 0usize;
+    while i < schema.attributes.len() {
+        if is_unbound_project_metadata_field(graph, &schema.attributes[i].field) {
+            has_unbound = true;
+            break;
+        }
+        i += 1;
+    }
+    if !has_unbound || direct_exprs.is_empty() {
+        return Ok(());
+    }
+    let mut used = Vec::new();
+    collect_direct_resolved_attrs_no_subqueries(graph, direct_exprs, &mut used);
+    if used.is_empty() {
+        return Ok(());
+    }
+    let bound_val = graph.intern_symbol("project_bound")?;
+    let mut a_i = 0usize;
+    while a_i < schema.attributes.len() {
+        let attr_id = schema.attributes[a_i].id;
+        if contains_attribute_id(used.as_slice(), attr_id)
+            && is_unbound_project_metadata_field(graph, &schema.attributes[a_i].field)
+        {
+            let mut e_i = 0usize;
+            while e_i < schema.attributes[a_i].field.metadata.entries.len() {
+                let key = schema.attributes[a_i].field.metadata.entries[e_i].key;
+                if is_hidden_metadata_key(graph, key) {
+                    schema.attributes[a_i].field.metadata.entries[e_i].value = bound_val;
+                }
+                e_i += 1;
+            }
+        }
+        a_i += 1;
+    }
+    Ok(())
+}
+
+fn collect_used_attrs_in_expr_including_outer(
+    graph: &PlanGraph,
+    roots: &[ExpressionId],
+    out: &mut Vec<AttributeId>,
+) {
+    let mut stack = roots.to_vec();
+    let mut visited = vec![false; graph.expressions().len()];
+    while let Some(id) = stack.pop() {
+        let idx = id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::Column(ColumnReference::Resolved(attr_id))
+            | ExpressionKind::OuterReference { attribute: attr_id } => {
+                if !contains_attribute_id(out.as_slice(), *attr_id) {
+                    out.push(*attr_id);
+                }
+            }
+            _ => expr.push_children(&mut stack),
+        }
+    }
+}
+
+fn mark_relation_subtree(graph: &PlanGraph, root: RelationId, marks: &mut [bool]) {
+    let mut stack = vec![root];
+    while let Some(rel_id) = stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx >= marks.len() || marks[idx] {
+            continue;
+        }
+        marks[idx] = true;
+        if let Some(rel) = graph.relation(rel_id) {
+            rel.kind.push_inputs(&mut stack);
+        }
+    }
+}
+
+fn collect_used_attrs_outside_subtree(
+    graph: &PlanGraph,
+    excluded: &[bool],
+    out: &mut Vec<AttributeId>,
+) {
+    let rel_count = graph.relations().len();
+    let mut roots = Vec::new();
+    let mut ri = 0usize;
+    while ri < rel_count {
+        if ri < excluded.len() && excluded[ri] {
+            ri += 1;
+            continue;
+        }
+        if let Some(rel) = graph.relation(RelationId(ri as u32)) {
+            match &rel.kind {
+                RelationKind::Project(p) => {
+                    let schema_opt = match &rel.schema {
+                        Deferred::Ready(s) => Some(s),
+                        Deferred::Pending(_) => None,
+                    };
+                    let mut pi = 0usize;
+                    while pi < p.items.len() {
+                        let is_hidden_passthrough = match schema_opt {
+                            Some(s) => {
+                                pi < s.attributes.len()
+                                    && is_hidden_metadata_field(graph, &s.attributes[pi].field)
+                            }
+                            None => false,
+                        };
+                        if !is_hidden_passthrough
+                            && let SelectItem::Expression { expression, .. } = p.items[pi]
+                        {
+                            roots.push(expression);
+                        }
+                        pi += 1;
+                    }
+                }
+                RelationKind::Distinct(_) => {}
+                _ => {
+                    rel.kind.push_root_expressions(&mut roots);
+                }
+            }
+        }
+        ri += 1;
+    }
+    collect_used_attrs_in_expr_including_outer(graph, roots.as_slice(), out);
+}
+
+fn schema_has_hidden_metadata_attr(graph: &PlanGraph, schema: &RelationSchema) -> bool {
+    let mut a_i = 0usize;
+    while a_i < schema.attributes.len() {
+        if is_hidden_metadata_field(graph, &schema.attributes[a_i].field) {
+            return true;
+        }
+        a_i += 1;
+    }
+    false
+}
+
+fn find_sql_distinct_metadata_candidate(
+    graph: &PlanGraph,
+    rel_id: RelationId,
+) -> Option<(RelationId, RelationSchema, Origin)> {
+    let rel = graph.relation(rel_id)?;
+    let RelationKind::Distinct(d) = &rel.kind else {
+        return None;
+    };
+    if d.on_expressions.is_some() {
+        return None;
+    }
+    let Deferred::Ready(schema) = &rel.schema else {
+        return None;
+    };
+    if !schema_has_hidden_metadata_attr(graph, schema) {
+        return None;
+    }
+    Some((d.input, schema.clone(), rel.origin))
+}
+
+fn should_keep_distinct_metadata_attr(
+    graph: &PlanGraph,
+    attr: &Attribute,
+    used: &[AttributeId],
+) -> bool {
+    if !is_hidden_metadata_field(graph, &attr.field) {
+        return true;
+    }
+    contains_attribute_id(used, attr.id)
+}
+
+fn collect_distinct_metadata_key_attrs(
+    graph: &PlanGraph,
+    schema: &RelationSchema,
+    used: &[AttributeId],
+) -> Vec<AttributeId> {
+    let mut key_attrs = Vec::new();
+    let mut a_i = 0usize;
+    while a_i < schema.attributes.len() {
+        let attr = &schema.attributes[a_i];
+        if should_keep_distinct_metadata_attr(graph, attr, used) {
+            key_attrs.push(attr.id);
+        }
+        a_i += 1;
+    }
+    key_attrs
+}
+
+fn build_distinct_key_exprs(
+    graph: &mut PlanGraph,
+    key_attrs: &[AttributeId],
+    int32_type: DataTypeId,
+    origin: Origin,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut key_exprs = Vec::new();
+    if key_attrs.is_empty() {
+        let zero_val = graph.add_value(Value::Int32(0))?;
+        let lit = graph.add_expression(Expression::new(
+            ExpressionKind::Literal(TypedValue {
+                data_type: int32_type,
+                value: Some(zero_val),
+            }),
+            origin,
+        ))?;
+        key_exprs.push(lit);
+        return Ok(key_exprs);
+    }
+    let mut k_i = 0usize;
+    while k_i < key_attrs.len() {
+        let col = graph.add_expression(Expression::new(
+            ExpressionKind::Column(ColumnReference::Resolved(key_attrs[k_i])),
+            origin,
+        ))?;
+        key_exprs.push(col);
+        k_i += 1;
+    }
+    Ok(key_exprs)
+}
+
+#[expect(clippy::collapsible_if)]
+fn resolve_one_sql_distinct_metadata_key(
+    graph: &mut PlanGraph,
+    rel_count: usize,
+    ti: usize,
+    int32_type: DataTypeId,
+) -> PlanResult<()> {
+    let rel_id = RelationId(ti as u32);
+    let Some((dist_input, schema, origin)) = find_sql_distinct_metadata_candidate(graph, rel_id)
+    else {
+        return Ok(());
+    };
+    let mut excluded = vec![false; rel_count];
+    excluded[ti] = true;
+    mark_relation_subtree(graph, dist_input, excluded.as_mut_slice());
+    let mut used = Vec::new();
+    collect_used_attrs_outside_subtree(graph, excluded.as_slice(), &mut used);
+    let key_attrs = collect_distinct_metadata_key_attrs(graph, &schema, used.as_slice());
+    if key_attrs.len() < schema.attributes.len() {
+        let key_exprs = build_distinct_key_exprs(graph, key_attrs.as_slice(), int32_type, origin)?;
+        if let Some(slot) = graph.relation_mut(rel_id) {
+            if let RelationKind::Distinct(ref mut d) = slot.kind {
+                d.on_expressions = Some(key_exprs);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_sql_distinct_metadata_keys(
+    graph: &mut PlanGraph,
+    int32_type: DataTypeId,
+) -> PlanResult<()> {
+    let rel_count = graph.relations().len();
+    let mut ti = 0usize;
+    while ti < rel_count {
+        resolve_one_sql_distinct_metadata_key(graph, rel_count, ti, int32_type)?;
+        ti += 1;
+    }
+    Ok(())
 }
 
 fn is_merge_evolved_target_key(graph: &PlanGraph, key: SymbolId) -> bool {

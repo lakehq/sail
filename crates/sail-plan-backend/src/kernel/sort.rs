@@ -4,23 +4,14 @@ use std::sync::Arc;
 
 use arrow_schema::Schema;
 use datafusion::arrow::compute::SortOptions;
-use datafusion::physical_expr::OrderingRequirements;
-use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
-use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion_expr::JoinType;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
-use sail_physical_plan::monotonic_id::MonotonicIdExec;
-use sail_physical_plan::seeded_random::SeededRandomExec;
-use sail_physical_plan::spark_partition_id::SparkPartitionIdExec;
 use sail_physical_plan::tail::TailExec;
 use sail_plan_core::graph::{Limit, PlanGraph, Sort, SortOrderExpression, Tail};
 
@@ -59,16 +50,38 @@ pub fn build_sort_execution_plan(
     let Some(lex) = LexOrdering::new(sort_exprs) else {
         return Ok(input);
     };
-    let input = if sort.is_global {
-        Arc::new(CoalescePartitionsExec::new(input)) as Arc<dyn ExecutionPlan>
+    let satisfied = input
+        .equivalence_properties()
+        .ordering_satisfy(lex.clone())?;
+    let mut exec: Arc<dyn ExecutionPlan> = if satisfied {
+        if sort.is_global && input.output_partitioning().partition_count() > 1 {
+            Arc::new(
+                datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec::new(
+                    lex, input,
+                )
+                .with_fetch(sort.fetch.map(|n| n as usize)),
+            )
+        } else if let Some(fetch) = sort.fetch {
+            if input.output_partitioning().partition_count() > 1 {
+                Arc::new(LocalLimitExec::new(input, fetch as usize))
+            } else {
+                Arc::new(GlobalLimitExec::new(input, 0, Some(fetch as usize)))
+            }
+        } else {
+            input
+        }
     } else {
-        input
+        let input = if sort.is_global && input.output_partitioning().partition_count() > 1 {
+            Arc::new(CoalescePartitionsExec::new(input)) as Arc<dyn ExecutionPlan>
+        } else {
+            input
+        };
+        Arc::new(
+            SortExec::new(lex, input)
+                .with_preserve_partitioning(!sort.is_global)
+                .with_fetch(sort.fetch.map(|n| n as usize)),
+        )
     };
-    let mut exec: Arc<dyn ExecutionPlan> = Arc::new(
-        SortExec::new(lex, input)
-            .with_preserve_partitioning(!sort.is_global)
-            .with_fetch(sort.fetch.map(|n| n as usize)),
-    );
     if needs_trim {
         let proj_exprs: Vec<_> = (0..orig_len)
             .map(|i| {
@@ -81,6 +94,36 @@ pub fn build_sort_execution_plan(
     Ok(exec)
 }
 
+/// Pushes a `fetch` bound down through transparent projections into a `FilterExec` so the filter
+/// stops pulling batches once enough rows satisfy the predicate.
+fn push_fetch_into_filter(
+    plan: Arc<dyn ExecutionPlan>,
+    fetch: usize,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
+
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        let next_fetch = match filter.fetch() {
+            Some(existing) => existing.min(fetch),
+            None => fetch,
+        };
+        if let Some(updated) = filter.with_fetch(Some(next_fetch)) {
+            return Ok(updated);
+        }
+    }
+    if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
+        let updated_child = push_fetch_into_filter(Arc::clone(proj.input()), fetch)?;
+        if !Arc::ptr_eq(&updated_child, proj.input()) {
+            return Ok(datafusion::physical_plan::replace_children_if_necessary(
+                plan,
+                vec![updated_child],
+            )?);
+        }
+    }
+    Ok(plan)
+}
+
 /// Builds a `GlobalLimitExec`.
 pub fn build_limit_execution_plan(
     limit: &Limit,
@@ -88,12 +131,21 @@ pub fn build_limit_execution_plan(
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let skip = limit.resolved_skip.unwrap_or(0) as usize;
     let fetch = limit.resolved_fetch.map(|n| n as usize);
-    let coalesced: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
+    let input = if let Some(f) = fetch {
+        let total = skip.saturating_add(f);
+        push_fetch_into_filter(input, total)?
+    } else {
+        input
+    };
+    let coalesced: Arc<dyn ExecutionPlan> = if input.output_partitioning().partition_count() > 1 {
+        Arc::new(CoalescePartitionsExec::new(input))
+    } else {
+        input
+    };
     Ok(Arc::new(GlobalLimitExec::new(coalesced, skip, fetch)))
 }
 
-/// Builds a `TailExec`, pinning any underlying `SortExec` with `OutputRequirementExec` so
-/// physical sort elimination does not drop an order-defining sort whose keys were projected away.
+/// Builds a `TailExec`.
 pub fn build_tail_execution_plan(
     tail: &Tail,
     input: Arc<dyn ExecutionPlan>,
@@ -102,8 +154,12 @@ pub fn build_tail_execution_plan(
     if fetch == 0 {
         return Ok(Arc::new(EmptyExec::new(input.schema())));
     }
-    let pinned = pin_input_sort(input)?;
-    Ok(Arc::new(TailExec::new(pinned, fetch)))
+    let input: Arc<dyn ExecutionPlan> = if input.output_partitioning().partition_count() > 1 {
+        Arc::new(CoalescePartitionsExec::new(input))
+    } else {
+        input
+    };
+    Ok(Arc::new(TailExec::new(input, fetch)))
 }
 
 pub fn build_physical_sort_exprs(
@@ -132,73 +188,4 @@ pub fn build_physical_sort_exprs(
             })
         })
         .collect()
-}
-
-pub(crate) fn pin_input_sort(
-    plan: Arc<dyn ExecutionPlan>,
-) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    if let Some(sort) = plan.downcast_ref::<SortExec>() {
-        let requirements = OrderingRequirements::from(sort.expr().clone());
-        let distribution = sort
-            .input_distribution_requirements()
-            .into_per_child()
-            .swap_remove(0);
-        let fetch = sort.fetch();
-        return Ok(Arc::new(OutputRequirementExec::new(
-            plan,
-            Some(requirements),
-            distribution,
-            fetch,
-        )));
-    }
-    if plan.is::<OutputRequirementExec>() {
-        return Ok(plan);
-    }
-    if let Some(hj) = plan.downcast_ref::<HashJoinExec>()
-        && matches!(hj.join_type(), JoinType::LeftSemi | JoinType::LeftAnti)
-    {
-        let children = plan.children();
-        if children.len() == 2 {
-            let left = pin_input_sort(Arc::clone(children[0]))?;
-            let right = Arc::clone(children[1]);
-            return Ok(plan.replace_children(
-                vec![left, right],
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )?);
-        }
-    }
-    if let Some(nlj) = plan.downcast_ref::<NestedLoopJoinExec>()
-        && matches!(nlj.join_type(), JoinType::LeftSemi | JoinType::LeftAnti)
-    {
-        let children = plan.children();
-        if children.len() == 2 {
-            let left = pin_input_sort(Arc::clone(children[0]))?;
-            let right = Arc::clone(children[1]);
-            return Ok(plan.replace_children(
-                vec![left, right],
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )?);
-        }
-    }
-    let passes_order = plan.is::<ProjectionExec>()
-        || plan.is::<FilterExec>()
-        || plan.is::<CoalescePartitionsExec>()
-        || plan.is::<GlobalLimitExec>()
-        || plan.is::<LocalLimitExec>()
-        || plan.is::<MonotonicIdExec>()
-        || plan.is::<SparkPartitionIdExec>()
-        || plan.is::<SeededRandomExec>();
-    if !passes_order {
-        return Ok(plan);
-    }
-    let children = plan.children();
-    if children.len() != 1 {
-        return Ok(plan);
-    }
-    let child = Arc::clone(children[0]);
-    let child = pin_input_sort(child)?;
-    Ok(plan.replace_children(
-        vec![child],
-        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-    )?)
 }

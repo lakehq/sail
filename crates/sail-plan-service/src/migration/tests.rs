@@ -1479,6 +1479,7 @@ async fn test_write_command_placement_and_dynamic_expression_scoping()
             kind: RelationKind::LocalRelation(LocalRelation {
                 site: t_site,
                 binding_id: t_bind,
+                byte_size: None,
             }),
             schema: Deferred::Ready(RelationSchema::new(t_attrs)),
             origin: Origin::none(),
@@ -1500,6 +1501,7 @@ async fn test_write_command_placement_and_dynamic_expression_scoping()
             kind: RelationKind::LocalRelation(LocalRelation {
                 site: s_site,
                 binding_id: s_bind,
+                byte_size: None,
             }),
             schema: Deferred::Ready(RelationSchema::new(s_attrs)),
             origin: Origin::none(),
@@ -1736,9 +1738,9 @@ async fn test_single_operation_explain_metrics_codegen_and_steps()
     assert!(verbose_out.contains("-- DesugarPlan (scope="));
     assert!(verbose_out.contains("-- CheckTypes (scope="));
     assert!(verbose_out.contains("-- OptimizeProjections (scope="));
+    assert!(verbose_out.contains("-- EnforcePhysicalRequirements (scope="));
     assert!(verbose_out.contains("-- ValidateExchanges (scope="));
-    assert!(verbose_out.contains("== Backend Physical Optimization =="));
-    assert!(verbose_out.contains("  backend: "));
+    assert!(!verbose_out.contains("== Backend Physical Optimization =="));
 
     // 2. Codegen mode without runner, with healthy runner, and with runner error.
     let (codegen_no_runner, codegen_metrics) = explain_plan_with_metrics(
@@ -2294,7 +2296,7 @@ async fn pinned_discovery_survives_reregistration_during_suspension_and_aliases_
                                 &mut op.catalog_state,
                                 dreq,
                             )?;
-                            assert!(caps.target_handle.is_some());
+                            assert!(caps.capabilities.target_handle.is_some());
                             // Mutate catalog registration AFTER discovery and BEFORE binding!
                             if !swapped {
                                 catalog.register_function(ScalarUDF::from(TaggedUdf::new(202)))?;
@@ -3406,7 +3408,9 @@ async fn volatile_case_and_in_list_propagate_properties_and_window_kind_version_
         ansi_mode: true,
         ..ServicePlanConfig::default()
     };
-    let ansi_coerce_sql = parse_sql("SELECT coalesce(a, b) AS v FROM VALUES (1, 2.5) AS t(a, b)")?;
+    let ansi_coerce_sql = parse_sql(
+        "SELECT coalesce(a, b) AS v FROM VALUES (CAST(1 AS DECIMAL(38, 0)), 2.5) AS t(a, b)",
+    )?;
     let (analyzed_ansi, _) = analyze_spec(
         &session,
         &ansi_config,
@@ -3493,6 +3497,7 @@ fn function_stall_classifier_distinguishes_cycle_from_missing_dependency()
                 function: Deferred::Pending(FunctionSyntax::simple(vec![name_sym], false)),
                 arguments: Vec::new(),
                 argument_constants: Vec::new(),
+                argument_metadata: Vec::new(),
                 is_distinct: false,
                 ignore_nulls: None,
                 filter: None,
@@ -3511,6 +3516,7 @@ fn function_stall_classifier_distinguishes_cycle_from_missing_dependency()
                     expression: pending_arg,
                 }],
                 argument_constants: Vec::new(),
+                argument_metadata: Vec::new(),
                 is_distinct: false,
                 ignore_nulls: None,
                 filter: None,
@@ -3555,6 +3561,7 @@ fn function_stall_classifier_distinguishes_cycle_from_missing_dependency()
                 function: Deferred::Pending(FunctionSyntax::simple(vec![name_sym], false)),
                 arguments: Vec::new(),
                 argument_constants: Vec::new(),
+                argument_metadata: Vec::new(),
                 is_distinct: false,
                 ignore_nulls: None,
                 filter: None,

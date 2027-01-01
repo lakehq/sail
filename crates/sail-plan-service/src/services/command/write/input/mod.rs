@@ -11,5 +11,5 @@ pub(crate) use crate::services::command::write::input::align::{
 pub(crate) use crate::services::command::write::input::default::compute_insert_default_fragments;
 pub(crate) use crate::services::command::write::input::delta::{
     DeltaSelectiveOverwriteContext, align_delta_save_as_table_input,
-    prepare_delta_selective_overwrite_input,
+    align_delta_save_as_table_input_with_cast, prepare_delta_selective_overwrite_input,
 };

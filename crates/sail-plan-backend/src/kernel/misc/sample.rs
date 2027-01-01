@@ -22,7 +22,9 @@ use sail_plan_core::graph::{PlanGraph, Sample, SeededRandom};
 
 use crate::arrow::require_symbol;
 use crate::error::{PlanBackendError, PlanBackendResult};
-use crate::kernel::sort::pin_input_sort;
+use crate::kernel::expression::build_physical_expression;
+use crate::kernel::random::rewrite_coalesce_to_case;
+use crate::registry::{BoundFunctionLookup, FunctionKernels};
 
 /// Builds a `Sample` physical plan using Spark rounding tolerance (`1e-6`), returning `EmptyExec`
 /// for zero-fraction samples, pass-through for full-range without-replacement samples, and
@@ -47,9 +49,12 @@ pub(crate) fn build_sample_execution_plan(
             )));
         }
         if fraction <= 0.0 {
-            return Ok(Arc::new(EmptyExec::new(orig_schema)));
+            return Ok(Arc::new(FilterExec::try_new(
+                Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))),
+                input,
+            )?));
         }
-        let pinned = pin_input_sort(input)?;
+        let pinned = input;
         let poisson_udf = Arc::new(ScalarUDF::from(RandPoisson::new()));
         let rand_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
             "random_poisson",
@@ -159,7 +164,7 @@ pub(crate) fn build_sample_execution_plan(
         return Ok(input);
     }
 
-    let pinned = pin_input_sort(input)?;
+    let pinned = input;
     let rand_udf = Arc::new(ScalarUDF::from(Random::new()));
     let rand_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
         "rand",
@@ -228,29 +233,35 @@ pub(crate) fn build_seeded_random_execution_plan(
     node: &SeededRandom,
     expected_schema: Arc<Schema>,
     input: Arc<dyn ExecutionPlan>,
+    kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let col_idx = input.schema().fields().len();
-    let col_name = expected_schema
-        .fields()
-        .get(col_idx)
-        .map(|f| f.name().clone())
-        .unwrap_or(require_symbol(graph.symbols(), node.column_name)?);
-    let pinned = pin_input_sort(input)?;
-    let rand_udf = Arc::new(ScalarUDF::from(Random::new()));
-    let rand_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-        "rand",
-        rand_udf,
-        vec![Arc::new(Literal::new(ScalarValue::Int64(Some(node.seed))))],
-        Arc::new(Field::new("rand", DataType::Float64, false)),
-        Arc::new(ConfigOptions::default()),
-    ));
-    Ok(Arc::new(SeededRandomExec::try_new(
-        pinned,
-        vec![SeededRandomExprColumn {
+    let input_schema = input.schema();
+    let base_len = input_schema.fields().len();
+    let mut columns = Vec::with_capacity(node.columns.len());
+    for (i, col) in node.columns.iter().enumerate() {
+        let col_name = expected_schema
+            .fields()
+            .get(base_len + i)
+            .map(|f| f.name().clone())
+            .unwrap_or(require_symbol(graph.symbols(), col.name)?);
+        let raw_expr = build_physical_expression(
+            graph,
+            col.expression,
+            &input_schema,
+            kernels,
+            bound_functions,
+        )?;
+        let expr = rewrite_coalesce_to_case(raw_expr, input_schema.as_ref())?;
+        columns.push(SeededRandomExprColumn {
             name: col_name,
-            expr: rand_expr,
+            expr,
             seed: PartitionSeed::Offset,
-        }],
+        });
+    }
+    Ok(Arc::new(SeededRandomExec::try_new(
+        input,
+        columns,
         expected_schema,
     )?))
 }

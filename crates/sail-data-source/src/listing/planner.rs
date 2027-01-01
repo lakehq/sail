@@ -211,9 +211,33 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
     }
 }
 
+impl ListingPhysicalPlanner {
+    /// Plans a physical scan using the shared file metadata cache of this planner.
+    pub async fn plan_scan(
+        &self,
+        session: &dyn Session,
+        table_source: &Arc<dyn TableSource>,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+        projected_schema: Option<&SchemaRef>,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        plan_listing_table_scan_inner(
+            Some(self),
+            session,
+            table_source,
+            projection,
+            filters,
+            limit,
+            projected_schema,
+        )
+        .await
+    }
+}
+
 /// Plans a physical scan for a [`ListingTableSource`] or [`RegisteredTableSource`] directly,
 /// without requiring a DataFusion `TableScan` logical node.
-pub(crate) async fn plan_listing_table_scan(
+pub async fn plan_listing_table_scan(
     session: &dyn Session,
     table_source: &Arc<dyn TableSource>,
     projection: Option<&[usize]>,

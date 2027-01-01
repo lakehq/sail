@@ -91,7 +91,6 @@ impl CommandEffects {
     }
 
     /// Returns `true` when all four mutation flags are `false`.
-    #[cfg(not(lean))]
     pub const fn is_read_only(&self) -> bool {
         !self.session && !self.catalog && !self.data && !self.external
     }

@@ -18,19 +18,22 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result as DataFusionResult, plan_datafusion_err};
 use educe::Educe;
 use futures::{TryStreamExt, stream};
+use sail_catalog::manager::CatalogManager;
 use sail_common::table::SaveMode;
 use sail_common_datafusion::catalog::{CatalogPartitionField, LakehouseExecutionContext};
 use sail_common_datafusion::datasource::{
-    DataSourceRegistry, OptionLayer, PhysicalSinkInfo, SinkMode,
+    CatalogFileCommit, DataSourceRegistry, DeltaAppendPredicate, LakeSnapshotPins, OptionLayer,
+    PhysicalSinkInfo, SinkMode,
 };
+use sail_common_datafusion::error::WriteValidationError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::WriteOutputKind;
 use sail_common_datafusion::session::job::JobService;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
+use sail_plan_backend::finalize::finalize_provider_execution_plan;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 
 use crate::config::ServicePlanConfig;
-use crate::execute::optimize_physical_plan;
 use crate::operation::parse_multipart_identifier;
 use crate::services::command::catalog::table::create::PlannedTableDefinition;
 use crate::services::command::write::insert::path::execute_path_write;
@@ -87,6 +90,16 @@ pub(crate) enum TableDataSemantics {
     ExistingTableSave { save_mode: Option<SaveMode> },
 }
 
+/// Cached target table lookup captured during insert resolution so execution does not
+/// repeat catalog `GetTable` requests for the same statement.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedWriteTableTarget {
+    pub status: sail_common_datafusion::catalog::TableStatus,
+    pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub effective_parts: Vec<String>,
+    pub lake_relation_options: Vec<(String, String)>,
+}
+
 /// Prepared data write into an existing table or format-qualified path target.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedTableDataWrite {
@@ -99,6 +112,7 @@ pub(crate) struct PreparedTableDataWrite {
     pub options: Vec<(String, String)>,
     pub table_properties: Vec<(String, String)>,
     pub defer_until_execute: bool,
+    pub cached_target: Option<CachedWriteTableTarget>,
 }
 
 /// Prepared table creation or replacement with query data publication.
@@ -107,11 +121,14 @@ pub(crate) struct PreparedTablePublication {
     pub table: Vec<String>,
     pub definition: PlannedTableDefinition,
     pub empty_result: bool,
+    pub from_append: bool,
+    pub from_v1_save: bool,
 }
 
 /// Semantic physical write plan consumed by `DeferredWriteBuilder` and `DeferredWriteExec`
 /// without any frontend-specific variants or nested planner dependencies.
 #[derive(Debug, Clone)]
+#[expect(clippy::large_enum_variant)]
 pub(crate) enum PreparedWritePlan {
     Path(PreparedPathWrite),
     TableData(PreparedTableDataWrite),
@@ -123,7 +140,7 @@ impl PreparedWritePlan {
         match self {
             Self::Path(_) => true,
             Self::TableData(plan) => !plan.defer_until_execute,
-            Self::TablePublication(_) => false,
+            Self::TablePublication(_) => true,
         }
     }
 }
@@ -144,7 +161,7 @@ impl PinnedPlanBuilder for DeferredWriteBuilder {
     async fn build(
         &self,
         inputs: Vec<Arc<dyn ExecutionPlan>>,
-        _state: &SessionState,
+        state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
         let Some(input) = inputs.into_iter().next() else {
             return Err(PlanBackendError::Admission(
@@ -162,6 +179,7 @@ impl PinnedPlanBuilder for DeferredWriteBuilder {
                 self.pre_analyzed.as_ref(),
             )
             .await?;
+            let writer = finalize_provider_execution_plan(writer, state.config_options().as_ref())?;
             return Ok(writer);
         }
         Ok(Arc::new(DeferredWriteExec::new(
@@ -188,6 +206,9 @@ pub(crate) struct StreamingWriterRequest {
     pub overwrite_static_partition: Vec<(String, String)>,
     pub cluster_by: Option<Vec<Vec<String>>>,
     pub metadata_only: bool,
+    pub catalog_commit: Option<CatalogFileCommit>,
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+    pub delta_retry_validation_error: Option<WriteValidationError>,
 }
 
 pub(crate) async fn build_streaming_writer(
@@ -220,6 +241,12 @@ pub(crate) async fn build_streaming_writer(
             items: config.lakehouse_options.clone(),
         });
     }
+    let delta_append_predicate = compute_delta_append_predicate(
+        &request.format,
+        &request.mode,
+        &request.options,
+        config.case_sensitive,
+    );
     option_layers.push(OptionLayer::OptionList {
         items: request.options,
     });
@@ -229,18 +256,176 @@ pub(crate) async fn build_streaming_writer(
         sql_insert: request.sql_insert,
         metadata_only: request.metadata_only,
         mode: request.mode,
-        delta_append_predicate: None,
+        delta_append_predicate,
+        delta_retry_validation_error: request.delta_retry_validation_error,
         partition_by: request.partition_by,
         bucket_by: None,
         sort_order: Vec::new(),
         cluster_by: request.cluster_by,
         options: option_layers,
         lakehouse_table: request.lakehouse_table,
-        snapshot_pins: None,
+        snapshot_pins: request.snapshot_pins,
         overwrite_static_partition: request.overwrite_static_partition,
-        catalog_commit: None,
+        catalog_commit: request.catalog_commit,
     };
     data_source.create_physical_writer(state, sink_info).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "catalog file commit construction requires table identity, partition layout, and deferred replace metadata"
+)]
+pub(crate) fn build_catalog_file_commit(
+    context: &SessionContext,
+    manager: &CatalogManager,
+    catalog_table: &[String],
+    format: &str,
+    path: &str,
+    partition_by: &[CatalogPartitionField],
+    is_existing_table: bool,
+    static_partition: Vec<Option<String>>,
+    replace_table_json: Option<String>,
+) -> DataFusionResult<Option<CatalogFileCommit>> {
+    let registry = context.extension::<DataSourceRegistry>()?;
+    let data_source = registry.get_data_source(format)?;
+    if !data_source.supports_registered_partitions() {
+        return Ok(None);
+    }
+    if partition_by.is_empty() && replace_table_json.is_none() && !is_existing_table {
+        return Ok(None);
+    }
+    let fqn = manager
+        .resolve_fully_qualified_object_name(catalog_table)
+        .map_err(|e| plan_datafusion_err!("{e}"))?;
+    if !manager
+        .tracks_file_partitions(&fqn)
+        .map_err(|e| plan_datafusion_err!("{e}"))?
+    {
+        return Ok(None);
+    }
+    let partition_columns: Vec<String> = partition_by
+        .iter()
+        .map(|field| field.column.clone())
+        .collect();
+    let static_partition = if static_partition.len() == partition_columns.len() {
+        static_partition
+    } else {
+        vec![None; partition_columns.len()]
+    };
+    let table_url = sail_data_source::resolve_catalog_writer_url(path.to_string())?.to_string();
+    Ok(Some(CatalogFileCommit {
+        catalog_table: fqn,
+        table_url,
+        write_format: data_source.name().to_string(),
+        write_options: vec![],
+        table_options: vec![],
+        is_existing_table,
+        partition_columns,
+        static_partition,
+        replace_table_json,
+        path_glob_filter: None,
+    }))
+}
+
+fn compute_delta_append_predicate(
+    format: &str,
+    mode: &SinkMode,
+    options: &[(String, String)],
+    case_sensitive: bool,
+) -> Option<DeltaAppendPredicate> {
+    if !format.eq_ignore_ascii_case("delta") || !matches!(mode, SinkMode::Append) {
+        return None;
+    }
+    let data_change_false = options
+        .iter()
+        .rev()
+        .find(|(k, _)| {
+            k.eq_ignore_ascii_case("dataChange") || k.eq_ignore_ascii_case("data_change")
+        })
+        .is_some_and(|(_, v)| v.eq_ignore_ascii_case("false"));
+    if !data_change_false {
+        return None;
+    }
+    let sql = options
+        .iter()
+        .rev()
+        .find(|(k, _)| {
+            k.eq_ignore_ascii_case("replaceWhere") || k.eq_ignore_ascii_case("replace_where")
+        })
+        .map(|(_, v)| v.as_str())?;
+    let target_alias = options
+        .iter()
+        .rev()
+        .find(|(k, _)| {
+            k.eq_ignore_ascii_case("targetAlias") || k.eq_ignore_ascii_case("target_alias")
+        })
+        .map(|(_, v)| v.as_str());
+    Some(analyze_delta_append_predicate(
+        sql,
+        target_alias,
+        case_sensitive,
+    ))
+}
+
+fn analyze_delta_append_predicate(
+    sql: &str,
+    target_alias: Option<&str>,
+    case_sensitive: bool,
+) -> DeltaAppendPredicate {
+    use sail_sql_analyzer::parser::{SqlExprOutline, parse_sql_expr_outline};
+
+    let expr = match parse_sql_expr_outline(sql) {
+        Ok(expr) => expr,
+        Err(error) => return DeltaAppendPredicate::Invalid(error.to_string()),
+    };
+    let matches_alias = |alias: &str| {
+        target_alias.is_some_and(|target| {
+            target == alias
+                || (!case_sensitive
+                    && sail_common::utils::string::spark_case_insensitive_name_eq(target, alias))
+        })
+    };
+    let mut names = Vec::new();
+    let mut data_filter = false;
+    fn walk(
+        expr: &SqlExprOutline,
+        in_lambda: bool,
+        matches_alias: &impl Fn(&str) -> bool,
+        names: &mut Vec<String>,
+        data_filter: &mut bool,
+    ) {
+        match expr {
+            SqlExprOutline::Attribute(parts) if !in_lambda => match parts.as_slice() {
+                [column] => names.push(column.clone()),
+                [alias, column] if matches_alias(alias) => names.push(column.clone()),
+                _ => *data_filter = true,
+            },
+            SqlExprOutline::Subquery => {
+                *data_filter = true;
+            }
+            SqlExprOutline::Lambda { body, .. } => {
+                walk(body, true, matches_alias, names, data_filter);
+            }
+            SqlExprOutline::ExtractValue { child, .. } => {
+                walk(child, in_lambda, matches_alias, names, data_filter);
+            }
+            SqlExprOutline::Compound(children) => {
+                for child in children {
+                    walk(child, in_lambda, matches_alias, names, data_filter);
+                }
+            }
+            SqlExprOutline::Attribute(_) => {}
+        }
+    }
+    walk(&expr, false, &matches_alias, &mut names, &mut data_filter);
+    if data_filter {
+        DeltaAppendPredicate::DataFilter
+    } else {
+        DeltaAppendPredicate::Columns {
+            names,
+            case_sensitive,
+        }
+    }
 }
 
 pub(crate) fn filter_create_table_properties(
@@ -454,7 +639,11 @@ impl ExecutionPlan for DeferredWriteExec {
                 pre_analyzed.as_ref(),
             )
             .await?;
-            let writer_plan = optimize_physical_plan(writer_plan, &session_ctx.state())?;
+            let writer_plan = finalize_provider_execution_plan(
+                writer_plan,
+                session_ctx.state().config_options().as_ref(),
+            )
+            .map_err(|e| datafusion_common::DataFusionError::Plan(e.to_string()))?;
             let mut writer_stream = if let Ok(job_service) = session_ctx.extension::<JobService>() {
                 job_service
                     .runner()
@@ -531,7 +720,16 @@ async fn prepare_physical_writer(
             .await
         }
         PreparedWritePlan::TablePublication(pub_plan) => {
-            execute_table_publication(context, config, task_ctx, &state, input, pub_plan).await
+            execute_table_publication(
+                context,
+                config,
+                task_ctx,
+                &state,
+                input,
+                pub_plan,
+                pre_analyzed,
+            )
+            .await
         }
     }
 }

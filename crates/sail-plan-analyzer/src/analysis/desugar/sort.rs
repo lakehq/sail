@@ -3,11 +3,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sail_plan_core::error::PlanResult;
+use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Aggregate, Expression, ExpressionId, ExpressionKind, Filter, Origin, PlanGraph, Project,
-    Relation, RelationId, RelationKind, SelectItem, Sort, SortOrderExpression, SymbolId,
-    WindowRelation,
+    Aggregate, ColumnReference, Expression, ExpressionId, ExpressionKind, Filter, Origin,
+    PlanGraph, Project, Relation, RelationId, RelationKind, SelectItem, Sort, SortOrderExpression,
+    SymbolId, UnresolvedColumn, WindowRelation,
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, require_mapped_relation, rewrite_expression};
 
@@ -16,14 +16,19 @@ use crate::analysis::desugar::aggregate::{
     PureAggregates, expression_contains_aggregate, intern_agg_column_name,
     replace_aggregates_with_columns,
 };
-use crate::analysis::desugar::grouping::{find_matching_grouping_index, flatten_desugar_grouping};
+use crate::analysis::desugar::grouping::{
+    extract_desugar_positive_ordinal, find_matching_grouping_index, flatten_desugar_grouping,
+};
 use crate::analysis::desugar::helpers::{
-    build_passthrough_items_by_index, derive_expression_name, make_indexed_unresolved_col,
-    make_unresolved_col, push_usize_decimal, rename_unresolved_column_symbol,
+    build_passthrough_items_by_index, derive_expression_name, desugar_exprs_equal,
+    make_indexed_unresolved_col, make_unresolved_col, push_usize_decimal,
+    rename_unresolved_column_symbol,
 };
 use crate::analysis::desugar::partition::extract_partition_ops_from_sort_orders;
-use crate::analysis::desugar::recovery::RecoveryRequest;
-use crate::analysis::desugar::scope::{ScopeInfo, require_scope, unresolved_col_resolves_in_scope};
+use crate::analysis::desugar::recovery::{RecoveryRequest, sort_key_has_shadowed_extract};
+use crate::analysis::desugar::scope::{
+    ScopeInfo, ScopedColumn, require_scope, unresolved_col_resolves_in_scope,
+};
 use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 
 struct AggregateStack {
@@ -93,6 +98,34 @@ impl ExpressionRewriter for ReplaceSortGroupingExprRewriter<'_> {
             let symbol = find_or_add_sort_grp(graph, &mut self.added_groups, grouping_idx)?;
             return make_unresolved_col(graph, symbol, origin);
         }
+        if let ExpressionKind::Column(ColumnReference::Unresolved(ref u)) = expression.kind
+            && !u.qualifier.is_empty()
+            && let Some(grouping_idx) = find_matching_grouping_col_name_index(
+                graph,
+                self.flat_grouping,
+                u.qualifier[0],
+                self.case_sensitive,
+            )
+        {
+            let symbol = find_or_add_sort_grp(graph, &mut self.added_groups, grouping_idx)?;
+            let mut new_qual = Vec::with_capacity(u.qualifier.len());
+            new_qual.push(symbol);
+            let mut k = 1usize;
+            while k < u.qualifier.len() {
+                new_qual.push(u.qualifier[k]);
+                k += 1;
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+                    qualifier: new_qual,
+                    name: u.name,
+                    plan_id: None,
+                    is_metadata_column: u.is_metadata_column,
+                    resolved_index: None,
+                })),
+                origin,
+            ));
+        }
         rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
     }
 }
@@ -107,10 +140,7 @@ impl DesugarPlanRelationRewriter {
     ) -> PlanResult<(RelationId, ScopeInfo)> {
         let mapped_input = require_mapped_relation(mapped, sort.input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), sort.input, origin)?;
-        let mut raw_expressions = Vec::with_capacity(sort.order.len());
-        for order_expr in &sort.order {
-            raw_expressions.push(order_expr.expression);
-        }
+        let raw_expressions = collect_sort_order_exprs(sort.order.as_slice());
         let request = RecoveryRequest {
             input_pre: sort.input,
             mapped_input,
@@ -118,6 +148,7 @@ impl DesugarPlanRelationRewriter {
             raw_expressions: raw_expressions.as_slice(),
             mapped,
             allow_shadowed_extract_recovery: true,
+            resolve_independently: false,
             origin,
         };
         let (work_input, work_scope, recovered) = self.recover_missing_inputs(graph, request)?;
@@ -126,13 +157,43 @@ impl DesugarPlanRelationRewriter {
         } else {
             None
         };
-        let order = self.desugar_sort_orders_with_recovered(
+        let sort_orders = resolve_sort_ordinals(
             graph,
-            sort.order.as_slice(),
+            sort.order,
+            &input_scope,
+            self.order_by_ordinal,
+            origin,
+        )?;
+        let (work_input, work_scope, pre_orders, pre_agg_cols) =
+            if orders_contain_aggregate(graph, sort_orders.as_slice()) {
+                let agg_input_scope =
+                    find_pre_aggregate_input_scope(graph, self.scopes.as_slice(), sort.input);
+                self.resolve_sort_over_aggregate_aggs(
+                    graph,
+                    work_input,
+                    work_scope,
+                    agg_input_scope.as_ref(),
+                    sort_orders,
+                    origin,
+                )?
+            } else {
+                (work_input, work_scope, sort_orders, 0)
+            };
+        let prefer_recovered_flags = compute_sort_prefer_recovered_flags(
+            graph,
+            &input_scope,
+            pre_orders.as_slice(),
+            recovered,
+            self.case_sensitive,
+        );
+        let order = self.desugar_sort_orders_with_recovered_flags(
+            graph,
+            pre_orders.as_slice(),
             &work_scope,
             recovered_start,
+            prefer_recovered_flags.as_slice(),
         )?;
-        let (work_input, order, extra_agg_cols) = resolve_sort_over_aggregate(
+        let (work_input, order, post_agg_cols) = resolve_sort_over_aggregate(
             graph,
             work_input,
             order,
@@ -140,6 +201,7 @@ impl DesugarPlanRelationRewriter {
             self.case_sensitive,
             origin,
         )?;
+        let extra_agg_cols = pre_agg_cols + post_agg_cols;
         let (work_input, order, extra_partition_cols) =
             extract_partition_ops_from_sort_orders(graph, work_input, order, origin)?;
         let sorted = graph.add_relation_detached(Relation::new(
@@ -171,6 +233,84 @@ impl DesugarPlanRelationRewriter {
             Ok((sorted, input_scope.with_transparent_parent(sort.input)))
         }
     }
+
+    fn desugar_expr_slice_in_scope(
+        &self,
+        graph: &mut PlanGraph,
+        exprs: &[ExpressionId],
+        scope: &ScopeInfo,
+    ) -> PlanResult<Vec<ExpressionId>> {
+        let mut out = Vec::with_capacity(exprs.len());
+        let mut k = 0usize;
+        while k < exprs.len() {
+            out.push(self.desugar_expression(graph, exprs[k], scope)?);
+            k += 1;
+        }
+        Ok(out)
+    }
+
+    fn resolve_sort_over_aggregate_aggs(
+        &self,
+        graph: &mut PlanGraph,
+        work_input: RelationId,
+        mut work_scope: ScopeInfo,
+        agg_input_scope: Option<&ScopeInfo>,
+        orders: Vec<SortOrderExpression>,
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo, Vec<SortOrderExpression>, usize)> {
+        let Some(stack) = unwrap_aggregate_stack(graph, work_input) else {
+            return Ok((work_input, work_scope, orders, 0));
+        };
+        let Some(aggregate_relation) = graph.relation(stack.aggregate_id).cloned() else {
+            return Ok((work_input, work_scope, orders, 0));
+        };
+        let RelationKind::Aggregate(aggregate) = aggregate_relation.kind else {
+            return Ok((work_input, work_scope, orders, 0));
+        };
+        let orig_orders = orders.clone();
+        let agg_rewrite = rewrite_sort_orders_aggs_if_present(graph, orders)?;
+        if agg_rewrite.added_aggregates.is_empty() {
+            return Ok((work_input, work_scope, agg_rewrite.orders, 0));
+        }
+        let desugared_aggs = match agg_input_scope {
+            Some(in_scope) => self.desugar_expr_slice_in_scope(
+                graph,
+                agg_rewrite.added_aggregates.as_slice(),
+                in_scope,
+            )?,
+            None => agg_rewrite.added_aggregates,
+        };
+        if stack.filter.is_some()
+            && !all_exprs_present_in_agg_list(
+                graph,
+                desugared_aggs.as_slice(),
+                aggregate.aggregates.as_slice(),
+                self.case_sensitive,
+            )
+        {
+            return Ok((work_input, work_scope, orig_orders, 0));
+        }
+        let added = desugared_aggs.len();
+        let current_id = rebuild_sort_aggregate_base(
+            graph,
+            stack.aggregate_id,
+            aggregate,
+            aggregate_relation.origin,
+            desugared_aggs,
+            agg_rewrite.added_aliases.as_slice(),
+        )?;
+        let current_id = wrap_sort_optional_filter(graph, current_id, stack.filter)?;
+        let current_id = wrap_sort_optional_window(graph, current_id, stack.window)?;
+        let extras = SortProjectExtras {
+            added_aliases: agg_rewrite.added_aliases.as_slice(),
+            flat_grouping: &[],
+            added_groups: &[],
+            origin,
+        };
+        let current_id = wrap_sort_optional_project(graph, current_id, stack.project, extras)?;
+        append_sort_alias_columns(&mut work_scope, agg_rewrite.added_aliases.as_slice());
+        Ok((current_id, work_scope, agg_rewrite.orders, added))
+    }
 }
 
 fn resolve_sort_over_aggregate(
@@ -193,7 +333,22 @@ fn resolve_sort_over_aggregate(
     let flat_grouping = flatten_agg_grouping_if_visible(graph, &aggregate, case_sensitive);
 
     // 1. Push any aggregate calls in `ORDER BY` into `aggregate.aggregates`.
-    let agg_rewrite = rewrite_sort_orders_aggs_if_present(graph, orders)?;
+    // When a `HAVING` filter sits above `Aggregate`, do not add new missing aggregates.
+    let orig_orders = orders.clone();
+    let mut agg_rewrite = rewrite_sort_orders_aggs_if_present(graph, orders)?;
+    if stack.filter.is_some()
+        && !agg_rewrite.added_aggregates.is_empty()
+        && !all_exprs_present_in_agg_list(
+            graph,
+            agg_rewrite.added_aggregates.as_slice(),
+            aggregate.aggregates.as_slice(),
+            case_sensitive,
+        )
+    {
+        agg_rewrite.added_aggregates.clear();
+        agg_rewrite.added_aliases.clear();
+        agg_rewrite.orders = orig_orders;
+    }
 
     // 2. If there is a `Project` over `Aggregate`, recover any grouping expressions
     //    referenced in `ORDER BY` that are not visible in `work_scope`.
@@ -564,4 +719,219 @@ fn intern_sort_grp_column_name(graph: &mut PlanGraph, index: usize) -> PlanResul
     let mut name = String::from("__sail_sort_grp_");
     push_usize_decimal(&mut name, index);
     graph.intern_symbol_owned(name)
+}
+
+fn collect_sort_order_exprs(order: &[SortOrderExpression]) -> Vec<ExpressionId> {
+    let mut raw_exprs = Vec::with_capacity(order.len());
+    let mut i = 0usize;
+    while i < order.len() {
+        raw_exprs.push(order[i].expression);
+        i += 1;
+    }
+    raw_exprs
+}
+
+fn resolve_sort_ordinals(
+    graph: &mut PlanGraph,
+    order: Vec<SortOrderExpression>,
+    input_scope: &ScopeInfo,
+    order_by_ordinal: bool,
+    origin: Origin,
+) -> PlanResult<Vec<SortOrderExpression>> {
+    let visible_len = input_scope.columns.len();
+    let mut sort_orders = Vec::with_capacity(order.len());
+    let mut i = 0usize;
+    while i < order.len() {
+        let o = order[i];
+        let ord_opt = if order_by_ordinal {
+            extract_desugar_positive_ordinal(graph, o.expression)
+        } else {
+            None
+        };
+        if let Some(ord) = ord_opt {
+            if ord > visible_len {
+                return Err(PlanError::UnresolvedColumn { origin });
+            }
+            let col_expr = make_indexed_unresolved_col(
+                graph,
+                input_scope.columns[ord - 1].name,
+                ord - 1,
+                origin,
+            )?;
+            sort_orders.push(SortOrderExpression {
+                expression: col_expr,
+                ascending: o.ascending,
+                nulls_first: o.nulls_first,
+                explicit_direction: o.explicit_direction,
+                explicit_nulls: o.explicit_nulls,
+            });
+        } else {
+            sort_orders.push(o);
+        }
+        i += 1;
+    }
+    Ok(sort_orders)
+}
+
+fn compute_sort_prefer_recovered_flags(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    pre_orders: &[SortOrderExpression],
+    recovered: bool,
+    case_sensitive: bool,
+) -> Vec<bool> {
+    let mut flags = Vec::with_capacity(pre_orders.len());
+    let mut i = 0usize;
+    while i < pre_orders.len() {
+        let prefer = if recovered {
+            sort_key_has_shadowed_extract(
+                graph,
+                input_scope,
+                pre_orders[i].expression,
+                case_sensitive,
+            )
+        } else {
+            false
+        };
+        flags.push(prefer);
+        i += 1;
+    }
+    flags
+}
+
+fn find_matching_grouping_col_name_index(
+    graph: &PlanGraph,
+    flat_grouping: &[ExpressionId],
+    qualifier_head: SymbolId,
+    case_sensitive: bool,
+) -> Option<usize> {
+    let mut i = 0usize;
+    while i < flat_grouping.len() {
+        if let Some(expr) = graph.expression(flat_grouping[i])
+            && let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind
+            && u.qualifier.is_empty()
+            && graph
+                .symbols()
+                .matches(u.name, qualifier_head, case_sensitive)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn all_exprs_present_in_agg_list(
+    graph: &PlanGraph,
+    needles: &[ExpressionId],
+    haystack: &[ExpressionId],
+    case_sensitive: bool,
+) -> bool {
+    let mut k = 0usize;
+    while k < needles.len() {
+        if !expr_present_in_agg_list(graph, needles[k], haystack, case_sensitive) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn expr_present_in_agg_list(
+    graph: &PlanGraph,
+    needle: ExpressionId,
+    haystack: &[ExpressionId],
+    case_sensitive: bool,
+) -> bool {
+    let mut j = 0usize;
+    while j < haystack.len() {
+        if desugar_exprs_equal(graph, needle, haystack[j], case_sensitive) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn append_sort_alias_columns(work_scope: &mut ScopeInfo, aliases: &[SymbolId]) {
+    let mut i = 0usize;
+    while i < aliases.len() {
+        work_scope.columns.push(ScopedColumn {
+            name: aliases[i],
+            qualifier: Vec::new(),
+            plan_ids: Vec::new(),
+            data_type: None,
+            hidden_metadata: false,
+            through_projection: false,
+            bound_for_outer: false,
+            hidden_using_key: false,
+            origin: None,
+            from_unrenewed_cte: false,
+            recovery_depth: 0,
+        });
+        i += 1;
+    }
+}
+
+#[expect(clippy::collapsible_if)]
+fn project_items_contain_aggregate(graph: &PlanGraph, items: &[SelectItem]) -> bool {
+    let mut i = 0usize;
+    while i < items.len() {
+        if let SelectItem::Expression { expression, .. } = &items[i] {
+            if expression_contains_aggregate(graph, *expression) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_pre_aggregate_input_scope(
+    graph: &PlanGraph,
+    scopes: &[Option<ScopeInfo>],
+    start: RelationId,
+) -> Option<ScopeInfo> {
+    let mut cur = start;
+    let mut steps = 0usize;
+    while steps < 8 {
+        steps += 1;
+        let rel = graph.relation(cur)?;
+        match &rel.kind {
+            RelationKind::Aggregate(agg) => {
+                let idx = agg.input.0 as usize;
+                return if idx < scopes.len() {
+                    scopes[idx].clone()
+                } else {
+                    None
+                };
+            }
+            RelationKind::Project(proj) => {
+                // Global aggregate extracted from `Project`: its input is `proj.input`.
+                if project_items_contain_aggregate(graph, proj.items.as_slice()) {
+                    let idx = proj.input.0 as usize;
+                    return if idx < scopes.len() {
+                        scopes[idx].clone()
+                    } else {
+                        None
+                    };
+                }
+                cur = proj.input;
+            }
+            RelationKind::Filter(flt) => {
+                cur = flt.input;
+            }
+            RelationKind::Window(win) => {
+                cur = win.input;
+            }
+            RelationKind::SubqueryAlias(alias) => {
+                cur = alias.input;
+            }
+            RelationKind::PlanIdScope(p) => {
+                cur = p.input;
+            }
+            _ => return None,
+        }
+    }
+    None
 }

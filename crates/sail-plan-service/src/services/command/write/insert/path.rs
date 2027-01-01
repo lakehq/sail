@@ -7,9 +7,11 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::prelude::SessionContext;
-use datafusion_common::Result as DataFusionResult;
+use datafusion_common::{Result as DataFusionResult, plan_err};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::catalog::TableColumnStatus;
+use sail_common_datafusion::catalog::{
+    CatalogPartitionField, PartitionTransform, TableColumnStatus,
+};
 use sail_common_datafusion::datasource::SinkMode;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
@@ -18,9 +20,13 @@ use crate::config::ServicePlanConfig;
 use crate::services::command::write::constraint::{
     DeltaConstraintEnforcementContext, enforce_delta_write_constraints,
 };
+use crate::services::command::write::delta_overwrite::{
+    align_delta_overwrite_structs, datafusion_err_to_retry_validation_error,
+    has_delta_txn_retry_options, validate_delta_v1_full_overwrite,
+};
 use crate::services::command::write::input::{
     DeltaSelectiveOverwriteContext, align_delta_save_as_table_input,
-    prepare_delta_selective_overwrite_input,
+    align_delta_save_as_table_input_with_cast, prepare_delta_selective_overwrite_input,
 };
 use crate::services::command::write::insert::normalize::resolve_dataframe_sink_mode;
 use crate::services::command::write::insert::sink::{
@@ -29,6 +35,48 @@ use crate::services::command::write::insert::sink::{
 use crate::services::command::write::target::infer_lake_path_metadata;
 use crate::services::command::write::{PreAnalyzedWriteMetadata, lake_write_capabilities};
 
+pub(crate) fn resolve_partition_columns_against_schema(
+    partition_by: Vec<CatalogPartitionField>,
+    schema: &arrow_schema::Schema,
+    case_sensitive: bool,
+) -> DataFusionResult<Vec<CatalogPartitionField>> {
+    let names_match = |left: &str, right: &str| {
+        if case_sensitive {
+            left == right
+        } else {
+            spark_case_insensitive_name_eq(left, right)
+        }
+    };
+    let mut resolved_fields = Vec::with_capacity(partition_by.len());
+    let mut seen: Vec<(String, Option<PartitionTransform>)> =
+        Vec::with_capacity(partition_by.len());
+    for mut field in partition_by {
+        if case_sensitive {
+            if let Some(col) = schema.fields().iter().find(|f| f.name() == &field.column) {
+                field.column = col.name().clone();
+            }
+        } else {
+            let mut matches = schema
+                .fields()
+                .iter()
+                .filter(|f| spark_case_insensitive_name_eq(f.name(), &field.column));
+            if let Some(first) = matches.next() {
+                if matches.next().is_some() {
+                    return plan_err!("ambiguous partition column '{}'", field.column);
+                }
+                field.column = first.name().clone();
+            }
+        }
+        if seen.iter().any(|(existing, transform)| {
+            names_match(existing, &field.column) && transform == &field.transform
+        }) {
+            return plan_err!("duplicate partition column '{}'", field.column);
+        }
+        seen.push((field.column.clone(), field.transform));
+        resolved_fields.push(field);
+    }
+    Ok(resolved_fields)
+}
 /// Executes a path or sink write using pre-analyzed write metadata and streaming physical
 /// alignment without option re-parsing or nested expression compilation.
 pub(crate) async fn execute_path_write(
@@ -58,6 +106,9 @@ pub(crate) async fn execute_path_write(
                 overwrite_static_partition: Vec::new(),
                 cluster_by: None,
                 metadata_only: false,
+                catalog_commit: None,
+                snapshot_pins: pre_analyzed.snapshot_pins.clone(),
+                delta_retry_validation_error: None,
             },
         )
         .await;
@@ -102,71 +153,158 @@ pub(crate) async fn execute_path_write(
         config.case_sensitive,
     );
 
-    let input = if let Some(target_columns) = inferred_cols.as_deref()
-        && matches!(
-            sink_mode,
-            SinkMode::OverwriteOn { .. } | SinkMode::OverwriteUsing { .. }
-        )
-        && !overwrite_schema
-    {
-        let selective_ctx = DeltaSelectiveOverwriteContext {
-            context,
-            config,
-            state,
-            format: &plan.format,
-            target_columns,
-            table_properties: &inferred_props,
-            partition_by: &inferred_parts,
-            raw_input_schema: &raw_input_schema,
-            merge_schema,
-            replace_on_originals: &replace_on_originals,
-            pre_analyzed,
-        };
-        prepare_delta_selective_overwrite_input(&selective_ctx, input, &mut sink_mode)?
-    } else if !plan.is_sink
-        && let Some(target_columns) = inferred_cols.as_deref()
-        && !overwrite_schema
-        && target_columns
+    let is_delta_layout = plan.format.eq_ignore_ascii_case("delta")
+        && plan
+            .options
             .iter()
-            .any(|c| c.generated_always_as.is_some())
-    {
-        let (aligned, _) = align_delta_save_as_table_input(
-            context,
-            config,
-            input,
-            target_columns,
-            merge_schema,
-            has_selective_overwrite,
-            &replace_on_originals,
-            pre_analyzed,
+            .rev()
+            .find(|(k, _)| {
+                k.eq_ignore_ascii_case("dataChange") || k.eq_ignore_ascii_case("data_change")
+            })
+            .is_some_and(|(_, v)| v.eq_ignore_ascii_case("false"));
+    let resolved_partition_by: Vec<CatalogPartitionField> =
+        resolve_partition_columns_against_schema(
+            plan.partition_by,
+            raw_input_schema.as_ref(),
+            config.case_sensitive,
         )?;
-        aligned
-    } else if let Some(target_columns) = inferred_cols.as_deref()
-        && (plan.is_sink || has_selective_overwrite)
-    {
-        align_delta_path_input_case_insensitive(input, target_columns, &replace_on_originals)?
-    } else {
-        input
-    };
 
-    let input = if !plan.is_sink || !plan.path.is_empty() {
-        enforce_delta_write_constraints(
-            DeltaConstraintEnforcementContext {
+    let is_delta_full_overwrite = !plan.is_sink
+        && plan.format.eq_ignore_ascii_case("delta")
+        && matches!(sink_mode, SinkMode::Overwrite)
+        && !has_selective_overwrite
+        && !overwrite_schema
+        && inferred_cols.as_ref().is_some_and(|cols| !cols.is_empty());
+    let is_retry = is_delta_full_overwrite && has_delta_txn_retry_options(&plan.options);
+    let original_input = is_retry.then(|| Arc::clone(&input));
+    let mut retry_validation_error = pre_analyzed.delta_retry_validation_error.clone();
+    let mut identity_to_track = Vec::new();
+
+    let prepared: DataFusionResult<(Arc<dyn ExecutionPlan>, Vec<String>)> = async {
+        let mut cur_input = input;
+        let mut tracked = Vec::new();
+        if retry_validation_error.is_some() {
+            return Ok((cur_input, tracked));
+        }
+        if let Some(target_columns) = inferred_cols.as_deref()
+            && matches!(
+                sink_mode,
+                SinkMode::OverwriteOn { .. } | SinkMode::OverwriteUsing { .. }
+            )
+            && !overwrite_schema
+        {
+            let selective_ctx = DeltaSelectiveOverwriteContext {
                 context,
                 config,
                 state,
                 format: &plan.format,
-                path: &plan.path,
-                sink_mode: &sink_mode,
-                table_props: &[],
-                lakehouse_table: None,
-            },
-            input,
-            pre_analyzed,
-        )
-        .await?
-    } else {
-        input
+                target_columns,
+                table_properties: &inferred_props,
+                partition_by: &inferred_parts,
+                raw_input_schema: &raw_input_schema,
+                merge_schema,
+                replace_on_originals: &replace_on_originals,
+                pre_analyzed,
+            };
+            cur_input =
+                prepare_delta_selective_overwrite_input(&selective_ctx, cur_input, &mut sink_mode)?;
+        } else if is_delta_full_overwrite && let Some(target_columns) = inferred_cols.as_deref() {
+            validate_delta_v1_full_overwrite(
+                context,
+                raw_input_schema.as_ref(),
+                target_columns,
+                &inferred_props,
+                &pre_analyzed.check_constraints,
+                merge_schema,
+            )?;
+            let defaults_enabled = inferred_props.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("delta.feature.allowColumnDefaults")
+                    && v.eq_ignore_ascii_case("supported")
+            });
+            let has_col_exprs = target_columns.iter().any(|c| {
+                c.generated_always_as.is_some()
+                    || c.identity.is_some()
+                    || (defaults_enabled && c.default.is_some())
+            });
+            if has_col_exprs || !pre_analyzed.check_constraints.is_empty() {
+                let (aligned, id_tracked) = align_delta_save_as_table_input(
+                    context,
+                    config,
+                    cur_input,
+                    target_columns,
+                    merge_schema,
+                    false,
+                    &replace_on_originals,
+                    pre_analyzed,
+                )?;
+                cur_input = aligned;
+                tracked = id_tracked;
+            }
+            cur_input =
+                align_delta_overwrite_structs(config, cur_input, target_columns, merge_schema)?;
+        } else if !plan.is_sink
+            && let Some(target_columns) = inferred_cols.as_deref()
+            && !overwrite_schema
+            && (target_columns.iter().any(|c| {
+                c.generated_always_as.is_some() || c.identity.is_some() || c.default.is_some()
+            }) || (!merge_schema
+                && (target_columns.iter().any(|c| !c.nullable)
+                    || !pre_analyzed.check_constraints.is_empty())))
+        {
+            let (aligned, id_tracked) = align_delta_save_as_table_input_with_cast(
+                context,
+                config,
+                cur_input,
+                target_columns,
+                merge_schema,
+                has_selective_overwrite,
+                !merge_schema && !has_selective_overwrite,
+                &replace_on_originals,
+                pre_analyzed,
+            )?;
+            cur_input = aligned;
+            tracked = id_tracked;
+        } else if let Some(target_columns) = inferred_cols.as_deref()
+            && (plan.is_sink || has_selective_overwrite || (is_delta_layout && !overwrite_schema))
+        {
+            cur_input = align_delta_path_input_case_insensitive(
+                cur_input,
+                target_columns,
+                &replace_on_originals,
+            )?;
+        }
+
+        if !plan.is_sink || !plan.path.is_empty() {
+            cur_input = enforce_delta_write_constraints(
+                DeltaConstraintEnforcementContext {
+                    context,
+                    config,
+                    state,
+                    format: &plan.format,
+                    path: &plan.path,
+                    sink_mode: &sink_mode,
+                    table_props: &inferred_props,
+                    lakehouse_table: None,
+                },
+                cur_input,
+                pre_analyzed,
+            )
+            .await?;
+        }
+        Ok((cur_input, tracked))
+    }
+    .await;
+
+    let input = match (prepared, original_input) {
+        (Ok((cur_input, tracked)), _) => {
+            identity_to_track = tracked;
+            cur_input
+        }
+        (Err(err), Some(orig)) => {
+            retry_validation_error = Some(datafusion_err_to_retry_validation_error(err)?);
+            orig
+        }
+        (Err(err), None) => return Err(err),
     };
 
     let input = if plan.format.eq_ignore_ascii_case("console")
@@ -189,13 +327,16 @@ pub(crate) async fn execute_path_write(
             mode: sink_mode,
             table_properties: Vec::new(),
             options: plan.options,
-            partition_by: plan.partition_by,
+            partition_by: resolved_partition_by,
             lakehouse_table: None,
             sql_insert: true,
-            identity_columns_to_track: Vec::new(),
+            identity_columns_to_track: identity_to_track,
             overwrite_static_partition: Vec::new(),
             cluster_by: write_cluster_by,
             metadata_only: false,
+            catalog_commit: None,
+            snapshot_pins: pre_analyzed.snapshot_pins.clone(),
+            delta_retry_validation_error: retry_validation_error,
         },
     )
     .await

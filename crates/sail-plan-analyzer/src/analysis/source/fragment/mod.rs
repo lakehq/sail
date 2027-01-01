@@ -9,9 +9,9 @@ use sail_plan_core::graph::remap::{
     import_function_definitions, remap_expression_kind, remap_relation_kind, reset_pivot_resolved,
 };
 use sail_plan_core::graph::{
-    DataTypeId, Expression, ExpressionId, ExpressionKind, FunctionId, Origin, PlanGraph, PlanRoot,
-    Relation, RelationId, RelationKind, SnapshotDefinition, SnapshotId, SnapshotKey,
-    SourceDefinition, SourceId, SourceKey, SymbolId, ValueId,
+    CteId, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind, FunctionId, Origin,
+    PlanGraph, PlanRoot, Relation, RelationId, RelationKind, SnapshotDefinition, SnapshotId,
+    SnapshotKey, SourceDefinition, SourceId, SourceKey, SurfaceRelationOp, SymbolId, ValueId,
 };
 use sail_plan_core::rewrite::require_mapped_relation;
 
@@ -28,6 +28,7 @@ struct FragmentImportContext<'a> {
     source_map: &'a [SourceId],
     snapshot_map: &'a [SnapshotId],
     function_map: &'a [FunctionId],
+    cte_id_offset: u32,
     origin: Origin,
 }
 
@@ -87,6 +88,7 @@ pub(crate) fn import_plan_graph_fragment(
         RemapErrorKind::Response,
     )?;
 
+    let cte_id_offset = next_cte_id_offset(graph);
     let ctx = FragmentImportContext {
         symbol_map: symbol_map.as_slice(),
         type_map: type_map.as_slice(),
@@ -94,6 +96,7 @@ pub(crate) fn import_plan_graph_fragment(
         source_map: source_map.as_slice(),
         snapshot_map: snapshot_map.as_slice(),
         function_map: function_map.as_slice(),
+        cte_id_offset,
         origin,
     };
 
@@ -108,6 +111,26 @@ pub(crate) fn import_plan_graph_fragment(
         expression_map.as_mut_slice(),
     )?;
     require_mapped_relation(relation_map.as_slice(), fragment_root, origin)
+}
+
+fn next_cte_id_offset(graph: &PlanGraph) -> u32 {
+    let mut next_id = 0u32;
+    let relations = graph.relations();
+    let mut i = 0usize;
+    while i < relations.len() {
+        let cte_id = match &relations[i].kind {
+            RelationKind::SharedCteRef(cte) => Some(cte.id.0),
+            _ => None,
+        };
+        if let Some(id) = cte_id {
+            let candidate = id.saturating_add(1);
+            if candidate > next_id {
+                next_id = candidate;
+            }
+        }
+        i += 1;
+    }
+    next_id
 }
 
 fn import_expression(
@@ -147,6 +170,11 @@ fn import_relation(
         RelationKind::ExchangeWrite(_)
             | RelationKind::ExchangeRead(_)
             | RelationKind::FragmentInput(_)
+            | RelationKind::PartitionedTopK(_)
+            | RelationKind::LocalLimit(_)
+            | RelationKind::Buffer(_)
+            | RelationKind::Cooperative(_)
+            | RelationKind::OutputRequirement(_)
     ) {
         return Err(PlanError::InvalidResponse { origin });
     }
@@ -155,6 +183,23 @@ fn import_relation(
     allocate_fresh_relation_site(graph, &mut kind)?;
     clear_aggregate_slot_mapping(&mut kind);
     reset_pivot_resolved(&mut kind);
+    match &mut kind {
+        RelationKind::SharedCteRef(cte) => {
+            cte.id = CteId(cte.id.0.saturating_add(ctx.cte_id_offset));
+            cte.from_view = true;
+        }
+        RelationKind::WithCtes(with_ctes) => {
+            with_ctes.from_view = true;
+        }
+        RelationKind::SurfaceOp(SurfaceRelationOp::StatSummary { resolved, .. })
+        | RelationKind::SurfaceOp(SurfaceRelationOp::StatDescribe { resolved, .. }) => {
+            *resolved = Deferred::pending();
+        }
+        RelationKind::SurfaceOp(SurfaceRelationOp::StatCrosstab { resolved, .. }) => {
+            *resolved = Deferred::pending();
+        }
+        _ => {}
+    }
     Ok(Relation::new(kind, origin))
 }
 
@@ -288,6 +333,7 @@ fn import_fragment_sources(
             },
             schema: remap_schema(&source.schema, symbol_map, type_map)?,
             capabilities: source.capabilities,
+            primary_key: source.primary_key.clone(),
         };
         map.push(graph.add_source(def)?);
     }

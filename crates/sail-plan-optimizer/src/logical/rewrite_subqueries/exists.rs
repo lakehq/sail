@@ -14,12 +14,69 @@ use sail_plan_core::graph::{
 
 use crate::logical::rewrite_subqueries::SubqueryPreparedCallKind;
 use crate::logical::rewrite_subqueries::filter::strip_outer_filter;
+use crate::logical::rewrite_subqueries::grouping::{
+    build_null_safe_domain_join_keys, try_seed_correlated_global_aggregate,
+};
 use crate::logical::rewrite_subqueries::helpers::{
     SubqueryRewriteContext, add_prepared_system_call, append_grouping_col_exprs,
-    append_passthrough_select_items, build_join_schema, project_subquery_equi_keys,
-    wrap_false_filter,
+    append_passthrough_select_items, build_join_schema, build_left_mark_check_expr,
+    project_subquery_equi_keys, wrap_false_filter,
 };
 use crate::logical::rewrite_subqueries::join::split_join_equi_keys;
+
+fn is_pure_project_item(graph: &PlanGraph, item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Expression { expression, .. } => match graph.expression(*expression) {
+            Some(expr) => match &expr.properties {
+                Deferred::Ready(props) => !props.volatile && !props.fallible,
+                Deferred::Pending(_) => false,
+            },
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_pure_project_items_at(graph: &PlanGraph, items: &[SelectItem], idx: usize) -> bool {
+    if idx >= items.len() {
+        true
+    } else if !is_pure_project_item(graph, &items[idx]) {
+        false
+    } else {
+        is_pure_project_items_at(graph, items, idx + 1)
+    }
+}
+
+fn is_pure_project_items(graph: &PlanGraph, items: &[SelectItem]) -> bool {
+    is_pure_project_items_at(graph, items, 0)
+}
+
+fn strip_exists_top_pure_project(graph: &PlanGraph, mut rel_id: RelationId) -> RelationId {
+    let mut fuel = graph.relations().len();
+    let mut keep_going = true;
+    while keep_going && fuel > 0 {
+        fuel -= 1;
+        match graph.relation(rel_id) {
+            Some(rel) => match &rel.kind {
+                RelationKind::SubqueryAlias(alias) => {
+                    rel_id = alias.input;
+                }
+                RelationKind::Project(project)
+                    if is_pure_project_items(graph, project.items.as_slice()) =>
+                {
+                    rel_id = project.input;
+                }
+                _ => {
+                    keep_going = false;
+                }
+            },
+            None => {
+                keep_going = false;
+            }
+        }
+    }
+    rel_id
+}
 
 pub(crate) fn rewrite_exists_subquery(
     graph: &mut PlanGraph,
@@ -45,6 +102,35 @@ pub(crate) fn rewrite_exists_subquery(
         }
         return wrap_false_filter(graph, left, &left_schema, ctx.boolean_type, origin);
     }
+    if exists_offset == 0
+        && let Some((seeded_rel, domain_attrs, outer_attrs)) =
+            try_seed_correlated_global_aggregate(graph, left, &left_schema, stripped_sub, ctx)?
+    {
+        let equi_keys =
+            build_null_safe_domain_join_keys(graph, &outer_attrs, &domain_attrs, origin)?;
+        let kind = if negated {
+            JoinKind::LeftAnti
+        } else {
+            JoinKind::LeftSemi
+        };
+        return graph.add_relation_detached(Relation {
+            kind: RelationKind::Join(Join {
+                left,
+                right: seeded_rel,
+                kind,
+                condition: Deferred::Ready(JoinCondition {
+                    equi_keys,
+                    filter: None,
+                    null_aware: false,
+                }),
+                join_data_type: None,
+                strategy: Deferred::pending(),
+            }),
+            schema: Deferred::Ready(left_schema),
+            origin,
+        });
+    }
+    let stripped_sub = strip_exists_top_pure_project(graph, stripped_sub);
     let (clean_sub, corr_filter) = strip_outer_filter(graph, stripped_sub, ctx)?;
     let right_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
     let (equi_keys, residual_filter) = split_join_equi_keys(
@@ -191,6 +277,7 @@ pub(crate) fn rewrite_value_exists(
         let result_val = (exists_offset == 0) != negated;
         return make_exists_bool_literal(graph, result_val, ctx.boolean_type, nullable, origin);
     }
+    let stripped_sub = strip_exists_top_pure_project(graph, stripped_sub);
     let (clean_sub, corr_filter) = strip_outer_filter(graph, stripped_sub, ctx)?;
     let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
     let (equi_keys, residual_filter) = split_join_equi_keys(
@@ -224,6 +311,43 @@ pub(crate) fn rewrite_value_exists(
         return Ok(flag_expr);
     }
     let use_mark_join = residual_filter.is_some();
+    if !use_mark_join && !equi_keys.is_empty() {
+        let (proj_sub, _proj_schema, new_keys) =
+            project_subquery_equi_keys(graph, clean_sub, equi_keys.as_slice(), origin)?;
+        let mark_name = graph.intern_symbol("__sail_subquery_mark")?;
+        let mark_attr_id = graph.allocate_attribute_id()?;
+        let mark_attr = Attribute {
+            id: mark_attr_id,
+            field: Field::new(mark_name, ctx.boolean_type, false),
+        };
+        let mut out_attrs = left_schema.attributes.clone();
+        out_attrs.push(mark_attr.clone());
+        let joined = graph.add_relation_detached(Relation {
+            kind: RelationKind::Join(Join {
+                left: *current,
+                right: proj_sub,
+                kind: JoinKind::LeftMark,
+                condition: Deferred::Ready(JoinCondition {
+                    equi_keys: new_keys,
+                    filter: None,
+                    null_aware: false,
+                }),
+                join_data_type: None,
+                strategy: Deferred::pending(),
+            }),
+            schema: Deferred::Ready(RelationSchema::new(out_attrs)),
+            origin,
+        })?;
+        *current = joined;
+        return build_left_mark_check_expr(
+            graph,
+            mark_attr,
+            negated,
+            ctx.boolean_type,
+            nullable,
+            origin,
+        );
+    }
     let (dedup_sub, dedup_schema, equi_keys, residual_filter) = prepare_value_exists_subquery(
         graph,
         clean_sub,
@@ -686,6 +810,7 @@ fn rewrite_value_exists_with_offset(
             having: None,
             with_grouping_expressions: true,
             mode: AggregateMode::Single,
+            limit: None,
             slot_mapping: None,
         }),
         schema: Deferred::Ready(agg_schema),
@@ -869,6 +994,7 @@ fn rewrite_exists_with_offset(
             having: None,
             with_grouping_expressions: true,
             mode: AggregateMode::Single,
+            limit: None,
             slot_mapping: None,
         }),
         schema: Deferred::Ready(agg_schema.clone()),

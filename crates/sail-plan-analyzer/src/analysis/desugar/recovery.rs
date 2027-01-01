@@ -31,6 +31,7 @@ pub(crate) struct RecoveryRequest<'a> {
     pub(crate) raw_expressions: &'a [ExpressionId],
     pub(crate) mapped: &'a [Option<RelationId>],
     pub(crate) allow_shadowed_extract_recovery: bool,
+    pub(crate) resolve_independently: bool,
     pub(crate) origin: Origin,
 }
 
@@ -44,6 +45,12 @@ pub(crate) enum StructFieldMatch {
 enum StructFieldStep {
     Next(DataTypeId),
     Done(StructFieldMatch),
+}
+
+enum AncestorLookup {
+    NotFound,
+    Found(usize, ScopedColumn),
+    Failed,
 }
 
 struct RecoveredColumn {
@@ -173,66 +180,182 @@ impl DesugarPlanRelationRewriter {
         if chain_pre.len() <= 1 {
             return Ok((request.mapped_input, request.input_scope.clone(), false));
         }
-        let raw_columns = collect_raw_unresolved_columns(graph, request.raw_expressions);
-        let extract_paths = collect_extract_field_paths(graph, request.raw_expressions);
-        let mut recoveries = Vec::new();
-        for (unresolved, path) in &extract_paths {
-            if unresolved.resolved_index.is_some()
-                || unresolved_col_resolves_in_scope(
+        let all_raw_columns = collect_raw_unresolved_columns(graph, request.raw_expressions);
+        let all_extract_paths = collect_extract_field_paths(graph, request.raw_expressions);
+        let all_dynamic_extracts = collect_dynamic_extract_targets(graph, request.raw_expressions);
+        let mut extract_paths = Vec::new();
+        for (unresolved, path) in all_extract_paths {
+            if unresolved.resolved_index.is_none()
+                && !unresolved_col_resolves_in_scope(
                     graph,
                     request.input_scope,
-                    unresolved,
+                    &unresolved,
                     self.case_sensitive,
                 )
-                || is_zero_arg_literal_function_col(graph, unresolved)
+                && !is_zero_arg_literal_function_col(graph, &unresolved)
             {
-                continue;
-            }
-            if let Some((depth, column_idx, column)) = self.find_extract_path_column_in_ancestors(
-                graph,
-                chain_pre.as_slice(),
-                unresolved,
-                path.as_slice(),
-            ) && !has_recovery(&recoveries, depth, column_idx)
-            {
-                recoveries.push(RecoveredColumn {
-                    depth,
-                    source_index: column_idx,
-                    column,
-                });
+                extract_paths.push((unresolved, path));
             }
         }
-        for unresolved in &raw_columns {
-            if unresolved.resolved_index.is_some()
-                || unresolved_col_resolves_in_scope(
+        let mut dynamic_extracts = Vec::new();
+        for (unresolved, path) in all_dynamic_extracts {
+            if unresolved.resolved_index.is_none()
+                && !unresolved_col_resolves_in_scope(
                     graph,
                     request.input_scope,
-                    unresolved,
+                    &unresolved,
                     self.case_sensitive,
                 )
-                || is_zero_arg_literal_function_col(graph, unresolved)
-                || has_extract_path_for_column(
+                && !is_zero_arg_literal_function_col(graph, &unresolved)
+            {
+                dynamic_extracts.push((unresolved, path));
+            }
+        }
+        let mut raw_columns = Vec::new();
+        for unresolved in all_raw_columns {
+            if unresolved.resolved_index.is_none()
+                && !unresolved_col_resolves_in_scope(
+                    graph,
+                    request.input_scope,
+                    &unresolved,
+                    self.case_sensitive,
+                )
+                && !is_zero_arg_literal_function_col(graph, &unresolved)
+                && !has_extract_path_for_column(
                     graph,
                     extract_paths.as_slice(),
-                    unresolved,
+                    &unresolved,
+                    self.case_sensitive,
+                )
+                && !has_extract_path_for_column(
+                    graph,
+                    dynamic_extracts.as_slice(),
+                    &unresolved,
                     self.case_sensitive,
                 )
             {
-                continue;
+                raw_columns.push(unresolved);
             }
-            if let Some((depth, column_idx, column)) =
-                self.find_column_in_ancestors(graph, chain_pre.as_slice(), unresolved)
-                && !has_recovery(&recoveries, depth, column_idx)
+        }
+        let mut resolved_dyn = vec![false; dynamic_extracts.len()];
+        let mut resolved_extract = vec![false; extract_paths.len()];
+        let mut resolved_raw = vec![false; raw_columns.len()];
+        let mut recoveries = Vec::new();
+        let mut d = 1usize;
+        while d < chain_pre.len() {
+            let idx = chain_pre[d].0 as usize;
+            if idx < self.scopes.len()
+                && let Some(ref sc) = self.scopes[idx]
             {
-                recoveries.push(RecoveredColumn {
-                    depth,
-                    source_index: column_idx,
-                    column,
-                });
+                let mut level_failed = false;
+                let mut level_recs: Vec<(usize, ScopedColumn)> = Vec::new();
+                let mut level_dyn_done: Vec<usize> = Vec::new();
+                let mut level_ext_done: Vec<usize> = Vec::new();
+                let mut level_raw_done: Vec<usize> = Vec::new();
+
+                let mut i = 0usize;
+                while i < dynamic_extracts.len() && !level_failed {
+                    if !resolved_dyn[i] {
+                        let (ref u, ref path) = dynamic_extracts[i];
+                        match lookup_dynamic_extract_in_scope(
+                            graph,
+                            sc,
+                            u,
+                            path.as_slice(),
+                            self.case_sensitive,
+                        ) {
+                            AncestorLookup::NotFound => {}
+                            AncestorLookup::Found(column_idx, column) => {
+                                level_recs.push((column_idx, column));
+                                level_dyn_done.push(i);
+                            }
+                            AncestorLookup::Failed => {
+                                if !request.resolve_independently {
+                                    level_failed = true;
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+
+                let mut i = 0usize;
+                while i < extract_paths.len() && !level_failed {
+                    if !resolved_extract[i] {
+                        let (ref u, ref path) = extract_paths[i];
+                        match lookup_extract_path_in_scope(
+                            graph,
+                            sc,
+                            u,
+                            path.as_slice(),
+                            self.case_sensitive,
+                        ) {
+                            AncestorLookup::NotFound => {}
+                            AncestorLookup::Found(column_idx, column) => {
+                                level_recs.push((column_idx, column));
+                                level_ext_done.push(i);
+                            }
+                            AncestorLookup::Failed => {
+                                if !request.resolve_independently {
+                                    level_failed = true;
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+
+                let mut i = 0usize;
+                while i < raw_columns.len() && !level_failed {
+                    if !resolved_raw[i] {
+                        match lookup_raw_col_in_scope(
+                            graph,
+                            sc,
+                            &raw_columns[i],
+                            self.case_sensitive,
+                        ) {
+                            AncestorLookup::NotFound => {}
+                            AncestorLookup::Found(column_idx, column) => {
+                                level_recs.push((column_idx, column));
+                                level_raw_done.push(i);
+                            }
+                            AncestorLookup::Failed => {
+                                if !request.resolve_independently {
+                                    level_failed = true;
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+
+                if !level_failed {
+                    for (column_idx, mut column) in level_recs {
+                        if !has_recovery(&recoveries, d, column_idx) {
+                            column.recovery_depth = d;
+                            recoveries.push(RecoveredColumn {
+                                depth: d,
+                                source_index: column_idx,
+                                column,
+                            });
+                        }
+                    }
+                    for done_i in level_dyn_done {
+                        resolved_dyn[done_i] = true;
+                    }
+                    for done_i in level_ext_done {
+                        resolved_extract[done_i] = true;
+                    }
+                    for done_i in level_raw_done {
+                        resolved_raw[done_i] = true;
+                    }
+                }
             }
+            d += 1;
         }
         if request.allow_shadowed_extract_recovery {
             let extract_refs = collect_extract_field_refs(graph, request.raw_expressions);
+            let before = recoveries.len();
             self.collect_shadowed_extract_recoveries(
                 graph,
                 request.input_scope,
@@ -240,6 +363,15 @@ impl DesugarPlanRelationRewriter {
                 extract_refs.as_slice(),
                 &mut recoveries,
             );
+            if recoveries.len() > before {
+                self.collect_shadowed_extract_key_recoveries(
+                    graph,
+                    request.input_scope,
+                    request.raw_expressions,
+                    chain_pre.as_slice(),
+                    &mut recoveries,
+                );
+            }
         }
         if recoveries.is_empty() {
             return Ok((request.mapped_input, request.input_scope.clone(), false));
@@ -332,42 +464,65 @@ impl DesugarPlanRelationRewriter {
         }
     }
 
-    fn find_extract_path_column_in_ancestors(
+    fn maybe_push_ancestor_recovery(
         &self,
         graph: &PlanGraph,
         chain_pre: &[RelationId],
         unresolved: &UnresolvedColumn,
-        path: &[SymbolId],
-    ) -> Option<(usize, usize, ScopedColumn)> {
-        let mut found = None;
-        let mut depth = 1usize;
-        while depth < chain_pre.len() && found.is_none() {
-            let idx = chain_pre[depth].0 as usize;
-            if idx < self.scopes.len()
-                && let Some(ref scope) = self.scopes[idx]
-                && count_matching_columns_in_scope(graph, scope, unresolved, self.case_sensitive)
-                    == 1
-                && let Some(column_idx) = find_first_matching_column_in_scope(
-                    graph,
-                    scope,
-                    unresolved,
-                    self.case_sensitive,
-                )
-                && matches!(
-                    match_struct_field_path(
-                        graph,
-                        scope.columns[column_idx].data_type,
-                        path,
-                        self.case_sensitive,
-                    ),
-                    StructFieldMatch::Unique
-                )
-            {
-                found = Some((depth, column_idx, scope.columns[column_idx].clone()));
-            }
-            depth += 1;
+        recoveries: &mut Vec<RecoveredColumn>,
+    ) {
+        if unresolved.resolved_index.is_some()
+            || is_zero_arg_literal_function_col(graph, unresolved)
+        {
+            return;
         }
-        found
+        let Some((depth, column_idx, column)) =
+            self.find_column_in_ancestors(graph, chain_pre, unresolved)
+        else {
+            return;
+        };
+        if !has_recovery(recoveries.as_slice(), depth, column_idx) {
+            recoveries.push(RecoveredColumn {
+                depth,
+                source_index: column_idx,
+                column,
+            });
+        }
+    }
+
+    fn collect_shadowed_extract_key_cols_for_expr(
+        &self,
+        graph: &PlanGraph,
+        chain_pre: &[RelationId],
+        root_expr: ExpressionId,
+        recoveries: &mut Vec<RecoveredColumn>,
+    ) {
+        let key_cols = collect_raw_unresolved_columns(graph, &[root_expr]);
+        let mut col_i = 0usize;
+        while col_i < key_cols.len() {
+            self.maybe_push_ancestor_recovery(graph, chain_pre, &key_cols[col_i], recoveries);
+            col_i += 1;
+        }
+    }
+
+    fn collect_shadowed_extract_key_recoveries(
+        &self,
+        graph: &PlanGraph,
+        input_scope: &ScopeInfo,
+        raw_exprs: &[ExpressionId],
+        chain_pre: &[RelationId],
+        recoveries: &mut Vec<RecoveredColumn>,
+    ) {
+        let mut expr_i = 0usize;
+        while expr_i < raw_exprs.len() {
+            let root_expr = raw_exprs[expr_i];
+            if sort_key_has_shadowed_extract(graph, input_scope, root_expr, self.case_sensitive) {
+                self.collect_shadowed_extract_key_cols_for_expr(
+                    graph, chain_pre, root_expr, recoveries,
+                );
+            }
+            expr_i += 1;
+        }
     }
 
     fn find_extract_column_in_ancestors(
@@ -677,6 +832,7 @@ fn is_zero_arg_literal_function_col(graph: &PlanGraph, unresolved: &UnresolvedCo
         || text.eq_ignore_ascii_case("session_user")
         || text.eq_ignore_ascii_case("current_user")
         || text.eq_ignore_ascii_case("current_date")
+        || text.eq_ignore_ascii_case("current_time")
         || text.eq_ignore_ascii_case("current_timestamp")
         || text.eq_ignore_ascii_case("current_catalog")
         || text.eq_ignore_ascii_case("current_database")
@@ -781,13 +937,340 @@ fn collect_extract_field_refs(
     visitor.out
 }
 
-fn collect_raw_unresolved_columns(
+pub(crate) fn collect_raw_unresolved_columns(
     graph: &PlanGraph,
     roots: &[ExpressionId],
 ) -> Vec<UnresolvedColumn> {
     let mut visitor = CollectRawUnresolvedColumnsVisitor { out: Vec::new() };
     let _ = walk_expressions_unique(graph, roots, &mut visitor);
     visitor.out
+}
+
+fn resolve_struct_field_path_leaf_type(
+    graph: &PlanGraph,
+    data_type: Option<DataTypeId>,
+    path: &[SymbolId],
+    case_sensitive: bool,
+) -> (StructFieldMatch, Option<DataTypeId>) {
+    let mut cur_dt = data_type;
+    let mut step = 0usize;
+    while step < path.len() {
+        match step_struct_field_path(graph, cur_dt, path[step], case_sensitive) {
+            StructFieldStep::Next(next_dt) => {
+                cur_dt = Some(next_dt);
+            }
+            StructFieldStep::Done(status) => {
+                return (status, None);
+            }
+        }
+        step += 1;
+    }
+    (StructFieldMatch::Unique, cur_dt)
+}
+
+fn data_type_supports_dynamic_extract(graph: &PlanGraph, dt_id: DataTypeId) -> bool {
+    matches!(
+        graph.data_type(dt_id),
+        Some(
+            DataType::Map { .. }
+                | DataType::List { .. }
+                | DataType::LargeList { .. }
+                | DataType::FixedSizeList { .. }
+        )
+    )
+}
+
+fn lookup_extract_path_in_scope(
+    graph: &PlanGraph,
+    sc: &ScopeInfo,
+    u: &UnresolvedColumn,
+    path: &[SymbolId],
+    case_sensitive: bool,
+) -> AncestorLookup {
+    let count = count_matching_columns_in_scope(graph, sc, u, case_sensitive);
+    if count == 0 {
+        return AncestorLookup::NotFound;
+    }
+    if count > 1 {
+        return AncestorLookup::Failed;
+    }
+    let Some(col_idx) = find_first_matching_column_in_scope(graph, sc, u, case_sensitive) else {
+        return AncestorLookup::NotFound;
+    };
+    match match_struct_field_path(graph, sc.columns[col_idx].data_type, path, case_sensitive) {
+        StructFieldMatch::Missing | StructFieldMatch::Ambiguous => AncestorLookup::Failed,
+        StructFieldMatch::Unique | StructFieldMatch::Unknown => {
+            AncestorLookup::Found(col_idx, sc.columns[col_idx].clone())
+        }
+    }
+}
+
+fn lookup_dynamic_extract_in_scope(
+    graph: &PlanGraph,
+    sc: &ScopeInfo,
+    u: &UnresolvedColumn,
+    prefix_path: &[SymbolId],
+    case_sensitive: bool,
+) -> AncestorLookup {
+    let count = count_matching_columns_in_scope(graph, sc, u, case_sensitive);
+    if count == 0 {
+        return AncestorLookup::NotFound;
+    }
+    if count > 1 {
+        return AncestorLookup::Failed;
+    }
+    let Some(col_idx) = find_first_matching_column_in_scope(graph, sc, u, case_sensitive) else {
+        return AncestorLookup::NotFound;
+    };
+    let (status, leaf_dt) = resolve_struct_field_path_leaf_type(
+        graph,
+        sc.columns[col_idx].data_type,
+        prefix_path,
+        case_sensitive,
+    );
+    if matches!(
+        status,
+        StructFieldMatch::Missing | StructFieldMatch::Ambiguous
+    ) {
+        return AncestorLookup::Failed;
+    }
+    if let Some(dt_id) = leaf_dt
+        && !data_type_supports_dynamic_extract(graph, dt_id)
+    {
+        return AncestorLookup::Failed;
+    }
+    AncestorLookup::Found(col_idx, sc.columns[col_idx].clone())
+}
+
+fn lookup_raw_col_in_scope(
+    graph: &PlanGraph,
+    sc: &ScopeInfo,
+    u: &UnresolvedColumn,
+    case_sensitive: bool,
+) -> AncestorLookup {
+    let count = count_matching_columns_in_scope(graph, sc, u, case_sensitive);
+    if count > 1 {
+        return AncestorLookup::Failed;
+    }
+    if count == 1
+        && let Some(col_idx) = find_first_matching_column_in_scope(graph, sc, u, case_sensitive)
+    {
+        return AncestorLookup::Found(col_idx, sc.columns[col_idx].clone());
+    }
+    if u.qualifier.is_empty() {
+        return AncestorLookup::NotFound;
+    }
+    if u.qualifier.len() >= 2 {
+        let qual_root_u = UnresolvedColumn {
+            qualifier: vec![u.qualifier[0]],
+            name: u.qualifier[1],
+            plan_id: u.plan_id,
+            is_metadata_column: false,
+            resolved_index: None,
+        };
+        let qcount = count_matching_columns_in_scope(graph, sc, &qual_root_u, case_sensitive);
+        if qcount > 1 {
+            return AncestorLookup::Failed;
+        }
+        if qcount == 1
+            && let Some(col_idx) =
+                find_first_matching_column_in_scope(graph, sc, &qual_root_u, case_sensitive)
+        {
+            let mut path = Vec::with_capacity(u.qualifier.len().saturating_sub(1));
+            let mut k = 2usize;
+            while k < u.qualifier.len() {
+                path.push(u.qualifier[k]);
+                k += 1;
+            }
+            path.push(u.name);
+            return match match_struct_field_path(
+                graph,
+                sc.columns[col_idx].data_type,
+                path.as_slice(),
+                case_sensitive,
+            ) {
+                StructFieldMatch::Missing | StructFieldMatch::Ambiguous => AncestorLookup::Failed,
+                StructFieldMatch::Unique | StructFieldMatch::Unknown => {
+                    AncestorLookup::Found(col_idx, sc.columns[col_idx].clone())
+                }
+            };
+        }
+    }
+    let root_u = UnresolvedColumn {
+        qualifier: Vec::new(),
+        name: u.qualifier[0],
+        plan_id: u.plan_id,
+        is_metadata_column: false,
+        resolved_index: None,
+    };
+    let rcount = count_matching_columns_in_scope(graph, sc, &root_u, case_sensitive);
+    if rcount > 1 {
+        return AncestorLookup::Failed;
+    }
+    if rcount == 1
+        && let Some(col_idx) =
+            find_first_matching_column_in_scope(graph, sc, &root_u, case_sensitive)
+    {
+        let mut path = Vec::with_capacity(u.qualifier.len());
+        let mut k = 1usize;
+        while k < u.qualifier.len() {
+            path.push(u.qualifier[k]);
+            k += 1;
+        }
+        path.push(u.name);
+        return match match_struct_field_path(
+            graph,
+            sc.columns[col_idx].data_type,
+            path.as_slice(),
+            case_sensitive,
+        ) {
+            StructFieldMatch::Missing | StructFieldMatch::Ambiguous => AncestorLookup::Failed,
+            StructFieldMatch::Unique | StructFieldMatch::Unknown => {
+                AncestorLookup::Found(col_idx, sc.columns[col_idx].clone())
+            }
+        };
+    }
+    AncestorLookup::NotFound
+}
+
+fn collect_dynamic_extract_child_targets(
+    graph: &PlanGraph,
+    child_expr: ExpressionId,
+    out: &mut Vec<(UnresolvedColumn, Vec<SymbolId>)>,
+) {
+    // Worklist of (expr_id, reversed_prefix_path)
+    let mut stack: Vec<(ExpressionId, Vec<SymbolId>)> = vec![(child_expr, Vec::new())];
+    let mut steps = 0usize;
+    let limit = graph
+        .expressions()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(16);
+    while let Some((cur, mut rev_path)) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        let Some(expr) = graph.expression(cur) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::Alias(alias) => {
+                stack.push((alias.expression, rev_path));
+            }
+            ExpressionKind::ExtractValue { child, extraction } => {
+                if let Some(field_sym) = extract_utf8_literal_symbol(graph, *extraction) {
+                    rev_path.push(field_sym);
+                    stack.push((*child, rev_path));
+                }
+            }
+            ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+                let mut path = Vec::with_capacity(rev_path.len());
+                let mut k = rev_path.len();
+                while k > 0 {
+                    k -= 1;
+                    path.push(rev_path[k]);
+                }
+                out.push((u.clone(), path));
+            }
+            ExpressionKind::Case(case_expr) => {
+                let mut wi = 0usize;
+                while wi < case_expr.when_then.len() {
+                    stack.push((case_expr.when_then[wi].1, rev_path.clone()));
+                    wi += 1;
+                }
+                if let Some(else_e) = case_expr.else_expression {
+                    stack.push((else_e, rev_path));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct CollectDynamicExtractTargetsVisitor {
+    out: Vec<(UnresolvedColumn, Vec<SymbolId>)>,
+}
+
+impl ExpressionVisitor for CollectDynamicExtractTargetsVisitor {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<WalkControl> {
+        match &expr.kind {
+            ExpressionKind::ExtractValue { child, extraction } => {
+                if extract_utf8_literal_symbol(graph, *extraction).is_none() {
+                    collect_dynamic_extract_child_targets(graph, *child, &mut self.out);
+                }
+                Ok(WalkControl::Continue)
+            }
+            ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => {
+                Ok(WalkControl::SkipChildren)
+            }
+            _ => Ok(WalkControl::Continue),
+        }
+    }
+}
+
+fn collect_dynamic_extract_targets(
+    graph: &PlanGraph,
+    roots: &[ExpressionId],
+) -> Vec<(UnresolvedColumn, Vec<SymbolId>)> {
+    let mut visitor = CollectDynamicExtractTargetsVisitor { out: Vec::new() };
+    let _ = walk_expressions_unique(graph, roots, &mut visitor);
+    visitor.out
+}
+
+fn is_shadowed_extract_ref(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    u: &UnresolvedColumn,
+    field_sym: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    if u.resolved_index.is_some() {
+        return false;
+    }
+    let match_count = count_matching_columns_in_scope(graph, input_scope, u, case_sensitive);
+    if match_count > 1 {
+        return true;
+    }
+    if match_count != 1 {
+        return false;
+    }
+    let Some(col_idx) = find_first_matching_column_in_scope(graph, input_scope, u, case_sensitive)
+    else {
+        return false;
+    };
+    matches!(
+        match_struct_field(
+            graph,
+            input_scope.columns[col_idx].data_type,
+            field_sym,
+            case_sensitive,
+        ),
+        StructFieldMatch::Missing | StructFieldMatch::Ambiguous
+    )
+}
+
+pub(crate) fn sort_key_has_shadowed_extract(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    expr_id: ExpressionId,
+    case_sensitive: bool,
+) -> bool {
+    let extract_refs = collect_extract_field_refs(graph, &[expr_id]);
+    let mut i = 0usize;
+    while i < extract_refs.len() {
+        let (u, field_sym) = &extract_refs[i];
+        if is_shadowed_extract_ref(graph, input_scope, u, *field_sym, case_sensitive) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn find_unique_matching_column_in_scope(
@@ -920,6 +1403,7 @@ fn unary_transparent_input(graph: &PlanGraph, relation_id: RelationId) -> Option
         RelationKind::Filter(f) => Some(f.input),
         RelationKind::Sort(s) => Some(s.input),
         RelationKind::Limit(l) => Some(l.input),
+        RelationKind::Sample(s) => Some(s.input),
         RelationKind::Distinct(d) => {
             if d.on_expressions.is_some() {
                 Some(d.input)
@@ -1177,6 +1661,12 @@ fn rebuild_single_transparent_step(
             l.input = rebuilt_input;
             let rebuilt = graph
                 .add_relation_detached(Relation::new(RelationKind::Limit(l), relation.origin))?;
+            Ok(Some(rebuilt))
+        }
+        RelationKind::Sample(mut s) => {
+            s.input = rebuilt_input;
+            let rebuilt = graph
+                .add_relation_detached(Relation::new(RelationKind::Sample(s), relation.origin))?;
             Ok(Some(rebuilt))
         }
         RelationKind::Distinct(mut dist) => {

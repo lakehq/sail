@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_schema::{Field, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_plan::ExecutionPlan;
@@ -184,10 +184,12 @@ pub(crate) fn align_input_to_table_columns(
                         let target_field = target.field();
                         let col: Arc<dyn PhysicalExpr> =
                             Arc::new(Column::new(src_field.name(), in_idx));
-                        let casted = cast_if_needed(
+                        let casted = cast_if_needed_for_format(
                             col,
                             src_field.as_ref(),
                             &target_field,
+                            ctx.format,
+                            false,
                             ctx.ansi_mode,
                             ctx.session_timezone,
                             input_schema.as_ref(),
@@ -249,6 +251,17 @@ pub(crate) fn align_input_to_table_columns(
                         PlannedInsertMode::ReplaceUsing { by_name: true, .. }
                             | PlannedInsertMode::ReplaceOn { by_name: true, .. }
                     ));
+            let has_any_omittable = ctx.target_columns.iter().any(is_column_omittable);
+            if !allow_nullable_omission
+                && !has_any_omittable
+                && input_fields.len() + static_partitions.len() != ctx.target_columns.len()
+            {
+                return plan_err!(
+                    "input schema for INSERT has {} fields, expected {}",
+                    input_fields.len() + static_partitions.len(),
+                    ctx.target_columns.len()
+                );
+            }
             for (target_idx, target) in ctx.target_columns.iter().enumerate() {
                 if static_partitions.contains_key(&target_idx) {
                     continue;
@@ -281,10 +294,12 @@ pub(crate) fn align_input_to_table_columns(
                         let target_field = target.field();
                         let col: Arc<dyn PhysicalExpr> =
                             Arc::new(Column::new(src_field.name(), idx));
-                        let casted = cast_if_needed(
+                        let casted = cast_if_needed_for_format(
                             col,
                             src_field.as_ref(),
                             &target_field,
+                            ctx.format,
+                            true,
                             ctx.ansi_mode,
                             ctx.session_timezone,
                             input_schema.as_ref(),
@@ -378,10 +393,12 @@ pub(crate) fn align_input_to_table_columns(
                         let target_field = target.field();
                         let col: Arc<dyn PhysicalExpr> =
                             Arc::new(Column::new(src_field.name(), idx));
-                        let casted = cast_if_needed(
+                        let casted = cast_if_needed_for_format(
                             col,
                             src_field.as_ref(),
                             &target_field,
+                            ctx.format,
+                            true,
                             ctx.ansi_mode,
                             ctx.session_timezone,
                             input_schema.as_ref(),
@@ -475,6 +492,111 @@ pub(crate) fn align_input_to_table_columns(
         ctx.pre_analyzed,
     )?;
     Ok((final_plan, identity_columns_to_track))
+}
+
+pub(crate) fn normalize_delta_nested_type(
+    source: &Field,
+    target: &Field,
+    by_name: bool,
+) -> DataFusionResult<DataType> {
+    let from = source.data_type();
+    let to = target.data_type();
+    if from == to || is_variant_storage_field(source) || is_variant_storage_field(target) {
+        return Ok(from.clone());
+    }
+    let child = |s: &Field, t: &Field| -> DataFusionResult<Arc<Field>> {
+        let dt = normalize_delta_nested_type(s, t, by_name)?;
+        Ok(Arc::new(s.clone().with_name(t.name()).with_data_type(dt)))
+    };
+    match (from, to) {
+        (DataType::Struct(src), DataType::Struct(dst)) => {
+            if !by_name && src.len() != dst.len() {
+                return plan_err!(
+                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Nested field count mismatch"
+                );
+            }
+            let mut names = HashSet::new();
+            let mut fields = Vec::with_capacity(src.len());
+            for (i, s) in src.iter().enumerate() {
+                let t = if by_name {
+                    dst.iter()
+                        .find(|t| spark_case_insensitive_name_eq(s.name(), t.name()))
+                } else {
+                    dst.get(i)
+                };
+                let Some(t) = t else {
+                    fields.push(Arc::clone(s));
+                    continue;
+                };
+                if !names.insert(t.name()) {
+                    return plan_err!(
+                        "[DELTA_DUPLICATE_COLUMNS_FOUND] Duplicate nested field `{}`",
+                        t.name()
+                    );
+                }
+                fields.push(child(s, t)?);
+            }
+            Ok(DataType::Struct(fields.into()))
+        }
+        (DataType::List(s), DataType::List(t) | DataType::LargeList(t)) => {
+            Ok(DataType::List(child(s, t)?))
+        }
+        (DataType::LargeList(s), DataType::List(t) | DataType::LargeList(t)) => {
+            Ok(DataType::LargeList(child(s, t)?))
+        }
+        (DataType::Map(s, sorted), DataType::Map(t, _)) => Ok(DataType::Map(child(s, t)?, *sorted)),
+        _ => Ok(from.clone()),
+    }
+}
+
+pub(crate) fn cast_if_needed_for_format(
+    mut expr: Arc<dyn PhysicalExpr>,
+    src_field: &Field,
+    target_field: &Field,
+    format: &str,
+    by_name: bool,
+    ansi_mode: bool,
+    session_timezone: &str,
+    schema: &Schema,
+) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
+    if format.eq_ignore_ascii_case("delta") {
+        let normalized_dt = normalize_delta_nested_type(src_field, target_field, by_name)?;
+        if normalized_dt != *src_field.data_type() {
+            let renamed_field = src_field.clone().with_data_type(normalized_dt);
+            expr = build_physical_cast(
+                expr,
+                &renamed_field,
+                false,
+                ansi_mode,
+                session_timezone,
+                schema,
+            )
+            .map_err(|e| plan_datafusion_err!("{e}"))?;
+            if by_name && *renamed_field.data_type() != *target_field.data_type() {
+                return datafusion::physical_expr::expressions::cast(
+                    expr,
+                    schema,
+                    target_field.data_type().clone(),
+                );
+            }
+            return cast_if_needed(
+                expr,
+                &renamed_field,
+                target_field,
+                ansi_mode,
+                session_timezone,
+                schema,
+            );
+        }
+    }
+    cast_if_needed(
+        expr,
+        src_field,
+        target_field,
+        ansi_mode,
+        session_timezone,
+        schema,
+    )
 }
 
 pub(crate) fn cast_if_needed(

@@ -16,10 +16,10 @@ use crate::analysis::desugar::helpers::{
     contains_symbol, contains_usize, dedup_symbol_list, make_indexed_unresolved_col,
 };
 use crate::analysis::desugar::scope::{
-    ScopeInfo, ScopedColumn, require_scope, scope_contains_visible_name, scoped_columns_same_origin,
+    ScopeInfo, ScopedColumn, column_origin_matches, require_scope, scope_contains_visible_name,
+    scoped_columns_same_origin,
 };
 
-#[derive(Clone, Copy)]
 struct UsingJoinSpec<'a> {
     left: RelationId,
     right: RelationId,
@@ -376,12 +376,16 @@ fn build_using_join_scope(
         columns.push(ScopedColumn::plain(name));
     }
     for column in &left.columns {
-        if !contains_symbol(graph, using_names, column.name, case_sensitive) {
+        if !column.hidden_metadata
+            && !contains_symbol(graph, using_names, column.name, case_sensitive)
+        {
             columns.push(column.clone());
         }
     }
     for column in &right.columns {
-        if !contains_symbol(graph, using_names, column.name, case_sensitive) {
+        if !column.hidden_metadata
+            && !contains_symbol(graph, using_names, column.name, case_sensitive)
+        {
             columns.push(column.clone());
         }
     }
@@ -538,6 +542,8 @@ fn build_single_using_merged_key(
             )?;
             let mut column = ScopedColumn::plain(right_column.name);
             column.data_type = right_column.data_type;
+            column.plan_ids = right_column.plan_ids.clone();
+            column.origin = right_column.origin;
             Ok((
                 SelectItem::Expression {
                     expression: expr,
@@ -590,6 +596,8 @@ fn build_single_using_merged_key(
                 make_indexed_unresolved_col(graph, left_column.name, left_idx, context.origin)?;
             let mut column = ScopedColumn::plain(left_column.name);
             column.data_type = left_column.data_type;
+            column.plan_ids = left_column.plan_ids.clone();
+            column.origin = left_column.origin;
             Ok((
                 SelectItem::Expression {
                     expression: expr,
@@ -617,21 +625,47 @@ fn build_using_side_items(
     Ok(projection)
 }
 
+fn col_shares_origin_with_key_indices(
+    col: &ScopedColumn,
+    side_cols: &[ScopedColumn],
+    key_indices: &[usize],
+) -> bool {
+    let Some(orig) = col.origin else {
+        return false;
+    };
+    let mut i = 0usize;
+    while i < key_indices.len() {
+        let k = key_indices[i];
+        if k < side_cols.len() && column_origin_matches(side_cols[k].origin, orig) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn build_single_using_side_item(
     graph: &mut PlanGraph,
     context: UsingJoinSideContext<'_>,
     column: &ScopedColumn,
     column_index: usize,
 ) -> PlanResult<Option<(SelectItem, ScopedColumn)>> {
+    if column.hidden_metadata {
+        return Ok(None);
+    }
     let is_primary_key = contains_usize(context.key_indices, column_index);
     let is_duplicate_key = !is_primary_key
         && !column.is_hidden()
-        && contains_symbol(
-            graph,
-            context.using_names,
-            column.name,
-            context.case_sensitive,
-        );
+        && if column.origin.is_some() {
+            col_shares_origin_with_key_indices(column, context.side_columns, context.key_indices)
+        } else {
+            contains_symbol(
+                graph,
+                context.using_names,
+                column.name,
+                context.case_sensitive,
+            )
+        };
     if is_duplicate_key {
         return Ok(None);
     }

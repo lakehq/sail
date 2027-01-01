@@ -6,15 +6,13 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CastExpression, CastNaming, ColumnReference, DataType, Expression, ExpressionId,
-    ExpressionKind, Origin, PlanGraph, SymbolId, TemporalLiteralKind, TimeUnit, TimestampZone,
-    TypedValue, UnresolvedColumn, Value,
+    BinaryOperator, CallArgument, CastExpression, CastNaming, ColumnReference, DataType, Deferred,
+    Expression, ExpressionId, ExpressionKind, FunctionCall, Origin, PlanGraph, SymbolId,
+    TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue, UnresolvedColumn, Value,
 };
 
-use crate::analysis::desugar::helpers::extract_utf8_literal_symbol;
-use crate::analysis::desugar::scope::{
-    ScopeInfo, count_matching_columns_in_scope, find_first_matching_column_in_scope,
-};
+use crate::analysis::desugar::expression::desugar_column_expression;
+use crate::analysis::desugar::scope::ScopeInfo;
 
 pub(crate) fn desugar_temporal_literal(
     graph: &mut PlanGraph,
@@ -84,11 +82,9 @@ pub(crate) fn desugar_identifier_clause(
     case_sensitive: bool,
     origin: Origin,
 ) -> PlanResult<ExpressionId> {
-    let raw_symbol = extract_utf8_literal_symbol(graph, child);
-    let Some(symbol) = raw_symbol else {
+    let Some(text) = try_eval_utf8_const_string(graph, child, 64) else {
         return Err(PlanError::UnsupportedSyntax { origin });
     };
-    let text = String::from(graph.require_symbol(symbol, origin)?);
     let parts = split_identifier_parts(text.as_str());
     if parts.is_empty() {
         return Err(PlanError::InvalidProjection { origin });
@@ -97,24 +93,24 @@ pub(crate) fn desugar_identifier_clause(
     let Some(name) = symbol_parts.pop() else {
         return Err(PlanError::InvalidProjection { origin });
     };
-    let mut unresolved = UnresolvedColumn {
+    let unresolved = UnresolvedColumn {
         qualifier: symbol_parts,
         name,
         plan_id: None,
         is_metadata_column: false,
         resolved_index: None,
     };
-    if count_matching_columns_in_scope(graph, scope, &unresolved, case_sensitive) == 1
-        && let Some(idx) =
-            find_first_matching_column_in_scope(graph, scope, &unresolved, case_sensitive)
-    {
-        unresolved.resolved_index = Some(idx);
-        unresolved.qualifier.clear();
-    }
-    graph.add_expression(Expression::new(
-        ExpressionKind::Column(ColumnReference::Unresolved(unresolved)),
+    desugar_column_expression(
+        graph,
+        scope,
+        &[],
+        ColumnReference::Unresolved(unresolved),
+        case_sensitive,
+        None,
+        false,
+        None,
         origin,
-    ))
+    )
 }
 
 pub(crate) fn split_scan_qualifier(
@@ -122,15 +118,129 @@ pub(crate) fn split_scan_qualifier(
     identifier: SymbolId,
     origin: Origin,
 ) -> PlanResult<Vec<SymbolId>> {
-    let text = String::from(graph.require_symbol(identifier, origin)?);
-    if scan_identifier_has_path_chars(text.as_str()) {
+    let raw = String::from(graph.require_symbol(identifier, origin)?);
+    if scan_identifier_has_path_chars(raw.as_str()) {
         return Ok(vec![identifier]);
     }
-    let parts = split_identifier_parts(text.as_str());
+    let (parts, truncated) = split_scan_qualifier_parts(raw.as_str());
     if parts.len() <= 1 {
+        if truncated && !parts.is_empty() {
+            let sym = graph.intern_symbol(parts[0].as_str())?;
+            return Ok(vec![sym]);
+        }
         return Ok(vec![identifier]);
     }
     intern_identifier_parts(graph, parts.as_slice())
+}
+
+fn is_concat_call_desugar(graph: &PlanGraph, call: &FunctionCall) -> bool {
+    match &call.function {
+        Deferred::Pending(syntax) => {
+            if syntax.name.len() != 1 {
+                return false;
+            }
+            let Some(s) = graph.symbols().get(syntax.name[0]) else {
+                return false;
+            };
+            s.eq_ignore_ascii_case("concat")
+        }
+        Deferred::Ready(func_id) => {
+            let Some(f) = graph.resources().function(*func_id) else {
+                return false;
+            };
+            let key_name = f.key.name;
+            let Some(s) = graph.symbols().get(key_name) else {
+                return false;
+            };
+            s.eq_ignore_ascii_case("concat")
+        }
+    }
+}
+
+fn push_concat_call_args_rev(
+    args: &[CallArgument],
+    next_fuel: usize,
+    stack: &mut Vec<(ExpressionId, usize)>,
+) -> bool {
+    let mut i = args.len();
+    while i > 0 {
+        i -= 1;
+        if args[i].name.is_some() {
+            return false;
+        }
+        stack.push((args[i].expression, next_fuel));
+    }
+    true
+}
+
+fn step_eval_utf8_const_node(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    fuel: usize,
+    out: &mut String,
+    stack: &mut Vec<(ExpressionId, usize)>,
+) -> bool {
+    if fuel == 0 {
+        return false;
+    }
+    let Some(expr) = graph.expression(expr_id) else {
+        return false;
+    };
+    match &expr.kind {
+        ExpressionKind::Literal(tv) => {
+            let Some(val_id) = tv.value else {
+                return false;
+            };
+            let Some(val) = graph.value(val_id) else {
+                return false;
+            };
+            match val {
+                Value::Utf8(sym) => {
+                    let Some(s) = graph.symbols().get(*sym) else {
+                        return false;
+                    };
+                    out.push_str(s);
+                    true
+                }
+                _ => false,
+            }
+        }
+        ExpressionKind::Alias(alias) => {
+            stack.push((alias.expression, fuel - 1));
+            true
+        }
+        ExpressionKind::Binary {
+            operator: BinaryOperator::StringConcat,
+            left,
+            right,
+        } => {
+            stack.push((*right, fuel - 1));
+            stack.push((*left, fuel - 1));
+            true
+        }
+        ExpressionKind::FunctionCall(call) => {
+            if !is_concat_call_desugar(graph, call) {
+                return false;
+            }
+            push_concat_call_args_rev(call.arguments.as_slice(), fuel - 1, stack)
+        }
+        _ => false,
+    }
+}
+
+fn try_eval_utf8_const_string(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    fuel: usize,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut stack = vec![(expr_id, fuel)];
+    while let Some((cur_id, cur_fuel)) = stack.pop() {
+        if !step_eval_utf8_const_node(graph, cur_id, cur_fuel, &mut out, &mut stack) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn symbol_has_explicit_tz(graph: &PlanGraph, value: SymbolId) -> bool {
@@ -202,14 +312,27 @@ fn intern_identifier_parts(graph: &mut PlanGraph, parts: &[String]) -> PlanResul
     Ok(symbol_parts)
 }
 
+#[expect(clippy::manual_range_contains)]
+fn ascii_bytes_to_string(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x20 && b <= 0x7E {
+            out.push_str(ascii_printable_str(b));
+        }
+        i += 1;
+    }
+    out
+}
+
 #[expect(
     clippy::single_char_add_str,
     clippy::manual_range_contains,
     clippy::needless_as_bytes,
     clippy::redundant_as_str
 )]
-fn split_identifier_parts(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
+fn split_identifier_parts_bytes(bytes: &[u8], full_text: Option<&str>) -> Vec<String> {
     let mut has_special = false;
     let mut k = 0usize;
     while k < bytes.len() {
@@ -222,7 +345,10 @@ fn split_identifier_parts(text: &str) -> Vec<String> {
         if bytes.is_empty() {
             return Vec::new();
         }
-        return vec![String::from(text)];
+        return match full_text {
+            Some(t) => vec![String::from(t)],
+            None => vec![ascii_bytes_to_string(bytes)],
+        };
     }
     let mut parts = Vec::new();
     let mut current = String::new();
@@ -255,6 +381,36 @@ fn split_identifier_parts(text: &str) -> Vec<String> {
         parts.push(current);
     }
     parts
+}
+
+fn split_identifier_parts(text: &str) -> Vec<String> {
+    split_identifier_parts_bytes(text.as_bytes(), Some(text))
+}
+
+fn find_pipe_prefix_len(bytes: &[u8]) -> usize {
+    let mut pi = 0usize;
+    while pi < bytes.len() {
+        if bytes[pi] == b'|' {
+            return pi;
+        }
+        pi += 1;
+    }
+    bytes.len()
+}
+
+fn split_scan_qualifier_parts(raw: &str) -> (Vec<String>, bool) {
+    let raw_bytes = raw.as_bytes();
+    let end = find_pipe_prefix_len(raw_bytes);
+    if end == raw_bytes.len() {
+        return (split_identifier_parts(raw), false);
+    }
+    let prefix_bytes = &raw_bytes[..end];
+    let parts = split_identifier_parts_bytes(prefix_bytes, None);
+    if parts.is_empty() {
+        (vec![ascii_bytes_to_string(prefix_bytes)], true)
+    } else {
+        (parts, true)
+    }
 }
 
 fn ascii_printable_str(b: u8) -> &'static str {

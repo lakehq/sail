@@ -171,7 +171,7 @@ pub(crate) async fn prepare(
         }
         CatalogCommand::CloneTable(c) => table::clone::prepare(op, graph, site, scope_id, c).await,
         CatalogCommand::ShowPartitions(c) => {
-            table::prepare_show_partitions(op, graph, site, scope_id, c).await
+            table::prepare_show_partitions(op, graph, command_id, site, scope_id, c).await
         }
         CatalogCommand::AlterTable(c) => {
             table::alter::prepare(op, graph, command_id, site, scope_id, c).await

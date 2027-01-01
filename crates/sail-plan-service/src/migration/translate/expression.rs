@@ -6,8 +6,9 @@ use sail_plan_core::graph::{
     ColumnReference, Deferred, Expression, ExpressionId, ExpressionKind, GroupingSetExpression,
     InListExpression, LambdaExpression, LambdaId, LambdaParameter, LikeExpression,
     MultiAliasSyntax, Relation, RelationKind, Scan, SnapshotSelector, SortOrderExpression,
-    SourceSyntax, SubqueryRefKind, TemporalLiteralKind, UnaryOperator, UnresolvedColumn,
-    UpdateFields, WindowExpression, WindowFrame, WindowFrameBoundary, WindowFrameKind, WindowSpec,
+    SourceSyntax, SubqueryRefKind, UnaryOperator, UnresolvedColumn, UpdateFields, WildcardOptions,
+    WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary, WindowFrameKind,
+    WindowSpec,
 };
 
 use crate::error::{PlanServiceError, PlanServiceResult};
@@ -52,14 +53,89 @@ impl SpecTranslator<'_> {
                     origin,
                 ))
             }
-            spec::Expr::UnresolvedStar { target, .. } => {
+            spec::Expr::UnresolvedStar {
+                target,
+                wildcard_options,
+                ..
+            } => {
                 let origin = self.origins.record("Wildcard", plan_id);
                 let qualifier = match target {
                     Some(t) => self.intern_object_name(t)?,
                     None => Vec::new(),
                 };
+                let ilike_pattern = wildcard_options
+                    .ilike_pattern
+                    .as_deref()
+                    .map(|p| self.intern(p))
+                    .transpose()?;
+                let exclude_columns = wildcard_options
+                    .exclude_columns
+                    .as_ref()
+                    .map(|cols| {
+                        cols.iter()
+                            .map(|c| self.intern(c.as_ref()))
+                            .collect::<PlanServiceResult<Vec<_>>>()
+                    })
+                    .transpose()?;
+                let except_columns = wildcard_options
+                    .except_columns
+                    .as_ref()
+                    .map(|cols| {
+                        cols.iter()
+                            .map(|c| self.intern(c.as_ref()))
+                            .collect::<PlanServiceResult<Vec<_>>>()
+                    })
+                    .transpose()?;
+                let replace_columns = wildcard_options
+                    .replace_columns
+                    .as_ref()
+                    .map(|replaces| {
+                        replaces
+                            .iter()
+                            .map(|r| {
+                                Ok(WildcardReplaceColumn {
+                                    expression: self
+                                        .translate_expression(&r.expression, plan_id)?,
+                                    column_name: self.intern(r.column_name.as_ref())?,
+                                    as_keyword: r.as_keyword,
+                                })
+                            })
+                            .collect::<PlanServiceResult<Vec<_>>>()
+                    })
+                    .transpose()?;
+                let rename_columns = wildcard_options
+                    .rename_columns
+                    .as_ref()
+                    .map(|renames| {
+                        renames
+                            .iter()
+                            .map(|r| {
+                                Ok((
+                                    self.intern(r.identifier.as_ref())?,
+                                    self.intern(r.alias.as_ref())?,
+                                ))
+                            })
+                            .collect::<PlanServiceResult<Vec<_>>>()
+                    })
+                    .transpose()?;
+                let has_options = ilike_pattern.is_some()
+                    || exclude_columns.is_some()
+                    || except_columns.is_some()
+                    || replace_columns.is_some()
+                    || rename_columns.is_some();
+                let options = if has_options {
+                    Some(WildcardOptions {
+                        ilike_pattern,
+                        exclude_columns,
+                        except_columns,
+                        replace_columns,
+                        rename_columns,
+                    })
+                } else {
+                    None
+                };
                 self.add_expression(Expression::new(
-                    ExpressionKind::Wildcard { qualifier },
+                    ExpressionKind::Wildcard { qualifier, options },
                     origin,
                 ))
             }
@@ -646,66 +722,111 @@ impl SpecTranslator<'_> {
             }
             spec::Expr::Table { expr } => {
                 let origin = self.origins.record("TableArgument", plan_id);
-                if let spec::Expr::UnresolvedAttribute { name, .. } = expr.as_ref() {
-                    let syms = self.intern_object_name(name)?;
-                    let site = self.alloc_site()?;
-                    let scan = self.add_relation(Relation::new(
-                        RelationKind::Scan(Scan {
-                            site,
-                            source: Deferred::Pending(SourceSyntax::NamedTable {
-                                name: syms,
-                                options: Vec::new(),
+                match expr.as_ref() {
+                    spec::Expr::UnresolvedAttribute { name, .. } => {
+                        let syms = self.intern_object_name(name)?;
+                        let site = self.alloc_site()?;
+                        let scan = self.add_relation(Relation::new(
+                            RelationKind::Scan(Scan {
+                                site,
+                                source: Deferred::Pending(SourceSyntax::NamedTable {
+                                    name: syms,
+                                    options: Vec::new(),
+                                }),
+                                snapshot: Deferred::Pending(SnapshotSelector::Latest),
+                                read: Deferred::pending(),
                             }),
-                            snapshot: Deferred::Pending(SnapshotSelector::Latest),
-                            read: Deferred::pending(),
-                        }),
-                        origin,
-                    ))?;
-                    self.add_expression(Expression::new(
-                        ExpressionKind::TableArgument { relation: scan },
-                        origin,
-                    ))
-                } else {
-                    self.translate_expression(expr, plan_id)
+                            origin,
+                        ))?;
+                        self.add_expression(Expression::new(
+                            ExpressionKind::TableArgument { relation: scan },
+                            origin,
+                        ))
+                    }
+                    spec::Expr::ScalarSubquery { subquery } => {
+                        let rel = self.translate_query(subquery)?;
+                        self.add_expression(Expression::new(
+                            ExpressionKind::TableArgument { relation: rel },
+                            origin,
+                        ))
+                    }
+                    _ => self.translate_expression(expr, plan_id),
                 }
             }
             spec::Expr::UnresolvedDate { value } => {
-                let origin = self.origins.record("UnresolvedDate", plan_id);
-                let sym = self.intern(value)?;
-                self.add_expression(Expression::new(
-                    ExpressionKind::UnresolvedTemporal {
-                        kind: TemporalLiteralKind::Date,
-                        value: sym,
-                    },
-                    origin,
-                ))
+                let date = sail_sql_analyzer::parser::parse_date(value)
+                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                let naive: chrono::NaiveDate =
+                    date.try_into()
+                        .map_err(|e: sail_sql_analyzer::error::SqlError| {
+                            PlanServiceError::InvalidInput(e.to_string())
+                        })?;
+                let literal = spec::Literal::Date32 {
+                    days: Some(arrow::datatypes::Date32Type::from_naive_date(naive)),
+                };
+                self.translate_literal(&literal, plan_id)
             }
             spec::Expr::UnresolvedTime { value } => {
-                let origin = self.origins.record("UnresolvedTime", plan_id);
-                let sym = self.intern(value)?;
-                self.add_expression(Expression::new(
-                    ExpressionKind::UnresolvedTemporal {
-                        kind: TemporalLiteralKind::Time,
-                        value: sym,
-                    },
-                    origin,
-                ))
+                use chrono::Timelike;
+                let time = sail_sql_analyzer::parser::parse_time(value)
+                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                let naive: chrono::NaiveTime =
+                    time.try_into()
+                        .map_err(|e: sail_sql_analyzer::error::SqlError| {
+                            PlanServiceError::InvalidInput(e.to_string())
+                        })?;
+                let microseconds = (naive.num_seconds_from_midnight() as i64) * 1_000_000
+                    + (naive.nanosecond() as i64) / 1_000;
+                let literal = spec::Literal::Time64Microsecond {
+                    microseconds: Some(microseconds),
+                };
+                self.translate_literal(&literal, plan_id)
             }
             spec::Expr::UnresolvedTimestamp {
                 value,
                 timestamp_type,
             } => {
-                let origin = self.origins.record("UnresolvedTimestamp", plan_id);
-                let sym = self.intern(value)?;
-                let kind = match timestamp_type {
-                    spec::TimestampType::Configured => TemporalLiteralKind::TimestampDefault,
-                    spec::TimestampType::WithLocalTimeZone => TemporalLiteralKind::TimestampLtz,
-                    spec::TimestampType::WithoutTimeZone => TemporalLiteralKind::TimestampNtz,
+                use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
+                let (datetime, tz_str) = sail_sql_analyzer::parser::parse_timestamp(value)
+                    .and_then(|x| x.into_naive())
+                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                let localize = |zone: SparkZone| -> PlanServiceResult<_> {
+                    match zone {
+                        SparkZone::Fixed(offset) => localize_with_fallback(&offset, &datetime)
+                            .map_err(|e| PlanServiceError::InvalidInput(e.to_string())),
+                        SparkZone::Named(tz) => localize_with_fallback(&tz, &datetime)
+                            .map_err(|e| PlanServiceError::InvalidInput(e.to_string())),
+                    }
                 };
-                self.add_expression(Expression::new(
-                    ExpressionKind::UnresolvedTemporal { kind, value: sym },
-                    origin,
-                ))
+                let parsed_tz = (!tz_str.is_empty())
+                    .then(|| {
+                        SparkZone::parse(tz_str)
+                            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))
+                    })
+                    .transpose()?;
+                let default_ntz = self.graph.context().semantic.default_timestamp_type_ntz;
+                let session_tz = self.graph.context().semantic.session_timezone.clone();
+                let (resolved_dt, resolved_type) = match (timestamp_type, parsed_tz, default_ntz) {
+                    (spec::TimestampType::Configured, None, false)
+                    | (spec::TimestampType::WithLocalTimeZone, None, _) => {
+                        let zone = SparkZone::parse(&session_tz)
+                            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                        (localize(zone)?, spec::TimestampType::WithLocalTimeZone)
+                    }
+                    (spec::TimestampType::Configured, Some(tz), _)
+                    | (spec::TimestampType::WithLocalTimeZone, Some(tz), _) => {
+                        (localize(tz)?, spec::TimestampType::WithLocalTimeZone)
+                    }
+                    (spec::TimestampType::Configured, None, true)
+                    | (spec::TimestampType::WithoutTimeZone, _, _) => {
+                        (datetime.and_utc(), spec::TimestampType::WithoutTimeZone)
+                    }
+                };
+                let literal = spec::Literal::TimestampMicrosecond {
+                    microseconds: Some(resolved_dt.timestamp_micros()),
+                    timestamp_type: resolved_type,
+                };
+                self.translate_literal(&literal, plan_id)
             }
             spec::Expr::IdentifierClause { expr } => {
                 let origin = self.origins.record("IdentifierClause", plan_id);
@@ -1112,7 +1233,46 @@ impl SpecTranslator<'_> {
             .origins
             .record(format!("Function({function_label})"), plan_id);
         let name = self.intern_object_name(&function.function_name)?;
-        let is_date_part_fn = function.arguments.len() >= 3
+        let is_mode_within_group = function.order_by.is_some()
+            && function.function_name.parts().len() == 1
+            && function.function_name.parts()[0]
+                .as_ref()
+                .trim()
+                .eq_ignore_ascii_case("mode");
+        let (mode_args_override, mode_clears_order_by) = if is_mode_within_group {
+            if !function.arguments.is_empty() {
+                return Err(PlanServiceError::InvalidInput(
+                    "mode() with WITHIN GROUP does not take arguments".to_string(),
+                ));
+            }
+            let sorts = function.order_by.as_deref().unwrap_or(&[]);
+            if sorts.len() != 1 {
+                return Err(PlanServiceError::InvalidInput(
+                    "mode() with WITHIN GROUP requires a single ORDER BY expression".to_string(),
+                ));
+            }
+            let sort = &sorts[0];
+            let tie_break = match sort.direction {
+                spec::SortDirection::Descending => "highest",
+                spec::SortDirection::Ascending | spec::SortDirection::Unspecified => "lowest",
+            };
+            (
+                Some(vec![
+                    (*sort.child).clone(),
+                    spec::Expr::Literal(spec::Literal::Utf8 {
+                        value: Some(tie_break.to_string()),
+                    }),
+                ]),
+                true,
+            )
+        } else {
+            (None, false)
+        };
+        let raw_arguments: &[spec::Expr] = mode_args_override
+            .as_deref()
+            .unwrap_or(function.arguments.as_slice());
+
+        let is_date_part_fn = raw_arguments.len() >= 3
             && function.function_name.parts().len() == 1
             && matches!(
                 function.function_name.parts()[0]
@@ -1130,8 +1290,8 @@ impl SpecTranslator<'_> {
                     | "timestamp_diff"
             );
         let mut arguments =
-            Vec::with_capacity(function.arguments.len() + function.named_arguments.len());
-        for (idx, argument) in function.arguments.iter().enumerate() {
+            Vec::with_capacity(raw_arguments.len() + function.named_arguments.len());
+        for (idx, argument) in raw_arguments.iter().enumerate() {
             let expression = if idx == 0
                 && is_date_part_fn
                 && let spec::Expr::UnresolvedAttribute { name, .. } = argument
@@ -1160,12 +1320,16 @@ impl SpecTranslator<'_> {
             .as_ref()
             .map(|f| self.translate_expression(f, plan_id))
             .transpose()?;
-        let order_by = match &function.order_by {
-            Some(orders) => orders
-                .iter()
-                .map(|o| self.translate_sort_order(o, plan_id))
-                .collect::<PlanServiceResult<Vec<_>>>()?,
-            None => Vec::new(),
+        let order_by = if mode_clears_order_by {
+            Vec::new()
+        } else {
+            match &function.order_by {
+                Some(orders) => orders
+                    .iter()
+                    .map(|o| self.translate_sort_order(o, plan_id))
+                    .collect::<PlanServiceResult<Vec<_>>>()?,
+                None => Vec::new(),
+            }
         };
         self.graph
             .add_named_call(

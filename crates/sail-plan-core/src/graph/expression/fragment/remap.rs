@@ -188,6 +188,20 @@ pub(crate) fn remap_data_type_with_optional_map(
                 value: mapped_value,
             })
         }
+        DataType::RunEndEncoded { run_ends, values } => Ok(DataType::RunEndEncoded {
+            run_ends: remap_field_with_optional_type_map(
+                run_ends,
+                src_symbols,
+                dest_symbols,
+                type_map,
+            )?,
+            values: remap_field_with_optional_type_map(
+                values,
+                src_symbols,
+                dest_symbols,
+                type_map,
+            )?,
+        }),
         other => Ok(other.clone()),
     }
 }
@@ -206,6 +220,23 @@ pub(crate) fn remap_value_with_optional_map(
                 });
             };
             Ok(Value::Utf8(dest_symbols.intern(text)?))
+        }
+        Value::Timestamp { value, display } => {
+            let mapped_display = match display {
+                Some(symbol) => {
+                    let Some(text) = src_symbols.get(*symbol) else {
+                        return Err(PlanError::InvalidIndex {
+                            origin: Origin::none(),
+                        });
+                    };
+                    Some(dest_symbols.intern(text)?)
+                }
+                None => None,
+            };
+            Ok(Value::Timestamp {
+                value: *value,
+                display: mapped_display,
+            })
         }
         Value::List(items) => Ok(Value::List(remap_optional_values_with_optional_map(
             items.as_slice(),
@@ -253,6 +284,10 @@ fn push_data_type_children(data_type: &DataType, stack: &mut Vec<DataTypeId>) {
         DataType::Dictionary { key, value } => {
             stack.push(*key);
             stack.push(*value);
+        }
+        DataType::RunEndEncoded { run_ends, values } => {
+            stack.push(run_ends.data_type);
+            stack.push(values.data_type);
         }
         _ => {}
     }

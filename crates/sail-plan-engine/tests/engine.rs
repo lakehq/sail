@@ -123,6 +123,7 @@ fn sample_source_description() -> Result<ExternalSourceDescription, PlanError> {
             Field::new(extra_column, DataTypeId(1), true),
         ]),
         capabilities: SourceCapabilities::batch_default(),
+        primary_key: Vec::new(),
         snapshot_version: None,
         snapshot_row_count_exact: None,
     })
@@ -205,10 +206,10 @@ fn test_compile_inexact_vs_exact_pushdown_and_projection_pruning() -> Result<(),
             operation_id: requests[0].operation_id,
             scope: requests[0].scope,
             kind: requests[0].kind,
-            payload: ResponsePayload::ScanReadPlanned(ScanReadLookupResponse {
-                filter_statuses: vec![status],
-                partition_count: 1,
-            }),
+            payload: ResponsePayload::ScanReadPlanned(ScanReadLookupResponse::simple(
+                vec![status],
+                1,
+            )),
         };
         let PlanningProgress::Complete(PlanningOutput::Physical(physical)) =
             resume(state, vec![response])
@@ -375,10 +376,7 @@ fn test_response_validation_preserves_origin_and_rejects_wrong_scope_or_duplicat
             operation_id: requests[0].operation_id,
             scope: requests[0].scope,
             kind: requests[0].kind,
-            payload: ResponsePayload::ScanReadPlanned(ScanReadLookupResponse {
-                filter_statuses: vec![],
-                partition_count: 1,
-            }),
+            payload: ResponsePayload::ScanReadPlanned(ScanReadLookupResponse::simple(vec![], 1)),
         };
         assert!(matches!(
             resume(state, vec![bad]),
@@ -509,14 +507,14 @@ fn test_scan_pushdown_fragment_with_mixed_exact_inexact_unsupported_statuses()
         operation_id: requests[0].operation_id,
         scope: requests[0].scope,
         kind: requests[0].kind,
-        payload: ResponsePayload::ScanReadPlanned(ScanReadLookupResponse {
-            filter_statuses: vec![
+        payload: ResponsePayload::ScanReadPlanned(ScanReadLookupResponse::simple(
+            vec![
                 FilterPushdownStatus::Exact,
                 FilterPushdownStatus::Inexact,
                 FilterPushdownStatus::Unsupported,
             ],
-            partition_count: 2,
-        }),
+            2,
+        )),
     };
     let PlanningProgress::Complete(PlanningOutput::Physical(physical)) =
         resume(state, vec![read_resp])
@@ -889,24 +887,27 @@ fn test_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<(),
                         RequestKind::ResolveSource => ResponsePayload::SourceResolved(
                             ResolvedSourcePayload::Table(sample_source_description()?),
                         ),
-                        RequestKind::DiscoverFunction => {
-                            ResponsePayload::FunctionDiscovered(FunctionInvocationCapabilities {
-                                is_scalar: true,
-                                is_aggregate: false,
-                                is_window: false,
-                                aggregate_as_window: false,
-                                is_generator: false,
-                                is_outer_generator: false,
-                                generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
-                                higher_order_signature:
-                                    sail_plan_core::graph::HigherOrderSignature::None,
-                                is_volatile: false,
-                                foldable_at_plan_time: false,
-                                produces_map: false,
-                                preserves_child_map_shape: false,
-                                target_handle: None,
-                            })
-                        }
+                        RequestKind::DiscoverFunction => ResponsePayload::FunctionDiscovered(
+                            sail_plan_engine::runtime::FunctionDiscoveryResponse::from_capabilities(
+                                FunctionInvocationCapabilities {
+                                    is_scalar: true,
+                                    is_aggregate: false,
+                                    is_window: false,
+                                    aggregate_as_window: false,
+                                    is_generator: false,
+                                    is_outer_generator: false,
+                                    generator_shape:
+                                        sail_plan_core::graph::GeneratorOutputShape::None,
+                                    higher_order_signature:
+                                        sail_plan_core::graph::HigherOrderSignature::None,
+                                    is_volatile: false,
+                                    foldable_at_plan_time: false,
+                                    produces_map: false,
+                                    preserves_child_map_shape: false,
+                                    target_handle: None,
+                                },
+                            ),
+                        ),
                         RequestKind::BindFunction => {
                             let mut symbols = SymbolTable::new();
                             let k = symbols.intern("inc")?;
@@ -992,10 +993,10 @@ fn test_observable_steps_match_ordinary_compile_and_expose_readonly_graph() -> R
                                 ResolvedSourcePayload::Table(sample_source_description()?),
                             ),
                             RequestKind::PlanScanRead => {
-                                ResponsePayload::ScanReadPlanned(ScanReadLookupResponse {
-                                    filter_statuses: vec![FilterPushdownStatus::Exact],
-                                    partition_count: 1,
-                                })
+                                ResponsePayload::ScanReadPlanned(ScanReadLookupResponse::simple(
+                                    vec![FilterPushdownStatus::Exact],
+                                    1,
+                                ))
                             }
                             _ => return Err(invalid()),
                         };
@@ -1057,6 +1058,7 @@ fn test_push_down_filter_reports_changes_accurately() -> Result<(), PlanError> {
             },
             schema: Schema::new(vec![Field::new(col_a, int64_ty, false)]),
             capabilities: SourceCapabilities::batch_default(),
+            primary_key: Vec::new(),
         })?;
         let scan_schema = RelationSchema::new(vec![Attribute {
             id: attr_a,
@@ -1197,7 +1199,7 @@ fn test_push_down_filter_reports_changes_accurately() -> Result<(), PlanError> {
         "second pass after projection pushdown must report no change"
     );
 
-    // 3. Ineligible projection (computed expression) must report changed = false.
+    // 3. Ineligible projection (volatile expression) must report changed = false.
     let mut g_inelig = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
     let (scan_id, attr_a, int64_ty) = build_ready_scan(&mut g_inelig)?;
     let col_a = g_inelig.intern_symbol("a")?;
@@ -1225,7 +1227,11 @@ fn test_push_down_filter_reports_changes_accurately() -> Result<(), PlanError> {
             right: lit_one,
         },
         field: Deferred::Ready(Field::new(col_b, int64_ty, false)),
-        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        properties: Deferred::Ready(ExpressionProperties {
+            volatile: true,
+            fallible: false,
+            constant: false,
+        }),
         origin: Origin::none(),
     })?;
     let proj_schema = RelationSchema::new(vec![Attribute {
@@ -1406,13 +1412,10 @@ fn test_push_down_filter_through_two_passthrough_projections_and_disabled_rule()
                                     RequestPayload::PlanScanRead(r) => r.candidate_indices.len(),
                                     _ => 0,
                                 };
-                                ResponsePayload::ScanReadPlanned(ScanReadLookupResponse {
-                                    filter_statuses: vec![
-                                        FilterPushdownStatus::Unsupported;
-                                        filter_count
-                                    ],
-                                    partition_count: 1,
-                                })
+                                ResponsePayload::ScanReadPlanned(ScanReadLookupResponse::simple(
+                                    vec![FilterPushdownStatus::Unsupported; filter_count],
+                                    1,
+                                ))
                             }
                             _ => return Err(invalid()),
                         };
@@ -1461,11 +1464,16 @@ fn test_push_down_filter_through_two_passthrough_projections_and_disabled_rule()
     else {
         return Err(invalid());
     };
+    let filter_child = match &pushed_fast
+        .relation(pushed_f.input)
+        .ok_or_else(invalid)?
+        .kind
+    {
+        RelationKind::Cooperative(coop) => coop.input,
+        _ => pushed_f.input,
+    };
     assert!(matches!(
-        pushed_fast
-            .relation(pushed_f.input)
-            .ok_or_else(invalid)?
-            .kind,
+        pushed_fast.relation(filter_child).ok_or_else(invalid)?.kind,
         RelationKind::Scan(_)
     ));
 
@@ -1736,10 +1744,10 @@ fn test_prepared_subquery_binding_failure_preserves_origin_and_enforces_non_null
                                     RequestPayload::PlanScanRead(r) => r.candidate_indices.len(),
                                     _ => 0,
                                 };
-                                ResponsePayload::ScanReadPlanned(ScanReadLookupResponse {
-                                    filter_statuses: vec![FilterPushdownStatus::Unsupported; count],
-                                    partition_count: 1,
-                                })
+                                ResponsePayload::ScanReadPlanned(ScanReadLookupResponse::simple(
+                                    vec![FilterPushdownStatus::Unsupported; count],
+                                    1,
+                                ))
                             }
                             _ => return Err(invalid()),
                         };
@@ -2034,7 +2042,10 @@ fn test_derived_plan_properties_recomputed_after_rewrite() -> Result<(), PlanErr
                 origin: Origin::none(),
             });
         };
-        assert_eq!(final_join.strategy, Deferred::Ready(JoinStrategy::Hash));
+        assert!(matches!(
+            final_join.strategy,
+            Deferred::Ready(JoinStrategy::Hash { .. })
+        ));
     }
 
     Ok(())
@@ -2215,22 +2226,27 @@ fn test_incremental_replanning_reuses_independent_bindings_across_resumption()
                         }
                         RequestKind::DiscoverFunction => {
                             discovery_requests += 1;
-                            ResponsePayload::FunctionDiscovered(FunctionInvocationCapabilities {
-                                is_scalar: true,
-                                is_aggregate: false,
-                                is_window: false,
-                                aggregate_as_window: false,
-                                is_generator: false,
-                                is_outer_generator: false,
-                                generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
-                                higher_order_signature:
-                                    sail_plan_core::graph::HigherOrderSignature::None,
-                                is_volatile: false,
-                                foldable_at_plan_time: false,
-                                produces_map: false,
-                                preserves_child_map_shape: false,
-                                target_handle: None,
-                            })
+                            ResponsePayload::FunctionDiscovered(
+                                sail_plan_engine::runtime::FunctionDiscoveryResponse::from_capabilities(
+                                    FunctionInvocationCapabilities {
+                                        is_scalar: true,
+                                        is_aggregate: false,
+                                        is_window: false,
+                                        aggregate_as_window: false,
+                                        is_generator: false,
+                                        is_outer_generator: false,
+                                        generator_shape:
+                                            sail_plan_core::graph::GeneratorOutputShape::None,
+                                        higher_order_signature:
+                                            sail_plan_core::graph::HigherOrderSignature::None,
+                                        is_volatile: false,
+                                        foldable_at_plan_time: false,
+                                        produces_map: false,
+                                        preserves_child_map_shape: false,
+                                        target_handle: None,
+                                    },
+                                ),
+                            )
                         }
                         RequestKind::BindFunction => {
                             bind_requests += 1;
@@ -2260,10 +2276,10 @@ fn test_incremental_replanning_reuses_independent_bindings_across_resumption()
                                 RequestPayload::PlanScanRead(r) => r.candidate_indices.len(),
                                 _ => 0,
                             };
-                            ResponsePayload::ScanReadPlanned(ScanReadLookupResponse {
-                                filter_statuses: vec![FilterPushdownStatus::Unsupported; count],
-                                partition_count: 1,
-                            })
+                            ResponsePayload::ScanReadPlanned(ScanReadLookupResponse::simple(
+                                vec![FilterPushdownStatus::Unsupported; count],
+                                1,
+                            ))
                         }
                         _ => return Err(invalid()),
                     };

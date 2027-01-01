@@ -12,9 +12,9 @@ use sail_plan_analyzer::analysis::{
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CallArgument, CompactTableBuilder, DataType, DataTypeId, Deferred, Expression,
-    ExpressionFragment, ExpressionId, ExpressionKind, Field, LambdaParameter, Origin, PlanGraph,
-    RelationId, Schema, SiteId, SnapshotSelector, SortOrderExpression, SourceSyntax, SymbolTable,
-    TypedValue, ValueStore,
+    ExpressionFragment, ExpressionId, ExpressionKind, Field, LambdaParameter, Metadata,
+    MetadataEntry, Origin, PlanGraph, RelationId, Schema, SiteId, SnapshotSelector,
+    SortOrderExpression, SourceSyntax, SymbolId, SymbolTable, TypedValue, Value, ValueStore,
 };
 use sail_plan_optimizer::logical::PreparedSystemCallSpec;
 use sail_plan_optimizer::physical::ScanReadCandidate;
@@ -281,35 +281,119 @@ fn build_source_lookup_syntax(
             arguments,
             options,
         } => {
-            let mut argument_names = Vec::with_capacity(arguments.len());
-            let mut root_ids = Vec::with_capacity(arguments.len());
-            let mut i = 0usize;
-            while i < arguments.len() {
-                root_ids.push(arguments[i].expression);
-                argument_names.push(resolve_optional_symbol(graph, arguments[i].name, origin)?);
-                i += 1;
-            }
-            let arguments_fragment = if root_ids.is_empty() {
-                None
-            } else {
-                match graph.extract_expression_fragment(root_ids.as_slice(), None, Vec::new()) {
-                    Ok(fragment) => Some(Box::new(fragment)),
-                    Err(_) => None,
-                }
-            };
+            let (argument_names, arguments_fragment, table_arguments) =
+                extract_table_function_arguments(graph, arguments.as_slice(), origin)?;
             Ok(SourceLookupSyntax::TableFunction {
                 name: build_symbol_list(graph, name.as_slice())?,
                 arguments: arguments_fragment,
                 argument_names,
+                table_arguments,
                 options: build_options(graph, options.as_slice())?,
                 relation,
             })
         }
-        SourceSyntax::DynamicTable { options, .. } => Ok(SourceLookupSyntax::DynamicTable {
-            options: build_options(graph, options.as_slice())?,
-            relation,
-        }),
+        SourceSyntax::DynamicTable {
+            name_expression,
+            options,
+        } => {
+            let name_fragment =
+                match graph.extract_expression_fragment(&[*name_expression], None, Vec::new()) {
+                    Ok(fragment) => Some(Box::new(fragment)),
+                    Err(_) => None,
+                };
+            Ok(SourceLookupSyntax::DynamicTable {
+                name_expression: name_fragment,
+                options: build_options(graph, options.as_slice())?,
+                relation,
+            })
+        }
     }
+}
+
+fn extract_table_function_arg_names(
+    graph: &PlanGraph,
+    arguments: &[CallArgument],
+    origin: Origin,
+) -> PlanResult<Vec<Option<String>>> {
+    let mut argument_names = Vec::with_capacity(arguments.len());
+    let mut i = 0usize;
+    while i < arguments.len() {
+        argument_names.push(resolve_optional_symbol(graph, arguments[i].name, origin)?);
+        i += 1;
+    }
+    Ok(argument_names)
+}
+
+fn extract_table_function_table_args(
+    graph: &PlanGraph,
+    arguments: &[CallArgument],
+) -> PlanResult<Vec<Option<Box<PlanGraph>>>> {
+    let mut table_arguments = Vec::with_capacity(arguments.len());
+    let mut i = 0usize;
+    while i < arguments.len() {
+        let mut table_relation = None;
+        if let Some(expression) = graph.expression(arguments[i].expression)
+            && let ExpressionKind::TableArgument { relation } = &expression.kind
+        {
+            table_relation = Some(*relation);
+        }
+        match table_relation {
+            Some(relation_id) => {
+                let subgraph = graph.extract_relation_subgraph(relation_id)?;
+                table_arguments.push(Some(Box::new(subgraph)));
+            }
+            None => {
+                table_arguments.push(None);
+            }
+        }
+        i += 1;
+    }
+    Ok(table_arguments)
+}
+
+fn collect_table_function_scalar_roots(
+    graph: &PlanGraph,
+    arguments: &[CallArgument],
+) -> Vec<ExpressionId> {
+    let mut root_ids = Vec::new();
+    let mut i = 0usize;
+    while i < arguments.len() {
+        let mut is_table = false;
+        if let Some(expression) = graph.expression(arguments[i].expression)
+            && matches!(expression.kind, ExpressionKind::TableArgument { .. })
+        {
+            is_table = true;
+        }
+        if !is_table {
+            root_ids.push(arguments[i].expression);
+        }
+        i += 1;
+    }
+    root_ids
+}
+
+#[expect(clippy::type_complexity)]
+fn extract_table_function_arguments(
+    graph: &PlanGraph,
+    arguments: &[CallArgument],
+    origin: Origin,
+) -> PlanResult<(
+    Vec<Option<String>>,
+    Option<Box<ExpressionFragment>>,
+    Vec<Option<Box<PlanGraph>>>,
+)> {
+    let argument_names = extract_table_function_arg_names(graph, arguments, origin)?;
+    let table_arguments = extract_table_function_table_args(graph, arguments)?;
+    let root_ids = collect_table_function_scalar_roots(graph, arguments);
+    let arguments_fragment = if root_ids.is_empty() {
+        None
+    } else {
+        match graph.extract_expression_fragment(root_ids.as_slice(), None, Vec::new()) {
+            Ok(fragment) => Some(Box::new(fragment)),
+            Err(_) => None,
+        }
+    };
+    Ok((argument_names, arguments_fragment, table_arguments))
 }
 
 fn build_optional_source_schema_descriptor(
@@ -337,18 +421,36 @@ fn build_snapshot_lookup_selector(
             graph.require_symbol_owned(*symbol, origin)?,
         )),
         SnapshotSelector::VersionExpression(expression) => {
-            let fragment = graph.extract_expression_fragment(&[*expression], None, Vec::new())?;
-            Ok(SnapshotLookupSelector::VersionExpression {
-                expression: *expression,
-                fragment,
-            })
+            match graph.extract_expression_fragment(&[*expression], None, Vec::new()) {
+                Ok(fragment) => Ok(SnapshotLookupSelector::VersionExpression {
+                    expression: *expression,
+                    fragment,
+                }),
+                Err(PlanError::InvalidFragment { .. }) => {
+                    let eval_graph = graph.extract_expression_eval_graph(*expression, origin)?;
+                    Ok(SnapshotLookupSelector::VersionGraph {
+                        expression: *expression,
+                        graph: Box::new(eval_graph),
+                    })
+                }
+                Err(err) => Err(err),
+            }
         }
         SnapshotSelector::TimestampExpression(expression) => {
-            let fragment = graph.extract_expression_fragment(&[*expression], None, Vec::new())?;
-            Ok(SnapshotLookupSelector::TimestampExpression {
-                expression: *expression,
-                fragment,
-            })
+            match graph.extract_expression_fragment(&[*expression], None, Vec::new()) {
+                Ok(fragment) => Ok(SnapshotLookupSelector::TimestampExpression {
+                    expression: *expression,
+                    fragment,
+                }),
+                Err(PlanError::InvalidFragment { .. }) => {
+                    let eval_graph = graph.extract_expression_eval_graph(*expression, origin)?;
+                    Ok(SnapshotLookupSelector::TimestampGraph {
+                        expression: *expression,
+                        graph: Box::new(eval_graph),
+                    })
+                }
+                Err(err) => Err(err),
+            }
         }
     }
 }
@@ -416,6 +518,7 @@ fn build_prepared_arg_descriptors(
         arguments.push(FunctionBindArgumentDescriptor {
             field: Field::new(argument_name, data_type_id, nullable),
             alias: None,
+            is_column: true,
             lambda_parameters: None,
             literal_value: None,
             constant_fragment: None,
@@ -486,8 +589,13 @@ fn extract_call_bind_tables(
         return Err(PlanError::InvalidGraph { origin });
     };
     let mut tables = CompactTableBuilder::new(graph.data_types().len(), graph.values().len());
-    let arguments =
-        build_function_arg_descriptors(graph, &mut tables, call.arguments.as_slice(), origin)?;
+    let arguments = build_function_arg_descriptors(
+        graph,
+        &mut tables,
+        call.arguments.as_slice(),
+        call.argument_metadata.as_slice(),
+        origin,
+    )?;
     let order_by_fields =
         collect_order_by_fields(graph, &mut tables, call.order_by.as_slice(), origin)?;
     Ok((origin, tables, arguments, order_by_fields))
@@ -497,15 +605,22 @@ fn build_function_arg_descriptors(
     graph: &PlanGraph,
     tables: &mut CompactTableBuilder,
     arguments: &[CallArgument],
+    argument_metadata: &[Option<Metadata>],
     origin: Origin,
 ) -> PlanResult<Vec<FunctionBindArgumentDescriptor>> {
     let mut out = Vec::with_capacity(arguments.len());
     let mut i = 0usize;
     while i < arguments.len() {
+        let extra_metadata = if i < argument_metadata.len() {
+            argument_metadata[i].as_ref()
+        } else {
+            None
+        };
         out.push(build_function_arg_descriptor(
             graph,
             tables,
             &arguments[i],
+            extra_metadata,
             origin,
         )?);
         i += 1;
@@ -513,10 +628,65 @@ fn build_function_arg_descriptors(
     Ok(out)
 }
 
+fn copy_extra_metadata(
+    graph: &PlanGraph,
+    tables: &mut CompactTableBuilder,
+    metadata: &Metadata,
+) -> PlanResult<Metadata> {
+    let mut entries = Vec::with_capacity(metadata.entries.len());
+    let mut i = 0usize;
+    while i < metadata.entries.len() {
+        let key = tables.copy_symbol(graph.symbols(), metadata.entries[i].key)?;
+        let value = tables.copy_symbol(graph.symbols(), metadata.entries[i].value)?;
+        entries.push(MetadataEntry { key, value });
+        i += 1;
+    }
+    Ok(Metadata { entries })
+}
+
+fn extract_struct_field_symbol(
+    graph: &PlanGraph,
+    child: ExpressionId,
+    extraction: ExpressionId,
+) -> Option<SymbolId> {
+    let child_data_type = graph.expression_field(child)?.data_type;
+    let Some(DataType::Struct { .. }) = graph.data_type(child_data_type) else {
+        return None;
+    };
+    let extraction_expression = graph.expression(extraction)?;
+    let ExpressionKind::Literal(typed_value) = &extraction_expression.kind else {
+        return None;
+    };
+    let value_id = typed_value.value?;
+    match graph.value(value_id) {
+        Some(Value::Utf8(symbol)) => Some(*symbol),
+        _ => None,
+    }
+}
+
+fn classify_function_arg_column(
+    graph: &PlanGraph,
+    expression_id: ExpressionId,
+) -> (bool, Option<SymbolId>) {
+    let Some(argument_node) = graph.expression(expression_id) else {
+        return (false, None);
+    };
+    match &argument_node.kind {
+        ExpressionKind::Column(_) | ExpressionKind::LambdaVariable { .. } => (true, None),
+        ExpressionKind::GetStructField(get) => (true, Some(get.field_name)),
+        ExpressionKind::ExtractValue { child, extraction } => {
+            let extracted_symbol = extract_struct_field_symbol(graph, *child, *extraction);
+            (extracted_symbol.is_some(), extracted_symbol)
+        }
+        _ => (false, None),
+    }
+}
+
 fn build_function_arg_descriptor(
     graph: &PlanGraph,
     tables: &mut CompactTableBuilder,
     argument: &CallArgument,
+    extra_metadata: Option<&Metadata>,
     origin: Origin,
 ) -> PlanResult<FunctionBindArgumentDescriptor> {
     let Some(argument_node) = graph.expression(argument.expression) else {
@@ -527,14 +697,24 @@ fn build_function_arg_descriptor(
             origin: argument_node.origin,
         });
     };
-    let copied_field = tables.copy_field(graph.symbols(), graph.data_types(), field)?;
+    let mut copied_field = tables.copy_field(graph.symbols(), graph.data_types(), field)?;
+    if let Some(metadata) = extra_metadata {
+        copied_field.metadata = copy_extra_metadata(graph, tables, metadata)?;
+    }
     let alias = resolve_optional_symbol(graph, argument.name, origin)?;
+    let (is_column, extracted_name) = classify_function_arg_column(graph, argument.expression);
+    if alias.is_none()
+        && let Some(symbol) = extracted_name
+    {
+        copied_field.name = tables.copy_symbol(graph.symbols(), symbol)?;
+    }
     let lambda_parameters = extract_lambda_param_names(graph, argument_node)?;
     let (literal_value, constant_fragment) =
         build_function_arg_value_parts(graph, tables, argument.expression, &argument_node.kind)?;
     Ok(FunctionBindArgumentDescriptor {
         field: copied_field,
         alias,
+        is_column,
         lambda_parameters,
         literal_value,
         constant_fragment,

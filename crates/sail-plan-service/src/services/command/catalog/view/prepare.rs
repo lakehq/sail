@@ -65,16 +65,40 @@ pub(crate) fn prepare_create_view(
             })
             .collect()
     };
+    let raw_view = name_parts(graph, &c.view)?;
+    let resolution_context = op.eval_context.view_resolution_context().or_else(|| {
+        op.context
+            .extension::<CatalogManager>()
+            .ok()
+            .and_then(|manager| manager.view_resolution_context().ok())
+    });
+    let qualified_view = if let Some(ctx) = resolution_context.as_ref()
+        && let Ok(manager) = op.context.extension::<CatalogManager>()
+    {
+        manager
+            .resolve_view_dependency(ctx, &raw_view)
+            .unwrap_or_else(|_| {
+                op.eval_context
+                    .qualify_object_name(&raw_view)
+                    .unwrap_or(raw_view)
+            })
+    } else {
+        op.eval_context
+            .qualify_object_name(&raw_view)
+            .unwrap_or(raw_view)
+    };
+    if c.replace && op.catalog_state.has_resolved_view(&qualified_view) {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "Recursive cycle in view detected: {}",
+            qualified_view.join(".")
+        )));
+    }
     let (_, _, builder) = catalog_builder(
         &op.context,
         command::CatalogCommand::CreateView {
-            view: name_parts(graph, &c.view)?,
+            view: qualified_view,
             options: CreateViewOptions {
-                resolution_context: op
-                    .context
-                    .extension::<CatalogManager>()
-                    .ok()
-                    .and_then(|manager| manager.view_resolution_context().ok()),
+                resolution_context,
                 definition: symbol_string(graph, c.definition_sql)?,
                 columns: view_cols,
                 if_not_exists: c.if_not_exists,

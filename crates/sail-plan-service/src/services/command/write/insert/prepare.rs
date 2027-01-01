@@ -136,6 +136,7 @@ pub(crate) async fn prepare(
         WriteTarget::Table(name) if cmd.is_sql_insert => {
             let table_parts = name_parts(graph, name)?;
             let planned_mode = build_sql_planned_insert_mode(graph, cmd)?;
+            let cached_target = op.catalog_state.insert_target(SiteId(site));
             PreparedWritePlan::TableData(PreparedTableDataWrite {
                 table: table_parts,
                 mode: planned_mode,
@@ -146,6 +147,7 @@ pub(crate) async fn prepare(
                 options: Vec::new(),
                 table_properties: Vec::new(),
                 defer_until_execute: false,
+                cached_target,
             })
         }
         WriteTarget::Table(name) => {
@@ -160,6 +162,7 @@ pub(crate) async fn prepare(
             let clustering_columns = symbol_strings(graph, &cmd.input.options.clustering_columns)?;
             let options = command_options(graph, &cmd.input.options.options)?;
             let table_properties = command_options(graph, &cmd.input.options.table_properties)?;
+            let cached_target = op.catalog_state.insert_target(SiteId(site));
 
             match cmd.existence {
                 WriteExistencePolicy::TableSave { save_mode } => {
@@ -176,6 +179,7 @@ pub(crate) async fn prepare(
                         options,
                         table_properties,
                         defer_until_execute: true,
+                        cached_target: None,
                     })
                 }
                 _ if matches!(cmd.input.mapping, ColumnMapping::ByPosition)
@@ -203,6 +207,7 @@ pub(crate) async fn prepare(
                         options,
                         table_properties,
                         defer_until_execute: false,
+                        cached_target,
                     })
                 }
                 _ => {
@@ -226,12 +231,17 @@ pub(crate) async fn prepare(
                         options,
                         table_properties,
                         defer_until_execute: false,
+                        cached_target,
                     })
                 }
             }
         }
     };
 
+    let mut pre_analyzed = pre_analyzed;
+    if let Some(pins) = op.catalog_state.existing_lake_snapshot_pins() {
+        Arc::make_mut(&mut pre_analyzed).snapshot_pins = Some(pins);
+    }
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {
         plan,
         pre_analyzed,

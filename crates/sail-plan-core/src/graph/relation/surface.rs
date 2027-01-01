@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::graph::data_type::Schema;
 use crate::graph::deferred::Deferred;
-use crate::graph::expression::{CallArgument, WindowSpec};
+use crate::graph::expression::WindowSpec;
 use crate::graph::id::{DataTypeId, ExpressionId, RelationId, SiteId, SymbolId};
 use crate::graph::value::TypedValue;
 
@@ -15,6 +15,7 @@ pub struct WithCtes {
     pub input: RelationId,
     pub recursive: bool,
     pub ctes: Vec<(SymbolId, RelationId)>,
+    pub from_view: bool,
 }
 
 /// Spark Connect `WithRelations` scope mapping referenced plans by optional `plan_id`.
@@ -191,17 +192,23 @@ pub enum SurfaceRelationOp {
         seed: Option<i64>,
     },
     StatSummary {
+        site: SiteId,
         input: RelationId,
         statistics: Vec<SymbolId>,
+        resolved: Deferred<Vec<(SymbolId, DataTypeId)>>,
     },
     StatDescribe {
+        site: SiteId,
         input: RelationId,
         columns: Vec<SymbolId>,
+        resolved: Deferred<Vec<(SymbolId, DataTypeId)>>,
     },
     StatCrosstab {
+        site: SiteId,
         input: RelationId,
         left_column: SymbolId,
         right_column: SymbolId,
+        resolved: Deferred<Vec<SymbolId>>,
     },
     StatCov {
         input: RelationId,
@@ -222,8 +229,7 @@ pub enum SurfaceRelationOp {
     },
     LateralView {
         input: Option<RelationId>,
-        function: Vec<SymbolId>,
-        arguments: Vec<CallArgument>,
+        generator: ExpressionId,
         table_alias: Vec<SymbolId>,
         column_aliases: Option<Vec<SymbolId>>,
         outer: bool,
@@ -233,6 +239,9 @@ pub enum SurfaceRelationOp {
         column_names: Vec<SymbolId>,
         all_columns_as_keys: bool,
         within_watermark: bool,
+    },
+    MissingInputBoundary {
+        input: RelationId,
     },
 }
 
@@ -254,7 +263,8 @@ impl SurfaceRelationOp {
             | Self::StatCov { input, .. }
             | Self::StatCorr { input, .. }
             | Self::StatSampleBy { input, .. }
-            | Self::Deduplicate { input, .. } => Some(*input),
+            | Self::Deduplicate { input, .. }
+            | Self::MissingInputBoundary { input } => Some(*input),
             Self::Pivot(pivot) => Some(pivot.input),
             Self::Unpivot(unpivot) => Some(unpivot.input),
             Self::LateralView { input, .. } => *input,
@@ -317,10 +327,8 @@ impl SurfaceRelationOp {
                 TableSampleMethod::Bucket { .. } => {}
             },
             Self::StatSampleBy { column, .. } => stack.push(*column),
-            Self::LateralView { arguments, .. } => {
-                for argument in arguments {
-                    stack.push(argument.expression);
-                }
+            Self::LateralView { generator, .. } => {
+                stack.push(*generator);
             }
             Self::ToDf { .. }
             | Self::WithColumnsRenamed { .. }
@@ -332,7 +340,8 @@ impl SurfaceRelationOp {
             | Self::StatCrosstab { .. }
             | Self::StatCov { .. }
             | Self::StatCorr { .. }
-            | Self::Deduplicate { .. } => {}
+            | Self::Deduplicate { .. }
+            | Self::MissingInputBoundary { .. } => {}
         }
     }
 }

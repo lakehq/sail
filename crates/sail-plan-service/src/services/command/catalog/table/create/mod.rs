@@ -10,23 +10,36 @@ use std::collections::BTreeMap;
 pub(crate) use analyze::analyze;
 pub(crate) use prepare::{
     normalize_table_location_url, prepare, resolve_create_or_replace_location,
-    resolve_default_table_location,
+    resolve_default_table_location, same_write_location,
 };
 pub(crate) use resolve::resolve;
 use sail_catalog::provider::CreateTableColumnOptions;
 use sail_common::table::CreateTableMode;
-use sail_common_datafusion::catalog::{CatalogPartitionField, CatalogTableColumnIdentity};
+use sail_common_datafusion::catalog::{
+    CatalogPartitionField, CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableSort,
+};
 use sail_plan_backend::arrow::{data_type_to_arrow, metadata_to_arrow};
 use sail_plan_core::graph::{
     CreateTableMode as GraphCreateTableMode, PartitionColumn, PlanGraph, TableColumnDefinition,
     TableDefinition, TableFileFormat,
 };
 
-use crate::error::PlanServiceResult;
+use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::services::command::write::partition::convert_partition_transform;
 use crate::services::command::{
-    column_path_parts, command_options, optional_symbol_string, symbol_string,
+    column_path_parts, command_options, optional_symbol_string, symbol_string, symbol_strings,
 };
+
+pub(super) fn plan_service_err_to_retry_validation_error(
+    err: PlanServiceError,
+) -> sail_common_datafusion::error::WriteValidationError {
+    match err {
+        PlanServiceError::InvalidInput(msg) => {
+            sail_common_datafusion::error::WriteValidationError::InvalidArgument(msg)
+        }
+        other => sail_common_datafusion::error::WriteValidationError::Analysis(other.to_string()),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedTableDefinition {
@@ -40,7 +53,9 @@ pub(crate) struct PlannedTableDefinition {
     pub has_row_format: bool,
     pub partition_by: Vec<CatalogPartitionField>,
     pub has_sort_by: bool,
+    pub sort_by: Vec<CatalogTableSort>,
     pub has_bucket_by: bool,
+    pub bucket_by: Option<CatalogTableBucketBy>,
     pub cluster_by: Option<Vec<Vec<String>>>,
     pub mode: CreateTableMode,
     pub options: Vec<(String, String)>,
@@ -68,6 +83,24 @@ pub(crate) fn convert_table_definition(
         .as_ref()
         .map(|f| convert_table_file_format(graph, Some(f), default_format))
         .transpose()?;
+    let sort_by = def
+        .sort_by
+        .iter()
+        .map(|s| {
+            let parts = column_path_parts(graph, &s.column)?;
+            Ok(CatalogTableSort {
+                column: parts.join("."),
+                ascending: s.ascending,
+            })
+        })
+        .collect::<PlanServiceResult<Vec<_>>>()?;
+    let bucket_by = match &def.bucket_by {
+        Some(b) => Some(CatalogTableBucketBy {
+            columns: symbol_strings(graph, &b.bucket_column_names)?,
+            num_buckets: b.num_buckets as usize,
+        }),
+        None => None,
+    };
     Ok(PlannedTableDefinition {
         external: def.external,
         columns,
@@ -78,8 +111,10 @@ pub(crate) fn convert_table_definition(
         file_format: explicit_format,
         has_row_format: def.row_format.is_some(),
         partition_by,
-        has_sort_by: !def.sort_by.is_empty(),
+        has_sort_by: !sort_by.is_empty(),
+        sort_by,
         has_bucket_by: def.bucket_by.is_some(),
+        bucket_by,
         cluster_by,
         mode: convert_create_table_mode(mode),
         options: command_options(graph, &def.options)?,

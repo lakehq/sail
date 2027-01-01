@@ -3,7 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sail_plan_core::error::PlanResult;
+use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, Attribute, AttributeId, BinaryOperator, CallArgument, ColumnReference, DataType,
     DataTypeId, Deferred, Distinct, Expression, ExpressionId, ExpressionKind, ExpressionProperties,
@@ -21,14 +21,20 @@ use crate::logical::rewrite_subqueries::SubqueryPreparedCallKind;
 use crate::logical::rewrite_subqueries::filter::{
     FoundCorrSite, OuterFilterWrapper, agg_grouping_set_clone, flatten_agg_grouping,
     rebuild_agg_wrapper_with_corr, rebuild_outer_filter_wrappers, split_inner_outer_conjuncts,
-    unwrap_subquery_to_filter,
+    strip_outer_filter, unwrap_subquery_to_filter,
 };
 use crate::logical::rewrite_subqueries::helpers::{
     SubqueryRewriteContext, add_prepared_system_call, append_passthrough_select_items,
-    build_join_schema, relation_contains_outer_ref,
+    build_join_schema, expression_has_outer_ref, relation_contains_outer_ref,
 };
 use crate::logical::rewrite_subqueries::join::split_join_equi_keys;
-use crate::logical::rewrite_subqueries::scalar::is_count_aggregate_expr;
+use crate::logical::rewrite_subqueries::lateral::select_items_contain_outer_ref;
+use crate::logical::rewrite_subqueries::offset::build_row_number_window_relation;
+use crate::logical::rewrite_subqueries::scalar::{
+    is_count_aggregate_expr, schema_contains_map, wrap_correlated_single_row_guard_expr,
+};
+
+const MAX_GROUPED_DOMAIN_WORK: usize = 16_384;
 
 pub(crate) fn try_rewrite_empty_grouping_set_scalar_subquery(
     graph: &mut PlanGraph,
@@ -49,6 +55,14 @@ pub(crate) fn try_rewrite_empty_grouping_set_scalar_subquery(
     };
     if !wrappers_have_empty_grouping_set(graph, wrappers.as_slice()) {
         return Ok(None);
+    }
+    if !within_grouped_domain_expansion_budget(graph, subquery, current_left) {
+        return Err(PlanError::NotImplemented { origin });
+    }
+    if !relation_uses_only_reusable_sources(graph, current_left)
+        || !relation_uses_only_reusable_sources(graph, filter.input)
+    {
+        return Err(PlanError::NotImplemented { origin });
     }
     if relation_contains_outer_ref(graph, filter.input) {
         return Ok(None);
@@ -98,6 +112,8 @@ pub(crate) fn try_rewrite_empty_grouping_set_scalar_subquery(
         ctx,
     )?;
 
+    let needs_cardinality_guard =
+        wrappers_may_produce_multiple_empty_gs_rows(graph, wrappers.as_slice());
     let rebuilt = rebuild_empty_gs_wrappers(
         graph,
         wrappers,
@@ -118,7 +134,8 @@ pub(crate) fn try_rewrite_empty_grouping_set_scalar_subquery(
         },
         first_attr,
         orig_nullable,
-        origin,
+        needs_cardinality_guard,
+        ctx,
     )
 }
 
@@ -241,7 +258,7 @@ fn wrappers_have_empty_grouping_set(graph: &PlanGraph, wrappers: &[OuterFilterWr
 fn wrappers_have_generate(wrappers: &[OuterFilterWrapper]) -> bool {
     let mut i = 0usize;
     while i < wrappers.len() {
-        if matches!(wrappers[i], OuterFilterWrapper::Generate(_, _, _)) {
+        if matches!(wrappers[i], OuterFilterWrapper::Generate(_, _, _, _)) {
             return true;
         }
         i += 1;
@@ -325,13 +342,18 @@ fn collect_outer_ref_attributes(
             _id: ExpressionId,
             expr: &Expression,
         ) -> PlanResult<WalkControl> {
-            if let ExpressionKind::OuterReference { attribute } = expr.kind {
-                let already = attrs_contain_id(self.out.as_slice(), attribute);
-                if !already && let Some(attr) = self.left_schema.find_attribute(attribute).cloned()
-                {
-                    self.out.push(attr);
+            match expr.kind {
+                ExpressionKind::OuterReference { attribute }
+                | ExpressionKind::Column(ColumnReference::Resolved(attribute)) => {
+                    let already = attrs_contain_id(self.out.as_slice(), attribute);
+                    if !already
+                        && let Some(attr) = self.left_schema.find_attribute(attribute).cloned()
+                    {
+                        self.out.push(attr);
+                    }
+                    return Ok(WalkControl::SkipChildren);
                 }
-                return Ok(WalkControl::SkipChildren);
+                _ => {}
             }
             Ok(WalkControl::Continue)
         }
@@ -369,15 +391,19 @@ impl ExpressionRewriter for OuterRefRemapRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        if let Some(attribute) = expression.kind.as_outer_reference()
-            && let Some(target_id) = find_attribute_mapping(self.mapping, attribute)
-        {
-            return graph.add_expression(Expression {
-                kind: ExpressionKind::Column(ColumnReference::Resolved(target_id)),
-                field: expression.field,
-                properties: expression.properties,
-                origin,
-            });
+        match expression.kind {
+            ExpressionKind::OuterReference { attribute }
+            | ExpressionKind::Column(ColumnReference::Resolved(attribute)) => {
+                if let Some(target_id) = find_attribute_mapping(self.mapping, attribute) {
+                    return graph.add_expression(Expression {
+                        kind: ExpressionKind::Column(ColumnReference::Resolved(target_id)),
+                        field: expression.field,
+                        properties: expression.properties,
+                        origin,
+                    });
+                }
+            }
+            _ => {}
         }
         rebuild_analyzed_expression(graph, expression, mapped)
     }
@@ -636,8 +662,11 @@ fn rebuild_empty_gs_aggregate_wrapper(
     agg.grouping = refresh_expr_list_nullability(graph, agg.grouping.as_slice(), current_schema)?;
     agg.aggregates =
         refresh_expr_list_nullability(graph, agg.aggregates.as_slice(), current_schema)?;
-    let (has_empty, any_non_empty, gs_width) =
-        grouping_set_has_empty_and_non_empty(graph, agg.grouping.as_slice());
+    let (has_empty, any_non_empty, gs_width) = if agg.grouping.is_empty() {
+        (true, false, 0)
+    } else {
+        grouping_set_has_empty_and_non_empty(graph, agg.grouping.as_slice())
+    };
     if *handled_empty_gs || !has_empty || gs_width > 62 {
         return rebuild_agg_wrapper_with_corr(
             graph,
@@ -824,7 +853,7 @@ fn build_domain_projection_items(
     Ok((domain_items, domain_attrs, domain_attr_ids, mapping))
 }
 
-fn build_null_safe_domain_join_keys(
+pub(crate) fn build_null_safe_domain_join_keys(
     graph: &mut PlanGraph,
     outer_attrs: &[Attribute],
     domain_attrs: &[Attribute],
@@ -996,18 +1025,47 @@ fn finish_empty_gs_scalar_join(
     input: EmptyGsJoinInput<'_>,
     first_attr: Attribute,
     orig_nullable: bool,
-    origin: Origin,
+    needs_cardinality_guard: bool,
+    ctx: SubqueryRewriteContext<'_>,
 ) -> PlanResult<Option<(RelationId, ExpressionId)>> {
+    let origin = ctx.origin;
     let rebuilt_schema = graph
         .require_relation_schema(input.rebuilt, origin)?
         .clone();
+    let mut guarded_rn_attr: Option<Attribute> = None;
+    let (join_right, join_right_schema) = if needs_cardinality_guard
+        && !input.domain_attrs.is_empty()
+        && ctx
+            .prepared
+            .find(SubqueryPreparedCallKind::RaiseError)
+            .is_some()
+        && ctx
+            .prepared
+            .find(SubqueryPreparedCallKind::RowNumber)
+            .is_some()
+    {
+        let part_exprs = build_domain_partition_exprs(graph, input.domain_attrs, origin)?;
+        let (win_rel, rn_attr) = build_row_number_window_relation(
+            graph,
+            input.rebuilt,
+            &rebuilt_schema,
+            part_exprs,
+            &[],
+            ctx,
+        )?;
+        let win_schema = graph.require_relation_schema(win_rel, origin)?.clone();
+        guarded_rn_attr = Some(rn_attr);
+        (win_rel, win_schema)
+    } else {
+        (input.rebuilt, rebuilt_schema)
+    };
     let final_equi =
         build_null_safe_domain_join_keys(graph, input.outer_attrs, input.domain_attrs, origin)?;
-    let out_schema = build_join_schema(JoinKind::LeftOuter, input.left_schema, &rebuilt_schema);
+    let out_schema = build_join_schema(JoinKind::LeftOuter, input.left_schema, &join_right_schema);
     let joined = graph.add_relation_detached(Relation {
         kind: RelationKind::Join(Join {
             left: input.current_left,
-            right: input.rebuilt,
+            right: join_right,
             kind: JoinKind::LeftOuter,
             condition: Deferred::Ready(JoinCondition {
                 equi_keys: final_equi,
@@ -1024,9 +1082,308 @@ fn finish_empty_gs_scalar_join(
     col_field.nullable = orig_nullable;
     let col_expr = graph.add_expression(Expression {
         kind: ExpressionKind::Column(ColumnReference::Resolved(first_attr.id)),
-        field: Deferred::Ready(col_field),
+        field: Deferred::Ready(col_field.clone()),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin,
     })?;
+    let col_expr = if let Some(rn_attr) = guarded_rn_attr {
+        wrap_correlated_single_row_guard_expr(graph, col_expr, &col_field, &rn_attr, ctx)?
+    } else {
+        col_expr
+    };
     Ok(Some((joined, col_expr)))
+}
+
+fn count_relation_tree_nodes(graph: &PlanGraph, root: RelationId) -> usize {
+    let mut stack = Vec::new();
+    stack.push(root);
+    let mut size = 0usize;
+    let mut steps = 0usize;
+    let max_steps = MAX_GROUPED_DOMAIN_WORK.saturating_add(1);
+    while let Some(rel_id) = stack.pop() {
+        size = size.saturating_add(1);
+        steps = steps.saturating_add(1);
+        if size > MAX_GROUPED_DOMAIN_WORK || steps > max_steps {
+            return size;
+        }
+        if let Some(rel) = graph.relation(rel_id) {
+            rel.kind.push_inputs(&mut stack);
+        }
+    }
+    size
+}
+
+fn grouping_set_branch_and_empty_count(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<(usize, usize)> {
+    match agg_grouping_set_clone(graph, expr_id)? {
+        GroupingSetExpression::GroupingSets(sets) => {
+            if sets.is_empty() || sets.len() > 4096 {
+                return Some((usize::MAX, 0));
+            }
+            let mut empty_count = 0usize;
+            let mut i = 0usize;
+            while i < sets.len() {
+                if sets[i].is_empty() {
+                    empty_count = empty_count.saturating_add(1);
+                }
+                i += 1;
+            }
+            Some((sets.len(), empty_count))
+        }
+        GroupingSetExpression::Rollup(items) => Some((items.len().saturating_add(1), 1)),
+        GroupingSetExpression::Cube(items) => {
+            if items.len() > 12 {
+                Some((usize::MAX, 1))
+            } else {
+                Some((1usize << items.len(), 1))
+            }
+        }
+    }
+}
+
+fn grouped_agg_expansion_factor(graph: &PlanGraph, rel_id: RelationId) -> Option<usize> {
+    let rel = graph.relation(rel_id)?;
+    let RelationKind::Aggregate(agg) = &rel.kind else {
+        return Some(1);
+    };
+    if agg.grouping.len() != 1 {
+        return Some(1);
+    }
+    let Some((branches, empty_sets)) = grouping_set_branch_and_empty_count(graph, agg.grouping[0])
+    else {
+        return Some(1);
+    };
+    let flat = flatten_agg_grouping(graph, agg.grouping.as_slice());
+    if flat.len() > 64 {
+        return None;
+    }
+    Some(branches.saturating_add(empty_sets))
+}
+
+fn within_grouped_domain_expansion_budget(
+    graph: &PlanGraph,
+    subquery: RelationId,
+    outer: RelationId,
+) -> bool {
+    let size = count_relation_tree_nodes(graph, subquery)
+        .saturating_add(count_relation_tree_nodes(graph, outer));
+    if size > MAX_GROUPED_DOMAIN_WORK {
+        return false;
+    }
+    let mut copies = 1usize;
+    let mut ok = true;
+    let mut stack = Vec::new();
+    stack.push(subquery);
+    let mut steps = 0usize;
+    let max_steps = graph.relations().len().saturating_mul(2).saturating_add(4);
+    while ok && !stack.is_empty() {
+        let Some(rel_id) = stack.pop() else {
+            break;
+        };
+        steps = steps.saturating_add(1);
+        if steps > max_steps {
+            ok = false;
+        } else if let Some(rel) = graph.relation(rel_id) {
+            match grouped_agg_expansion_factor(graph, rel_id) {
+                Some(factor) => {
+                    copies = copies.saturating_mul(factor);
+                    if size.saturating_mul(copies) > MAX_GROUPED_DOMAIN_WORK {
+                        ok = false;
+                    } else {
+                        rel.kind.push_inputs(&mut stack);
+                    }
+                }
+                None => {
+                    ok = false;
+                }
+            }
+        }
+    }
+    ok && size.saturating_mul(copies) <= MAX_GROUPED_DOMAIN_WORK
+}
+
+fn relation_uses_only_reusable_sources(graph: &PlanGraph, root: RelationId) -> bool {
+    let mut stack = Vec::new();
+    stack.push(root);
+    let mut steps = 0usize;
+    let limit = graph.relations().len().saturating_mul(2).saturating_add(4);
+    while let Some(rel_id) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            return false;
+        }
+        let Some(rel) = graph.relation(rel_id) else {
+            continue;
+        };
+        if let RelationKind::Scan(scan) = &rel.kind
+            && let Deferred::Ready(source_id) = scan.source
+            && let Some(source) = graph.resources().source(source_id)
+            && !source.capabilities.is_reusable
+        {
+            return false;
+        }
+        rel.kind.push_inputs(&mut stack);
+    }
+    true
+}
+
+fn build_domain_partition_exprs(
+    graph: &mut PlanGraph,
+    domain_attrs: &[Attribute],
+    origin: Origin,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut part_exprs = Vec::with_capacity(domain_attrs.len());
+    let mut k = 0usize;
+    while k < domain_attrs.len() {
+        let da = &domain_attrs[k];
+        part_exprs.push(graph.add_expression(Expression {
+            kind: ExpressionKind::Column(ColumnReference::Resolved(da.id)),
+            field: Deferred::Ready(da.field.clone()),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin,
+        })?);
+        k += 1;
+    }
+    Ok(part_exprs)
+}
+
+fn wrappers_may_produce_multiple_empty_gs_rows(
+    graph: &PlanGraph,
+    wrappers: &[OuterFilterWrapper],
+) -> bool {
+    let mut i = wrappers.len();
+    while i > 0 {
+        i -= 1;
+        if let OuterFilterWrapper::Aggregate(agg, _, _) = &wrappers[i] {
+            let mut g_i = 0usize;
+            while g_i < agg.grouping.len() {
+                match agg_grouping_set_clone(graph, agg.grouping[g_i]) {
+                    Some(GroupingSetExpression::GroupingSets(sets)) => {
+                        if sets.len() > 1 {
+                            return true;
+                        }
+                    }
+                    Some(GroupingSetExpression::Rollup(items))
+                    | Some(GroupingSetExpression::Cube(items))
+                        if !items.is_empty() =>
+                    {
+                        return true;
+                    }
+                    Some(GroupingSetExpression::Rollup(_))
+                    | Some(GroupingSetExpression::Cube(_))
+                    | None => {}
+                }
+                g_i += 1;
+            }
+            return false;
+        }
+    }
+    false
+}
+
+#[expect(clippy::type_complexity)]
+pub(crate) fn try_seed_correlated_global_aggregate(
+    graph: &mut PlanGraph,
+    current_left: RelationId,
+    left_schema: &RelationSchema,
+    subquery: RelationId,
+    ctx: SubqueryRewriteContext<'_>,
+) -> PlanResult<Option<(RelationId, Vec<Attribute>, Vec<Attribute>)>> {
+    let origin = ctx.origin;
+    let mut top_wrappers: Vec<OuterFilterWrapper> = Vec::new();
+    let mut cur = subquery;
+    let mut visited = vec![false; graph.relations().len()];
+    let mut found_agg: Option<(Aggregate, RelationSchema, Origin)> = None;
+    let mut done = false;
+    while !done {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            done = true;
+            continue;
+        }
+        visited[idx] = true;
+        let rel = graph.require_relation(cur, origin)?.clone();
+        let Deferred::Ready(rel_schema) = rel.schema else {
+            return Ok(None);
+        };
+        match rel.kind {
+            RelationKind::SubqueryAlias(alias) => {
+                cur = alias.input;
+            }
+            RelationKind::Project(proj) => {
+                if select_items_contain_outer_ref(graph, proj.items.as_slice()) {
+                    return Ok(None);
+                }
+                cur = proj.input;
+                top_wrappers.push(OuterFilterWrapper::Project(proj, rel_schema, rel.origin));
+            }
+            RelationKind::Filter(flt) => {
+                if expression_has_outer_ref(graph, flt.predicate) {
+                    return Ok(None);
+                }
+                cur = flt.input;
+                top_wrappers.push(OuterFilterWrapper::NonCorrFilter(
+                    flt, rel_schema, rel.origin,
+                ));
+            }
+            RelationKind::Aggregate(agg) => {
+                if agg.grouping.is_empty() {
+                    found_agg = Some((agg, rel_schema, rel.origin));
+                }
+                done = true;
+            }
+            _ => {
+                done = true;
+            }
+        }
+    }
+    let Some((agg, agg_schema, agg_origin)) = found_agg else {
+        return Ok(None);
+    };
+    if !relation_contains_outer_ref(graph, agg.input)
+        || !relation_uses_only_reusable_sources(graph, current_left)
+        || !relation_uses_only_reusable_sources(graph, agg.input)
+    {
+        return Ok(None);
+    }
+    let (clean_agg_input, corr_filter) = strip_outer_filter(graph, agg.input, ctx)?;
+    let Some(corr_pred) = corr_filter else {
+        return Ok(None);
+    };
+    if relation_contains_outer_ref(graph, clean_agg_input) {
+        return Ok(None);
+    }
+    let outer_attrs = collect_outer_ref_attributes(graph, &[corr_pred], left_schema);
+    if outer_attrs.is_empty()
+        || schema_contains_map(graph, &RelationSchema::new(outer_attrs.clone()))
+    {
+        return Ok(None);
+    }
+    let clean_agg_input_schema = graph
+        .require_relation_schema(clean_agg_input, origin)?
+        .clone();
+    let seeded = build_seeded_empty_gs_base(
+        graph,
+        EmptyGsBaseInput {
+            current_left,
+            outer_attrs: outer_attrs.as_slice(),
+            base_relation: clean_agg_input,
+            filter_schema: &clean_agg_input_schema,
+            outer_conj: &[corr_pred],
+        },
+        ctx,
+    )?;
+    top_wrappers.push(OuterFilterWrapper::Aggregate(agg, agg_schema, agg_origin));
+    let rebuilt = rebuild_empty_gs_wrappers(
+        graph,
+        top_wrappers,
+        seeded.seeded_base,
+        seeded.seeded_schema,
+        seeded.domain_attr_ids.as_slice(),
+        &seeded.present_attr,
+        ctx,
+    )?;
+    Ok(Some((rebuilt, seeded.domain_attrs, outer_attrs)))
 }

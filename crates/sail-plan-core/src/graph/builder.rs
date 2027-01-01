@@ -256,6 +256,37 @@ impl PlanGraph {
         self.compact_from_root(PlanRoot::Command(root))
     }
 
+    /// Extracts a closed, compacted one-row `Project([expr]) -> Empty(produce_one_row=true)`
+    /// evaluation graph for an expression that may contain subqueries.
+    pub fn extract_expression_eval_graph(
+        &self,
+        expr: ExpressionId,
+        origin: Origin,
+    ) -> PlanResult<Self> {
+        if (expr.0 as usize) >= self.expressions.len() {
+            return Err(PlanError::InvalidIndex { origin });
+        }
+        let mut cloned = self.clone();
+        let empty_id = cloned.add_relation(Relation::new(
+            crate::graph::RelationKind::Empty(crate::graph::Empty {
+                produce_one_row: true,
+            }),
+            origin,
+        ))?;
+        let proj_id = cloned.add_relation(Relation::new(
+            crate::graph::RelationKind::Project(crate::graph::Project {
+                input: empty_id,
+                items: alloc::vec![crate::graph::SelectItem::Expression {
+                    expression: expr,
+                    alias: None,
+                    metadata: None,
+                }],
+            }),
+            origin,
+        ))?;
+        cloned.compact_from_root(PlanRoot::Relation(proj_id))
+    }
+
     // --- Shared Graph Builder Helpers ---
 
     /// Builds a typed literal expression with constant, non-fallible properties.
@@ -488,9 +519,11 @@ impl PlanGraph {
                     filter,
                     order_by: order_by.clone(),
                     capabilities: Deferred::pending(),
+                    output_field_names: Vec::new(),
                 }),
                 arguments,
                 argument_constants: Vec::new(),
+                argument_metadata: Vec::new(),
                 is_distinct,
                 ignore_nulls,
                 filter,
@@ -551,9 +584,11 @@ impl PlanGraph {
                     filter: None,
                     order_by: Vec::new(),
                     capabilities: Deferred::pending(),
+                    output_field_names: Vec::new(),
                 }),
                 arguments,
                 argument_constants: Vec::new(),
+                argument_metadata: Vec::new(),
                 is_distinct,
                 ignore_nulls: None,
                 filter: None,
@@ -585,6 +620,7 @@ impl PlanGraph {
                 function: Deferred::Ready(function_id),
                 arguments,
                 argument_constants: Vec::new(),
+                argument_metadata: Vec::new(),
                 is_distinct,
                 ignore_nulls,
                 filter,

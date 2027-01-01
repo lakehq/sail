@@ -13,22 +13,38 @@ use sail_plan_analyzer::analysis::{
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{DataTypeId, Origin, PlanGraph};
 use sail_plan_optimizer::logical::{
-    OptimizeProjections, PreparedSubqueryFunctions, PushDownFilter, RewriteSubqueries,
-    SimplifyPredicates, prepare_subquery_rewrite_calls,
+    CommonSubexprEliminate, EliminateCrossJoin, EliminateDuplicatedExpr, EliminateFilter,
+    EliminateJoin, EliminateLimit, EliminateOuterJoin, EliminateSorts, ExtractEquijoinPredicate,
+    FilterNullJoinKeys, OptimizeAggregates, OptimizeProjections, OptimizeSharedCtes,
+    OptimizeUnions, PreparedSubqueryFunctions, PropagateEmptyRelation,
+    PullUpCorrelatedFiltersAbovePartitionSensitiveNodes, PushDownFilter, PushDownLimit,
+    RefreshLambdaVariables, ReplaceDistinctWithAggregate, RewriteBinaryGrouping, RewriteSubqueries,
+    SimplifyPredicates, SplitSharedCteProjections, StageSeededRandom,
+    prepare_subquery_rewrite_calls,
 };
 use sail_plan_optimizer::physical::{
-    BindColumns, CheckDomains, EnforcePhysicalRequirements, ImportScanReads, PlanEffects,
-    SelectPhysicalStrategies, ValidateExchanges, collect_scan_read_candidates,
+    AddOutputRequirements, AggregateStatistics, BindColumns, CheckDomains,
+    CombinePartialFinalAggregate, ContextSafeProjectionPushdown, EliminateConstantJoin,
+    EnforcePhysicalRequirements, EnsureCooperative, HashJoinBuffering, ImportScanReads,
+    JoinReorder, KeepPartitionSensitiveInputs, LimitPushPastWindows, LimitPushdown,
+    LimitedDistinctAggregation, OptimizeAggregateOrder, OptimizeCorrelationCasts,
+    OptimizeScanPartitions, PhysicalFilterPushdown, PlanEffects, PostFilterPushdown,
+    PushDownInputFileMetadata, PushDownStructFieldAccess, PushdownSort, RemoveOutputRequirements,
+    RemoveSatisfiedKeyDistribution, RewriteCollectLeftHashJoin, RewriteExplicitRepartition,
+    RewriteInputFileMetadataFallback, SelectPhysicalStrategies, SelectSemiJoinBuildSide,
+    TopKAggregation, TopKRepartition, ValidateExchanges, WindowTopN, WrapInputFileMetadataSource,
+    collect_scan_read_candidates,
 };
 
 use crate::runtime::ResponseBatch;
 use crate::schedule::markers::{
-    AnalyzedMarker, AnalyzedPlan, ColumnsResolvedMarker, DesugaredMarker, ExchangesValidMarker,
-    InputValidatedMarker, LogicalInvariant, PhysicalPlan, Plan, SourcesPreparedMarker,
-    summarize_analyzed, summarize_columns_resolved, summarize_desugared,
-    summarize_domains_consistent, summarize_effects_planned, summarize_exchanges_valid,
-    summarize_functions_resolved, summarize_input_validated, summarize_logical_invariant,
-    summarize_requirements_met, summarize_sources_prepared, summarize_strategies_selected,
+    AnalyzedMarker, AnalyzedPlan, ColumnsResolvedMarker, DesugaredMarker, DomainsConsistentMarker,
+    ExchangesValidMarker, InputValidatedMarker, LogicalInvariant, PhysicalPlan, Plan,
+    RequirementsMetMarker, SourcesPreparedMarker, StrategiesSelectedMarker, summarize_analyzed,
+    summarize_columns_resolved, summarize_desugared, summarize_domains_consistent,
+    summarize_effects_planned, summarize_exchanges_valid, summarize_functions_resolved,
+    summarize_input_validated, summarize_logical_invariant, summarize_requirements_met,
+    summarize_sources_prepared, summarize_strategies_selected,
 };
 use crate::schedule::pipeline::ancestry::{
     collect_and_check_view_ancestry, record_child_view_ancestries,
@@ -42,7 +58,8 @@ use crate::schedule::pipeline::requests::{
     enqueue_prepared_subquery_requests, enqueue_scan_read_requests, enqueue_source_requests,
 };
 use crate::schedule::pipeline::state::{
-    EngineStage, PlanningOutput, PlanningState, ScheduleMode, StateHead, StepOutcome,
+    EngineStage, LogicalLoopPass, LogicalPostPass, PhysicalPostReqPass, PhysicalPreStrategyPass,
+    PhysicalStrategyPass, PlanningOutput, PlanningState, ScheduleMode, StateHead, StepOutcome,
 };
 use crate::schedule::steps::{
     build_command_analysis_requests, build_command_prepare_requests,
@@ -125,21 +142,32 @@ pub(super) fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         }
         EngineStage::CollectCommandAnalysis(plan) => head.step_collect_command_analysis(plan),
         EngineStage::FinishOrOptimize(plan) => head.step_finish_or_optimize(plan),
-        EngineStage::LogicalSimplify {
+        EngineStage::PreSubqueryPullUp(plan) => {
+            let plan = summarize_analyzed(plan.apply(&StageSeededRandom)?);
+            let plan = summarize_analyzed(
+                plan.apply(&PullUpCorrelatedFiltersAbovePartitionSensitiveNodes)?,
+            );
+            Ok(StepOutcome::Advanced {
+                state: head.into_state(EngineStage::PreSubqueryEliminateSorts(plan)),
+                rule: String::from("PullUpCorrelatedFiltersAbovePartitionSensitiveNodes"),
+            })
+        }
+        EngineStage::PreSubqueryEliminateSorts(plan) => {
+            let plan = summarize_analyzed(plan.apply(&EliminateLimit)?);
+            let plan = summarize_analyzed(plan.apply(&EliminateSorts)?);
+            Ok(StepOutcome::Advanced {
+                state: head.into_state(EngineStage::PrepareSubqueryRewrite(plan)),
+                rule: String::from("EliminateSorts"),
+            })
+        }
+        EngineStage::PrepareSubqueryRewrite(plan) => head.step_prepare_subquery_rewrite(plan),
+        EngineStage::LogicalLoop {
             plan,
+            pass,
             round_changed,
             rounds_remaining,
-        } => head.step_logical_simplify(plan, round_changed, rounds_remaining),
-        EngineStage::LogicalPushDown {
-            plan,
-            round_changed,
-            rounds_remaining,
-        } => head.step_logical_push_down(plan, round_changed, rounds_remaining),
-        EngineStage::LogicalOptimizeProjections {
-            plan,
-            round_changed,
-            rounds_remaining,
-        } => head.step_logical_optimize_projections(plan, round_changed, rounds_remaining),
+        } => head.step_logical_loop(plan, pass, round_changed, rounds_remaining),
+        EngineStage::LogicalPost { plan, pass } => head.step_logical_post(plan, pass),
         EngineStage::CollectScanReads(plan) => head.step_collect_scan_reads(plan),
         EngineStage::CollectCommandPreparations(plan) => {
             head.step_collect_command_preparations(plan)
@@ -154,24 +182,40 @@ pub(super) fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         EngineStage::CheckDomains(plan) => {
             let plan = summarize_domains_consistent(plan.apply(&CheckDomains)?);
             Ok(StepOutcome::Advanced {
-                state: head.into_state(EngineStage::SelectPhysicalStrategies(plan)),
+                state: head.into_state(EngineStage::PhysicalPreStrategy {
+                    plan,
+                    pass: PhysicalPreStrategyPass::AddOutputRequirements,
+                }),
                 rule: String::from("CheckDomains"),
             })
+        }
+        EngineStage::PhysicalPreStrategy { plan, pass } => {
+            head.step_physical_pre_strategy(plan, pass)
         }
         EngineStage::SelectPhysicalStrategies(plan) => {
             let plan = summarize_strategies_selected(plan.apply(&SelectPhysicalStrategies)?);
             Ok(StepOutcome::Advanced {
-                state: head.into_state(EngineStage::EnforcePhysicalRequirements(plan)),
+                state: head.into_state(EngineStage::PhysicalPostStrategy {
+                    plan,
+                    pass: PhysicalStrategyPass::SelectSemiJoinBuildSide,
+                }),
                 rule: String::from("SelectPhysicalStrategies"),
             })
+        }
+        EngineStage::PhysicalPostStrategy { plan, pass } => {
+            head.step_physical_post_strategy(plan, pass)
         }
         EngineStage::EnforcePhysicalRequirements(plan) => {
             let plan = summarize_requirements_met(plan.apply(&EnforcePhysicalRequirements)?);
             Ok(StepOutcome::Advanced {
-                state: head.into_state(EngineStage::ValidateExchanges(plan)),
+                state: head.into_state(EngineStage::PhysicalPostReq {
+                    plan,
+                    pass: PhysicalPostReqPass::OptimizeScanPartitions,
+                }),
                 rule: String::from("EnforcePhysicalRequirements"),
             })
         }
+        EngineStage::PhysicalPostReq { plan, pass } => head.step_physical_post_req(plan, pass),
         EngineStage::ValidateExchanges(plan) => {
             let plan = summarize_exchanges_valid(plan.apply(&ValidateExchanges)?);
             Ok(StepOutcome::Advanced {
@@ -439,7 +483,7 @@ impl StateHead {
         }
     }
 
-    fn step_finish_or_optimize(mut self, plan: Plan<AnalyzedMarker>) -> PlanResult<StepOutcome> {
+    fn step_finish_or_optimize(self, plan: Plan<AnalyzedMarker>) -> PlanResult<StepOutcome> {
         match self.mode {
             ScheduleMode::Analyze => {
                 if self.runtime.has_pending_requests() {
@@ -451,18 +495,25 @@ impl StateHead {
                     AnalyzedPlan::from_plan(plan),
                 )))
             }
-            ScheduleMode::Compile => {
-                let specs = prepare_subquery_rewrite_calls(plan.graph());
-                if specs.is_empty() {
-                    self.apply_subquery_rewrite(plan, PreparedSubqueryFunctions::default())
-                } else {
-                    let pairs = build_prepared_subquery_requests(plan.graph(), specs)?;
-                    let waits = enqueue_prepared_subquery_requests(&mut self.runtime, pairs)?;
-                    Ok(StepOutcome::Suspended(self.into_state(
-                        EngineStage::WaitPreparedSubqueryFunctions { plan, waits },
-                    )))
-                }
-            }
+            ScheduleMode::Compile => Ok(StepOutcome::Continue(
+                self.into_state(EngineStage::PreSubqueryPullUp(plan)),
+            )),
+        }
+    }
+
+    fn step_prepare_subquery_rewrite(
+        mut self,
+        plan: Plan<AnalyzedMarker>,
+    ) -> PlanResult<StepOutcome> {
+        let specs = prepare_subquery_rewrite_calls(plan.graph());
+        if specs.is_empty() {
+            self.apply_subquery_rewrite(plan, PreparedSubqueryFunctions::default())
+        } else {
+            let pairs = build_prepared_subquery_requests(plan.graph(), specs)?;
+            let waits = enqueue_prepared_subquery_requests(&mut self.runtime, pairs)?;
+            Ok(StepOutcome::Suspended(self.into_state(
+                EngineStage::WaitPreparedSubqueryFunctions { plan, waits },
+            )))
         }
     }
 
@@ -472,12 +523,18 @@ impl StateHead {
         prepared: PreparedSubqueryFunctions,
     ) -> PlanResult<StepOutcome> {
         let plan = summarize_logical_invariant(plan.apply(&RewriteSubqueries { prepared })?);
+        let plan = summarize_logical_invariant(plan.apply(&SplitSharedCteProjections)?);
+        let plan = summarize_logical_invariant(plan.apply(&StageSeededRandom)?);
         let rounds_remaining = self.max_optimization_rounds;
         let next_stage = if rounds_remaining == 0 {
-            EngineStage::CollectScanReads(plan)
-        } else {
-            EngineStage::LogicalSimplify {
+            EngineStage::LogicalPost {
                 plan,
+                pass: LogicalPostPass::RewriteBinaryGrouping,
+            }
+        } else {
+            EngineStage::LogicalLoop {
+                plan,
+                pass: LogicalLoopPass::OptimizeUnions,
                 round_changed: false,
                 rounds_remaining,
             }
@@ -488,100 +545,670 @@ impl StateHead {
         })
     }
 
-    fn step_logical_simplify(
+    fn step_logical_loop(
         self,
         plan: Plan<LogicalInvariant>,
+        pass: LogicalLoopPass,
         round_changed: bool,
         rounds_remaining: u32,
     ) -> PlanResult<StepOutcome> {
-        let enabled = plan
+        let enable_predicate_simplification = plan
             .graph()
             .context()
             .planning
             .enable_predicate_simplification;
-        if enabled {
-            let (plan, changed) = plan.apply_tracked(&SimplifyPredicates)?;
-            let plan = summarize_logical_invariant(plan);
-            Ok(StepOutcome::Advanced {
-                state: self.into_state(EngineStage::LogicalPushDown {
-                    plan,
-                    round_changed: round_changed || changed,
-                    rounds_remaining,
-                }),
-                rule: String::from("SimplifyPredicates"),
-            })
-        } else {
-            Ok(StepOutcome::Continue(self.into_state(
-                EngineStage::LogicalPushDown {
-                    plan,
-                    round_changed,
-                    rounds_remaining,
-                },
-            )))
-        }
-    }
-
-    fn step_logical_push_down(
-        self,
-        plan: Plan<LogicalInvariant>,
-        round_changed: bool,
-        rounds_remaining: u32,
-    ) -> PlanResult<StepOutcome> {
-        let enabled = plan.graph().context().planning.enable_filter_pushdown;
-        if enabled {
-            let (plan, changed) = plan.apply_tracked(&PushDownFilter)?;
-            let plan = summarize_logical_invariant(plan);
-            Ok(StepOutcome::Advanced {
-                state: self.into_state(EngineStage::LogicalOptimizeProjections {
-                    plan,
-                    round_changed: round_changed || changed,
-                    rounds_remaining,
-                }),
-                rule: String::from("PushDownFilter"),
-            })
-        } else {
-            Ok(StepOutcome::Continue(self.into_state(
-                EngineStage::LogicalOptimizeProjections {
-                    plan,
-                    round_changed,
-                    rounds_remaining,
-                },
-            )))
-        }
-    }
-
-    fn step_logical_optimize_projections(
-        self,
-        plan: Plan<LogicalInvariant>,
-        round_changed: bool,
-        rounds_remaining: u32,
-    ) -> PlanResult<StepOutcome> {
-        let enabled = plan.graph().context().planning.enable_projection_pruning;
-        let (plan, applied, changed) = if enabled {
-            let (plan, changed) = plan.apply_tracked(&OptimizeProjections)?;
-            (summarize_logical_invariant(plan), true, changed)
-        } else {
-            (plan, false, false)
-        };
-        let round_changed = round_changed || changed;
-        let next_remaining = rounds_remaining.saturating_sub(1);
-        let next_stage = if next_remaining == 0 || !round_changed {
-            EngineStage::CollectScanReads(plan)
-        } else {
-            EngineStage::LogicalSimplify {
-                plan,
-                round_changed: false,
-                rounds_remaining: next_remaining,
+        let enable_filter_pushdown = plan.graph().context().planning.enable_filter_pushdown;
+        let enable_projection_pruning = plan.graph().context().planning.enable_projection_pruning;
+        match pass {
+            LogicalLoopPass::OptimizeUnions => {
+                let (plan, changed) = plan.apply_tracked(&OptimizeUnions)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::SimplifyPredicates,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("OptimizeUnions"),
+                })
             }
-        };
-        let state = self.into_state(next_stage);
-        if applied {
-            Ok(StepOutcome::Advanced {
-                state,
-                rule: String::from("OptimizeProjections"),
-            })
-        } else {
-            Ok(StepOutcome::Continue(state))
+            LogicalLoopPass::SimplifyPredicates => {
+                if enable_predicate_simplification {
+                    let (plan, changed) = plan.apply_tracked(&SimplifyPredicates)?;
+                    let plan = summarize_logical_invariant(plan);
+                    Ok(StepOutcome::Advanced {
+                        state: self.into_state(EngineStage::LogicalLoop {
+                            plan,
+                            pass: LogicalLoopPass::ReplaceDistinctWithAggregate,
+                            round_changed: round_changed || changed,
+                            rounds_remaining,
+                        }),
+                        rule: String::from("SimplifyPredicates"),
+                    })
+                } else {
+                    Ok(StepOutcome::Continue(self.into_state(
+                        EngineStage::LogicalLoop {
+                            plan,
+                            pass: LogicalLoopPass::ReplaceDistinctWithAggregate,
+                            round_changed,
+                            rounds_remaining,
+                        },
+                    )))
+                }
+            }
+            LogicalLoopPass::ReplaceDistinctWithAggregate => {
+                let (plan, changed) = plan.apply_tracked(&ReplaceDistinctWithAggregate)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::EliminateJoin,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("ReplaceDistinctWithAggregate"),
+                })
+            }
+            LogicalLoopPass::EliminateJoin => {
+                let (plan, changed) = plan.apply_tracked(&EliminateJoin)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::ExtractEquijoinPredicate,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("EliminateJoin"),
+                })
+            }
+            LogicalLoopPass::ExtractEquijoinPredicate => {
+                let (plan, changed) = plan.apply_tracked(&ExtractEquijoinPredicate)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::EliminateDuplicatedExpr,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("ExtractEquijoinPredicate"),
+                })
+            }
+            LogicalLoopPass::EliminateDuplicatedExpr => {
+                let (plan, changed) = plan.apply_tracked(&EliminateDuplicatedExpr)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::EliminateFilter,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("EliminateDuplicatedExpr"),
+                })
+            }
+            LogicalLoopPass::EliminateFilter => {
+                let (plan, changed) = plan.apply_tracked(&EliminateFilter)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::EliminateCrossJoin,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("EliminateFilter"),
+                })
+            }
+            LogicalLoopPass::EliminateCrossJoin => {
+                let (plan, changed) = plan.apply_tracked(&EliminateCrossJoin)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::EliminateLimit,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("EliminateCrossJoin"),
+                })
+            }
+            LogicalLoopPass::EliminateLimit => {
+                let (plan, changed) = plan.apply_tracked(&EliminateLimit)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::PropagateEmptyRelation,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("EliminateLimit"),
+                })
+            }
+            LogicalLoopPass::PropagateEmptyRelation => {
+                let (plan, changed) = plan.apply_tracked(&PropagateEmptyRelation)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::FilterNullJoinKeys,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("PropagateEmptyRelation"),
+                })
+            }
+            LogicalLoopPass::FilterNullJoinKeys => {
+                let (plan, changed) = plan.apply_tracked(&FilterNullJoinKeys)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::EliminateOuterJoin,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("FilterNullJoinKeys"),
+                })
+            }
+            LogicalLoopPass::EliminateOuterJoin => {
+                let (plan, changed) = plan.apply_tracked(&EliminateOuterJoin)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::EliminateSorts,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("EliminateOuterJoin"),
+                })
+            }
+            LogicalLoopPass::EliminateSorts => {
+                let (plan, changed) = plan.apply_tracked(&EliminateSorts)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::PushDownLimit,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("EliminateSorts"),
+                })
+            }
+            LogicalLoopPass::PushDownLimit => {
+                let (plan, changed) = plan.apply_tracked(&PushDownLimit)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::PushDownFilter,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("PushDownLimit"),
+                })
+            }
+            LogicalLoopPass::PushDownFilter => {
+                if enable_filter_pushdown {
+                    let (plan, changed) = plan.apply_tracked(&PushDownFilter)?;
+                    let plan = summarize_logical_invariant(plan);
+                    Ok(StepOutcome::Advanced {
+                        state: self.into_state(EngineStage::LogicalLoop {
+                            plan,
+                            pass: LogicalLoopPass::OptimizeAggregates,
+                            round_changed: round_changed || changed,
+                            rounds_remaining,
+                        }),
+                        rule: String::from("PushDownFilter"),
+                    })
+                } else {
+                    Ok(StepOutcome::Continue(self.into_state(
+                        EngineStage::LogicalLoop {
+                            plan,
+                            pass: LogicalLoopPass::OptimizeAggregates,
+                            round_changed,
+                            rounds_remaining,
+                        },
+                    )))
+                }
+            }
+            LogicalLoopPass::OptimizeAggregates => {
+                let (plan, changed) = plan.apply_tracked(&OptimizeAggregates)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::CommonSubexprEliminate,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("OptimizeAggregates"),
+                })
+            }
+            LogicalLoopPass::CommonSubexprEliminate => {
+                let (plan, changed) = plan.apply_tracked(&CommonSubexprEliminate)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::OptimizeProjections,
+                        round_changed: round_changed || changed,
+                        rounds_remaining,
+                    }),
+                    rule: String::from("CommonSubexprEliminate"),
+                })
+            }
+            LogicalLoopPass::OptimizeProjections => {
+                let (plan, applied, changed) = if enable_projection_pruning {
+                    let (plan, changed) = plan.apply_tracked(&OptimizeProjections)?;
+                    (summarize_logical_invariant(plan), true, changed)
+                } else {
+                    (plan, false, false)
+                };
+                let round_changed = round_changed || changed;
+                let next_stage = EngineStage::LogicalLoop {
+                    plan,
+                    pass: LogicalLoopPass::OptimizeSharedCtes,
+                    round_changed,
+                    rounds_remaining,
+                };
+                let state = self.into_state(next_stage);
+                if applied {
+                    Ok(StepOutcome::Advanced {
+                        state,
+                        rule: String::from("OptimizeProjections"),
+                    })
+                } else {
+                    Ok(StepOutcome::Continue(state))
+                }
+            }
+            LogicalLoopPass::OptimizeSharedCtes => {
+                let (plan, split_changed) = plan.apply_tracked(&SplitSharedCteProjections)?;
+                let plan = summarize_logical_invariant(plan);
+                let (plan, opt_changed) = plan.apply_tracked(&OptimizeSharedCtes)?;
+                let plan = summarize_logical_invariant(plan);
+                let round_changed = round_changed || split_changed || opt_changed;
+                let next_remaining = rounds_remaining.saturating_sub(1);
+                let next_stage = if next_remaining == 0 || !round_changed {
+                    EngineStage::LogicalPost {
+                        plan,
+                        pass: LogicalPostPass::RewriteBinaryGrouping,
+                    }
+                } else {
+                    EngineStage::LogicalLoop {
+                        plan,
+                        pass: LogicalLoopPass::OptimizeUnions,
+                        round_changed: false,
+                        rounds_remaining: next_remaining,
+                    }
+                };
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(next_stage),
+                    rule: String::from("OptimizeSharedCtes"),
+                })
+            }
+        }
+    }
+
+    fn step_logical_post(
+        self,
+        plan: Plan<LogicalInvariant>,
+        pass: LogicalPostPass,
+    ) -> PlanResult<StepOutcome> {
+        match pass {
+            LogicalPostPass::RewriteBinaryGrouping => {
+                let (plan, _) = plan.apply_tracked(&RewriteBinaryGrouping)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::LogicalPost {
+                        plan,
+                        pass: LogicalPostPass::RefreshLambdaVariables,
+                    }),
+                    rule: String::from("RewriteBinaryGrouping"),
+                })
+            }
+            LogicalPostPass::RefreshLambdaVariables => {
+                let (plan, _) = plan.apply_tracked(&RefreshLambdaVariables)?;
+                let plan = summarize_logical_invariant(plan);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::CollectScanReads(plan)),
+                    rule: String::from("RefreshLambdaVariables"),
+                })
+            }
+        }
+    }
+
+    fn step_physical_pre_strategy(
+        self,
+        plan: Plan<DomainsConsistentMarker>,
+        pass: PhysicalPreStrategyPass,
+    ) -> PlanResult<StepOutcome> {
+        match pass {
+            PhysicalPreStrategyPass::AddOutputRequirements => {
+                let plan = summarize_domains_consistent(plan.apply(&AddOutputRequirements)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPreStrategy {
+                        plan,
+                        pass: PhysicalPreStrategyPass::AggregateStatistics,
+                    }),
+                    rule: String::from("AddOutputRequirements"),
+                })
+            }
+            PhysicalPreStrategyPass::AggregateStatistics => {
+                let plan = summarize_domains_consistent(plan.apply(&AggregateStatistics)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPreStrategy {
+                        plan,
+                        pass: PhysicalPreStrategyPass::EliminateConstantJoin,
+                    }),
+                    rule: String::from("AggregateStatistics"),
+                })
+            }
+            PhysicalPreStrategyPass::EliminateConstantJoin => {
+                let plan = summarize_domains_consistent(plan.apply(&EliminateConstantJoin)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPreStrategy {
+                        plan,
+                        pass: PhysicalPreStrategyPass::JoinReorder,
+                    }),
+                    rule: String::from("EliminateConstantJoin"),
+                })
+            }
+            PhysicalPreStrategyPass::JoinReorder => {
+                let plan = summarize_domains_consistent(plan.apply(&JoinReorder)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::SelectPhysicalStrategies(plan)),
+                    rule: String::from("JoinReorder"),
+                })
+            }
+        }
+    }
+
+    fn step_physical_post_strategy(
+        self,
+        plan: Plan<StrategiesSelectedMarker>,
+        pass: PhysicalStrategyPass,
+    ) -> PlanResult<StepOutcome> {
+        match pass {
+            PhysicalStrategyPass::SelectSemiJoinBuildSide => {
+                let plan = summarize_strategies_selected(plan.apply(&SelectSemiJoinBuildSide)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostStrategy {
+                        plan,
+                        pass: PhysicalStrategyPass::LimitedDistinctAggregation,
+                    }),
+                    rule: String::from("SelectSemiJoinBuildSide"),
+                })
+            }
+            PhysicalStrategyPass::LimitedDistinctAggregation => {
+                let plan = summarize_strategies_selected(plan.apply(&LimitedDistinctAggregation)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostStrategy {
+                        plan,
+                        pass: PhysicalStrategyPass::OptimizeCorrelationCasts,
+                    }),
+                    rule: String::from("LimitedDistinctAggregation"),
+                })
+            }
+            PhysicalStrategyPass::OptimizeCorrelationCasts => {
+                let plan = summarize_strategies_selected(plan.apply(&OptimizeCorrelationCasts)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostStrategy {
+                        plan,
+                        pass: PhysicalStrategyPass::PhysicalFilterPushdown,
+                    }),
+                    rule: String::from("OptimizeCorrelationCasts"),
+                })
+            }
+            PhysicalStrategyPass::PhysicalFilterPushdown => {
+                let plan = summarize_strategies_selected(plan.apply(&PhysicalFilterPushdown)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostStrategy {
+                        plan,
+                        pass: PhysicalStrategyPass::WindowTopN,
+                    }),
+                    rule: String::from("PhysicalFilterPushdown"),
+                })
+            }
+            PhysicalStrategyPass::WindowTopN => {
+                let plan = summarize_strategies_selected(plan.apply(&WindowTopN)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostStrategy {
+                        plan,
+                        pass: PhysicalStrategyPass::WrapInputFileMetadataSource,
+                    }),
+                    rule: String::from("WindowTopN"),
+                })
+            }
+            PhysicalStrategyPass::WrapInputFileMetadataSource => {
+                let plan = summarize_strategies_selected(plan.apply(&WrapInputFileMetadataSource)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostStrategy {
+                        plan,
+                        pass: PhysicalStrategyPass::PushDownInputFileMetadata,
+                    }),
+                    rule: String::from("WrapInputFileMetadataSource"),
+                })
+            }
+            PhysicalStrategyPass::PushDownInputFileMetadata => {
+                let plan = summarize_strategies_selected(plan.apply(&PushDownInputFileMetadata)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::EnforcePhysicalRequirements(plan)),
+                    rule: String::from("PushDownInputFileMetadata"),
+                })
+            }
+        }
+    }
+
+    fn step_physical_post_req(
+        self,
+        plan: Plan<RequirementsMetMarker>,
+        pass: PhysicalPostReqPass,
+    ) -> PlanResult<StepOutcome> {
+        match pass {
+            PhysicalPostReqPass::OptimizeScanPartitions => {
+                let plan = summarize_requirements_met(plan.apply(&OptimizeScanPartitions)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::CombinePartialFinalAggregate,
+                    }),
+                    rule: String::from("OptimizeScanPartitions"),
+                })
+            }
+            PhysicalPostReqPass::CombinePartialFinalAggregate => {
+                let plan = summarize_requirements_met(plan.apply(&CombinePartialFinalAggregate)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::OptimizeAggregateOrder,
+                    }),
+                    rule: String::from("CombinePartialFinalAggregate"),
+                })
+            }
+            PhysicalPostReqPass::OptimizeAggregateOrder => {
+                let plan = summarize_requirements_met(plan.apply(&OptimizeAggregateOrder)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::PushDownStructFieldAccess,
+                    }),
+                    rule: String::from("OptimizeAggregateOrder"),
+                })
+            }
+            PhysicalPostReqPass::PushDownStructFieldAccess => {
+                let plan = summarize_requirements_met(plan.apply(&PushDownStructFieldAccess)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::ContextSafeProjectionPushdownFirst,
+                    }),
+                    rule: String::from("PushDownStructFieldAccess"),
+                })
+            }
+            PhysicalPostReqPass::ContextSafeProjectionPushdownFirst => {
+                let plan = summarize_requirements_met(plan.apply(&ContextSafeProjectionPushdown)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::RemoveOutputRequirements,
+                    }),
+                    rule: String::from("ContextSafeProjectionPushdown"),
+                })
+            }
+            PhysicalPostReqPass::RemoveOutputRequirements => {
+                let plan = summarize_requirements_met(plan.apply(&RemoveOutputRequirements)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::TopKAggregation,
+                    }),
+                    rule: String::from("RemoveOutputRequirements"),
+                })
+            }
+            PhysicalPostReqPass::TopKAggregation => {
+                let plan = summarize_requirements_met(plan.apply(&TopKAggregation)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::LimitPushPastWindows,
+                    }),
+                    rule: String::from("TopKAggregation"),
+                })
+            }
+            PhysicalPostReqPass::LimitPushPastWindows => {
+                let plan = summarize_requirements_met(plan.apply(&LimitPushPastWindows)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::HashJoinBuffering,
+                    }),
+                    rule: String::from("LimitPushPastWindows"),
+                })
+            }
+            PhysicalPostReqPass::HashJoinBuffering => {
+                let plan = summarize_requirements_met(plan.apply(&HashJoinBuffering)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::LimitPushdown,
+                    }),
+                    rule: String::from("HashJoinBuffering"),
+                })
+            }
+            PhysicalPostReqPass::LimitPushdown => {
+                let plan = summarize_requirements_met(plan.apply(&LimitPushdown)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::TopKRepartition,
+                    }),
+                    rule: String::from("LimitPushdown"),
+                })
+            }
+            PhysicalPostReqPass::TopKRepartition => {
+                let plan = summarize_requirements_met(plan.apply(&TopKRepartition)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::ContextSafeProjectionPushdownSecond,
+                    }),
+                    rule: String::from("TopKRepartition"),
+                })
+            }
+            PhysicalPostReqPass::ContextSafeProjectionPushdownSecond => {
+                let plan = summarize_requirements_met(plan.apply(&ContextSafeProjectionPushdown)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::PushdownSort,
+                    }),
+                    rule: String::from("ContextSafeProjectionPushdown"),
+                })
+            }
+            PhysicalPostReqPass::PushdownSort => {
+                let plan = summarize_requirements_met(plan.apply(&PushdownSort)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::EnsureCooperative,
+                    }),
+                    rule: String::from("PushdownSort"),
+                })
+            }
+            PhysicalPostReqPass::EnsureCooperative => {
+                let plan = summarize_requirements_met(plan.apply(&EnsureCooperative)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::PostFilterPushdown,
+                    }),
+                    rule: String::from("EnsureCooperative"),
+                })
+            }
+            PhysicalPostReqPass::PostFilterPushdown => {
+                let plan = summarize_requirements_met(plan.apply(&PostFilterPushdown)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::RewriteInputFileMetadataFallback,
+                    }),
+                    rule: String::from("PostFilterPushdown"),
+                })
+            }
+            PhysicalPostReqPass::RewriteInputFileMetadataFallback => {
+                let plan =
+                    summarize_requirements_met(plan.apply(&RewriteInputFileMetadataFallback)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::KeepPartitionSensitiveInputs,
+                    }),
+                    rule: String::from("RewriteInputFileMetadataFallback"),
+                })
+            }
+            PhysicalPostReqPass::KeepPartitionSensitiveInputs => {
+                let plan = summarize_requirements_met(plan.apply(&KeepPartitionSensitiveInputs)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::RemoveSatisfiedKeyDistribution,
+                    }),
+                    rule: String::from("KeepPartitionSensitiveInputs"),
+                })
+            }
+            PhysicalPostReqPass::RemoveSatisfiedKeyDistribution => {
+                let plan = summarize_requirements_met(plan.apply(&RemoveSatisfiedKeyDistribution)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::RewriteExplicitRepartition,
+                    }),
+                    rule: String::from("RemoveSatisfiedKeyDistribution"),
+                })
+            }
+            PhysicalPostReqPass::RewriteExplicitRepartition => {
+                let plan = summarize_requirements_met(plan.apply(&RewriteExplicitRepartition)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::PhysicalPostReq {
+                        plan,
+                        pass: PhysicalPostReqPass::RewriteCollectLeftHashJoin,
+                    }),
+                    rule: String::from("RewriteExplicitRepartition"),
+                })
+            }
+            PhysicalPostReqPass::RewriteCollectLeftHashJoin => {
+                let plan = summarize_requirements_met(plan.apply(&RewriteCollectLeftHashJoin)?);
+                Ok(StepOutcome::Advanced {
+                    state: self.into_state(EngineStage::ValidateExchanges(plan)),
+                    rule: String::from("RewriteCollectLeftHashJoin"),
+                })
+            }
         }
     }
 

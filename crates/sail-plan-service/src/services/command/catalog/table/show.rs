@@ -45,24 +45,12 @@ use crate::services::command::write::target::{
 };
 use crate::services::command::{
     build_schema_description, name_parts, noop_prepare_response, optional_symbol_string,
-    symbol_string,
 };
 use crate::services::function::{ConstantEvalOutcome, evaluate_constant_expression};
 
-pub(super) async fn resolve_show_partitions(
-    op: &PlanningOperation,
-    graph: &PlanGraph,
-    cmd: &ShowPartitions,
-) -> PlanServiceResult<ExternalSchemaDescription> {
-    let table_parts = name_parts(graph, &cmd.table)?;
-    let part_cols: Vec<(String, bool)> = cmd
-        .partition
-        .iter()
-        .map(|item| Ok((symbol_string(graph, item.column)?, item.value.is_some())))
-        .collect::<PlanServiceResult<Vec<_>>>()?;
-    let (_, part_schema) =
-        validate_show_partitions_target(&op.context, &op.config, &table_parts, &part_cols).await?;
-    build_schema_description(&part_schema, None, CommandEffects::read_only(), false)
+pub(super) fn resolve_show_partitions() -> PlanServiceResult<ExternalSchemaDescription> {
+    let schema = Schema::new(vec![Field::new("partition", DataType::Utf8, false)]);
+    build_schema_description(&schema, None, CommandEffects::read_only(), false)
 }
 
 pub(super) fn resolve_show_table_properties(
@@ -99,11 +87,33 @@ pub(crate) async fn analyze_show_partitions(
     if round == 0 {
         let table_parts = name_parts(graph, &c.table)?;
         let part_items = decode_partition_items(graph, &c.partition)?;
-        let q = build_show_partitions_query_graph(op, graph, &table_parts, &part_items).await?;
-        let mut out = ExternalCommandAnalysis::done();
-        out.extra_executable_inputs.push(q);
-        out.needs_reanalysis = true;
-        return Ok(out);
+        match try_resolve_catalog_show_partitions(op, graph, &table_parts, &part_items).await? {
+            CatalogShowPartitionsOutcome::Rows(rows) => {
+                op.catalog_state.pin_show_partitions(command_id, rows);
+                let schema = Schema::new(vec![Field::new("partition", DataType::Utf8, false)]);
+                let mut out = ExternalCommandAnalysis::done();
+                let portable = schema_from_arrow(&mut out.symbols, &mut out.data_types, &schema)?;
+                out.schema = Some(portable);
+                return Ok(out);
+            }
+            CatalogShowPartitionsOutcome::DeltaQuery {
+                effective_table,
+                fallback_catalog_error,
+            } => {
+                let q = build_show_partitions_query_graph(
+                    op,
+                    graph,
+                    &effective_table,
+                    &part_items,
+                    fallback_catalog_error,
+                )
+                .await?;
+                let mut out = ExternalCommandAnalysis::done();
+                out.extra_executable_inputs.push(q);
+                out.needs_reanalysis = true;
+                return Ok(out);
+            }
+        }
     }
     let Some(cmd) = graph.command(command_id) else {
         return Ok(ExternalCommandAnalysis::done());
@@ -126,14 +136,377 @@ pub(crate) async fn analyze_show_partitions(
 
 pub(crate) async fn prepare_show_partitions(
     op: &mut PlanningOperation,
-    _graph: &PlanGraph,
+    graph: &PlanGraph,
+    command_id: CommandId,
     site: u32,
     scope_id: u32,
-    _c: &ShowPartitions,
+    c: &ShowPartitions,
 ) -> PlanServiceResult<CommandPrepareResponse> {
+    let mut exec_inputs = Vec::new();
+    if let Some(cmd) = graph.command(command_id) {
+        cmd.push_executable_relations(&mut exec_inputs);
+    }
+    if exec_inputs.is_empty() {
+        if let Some(rows) = op.catalog_state.take_show_partitions(command_id) {
+            op.registry.register_site_builder(
+                scope_id,
+                site,
+                Arc::new(CatalogShowPartitionsBuilder { rows }),
+            );
+            return Ok(noop_prepare_response());
+        }
+        let table_parts = name_parts(graph, &c.table)?;
+        let part_items = decode_partition_items(graph, &c.partition)?;
+        if let CatalogShowPartitionsOutcome::Rows(rows) =
+            try_resolve_catalog_show_partitions(op, graph, &table_parts, &part_items).await?
+        {
+            op.registry.register_site_builder(
+                scope_id,
+                site,
+                Arc::new(CatalogShowPartitionsBuilder { rows }),
+            );
+            return Ok(noop_prepare_response());
+        }
+    }
     op.registry
         .register_site_builder(scope_id, site, Arc::new(PassThroughInputBuilder));
     Ok(noop_prepare_response())
+}
+
+struct CatalogShowPartitionsBuilder {
+    rows: Vec<String>,
+}
+
+#[async_trait]
+impl PinnedPlanBuilder for CatalogShowPartitionsBuilder {
+    async fn build(
+        &self,
+        _inputs: Vec<Arc<dyn ExecutionPlan>>,
+        _state: &SessionState,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "partition",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from_iter_values(&self.rows))],
+        )?;
+        Ok(
+            datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                &[vec![batch]],
+                schema,
+                None,
+            )?,
+        )
+    }
+}
+
+enum CatalogShowPartitionsOutcome {
+    Rows(Vec<String>),
+    DeltaQuery {
+        effective_table: Vec<String>,
+        fallback_catalog_error: Option<sail_catalog::error::CatalogError>,
+    },
+}
+
+async fn try_resolve_catalog_show_partitions(
+    op: &PlanningOperation,
+    source_graph: &PlanGraph,
+    table_parts: &[String],
+    partition: &[(String, Option<ExpressionId>)],
+) -> PlanServiceResult<CatalogShowPartitionsOutcome> {
+    use sail_catalog::data_type::hive::CHAR_VARCHAR_TYPE_STRING;
+    use sail_catalog::error::CatalogError;
+    use sail_common::utils::hive_partition::{
+        DEFAULT_PARTITION_NAME, escape_path_name, get_partition_value_string,
+    };
+    use sail_common_datafusion::catalog::{resolve_column_index, resolve_storage_column_index};
+    use sail_common_datafusion::datasource::is_lakehouse_format;
+    use sail_data_source::listing::partition_write::binary_partition_string;
+    use sail_data_source::listing::{
+        cast_catalog_partition_value, cast_interval_partition_value, format_partition_scalar_value,
+    };
+
+    let registry = op.context.extension::<DataSourceRegistry>()?;
+    let path_format = match table_parts {
+        [format, path] => {
+            let normalized = format.to_ascii_lowercase();
+            registry.get_lake_source(&normalized).ok().map(|_| {
+                let is_explicit_path = path.contains(['/', '\\'])
+                    || url::Url::parse(path).is_ok_and(|u| !u.cannot_be_a_base());
+                (normalized, is_explicit_path)
+            })
+        }
+        _ => None,
+    };
+    if let Some((ref fmt, true)) = path_format {
+        return if lake_write_capabilities(&op.context, fmt).partition_writes {
+            Ok(CatalogShowPartitionsOutcome::DeltaQuery {
+                effective_table: table_parts.to_vec(),
+                fallback_catalog_error: None,
+            })
+        } else {
+            Err(PlanServiceError::Unsupported(format!(
+                "SHOW PARTITIONS is not supported for {fmt} tables"
+            )))
+        };
+    }
+
+    let manager = op.context.extension::<CatalogManager>()?;
+    if let Some(view) = manager
+        .find_ddl_temporary_view(table_parts, op.config.case_sensitive)
+        .await?
+    {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'SHOW PARTITIONS' expects a table but `{}` is a view.",
+            view.name
+        )));
+    }
+    let status = match manager.get_table_or_view(table_parts).await {
+        Ok(status) => status,
+        Err(
+            err @ (CatalogError::NotFound(_, _)
+            | CatalogError::InvalidNamespace(_)
+            | CatalogError::NotSupported(_)),
+        ) => {
+            return match path_format {
+                Some((ref fmt, _))
+                    if lake_write_capabilities(&op.context, fmt).partition_writes =>
+                {
+                    Ok(CatalogShowPartitionsOutcome::DeltaQuery {
+                        effective_table: table_parts.to_vec(),
+                        fallback_catalog_error: None,
+                    })
+                }
+                Some((fmt, _)) => Err(PlanServiceError::Unsupported(format!(
+                    "SHOW PARTITIONS is not supported for {fmt} tables"
+                ))),
+                None => Err(err.into()),
+            };
+        }
+        Err(err)
+            if path_format.as_ref().is_some_and(|(fmt, _)| {
+                lake_write_capabilities(&op.context, fmt).partition_writes
+            }) =>
+        {
+            return Ok(CatalogShowPartitionsOutcome::DeltaQuery {
+                effective_table: table_parts.to_vec(),
+                fallback_catalog_error: Some(err),
+            });
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let TableKind::Table {
+        format,
+        columns,
+        partition_by,
+        ..
+    } = status.kind
+    else {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'SHOW PARTITIONS' expects a table but `{}` is a view.",
+            status.name
+        )));
+    };
+    let fmt = format.to_ascii_lowercase();
+    if lake_write_capabilities(&op.context, &fmt).partition_writes {
+        let qualified = manager
+            .resolve_fully_qualified_object_name(table_parts)
+            .unwrap_or_else(|_| table_parts.to_vec());
+        return Ok(CatalogShowPartitionsOutcome::DeltaQuery {
+            effective_table: qualified,
+            fallback_catalog_error: None,
+        });
+    }
+    if is_lakehouse_format(&fmt) {
+        return Err(PlanServiceError::Unsupported(format!(
+            "SHOW PARTITIONS is not supported for {fmt} tables"
+        )));
+    }
+
+    let display_name = table_parts.join(".");
+    if partition_by.is_empty() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[INVALID_PARTITION_OPERATION.PARTITION_SCHEMA_IS_EMPTY] SHOW PARTITIONS is not allowed on a table that is not partitioned: {display_name}"
+        )));
+    }
+
+    let partition_columns = partition_by
+        .iter()
+        .map(|key| {
+            resolve_storage_column_index(
+                columns.iter().map(|c| c.name.as_str()),
+                &key.column,
+                false,
+            )
+            .map(|index| columns[index].field())
+            .ok_or_else(|| {
+                PlanServiceError::InvalidInput(format!(
+                    "partition column `{}` missing from table schema",
+                    key.column
+                ))
+            })
+        })
+        .collect::<PlanServiceResult<Vec<_>>>()?;
+
+    let mut filter_values: Vec<Option<String>> = vec![None; partition_columns.len()];
+    for (requested, val_opt) in partition {
+        let Some(index) = resolve_column_index(
+            partition_columns.iter().map(|c| c.name().as_str()),
+            requested,
+            op.config.case_sensitive,
+        )
+        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+        else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[PARTITIONS_NOT_FOUND] Non-partitioning column `{requested}` is specified for SHOW PARTITIONS on table `{display_name}`"
+            )));
+        };
+        let field = &partition_columns[index];
+        let canonical_col = field.name();
+        if filter_values[index].is_some() {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[DUPLICATE_KEY] Duplicate partition column `{canonical_col}`"
+            )));
+        }
+        let Some(val_expr_id) = val_opt else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] SHOW PARTITIONS requires a value for partition column `{canonical_col}`"
+            )));
+        };
+        let scalar = match evaluate_constant_expression(
+            source_graph,
+            *val_expr_id,
+            op.kernels.as_ref(),
+            &op.registry,
+        ) {
+            ConstantEvalOutcome::Value(s) => s,
+            ConstantEvalOutcome::NotFoldable => {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "SHOW PARTITIONS requires a foldable constant value for partition column `{canonical_col}`"
+                )));
+            }
+            ConstantEvalOutcome::Error(err) => return Err(err),
+        };
+        let normalized = if scalar.is_null() {
+            DEFAULT_PARTITION_NAME.to_string()
+        } else {
+            let text = match &scalar {
+                datafusion_common::ScalarValue::Binary(Some(bytes))
+                | datafusion_common::ScalarValue::LargeBinary(Some(bytes))
+                | datafusion_common::ScalarValue::BinaryView(Some(bytes)) => {
+                    binary_partition_string(bytes).into_owned()
+                }
+                v if let Some(Some(s)) = v.try_as_str() => s.to_string(),
+                other => other.to_string(),
+            };
+            if text == DEFAULT_PARTITION_NAME {
+                text
+            } else if op.config.legacy_char_varchar_as_string
+                || op.config.legacy_skip_type_validation_on_alter_partition
+                || field.data_type().is_string()
+                || field.data_type().is_binary()
+            {
+                let mut text = text;
+                if field.data_type().is_string()
+                    && !op.config.legacy_char_varchar_as_string
+                    && let Some(raw) = field.metadata().get(CHAR_VARCHAR_TYPE_STRING)
+                {
+                    let Some((length, pad)) =
+                        sail_sql_analyzer::parser::parse_char_varchar_type(raw)
+                    else {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "Invalid Hive partition type {raw} for column {}",
+                            field.name()
+                        )));
+                    };
+                    let count = text.chars().count();
+                    if count > length {
+                        let end = text
+                            .char_indices()
+                            .nth(length)
+                            .map_or(text.len(), |(i, _)| i);
+                        if !text[end..].bytes().all(|b| b == b' ') {
+                            return Err(PlanServiceError::InvalidInput(format!(
+                                "[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: {length}"
+                            )));
+                        }
+                        text.truncate(end);
+                    } else if pad {
+                        text.extend(std::iter::repeat_n(' ', length - count));
+                    }
+                }
+                if text.is_empty() {
+                    return Err(PlanServiceError::InvalidInput(format!(
+                        "[INVALID_PARTITION_SPEC] Partition column {} cannot have an empty string value",
+                        field.name()
+                    )));
+                }
+                text
+            } else {
+                let zone = &op.config.session_timezone;
+                let strict = op.config.store_assignment_policy
+                    != crate::config::StoreAssignmentPolicy::Legacy;
+                let cast = match field.data_type() {
+                    DataType::Interval(_) | DataType::Duration(_) => {
+                        cast_interval_partition_value(&text, field)
+                    }
+                    ty => cast_catalog_partition_value(text, ty, strict, zone),
+                }
+                .map_err(|e| PlanServiceError::InvalidInput(format!("[CAST_INVALID_INPUT] {e}")))?;
+                if cast.is_null() {
+                    DEFAULT_PARTITION_NAME.to_string()
+                } else {
+                    format_partition_scalar_value(field, &cast, Some(zone), op.config.ansi_mode)
+                        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+                }
+            }
+        };
+        filter_values[index] = Some(normalized);
+    }
+
+    let Some(partitions) = manager
+        .list_file_partition_values(table_parts, &partition_columns, &filter_values)
+        .await?
+    else {
+        return Err(PlanServiceError::Unsupported(
+            "SHOW PARTITIONS requires a Delta table or a catalog that tracks file partitions"
+                .to_string(),
+        ));
+    };
+
+    let mut rows = Vec::with_capacity(partitions.len());
+    for values in partitions {
+        if values.len() != partition_columns.len() {
+            return Err(PlanServiceError::InvalidInput(
+                "catalog partition value count does not match its columns".to_string(),
+            ));
+        }
+        if !filter_values
+            .iter()
+            .zip(&values)
+            .all(|(expected, actual)| expected.as_ref().is_none_or(|v| v == actual))
+        {
+            continue;
+        }
+        let formatted = partition_columns
+            .iter()
+            .zip(&values)
+            .map(|(col, val)| {
+                format!(
+                    "{}={}",
+                    escape_path_name(col.name()),
+                    get_partition_value_string(Some(val.as_str()))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        rows.push(formatted);
+    }
+    rows.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    Ok(CatalogShowPartitionsOutcome::Rows(rows))
 }
 
 async fn validate_show_partitions_target(
@@ -141,20 +514,22 @@ async fn validate_show_partitions_target(
     config: &ServicePlanConfig,
     table_parts: &[String],
     partition_cols: &[(String, bool)],
+    fallback_catalog_error: Option<sail_catalog::error::CatalogError>,
 ) -> PlanServiceResult<(Vec<String>, Arc<Schema>)> {
     let is_path_table = matches!(
         table_parts,
         [fmt, path]
-            if lake_write_capabilities(context, fmt)
-                .partition_writes
-                && (Path::new(path).is_absolute() || path.contains("://"))
+            if lake_write_capabilities(context, fmt).partition_writes
+                && (fallback_catalog_error.is_some()
+                    || path.contains(['/', '\\'])
+                    || url::Url::parse(path).is_ok_and(|u| !u.cannot_be_a_base()))
     );
     let (format, partition_by, table_schema) = if is_path_table {
         let fmt = table_parts[0].to_ascii_lowercase();
         let path = table_parts[1].clone();
         let registry = context.extension::<DataSourceRegistry>()?;
         let lake_source = registry.get_lake_source(&fmt)?;
-        let metadata = lake_source
+        let metadata = match lake_source
             .infer_metadata(
                 &context.state(),
                 SourceInfo {
@@ -170,7 +545,28 @@ async fn validate_show_partitions_target(
                     snapshot_pins: None,
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                if let Some(catalog_err) = fallback_catalog_error {
+                    let msg = err.to_string();
+                    if msg.contains("PATH_NOT_FOUND")
+                        || msg.contains("Path does not exist")
+                        || msg.contains("DELTA_TABLE_NOT_FOUND")
+                        || msg.contains("doesn't exist")
+                        || msg.contains("is not a Delta table")
+                        || msg.contains("Not a Delta table")
+                        || msg.contains("no log files")
+                        || msg.contains("No such file or directory")
+                        || msg.contains("Not found")
+                    {
+                        return Err(catalog_err.into());
+                    }
+                }
+                return Err(err.into());
+            }
+        };
         let parts: Vec<String> = metadata
             .partition_by
             .unwrap_or_default()
@@ -225,8 +621,8 @@ async fn validate_show_partitions_target(
             }
             _ => {
                 return Err(PlanServiceError::InvalidInput(format!(
-                    "SHOW PARTITIONS requires a table: {}",
-                    table_parts.join(".")
+                    "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'SHOW PARTITIONS' expects a table but `{}` is a view.",
+                    status.name
                 )));
             }
         }
@@ -244,13 +640,10 @@ async fn validate_show_partitions_target(
     }
     let mut seen = HashSet::new();
     for (col_name, has_value) in partition_cols {
-        let Some(matched_part) = partition_by.iter().find(|p| {
-            if config.case_sensitive {
-                *p == col_name
-            } else {
-                p.eq_ignore_ascii_case(col_name)
-            }
-        }) else {
+        let Some(matched_part) = partition_by
+            .iter()
+            .find(|p| p.as_str() == col_name.as_str())
+        else {
             return Err(PlanServiceError::InvalidInput(format!(
                 "[DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN] Non-partitioning column(s) [{col_name}] are specified for SHOW PARTITIONS"
             )));
@@ -291,13 +684,20 @@ async fn build_show_partitions_query_graph(
     source_graph: &PlanGraph,
     table_parts: &[String],
     partition: &[(String, Option<ExpressionId>)],
+    fallback_catalog_error: Option<sail_catalog::error::CatalogError>,
 ) -> PlanServiceResult<PlanGraph> {
     let part_cols: Vec<(String, bool)> = partition
         .iter()
         .map(|(c, v)| (c.clone(), v.is_some()))
         .collect();
-    let (partition_by, _) =
-        validate_show_partitions_target(&op.context, &op.config, table_parts, &part_cols).await?;
+    let (partition_by, part_schema) = validate_show_partitions_target(
+        &op.context,
+        &op.config,
+        table_parts,
+        &part_cols,
+        fallback_catalog_error,
+    )
+    .await?;
 
     let mut q = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
     let scan_site = q.allocate_site_id().map_err(PlanBackendError::from)?;
@@ -323,20 +723,16 @@ async fn build_show_partitions_query_graph(
 
     let mut combined_pred: Option<ExpressionId> = None;
     for (col_name, val_opt) in partition {
-        let matched_part = partition_by
+        let Some((part_idx, matched_part)) = partition_by
             .iter()
-            .find(|p| {
-                if op.config.case_sensitive {
-                    *p == col_name
-                } else {
-                    p.eq_ignore_ascii_case(col_name)
-                }
-            })
-            .ok_or_else(|| {
-                PlanServiceError::InvalidInput(format!(
-                    "[DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN] Non-partitioning column(s) [{col_name}] are specified for SHOW PARTITIONS"
-                ))
-            })?;
+            .enumerate()
+            .find(|(_, p)| p.as_str() == col_name.as_str())
+        else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN] Non-partitioning column(s) [{col_name}] are specified for SHOW PARTITIONS"
+            )));
+        };
+        let field = part_schema.field(part_idx);
         let val_expr_id = val_opt.ok_or_else(|| {
             PlanServiceError::InvalidInput(format!(
                 "[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] SHOW PARTITIONS requires a value for partition column `{col_name}`"
@@ -371,17 +767,101 @@ async fn build_show_partitions_query_graph(
                 Origin::none(),
             ))
             .map_err(PlanBackendError::from)?;
-        let lit_expr = scalar_value_to_expression(&mut q, &scalar)?;
-        let eq_expr = q
-            .add_expression(Expression::new(
+
+        let eq_expr = if scalar.is_null() {
+            q.add_expression(Expression::new(
+                ExpressionKind::Unary {
+                    operator: sail_plan_core::graph::UnaryOperator::IsNull,
+                    expression: col_expr,
+                },
+                Origin::none(),
+            ))
+            .map_err(PlanBackendError::from)?
+        } else {
+            use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
+            use sail_data_source::listing::cast_catalog_partition_value;
+            use sail_data_source::listing::partition_write::binary_partition_string;
+
+            let text = match &scalar {
+                datafusion_common::ScalarValue::Binary(Some(bytes))
+                | datafusion_common::ScalarValue::LargeBinary(Some(bytes))
+                | datafusion_common::ScalarValue::BinaryView(Some(bytes)) => {
+                    binary_partition_string(bytes).into_owned()
+                }
+                v if let Some(Some(s)) = v.try_as_str() => s.to_string(),
+                other => other.to_string(),
+            };
+            let ansi = op.config.ansi_mode;
+            let ty = field.data_type();
+            let comparison_type = match ty {
+                ty if ansi && ty.is_signed_integer() => &DataType::Int64,
+                ty if ansi && (ty.is_floating() || ty.is_decimal()) => &DataType::Float64,
+                DataType::Decimal32(_, scale)
+                | DataType::Decimal64(_, scale)
+                | DataType::Decimal128(_, scale)
+                | DataType::Decimal256(_, scale)
+                    if *scale > 0 =>
+                {
+                    &DataType::Float64
+                }
+                ty => ty,
+            };
+            let left_expr = if comparison_type != ty {
+                let portable_ty = match comparison_type {
+                    DataType::Int64 => sail_plan_core::graph::DataType::Int64,
+                    _ => sail_plan_core::graph::DataType::Float64,
+                };
+                let target_type = q
+                    .add_data_type(portable_ty)
+                    .map_err(PlanBackendError::from)?;
+                q.add_expression(Expression::new(
+                    ExpressionKind::Cast(sail_plan_core::graph::CastExpression {
+                        expression: col_expr,
+                        target_type,
+                        naming: sail_plan_core::graph::CastNaming::Cast,
+                        is_try: false,
+                    }),
+                    Origin::none(),
+                ))
+                .map_err(PlanBackendError::from)?
+            } else {
+                col_expr
+            };
+            let literal_scalar = if comparison_type.is_string() {
+                datafusion_common::ScalarValue::Utf8(Some(text))
+                    .cast_to(comparison_type)
+                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+            } else if matches!(
+                comparison_type,
+                DataType::Binary | DataType::BinaryView | DataType::LargeBinary
+            ) {
+                datafusion_common::ScalarValue::Binary(Some(text.into_bytes()))
+                    .cast_to(comparison_type)
+                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+            } else if text == DEFAULT_PARTITION_NAME && ansi {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "[CAST_INVALID_INPUT] Cannot cast '{text}' to {comparison_type}"
+                )));
+            } else {
+                cast_catalog_partition_value(
+                    text,
+                    comparison_type,
+                    ansi,
+                    &op.config.session_timezone,
+                )
+                .map_err(|e| PlanServiceError::InvalidInput(format!("[CAST_INVALID_INPUT] {e}")))?
+            };
+            let lit_expr = scalar_value_to_expression(&mut q, &literal_scalar)?;
+            q.add_expression(Expression::new(
                 ExpressionKind::Binary {
                     operator: BinaryOperator::IsNotDistinctFrom,
-                    left: col_expr,
+                    left: left_expr,
                     right: lit_expr,
                 },
                 Origin::none(),
             ))
-            .map_err(PlanBackendError::from)?;
+            .map_err(PlanBackendError::from)?
+        };
         combined_pred = match combined_pred {
             None => Some(eq_expr),
             Some(prev) => Some(

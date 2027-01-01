@@ -32,7 +32,8 @@ use crate::services::command::write::evolution::{
     validate_and_align_explicit_merge_assignment_types,
 };
 use crate::services::command::write::merge::builder::{
-    PhysicalMergeBuilder, bind_merge_expression, build_merge_read_target, split_merge_on_predicates,
+    PhysicalMergeBuilder, bind_merge_expression, build_merge_read_target,
+    extract_merge_key_file_predicates, split_merge_on_predicates,
 };
 use crate::services::command::write::merge::clause::{
     MergeUpdateAssignmentContext, are_merge_names_equal, build_merge_update_assignments,
@@ -208,6 +209,18 @@ pub(crate) fn prepare_merge_builder(
         op.config.case_sensitive,
         &tz_label,
     )?;
+
+    if pre_evolving_target {
+        validate_initial_merge_reads(
+            graph,
+            match_condition,
+            merge_clauses,
+            &resolved.schema,
+            &evolved_target_schema,
+            target_rel_schema,
+            op.config.case_sensitive,
+        )?;
+    }
 
     if is_expression_volatile(graph, match_condition) {
         return Err(PlanServiceError::InvalidInput(
@@ -560,6 +573,14 @@ pub(crate) fn prepare_merge_builder(
     } else {
         None
     };
+    let key_file_predicates = extract_merge_key_file_predicates(
+        graph,
+        source,
+        &resolved.schema,
+        &source_column_aliases,
+        &join_key_pairs,
+        !not_matched_by_source_clauses.is_empty(),
+    );
     Ok(Arc::new(PhysicalMergeBuilder {
         config: op.config.clone(),
         lake_source: Arc::clone(&resolved.lake_source),
@@ -577,8 +598,189 @@ pub(crate) fn prepare_merge_builder(
         join_key_pairs,
         residual_predicates,
         target_only_predicates,
+        key_file_predicates,
         generated_column_expressions,
         default_column_expressions,
         check_constraint_expressions,
     }))
+}
+
+fn validate_initial_merge_reads(
+    graph: &PlanGraph,
+    on_condition: sail_plan_core::graph::ExpressionId,
+    clauses: &[sail_plan_core::graph::MergeClause],
+    initial_target_schema: &Schema,
+    evolved_target_schema: &Schema,
+    target_rel_schema: &RelationSchema,
+    case_sensitive: bool,
+) -> PlanServiceResult<()> {
+    let existing_nested_evolved = initial_target_schema
+        .fields()
+        .iter()
+        .zip(evolved_target_schema.fields().iter())
+        .any(|(old, new)| old.data_type().is_nested() && old.data_type() != new.data_type());
+    if !existing_nested_evolved {
+        return Ok(());
+    }
+    let mut initial_attrs: std::collections::HashMap<sail_plan_core::graph::AttributeId, &Field> =
+        std::collections::HashMap::new();
+    for (idx, field) in initial_target_schema.fields().iter().enumerate() {
+        if let Some(attr) = target_rel_schema.attributes.get(idx) {
+            initial_attrs.insert(attr.id, field.as_ref());
+        }
+    }
+    check_expr_against_initial_nested_fields(graph, on_condition, &initial_attrs, case_sensitive)?;
+    for clause in clauses {
+        match clause.kind {
+            MergeClauseKind::Matched => {
+                if let Some(cond) = clause.condition {
+                    check_expr_against_initial_nested_fields(
+                        graph,
+                        cond,
+                        &initial_attrs,
+                        case_sensitive,
+                    )?;
+                }
+            }
+            MergeClauseKind::NotMatchedBySource => {
+                if let MergeActionKind::UpdateSet(assignments) = &clause.action {
+                    for assignment in assignments {
+                        check_expr_against_initial_nested_fields(
+                            graph,
+                            assignment.value,
+                            &initial_attrs,
+                            case_sensitive,
+                        )?;
+                    }
+                }
+            }
+            MergeClauseKind::NotMatchedByTarget => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_expr_against_initial_nested_fields(
+    graph: &PlanGraph,
+    root: sail_plan_core::graph::ExpressionId,
+    initial_attrs: &std::collections::HashMap<sail_plan_core::graph::AttributeId, &Field>,
+    case_sensitive: bool,
+) -> PlanServiceResult<()> {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    let bound = graph
+        .expressions()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(4);
+    while let Some(expr_id) = stack.pop() {
+        steps += 1;
+        if steps > bound {
+            break;
+        }
+        let Some(expr) = graph.expression(expr_id) else {
+            continue;
+        };
+        if let Some((attr_id, field_path)) = extract_resolved_struct_field_chain(graph, expr_id)
+            && let Some(initial_field) = initial_attrs.get(&attr_id)
+        {
+            let mut cur_dt = initial_field.data_type();
+            for step in &field_path {
+                match cur_dt {
+                    arrow_schema::DataType::Struct(children) => {
+                        let Some(matched) = children.iter().find(|f| {
+                            if case_sensitive {
+                                f.name() == step
+                            } else {
+                                sail_common::utils::string::spark_case_insensitive_name_eq(
+                                    f.name(),
+                                    step,
+                                )
+                            }
+                        }) else {
+                            return Err(PlanServiceError::InvalidInput(format!(
+                                "cannot resolve attribute `{}.{}`",
+                                initial_field.name(),
+                                field_path.join(".")
+                            )));
+                        };
+                        cur_dt = matched.data_type();
+                    }
+                    arrow_schema::DataType::List(elem)
+                    | arrow_schema::DataType::LargeList(elem)
+                    | arrow_schema::DataType::FixedSizeList(elem, _) => {
+                        if let arrow_schema::DataType::Struct(children) = elem.data_type() {
+                            let Some(matched) = children.iter().find(|f| {
+                                if case_sensitive {
+                                    f.name() == step
+                                } else {
+                                    sail_common::utils::string::spark_case_insensitive_name_eq(
+                                        f.name(),
+                                        step,
+                                    )
+                                }
+                            }) else {
+                                return Err(PlanServiceError::InvalidInput(format!(
+                                    "cannot resolve attribute `{}.{}`",
+                                    initial_field.name(),
+                                    field_path.join(".")
+                                )));
+                            };
+                            cur_dt = matched.data_type();
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            continue;
+        }
+        expr.push_children(&mut stack);
+    }
+    Ok(())
+}
+
+fn extract_resolved_struct_field_chain(
+    graph: &PlanGraph,
+    expr_id: sail_plan_core::graph::ExpressionId,
+) -> Option<(sail_plan_core::graph::AttributeId, Vec<String>)> {
+    let mut rev_path = Vec::new();
+    let mut current = expr_id;
+    let mut steps = 0usize;
+    let bound = graph.expressions().len().saturating_add(2);
+    while steps < bound {
+        steps += 1;
+        let expr = graph.expression(current)?;
+        match &expr.kind {
+            sail_plan_core::graph::ExpressionKind::GetStructField(gsf) => {
+                let name = graph.symbols().get(gsf.field_name)?.to_string();
+                rev_path.push(name);
+                current = gsf.expression;
+            }
+            sail_plan_core::graph::ExpressionKind::ExtractValue { child, extraction } => {
+                let ext = graph.expression(*extraction)?;
+                let sail_plan_core::graph::ExpressionKind::Literal(tv) = &ext.kind else {
+                    return None;
+                };
+                let vid = tv.value?;
+                let sail_plan_core::graph::Value::Utf8(sym) = graph.values().get(vid)? else {
+                    return None;
+                };
+                rev_path.push(graph.symbols().get(*sym)?.to_string());
+                current = *child;
+            }
+            sail_plan_core::graph::ExpressionKind::Column(
+                sail_plan_core::graph::ColumnReference::Resolved(attr_id),
+            ) => {
+                if rev_path.is_empty() {
+                    return None;
+                }
+                rev_path.reverse();
+                return Some((*attr_id, rev_path));
+            }
+            _ => return None,
+        }
+    }
+    None
 }

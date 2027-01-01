@@ -5,24 +5,27 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Aggregate, Attribute, ColumnReference, DataType, DataTypeId, Deferred, Distinct, Expression,
-    ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, Generate, Hint, Join,
-    JoinCondition, JoinKeyPair, LateralJoin, Limit, Metadata, MonotonicId, Origin, PlanGraph,
-    PlanIdScope, Project, Relation, RelationExtension, RelationId, RelationKind, RelationSchema,
-    Repartition, RepartitionKind, Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation,
-    Sort, SortOrderExpression, SparkPartitionId, SubqueryAlias, Tail, Values, WindowItem,
-    WindowRelation,
+    Aggregate, Attribute, CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct,
+    Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, FunctionCall,
+    FunctionKind, Generate, Hint, Join, JoinCondition, JoinKeyPair, LateralJoin, Limit, Metadata,
+    MonotonicId, Origin, PlanGraph, PlanIdScope, Project, Relation, RelationExtension, RelationId,
+    RelationKind, RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot, SeededRandom,
+    SeededRandomColumn, SelectItem, SetOperation, SharedCteRef, Sort, SortOrderExpression,
+    SparkPartitionId, SubqueryAlias, SymbolId, Tail, Values, WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{RelationRewriter, require_mapped_relation};
 
-use crate::analysis::type_check::coercion::{find_comparison_type, wrap_cast};
+use crate::analysis::type_check::coercion::{
+    find_comparison_type, wrap_cast, wrap_cast_with_naming,
+};
 use crate::analysis::type_check::schema::{
     build_value_row_attributes, compute_join_schema, compute_set_op_columns,
     compute_value_row_column_types, concat_schemas, update_aggregate_schema,
     update_generate_schema,
 };
 use crate::analysis::type_check::{
-    TypeCheckRelationRewriter, record_relation_attributes, strip_column_metadata,
+    TypeCheckRelationRewriter, clone_expression_field, record_relation_attributes,
+    strip_column_metadata,
 };
 
 impl RelationRewriter for TypeCheckRelationRewriter {
@@ -117,6 +120,9 @@ impl TypeCheckRelationRewriter {
             RelationKind::Extension(extension) => {
                 self.type_check_extension(graph, extension, relation.schema, mapped, origin)
             }
+            RelationKind::SharedCteRef(cte) => {
+                self.type_check_shared_cte_ref(graph, cte, relation.schema, mapped, origin)
+            }
             RelationKind::SubqueryAlias(alias) => {
                 let mapped_input = require_mapped_relation(mapped, alias.input, origin)?;
                 let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
@@ -158,6 +164,31 @@ impl TypeCheckRelationRewriter {
             }
             _ => Err(PlanError::ConstraintViolation { origin }),
         }
+    }
+
+    fn type_check_shared_cte_ref(
+        &mut self,
+        graph: &mut PlanGraph,
+        cte: SharedCteRef,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_body = require_mapped_relation(mapped, cte.body, origin)?;
+        let body_schema = graph.require_relation_schema(mapped_body, origin)?.clone();
+        let out_schema = merge_shared_cte_schema(schema, body_schema);
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::SharedCteRef(SharedCteRef {
+                id: cte.id,
+                name: cte.name,
+                body: mapped_body,
+                renewed: cte.renewed,
+                nested: cte.nested,
+                from_view: cte.from_view,
+            }),
+            schema: Deferred::Ready(out_schema),
+            origin,
+        })
     }
 
     fn type_check_values(
@@ -340,6 +371,11 @@ impl TypeCheckRelationRewriter {
             self.type_check_expr_list(graph, aggregate.grouping.as_slice(), &child_schema)?;
         let aggregates =
             self.type_check_expr_list(graph, aggregate.aggregates.as_slice(), &child_schema)?;
+        check_no_disallowed_volatile_in_aggregates(
+            graph,
+            aggregates.as_slice(),
+            grouping.as_slice(),
+        )?;
         let attributes = update_aggregate_schema(
             graph,
             grouping.as_slice(),
@@ -356,6 +392,7 @@ impl TypeCheckRelationRewriter {
                 having: None,
                 with_grouping_expressions: aggregate.with_grouping_expressions,
                 mode: aggregate.mode,
+                limit: aggregate.limit,
                 slot_mapping: None,
             }),
             schema: Deferred::Ready(RelationSchema {
@@ -505,15 +542,35 @@ impl TypeCheckRelationRewriter {
                 left_schema.attributes.as_slice(),
                 right_schema.attributes.as_slice(),
                 existing.attributes.as_slice(),
+                operation.allow_missing_columns,
                 origin,
             )?;
+        let cast_naming = if operation.allow_missing_columns {
+            CastNaming::ByName
+        } else {
+            CastNaming::Cast
+        };
         let left = if need_left_cast {
-            wrap_cast_projection(graph, left, &left_schema, common_types.as_slice(), origin)?
+            wrap_cast_projection_with_naming(
+                graph,
+                left,
+                &left_schema,
+                common_types.as_slice(),
+                cast_naming,
+                origin,
+            )?
         } else {
             left
         };
         let right = if need_right_cast {
-            wrap_cast_projection(graph, right, &right_schema, common_types.as_slice(), origin)?
+            wrap_cast_projection_with_naming(
+                graph,
+                right,
+                &right_schema,
+                common_types.as_slice(),
+                cast_naming,
+                origin,
+            )?
         } else {
             right
         };
@@ -524,7 +581,7 @@ impl TypeCheckRelationRewriter {
                 kind: operation.kind,
                 is_all: operation.is_all,
                 by_name: operation.by_name,
-                allow_missing_columns: operation.allow_missing_columns,
+                allow_missing_columns: false,
             }),
             schema: Deferred::Ready(RelationSchema::new(out_attributes)),
             origin,
@@ -583,6 +640,10 @@ impl TypeCheckRelationRewriter {
             RepartitionKind::Hash(expressions) => RepartitionKind::Hash(
                 self.type_check_expr_list(graph, expressions.as_slice(), &child_schema)?,
             ),
+            RepartitionKind::Range { order } => RepartitionKind::Range {
+                order: self.type_check_sort_orders(graph, order.as_slice(), &child_schema)?,
+            },
+            other => other,
         };
         graph.add_relation_detached(Relation {
             kind: RelationKind::Repartition(Repartition {
@@ -687,6 +748,40 @@ impl TypeCheckRelationRewriter {
         })
     }
 
+    fn type_check_seeded_random_columns(
+        &self,
+        graph: &mut PlanGraph,
+        columns: &[SeededRandomColumn],
+        input_schema: &RelationSchema,
+        existing: &RelationSchema,
+        start: usize,
+        child_schema: &mut RelationSchema,
+    ) -> PlanResult<Vec<SeededRandomColumn>> {
+        let keep = columns.len();
+        let mut checked_columns = Vec::with_capacity(keep);
+        let mut i = 0usize;
+        while i < keep {
+            let col = &columns[i];
+            let checked_expr = self.type_check_expression(graph, col.expression, input_schema)?;
+            let attr_id = if start + i < existing.attributes.len() {
+                existing.attributes[start + i].id
+            } else {
+                graph.allocate_attribute_id()?
+            };
+            let field =
+                resolve_seeded_random_field(graph, checked_expr, col.name, existing, start + i)?;
+            child_schema
+                .attributes
+                .push(Attribute { id: attr_id, field });
+            checked_columns.push(SeededRandomColumn {
+                name: col.name,
+                expression: checked_expr,
+            });
+            i += 1;
+        }
+        Ok(checked_columns)
+    }
+
     fn type_check_seeded_random(
         &mut self,
         graph: &mut PlanGraph,
@@ -696,18 +791,27 @@ impl TypeCheckRelationRewriter {
         origin: Origin,
     ) -> PlanResult<RelationId> {
         let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
-        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let input_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let mut child_schema = input_schema.clone();
         let Deferred::Ready(existing) = schema else {
             return Err(PlanError::InvalidStorage { origin });
         };
-        let schema = refresh_appended_column_schema(child_schema, existing, origin)?;
+        let keep = node.columns.len();
+        let start = existing.attributes.len().saturating_sub(keep);
+        let checked_columns = self.type_check_seeded_random_columns(
+            graph,
+            node.columns.as_slice(),
+            &input_schema,
+            &existing,
+            start,
+            &mut child_schema,
+        )?;
         graph.add_relation_detached(Relation {
             kind: RelationKind::SeededRandom(SeededRandom {
                 input: mapped_input,
-                column_name: node.column_name,
-                seed: node.seed,
+                columns: checked_columns,
             }),
-            schema: Deferred::Ready(schema),
+            schema: Deferred::Ready(child_schema),
             origin,
         })
     }
@@ -751,6 +855,7 @@ impl TypeCheckRelationRewriter {
                 payload_id: extension.payload_id,
                 inputs,
                 effect: extension.effect,
+                volatile: extension.volatile,
             }),
             schema,
             origin,
@@ -857,15 +962,15 @@ impl TypeCheckRelationRewriter {
     ) -> PlanResult<(Vec<Vec<ExpressionId>>, Vec<Attribute>)> {
         let (column_types, column_nullable) =
             compute_value_row_column_types(graph, rows.as_slice(), existing_attributes)?;
-        let coerced_rows =
-            self.coerce_all_value_rows(graph, rows, column_types.as_slice(), origin)?;
         let attributes = build_value_row_attributes(
             graph,
-            coerced_rows.as_slice(),
+            rows.as_slice(),
             existing_attributes,
             column_types.as_slice(),
             column_nullable.as_slice(),
-        );
+        )?;
+        let coerced_rows =
+            self.coerce_all_value_rows(graph, rows, column_types.as_slice(), origin)?;
         Ok((coerced_rows, attributes))
     }
 
@@ -1053,7 +1158,9 @@ impl TypeCheckRelationRewriter {
         let expression = self.type_check_expression(graph, *expression, child_schema)?;
         let attribute = match graph.expression_field(expression) {
             Some(field) => {
-                let out_metadata = if existing_attribute.field.metadata.entries.is_empty() {
+                let out_metadata = if let Some(explicit_meta) = metadata {
+                    explicit_meta.clone()
+                } else if existing_attribute.field.metadata.entries.is_empty() {
                     field.metadata.clone()
                 } else {
                     existing_attribute.field.metadata.clone()
@@ -1136,11 +1243,12 @@ fn remap_relation_list(
     Ok(out)
 }
 
-fn wrap_cast_projection(
+fn wrap_cast_projection_with_naming(
     graph: &mut PlanGraph,
     input: RelationId,
     input_schema: &RelationSchema,
     target_types: &[DataTypeId],
+    naming: CastNaming,
     origin: Origin,
 ) -> PlanResult<RelationId> {
     let mut items = Vec::with_capacity(input_schema.attributes.len());
@@ -1156,7 +1264,14 @@ fn wrap_cast_projection(
         let expression = if target == attribute.field.data_type {
             column_expr
         } else {
-            wrap_cast(graph, column_expr, target, attribute.field.name, origin)?
+            wrap_cast_with_naming(
+                graph,
+                column_expr,
+                target,
+                attribute.field.name,
+                naming,
+                origin,
+            )?
         };
         let out_id = graph.allocate_attribute_id()?;
         items.push(SelectItem::Expression {
@@ -1211,4 +1326,264 @@ fn refresh_appended_column_schema(
     };
     child_schema.attributes.push(last);
     Ok(child_schema)
+}
+
+fn resolve_seeded_random_field(
+    graph: &mut PlanGraph,
+    checked_expr: ExpressionId,
+    col_name: SymbolId,
+    existing: &RelationSchema,
+    existing_idx: usize,
+) -> PlanResult<Field> {
+    if let Some(f) = clone_expression_field(graph, checked_expr) {
+        return Ok(Field {
+            name: col_name,
+            data_type: f.data_type,
+            nullable: f.nullable,
+            metadata: f.metadata,
+        });
+    }
+    if existing_idx < existing.attributes.len() {
+        return Ok(existing.attributes[existing_idx].field.clone());
+    }
+    let dt = graph.add_data_type(DataType::Float64)?;
+    Ok(Field::new(col_name, dt, false))
+}
+
+fn remap_shared_cte_attributes(existing: &[Attribute], body: &[Attribute]) -> Vec<Attribute> {
+    let mut attrs = Vec::with_capacity(existing.len());
+    let mut i = 0usize;
+    while i < existing.len() && i < body.len() {
+        attrs.push(Attribute {
+            id: existing[i].id,
+            field: body[i].field.clone(),
+        });
+        i += 1;
+    }
+    attrs
+}
+
+fn merge_shared_cte_schema(
+    schema: Deferred<RelationSchema>,
+    body_schema: RelationSchema,
+) -> RelationSchema {
+    match schema {
+        Deferred::Ready(existing) => {
+            if existing.attributes.len() == body_schema.attributes.len() {
+                let attrs = remap_shared_cte_attributes(
+                    existing.attributes.as_slice(),
+                    body_schema.attributes.as_slice(),
+                );
+                RelationSchema {
+                    attributes: attrs,
+                    metadata: body_schema.metadata,
+                }
+            } else {
+                body_schema
+            }
+        }
+        Deferred::Pending(_) => body_schema,
+    }
+}
+
+fn is_aggregate_volatile_exempt_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes == b"jev_choice" {
+        return true;
+    }
+    if bytes == b"jev_models" {
+        return true;
+    }
+    if bytes == b"jev_noul" {
+        return true;
+    }
+    if bytes == b"jev_score" {
+        return true;
+    }
+    if bytes == b"jev_system_one" {
+        return true;
+    }
+    if bytes == b"raise_error" {
+        return true;
+    }
+    if bytes == b"scalar_subquery_result" {
+        return true;
+    }
+    bytes == b"assert_true"
+}
+
+fn is_input_file_metadata_fn_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes == b"input_file_name" {
+        return true;
+    }
+    if bytes == b"input_file_block_start" {
+        return true;
+    }
+    bytes == b"input_file_block_length"
+}
+
+fn expr_is_fn_call_named(graph: &PlanGraph, expr: &Expression, target_name: &str) -> bool {
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return false;
+    };
+    let Deferred::Ready(fn_id) = call.function else {
+        return false;
+    };
+    let Some(def) = graph.resources().function(fn_id) else {
+        return false;
+    };
+    let Some(sym) = graph.symbols().get(def.key.name) else {
+        return false;
+    };
+    sym.as_bytes() == target_name.as_bytes()
+}
+
+fn grouping_contains_metadata_fn(
+    graph: &PlanGraph,
+    grouping: &[ExpressionId],
+    target_name: &str,
+) -> bool {
+    let mut stack = grouping.to_vec();
+    let mut steps = 0usize;
+    let limit = graph
+        .expressions()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(64);
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            return false;
+        }
+        if let Some(expr) = graph.expression(id) {
+            if expr_is_fn_call_named(graph, expr, target_name) {
+                return true;
+            }
+            expr.push_children(&mut stack);
+        }
+    }
+    false
+}
+
+fn push_aggregate_call_arg_roots(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    stack: &mut Vec<ExpressionId>,
+) {
+    let Some(expr) = graph.expression(expr_id) else {
+        return;
+    };
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return;
+    };
+    let mut a = 0usize;
+    while a < call.arguments.len() {
+        stack.push(call.arguments[a].expression);
+        a += 1;
+    }
+    if let Some(f) = call.filter {
+        stack.push(f);
+    }
+}
+
+fn collect_aggregate_arg_roots(
+    graph: &PlanGraph,
+    aggregates: &[ExpressionId],
+) -> Vec<ExpressionId> {
+    let mut stack = Vec::new();
+    let mut i = 0usize;
+    while i < aggregates.len() {
+        push_aggregate_call_arg_roots(graph, aggregates[i], &mut stack);
+        i += 1;
+    }
+    stack
+}
+
+fn is_disallowed_volatile_scalar_call(
+    graph: &PlanGraph,
+    expr: &Expression,
+    call: &FunctionCall,
+    grouping: &[ExpressionId],
+) -> bool {
+    let Deferred::Ready(fn_id) = call.function else {
+        return false;
+    };
+    let Some(def) = graph.resources().function(fn_id) else {
+        return false;
+    };
+    if !matches!(def.kind, FunctionKind::Scalar) {
+        return false;
+    }
+    let Deferred::Ready(props) = expr.properties else {
+        return false;
+    };
+    if !props.volatile {
+        return false;
+    }
+    let name = graph.symbols().get(def.key.name).unwrap_or("");
+    let prim = graph.symbols().get(def.primitive.name).unwrap_or("");
+    let is_user_udf = !prim.as_bytes().starts_with(b"spark.");
+    if is_user_udf || is_aggregate_volatile_exempt_name(name) {
+        return false;
+    }
+    let grouped_metadata_exempt = is_input_file_metadata_fn_name(name)
+        && grouping_contains_metadata_fn(graph, grouping, name);
+    !grouped_metadata_exempt
+}
+
+fn push_call_arguments_only(call: &FunctionCall, stack: &mut Vec<ExpressionId>) {
+    let mut a = 0usize;
+    while a < call.arguments.len() {
+        stack.push(call.arguments[a].expression);
+        a += 1;
+    }
+}
+
+fn inspect_volatile_expr_node(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    grouping: &[ExpressionId],
+    stack: &mut Vec<ExpressionId>,
+) -> PlanResult<()> {
+    let Some(expr) = graph.expression(id) else {
+        return Ok(());
+    };
+    match &expr.kind {
+        ExpressionKind::FunctionCall(call) => {
+            if is_disallowed_volatile_scalar_call(graph, expr, call, grouping) {
+                return Err(PlanError::InvalidProjection {
+                    origin: expr.origin,
+                });
+            }
+            push_call_arguments_only(call, stack);
+        }
+        ExpressionKind::ScalarSubquery { .. }
+        | ExpressionKind::Exists { .. }
+        | ExpressionKind::InSubquery { .. } => {}
+        _ => expr.push_children(stack),
+    }
+    Ok(())
+}
+
+fn check_no_disallowed_volatile_in_aggregates(
+    graph: &PlanGraph,
+    aggregates: &[ExpressionId],
+    grouping: &[ExpressionId],
+) -> PlanResult<()> {
+    let mut stack = collect_aggregate_arg_roots(graph, aggregates);
+    let mut steps = 0usize;
+    let limit = graph
+        .expressions()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(64);
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            return Ok(());
+        }
+        inspect_volatile_expr_node(graph, id, grouping, &mut stack)?;
+    }
+    Ok(())
 }

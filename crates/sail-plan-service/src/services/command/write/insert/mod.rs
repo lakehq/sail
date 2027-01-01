@@ -15,8 +15,8 @@ pub(crate) use crate::services::command::write::insert::normalize::find_option_c
 pub(crate) use crate::services::command::write::insert::prepare::prepare;
 pub(crate) use crate::services::command::write::insert::resolve::resolve;
 pub(crate) use crate::services::command::write::insert::sink::{
-    DeferredWriteBuilder, PlannedInsertMode, PreparedPathWrite, PreparedTableDataWrite,
-    PreparedTablePublication, PreparedWritePlan, StreamingWriterRequest, TableDataSemantics,
-    build_streaming_writer, filter_create_table_properties, parse_cluster_by_identifiers,
-    validate_write_options_before_create,
+    CachedWriteTableTarget, DeferredWriteBuilder, PlannedInsertMode, PreparedPathWrite,
+    PreparedTableDataWrite, PreparedTablePublication, PreparedWritePlan, StreamingWriterRequest,
+    TableDataSemantics, build_streaming_writer, filter_create_table_properties,
+    parse_cluster_by_identifiers, validate_write_options_before_create,
 };

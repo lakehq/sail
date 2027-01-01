@@ -21,6 +21,7 @@ pub enum PlanError {
     TypeMismatch { origin: Origin },
     InvalidPredicate { origin: Origin },
     InvalidProjection { origin: Origin },
+    MultiSourcesUnsupported { origin: Origin },
     InvalidResponse { origin: Origin },
     ConstraintViolation { origin: Origin },
     InvalidFragment { origin: Origin },
@@ -47,6 +48,7 @@ impl PlanError {
             | Self::TypeMismatch { origin }
             | Self::InvalidPredicate { origin }
             | Self::InvalidProjection { origin }
+            | Self::MultiSourcesUnsupported { origin }
             | Self::InvalidResponse { origin }
             | Self::ConstraintViolation { origin }
             | Self::InvalidFragment { origin }
@@ -73,6 +75,7 @@ impl PlanError {
             Self::TypeMismatch { .. } => "DATATYPE_MISMATCH",
             Self::InvalidPredicate { .. } => "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN",
             Self::InvalidProjection { .. } => "INVALID_PROJECTION",
+            Self::MultiSourcesUnsupported { .. } => "MULTI_SOURCES_UNSUPPORTED_FOR_EXPRESSION",
             Self::InvalidResponse { .. } => "INVALID_PLANNING_RESPONSE",
             Self::ConstraintViolation { .. } => "PLAN_CONSTRAINT_VIOLATION",
             Self::InvalidFragment { .. } => "INVALID_PLAN_FRAGMENT",

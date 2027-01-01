@@ -113,6 +113,185 @@ pub fn parse_native_config_value(s: &str) -> SqlResult<String> {
     }
 }
 
+/// Parses a `char(N)` or `varchar(N)` type string and returns `(length, is_char_padded)`.
+pub fn parse_char_varchar_type(s: &str) -> Option<(usize, bool)> {
+    match crate::data_type::parse_data_type(s) {
+        Ok(spec::DataType::ConfiguredUtf8 {
+            utf8_type: spec::Utf8Type::Char { length },
+        }) if (1..=255).contains(&length) => Some((length as usize, true)),
+        Ok(spec::DataType::ConfiguredUtf8 {
+            utf8_type: spec::Utf8Type::VarChar { length },
+        }) if (1..=65_535).contains(&length) => Some((length as usize, false)),
+        _ => None,
+    }
+}
+
+/// Lightweight structural outline of a parsed SQL expression for schema dependency and predicate
+/// inspection without exposing `sail_common::spec` types.
+#[derive(Debug, Clone)]
+pub enum SqlExprOutline {
+    Attribute(Vec<String>),
+    ExtractValue {
+        child: Box<SqlExprOutline>,
+        extraction: Box<SqlExprOutline>,
+        string_key: Option<String>,
+    },
+    Lambda {
+        param_roots: Vec<String>,
+        body: Box<SqlExprOutline>,
+    },
+    Subquery,
+    Compound(Vec<SqlExprOutline>),
+}
+
+fn spec_expr_to_outline(expr: &spec::Expr) -> SqlExprOutline {
+    match expr {
+        spec::Expr::UnresolvedAttribute { name, .. } => SqlExprOutline::Attribute(
+            name.parts()
+                .iter()
+                .map(|part| part.as_ref().to_owned())
+                .collect(),
+        ),
+        spec::Expr::UnresolvedExtractValue { child, extraction } => {
+            let string_key = match extraction.as_ref() {
+                spec::Expr::Literal(spec::Literal::Utf8 { value }) => value.clone(),
+                _ => None,
+            };
+            SqlExprOutline::ExtractValue {
+                child: Box::new(spec_expr_to_outline(child)),
+                extraction: Box::new(spec_expr_to_outline(extraction)),
+                string_key,
+            }
+        }
+        spec::Expr::LambdaFunction {
+            arguments,
+            function,
+        } => SqlExprOutline::Lambda {
+            param_roots: arguments
+                .iter()
+                .filter_map(|arg| arg.name.parts().first().map(|p| p.as_ref().to_owned()))
+                .collect(),
+            body: Box::new(spec_expr_to_outline(function)),
+        },
+        spec::Expr::ScalarSubquery { .. }
+        | spec::Expr::Exists { .. }
+        | spec::Expr::InSubquery { .. } => SqlExprOutline::Subquery,
+        other => {
+            let mut children = Vec::new();
+            match other {
+                spec::Expr::UnresolvedFunction(func) => {
+                    for a in &func.arguments {
+                        children.push(spec_expr_to_outline(a));
+                    }
+                    for (_, a) in &func.named_arguments {
+                        children.push(spec_expr_to_outline(a));
+                    }
+                    if let Some(filter) = &func.filter {
+                        children.push(spec_expr_to_outline(filter));
+                    }
+                    if let Some(order_by) = &func.order_by {
+                        for s in order_by {
+                            children.push(spec_expr_to_outline(&s.child));
+                        }
+                    }
+                }
+                spec::Expr::Alias { expr: inner, .. }
+                | spec::Expr::Cast { expr: inner, .. }
+                | spec::Expr::NamedArgument { value: inner, .. }
+                | spec::Expr::IdentifierClause { expr: inner }
+                | spec::Expr::SortOrder(spec::SortOrder { child: inner, .. })
+                | spec::Expr::IsNull(inner)
+                | spec::Expr::IsNotNull(inner)
+                | spec::Expr::IsTrue(inner)
+                | spec::Expr::IsNotTrue(inner)
+                | spec::Expr::IsFalse(inner)
+                | spec::Expr::IsNotFalse(inner)
+                | spec::Expr::IsUnknown(inner)
+                | spec::Expr::IsNotUnknown(inner) => {
+                    children.push(spec_expr_to_outline(inner));
+                }
+                spec::Expr::IsDistinctFrom { left, right }
+                | spec::Expr::IsNotDistinctFrom { left, right } => {
+                    children.push(spec_expr_to_outline(left));
+                    children.push(spec_expr_to_outline(right));
+                }
+                spec::Expr::CallFunction { arguments, .. } => {
+                    for a in arguments {
+                        children.push(spec_expr_to_outline(a));
+                    }
+                }
+                spec::Expr::InList { expr, list, .. } => {
+                    children.push(spec_expr_to_outline(expr));
+                    for item in list {
+                        children.push(spec_expr_to_outline(item));
+                    }
+                }
+                spec::Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    children.push(spec_expr_to_outline(expr));
+                    children.push(spec_expr_to_outline(low));
+                    children.push(spec_expr_to_outline(high));
+                }
+                spec::Expr::SimilarTo { expr, pattern, .. } => {
+                    children.push(spec_expr_to_outline(expr));
+                    children.push(spec_expr_to_outline(pattern));
+                }
+                spec::Expr::UpdateFields {
+                    struct_expression,
+                    value_expression,
+                    ..
+                } => {
+                    children.push(spec_expr_to_outline(struct_expression));
+                    if let Some(v) = value_expression {
+                        children.push(spec_expr_to_outline(v));
+                    }
+                }
+                spec::Expr::Window {
+                    window_function,
+                    window,
+                } => {
+                    children.push(spec_expr_to_outline(window_function));
+                    if let spec::Window::Unnamed {
+                        partition_by,
+                        order_by,
+                        ..
+                    } = window
+                    {
+                        for p in partition_by {
+                            children.push(spec_expr_to_outline(p));
+                        }
+                        for o in order_by {
+                            children.push(spec_expr_to_outline(&o.child));
+                        }
+                    }
+                }
+                spec::Expr::Rollup(list) | spec::Expr::Cube(list) => {
+                    for item in list {
+                        children.push(spec_expr_to_outline(item));
+                    }
+                }
+                spec::Expr::GroupingSets(sets) => {
+                    for set in sets {
+                        for item in set {
+                            children.push(spec_expr_to_outline(item));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            SqlExprOutline::Compound(children)
+        }
+    }
+}
+
+/// Parses a SQL expression string into a lightweight structural outline.
+pub fn parse_sql_expr_outline(s: &str) -> SqlResult<SqlExprOutline> {
+    let ast = parse_expression(s)?;
+    let expr = from_ast_expression(ast)?;
+    Ok(spec_expr_to_outline(&expr))
+}
+
 pub fn parse_statements(s: &str) -> SqlResult<Vec<Statement>> {
     parse!(s, create_parser)
 }

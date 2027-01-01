@@ -17,9 +17,8 @@ type StagedInputFileExprs = (Arc<dyn ExecutionPlan>, Vec<Arc<dyn PhysicalExpr>>)
 
 /// Stages `input_file_name()`, `input_file_block_start()`, and `input_file_block_length()`
 /// calls into a `ProjectionExec` directly below non-projection operators (`Aggregate`, `Window`,
-/// `Sort`, `Filter`, `Generate`, `Repartition`) so `sail-physical-optimizer` rules
-/// (`PushDownInputFileMetadata` and `RewriteInputFileMetadataFallback`) can push them to the
-/// file scan or rewrite them to Spark defaults.
+/// `Sort`, `Filter`, `Generate`, `Repartition`) so metadata calls can be pushed to the file scan
+/// or rewritten to Spark defaults during finalization.
 pub(crate) fn stage_input_file_metadata(
     input: Arc<dyn ExecutionPlan>,
     mut exprs: Vec<Arc<dyn PhysicalExpr>>,

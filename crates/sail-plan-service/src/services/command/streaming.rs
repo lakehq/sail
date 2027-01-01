@@ -159,6 +159,7 @@ pub(crate) async fn resolve(
                 options: opts,
                 table_properties: Vec::new(),
                 defer_until_execute: false,
+                cached_target: None,
             })
         }
     };

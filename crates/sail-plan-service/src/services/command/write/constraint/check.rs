@@ -272,18 +272,30 @@ pub(crate) fn validate_analyzed_delta_check_expression(
                     "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows, subqueries or array-of-struct field projection"
                 )));
             }
-            ExpressionKind::ExtractValue { child, .. } => {
+            ExpressionKind::ExtractValue {
+                child, extraction, ..
+            } => {
                 if let Some(child_expr) = graph.expression(*child)
                     && let Deferred::Ready(field) = &child_expr.field
+                    && let Some(ext_expr) = graph.expression(*extraction)
+                    && let Deferred::Ready(ext_field) = &ext_expr.field
                 {
                     let dt =
                         data_type_to_arrow(graph.symbols(), graph.data_types(), field.data_type)?;
+                    let ext_dt = data_type_to_arrow(
+                        graph.symbols(),
+                        graph.data_types(),
+                        ext_field.data_type,
+                    )?;
                     if matches!(
                         dt,
                         DataType::List(ref item)
                             | DataType::LargeList(ref item)
                             | DataType::FixedSizeList(ref item, _)
                             if matches!(item.data_type(), DataType::Struct(_))
+                    ) && matches!(
+                        ext_dt,
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                     ) {
                         return Err(PlanServiceError::InvalidInput(format!(
                             "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows, subqueries or array-of-struct field projection"

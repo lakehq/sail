@@ -20,6 +20,9 @@ pub fn merge_key_file_predicates(info: &MergeInfo) -> Vec<Expr> {
     if !info.options.not_matched_by_source_clauses.is_empty() {
         return vec![];
     }
+    if !info.options.key_file_predicates.is_empty() {
+        return info.options.key_file_predicates.clone();
+    }
     let evaluator = LiteralEvaluator::new();
     info.options
         .join_key_pairs

@@ -62,13 +62,50 @@ impl SpecTranslator<'_> {
         items: &[(spec::Identifier, Option<spec::Expr>)],
         plan_id: Option<i64>,
     ) -> PlanServiceResult<Vec<PartitionItem>> {
+        use sail_function::scalar::datetime::timestamp::TimestampParser;
+
         let mut out = Vec::with_capacity(items.len());
         for (col, val) in items {
             let column = self.intern(col.as_ref())?;
-            let value = val
-                .as_ref()
-                .map(|e| self.translate_expression(e, plan_id))
-                .transpose()?;
+            let value = match val {
+                Some(spec::Expr::UnresolvedTimestamp {
+                    value,
+                    timestamp_type,
+                }) => {
+                    let effective_type = match timestamp_type {
+                        spec::TimestampType::Configured
+                            if TimestampParser::has_explicit_timezone(value) =>
+                        {
+                            spec::TimestampType::WithLocalTimeZone
+                        }
+                        other => other.clone(),
+                    };
+                    let default_ntz = self.graph.context().semantic.default_timestamp_type_ntz;
+                    let session_tz = self.graph.context().semantic.session_timezone.clone();
+                    let (parser, resolved_type) = match (effective_type, default_ntz) {
+                        (spec::TimestampType::WithoutTimeZone, _)
+                        | (spec::TimestampType::Configured, true) => {
+                            (TimestampParser::Ntz, spec::TimestampType::WithoutTimeZone)
+                        }
+                        _ => (
+                            TimestampParser::Ltz {
+                                default_timezone: session_tz,
+                            },
+                            spec::TimestampType::WithLocalTimeZone,
+                        ),
+                    };
+                    let micros = parser
+                        .parse_unformatted(value)
+                        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                    let literal = spec::Literal::TimestampMicrosecond {
+                        microseconds: Some(micros),
+                        timestamp_type: resolved_type,
+                    };
+                    Some(self.translate_expression(&spec::Expr::Literal(literal), plan_id)?)
+                }
+                Some(e) => Some(self.translate_expression(e, plan_id)?),
+                None => None,
+            };
             out.push(PartitionItem { column, value });
         }
         Ok(out)
@@ -232,6 +269,10 @@ fn remap_portable_data_type(
             value: dt_map.get(value.0 as usize).copied().ok_or_else(|| {
                 PlanServiceError::InvalidInput("invalid data type id".to_string())
             })?,
+        }),
+        DataType::RunEndEncoded { run_ends, values } => Ok(DataType::RunEndEncoded {
+            run_ends: remap_portable_field(run_ends, sym_map, dt_map)?,
+            values: remap_portable_field(values, sym_map, dt_map)?,
         }),
         other => Ok(other.clone()),
     }

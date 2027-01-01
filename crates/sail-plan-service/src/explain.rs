@@ -7,11 +7,12 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::physical_plan::{ExecutionPlan, displayable};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::physical_plan::display::DisplayableExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::SessionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
-use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_plan_backend::arrow::require_symbol;
 use sail_plan_backend::datafusion::{
     build_explain_target_execution_plan, finalize_execution_plan_output,
@@ -28,7 +29,7 @@ use crate::compile::{
 };
 use crate::diagnostics::OriginMap;
 use crate::error::PlanServiceResult;
-use crate::execute::{BuiltExecutionPlan, optimize_physical_plan};
+use crate::execute::BuiltExecutionPlan;
 use crate::operation::PlanningOperation;
 
 /// Renders human-readable `EXPLAIN` output for a `PlanGraph` within `op`.
@@ -110,7 +111,8 @@ pub async fn explain_graph_with_operation_and_metrics(
         target_output_schema.as_ref(),
         mode,
         Some(&obs),
-    )?;
+    )
+    .await?;
     Ok((output, observed.metrics))
 }
 
@@ -141,11 +143,15 @@ pub(crate) async fn build_compiled_explain_execution_plan(
         target_output_schema.as_ref(),
         mode,
         compiled.observations(),
-    )?;
+    )
+    .await?;
     let schema = Arc::new(Schema::new(vec![Field::new("plan", DataType::Utf8, false)]));
-    let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![text]))])
-        .map_err(PlanBackendError::from)?;
-    let exec = context.read_batch(batch)?.create_physical_plan().await?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(StringArray::from(vec![text]))],
+    )
+    .map_err(PlanBackendError::from)?;
+    let exec = MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
     Ok(BuiltExecutionPlan {
         plan: exec,
         placement: compiled.plan.root_placement(),
@@ -167,7 +173,7 @@ pub(crate) fn format_root_tree(graph: &PlanGraph, root: PlanRoot) -> String {
 
 /// Shared explain text renderer used by every entry point (`explain_graph_with_operation`,
 /// direct `build_graph_with_operation`, `compile -> build`, and `analyze -> optimize -> build`).
-fn render_explain_text(
+async fn render_explain_text(
     context: &SessionContext,
     compiled: &CompiledPlan,
     target: PlanRoot,
@@ -177,27 +183,17 @@ fn render_explain_text(
     mode: ExplainMode,
     observations: Option<&ExplainObservations>,
 ) -> PlanServiceResult<String> {
-    let state = context.state();
-    let backend_rule_names: Vec<String> = if matches!(mode, ExplainMode::Verbose) {
-        if raw_execution_plan.is::<LakeProcedureExec>() {
-            Vec::new()
-        } else {
-            state
-                .physical_optimizers()
-                .iter()
-                .map(|rule| rule.name().to_string())
-                .collect()
-        }
-    } else {
-        Vec::new()
-    };
-    let execution_plan = optimize_physical_plan(raw_execution_plan, &state)?;
     let execution_plan = finalize_execution_plan_output(
         &compiled.plan,
         target_output_schema,
-        execution_plan,
+        raw_execution_plan,
         exit_schema.as_deref(),
     )?;
+    if mode == ExplainMode::Analyze {
+        let _ = collect(Arc::clone(&execution_plan), context.task_ctx())
+            .await
+            .map_err(PlanBackendError::from)?;
+    }
     let physical_display = displayable(execution_plan.as_ref())
         .indent(true)
         .to_string();
@@ -226,10 +222,27 @@ fn render_explain_text(
                 let _ = write!(output, "{distributed}");
             }
         }
-        ExplainMode::Extended
-        | ExplainMode::Cost
-        | ExplainMode::Formatted
-        | ExplainMode::Analyze => {
+        ExplainMode::Cost => {
+            let physical_with_stats = DisplayableExecutionPlan::new(execution_plan.as_ref())
+                .set_show_statistics(true)
+                .indent(true)
+                .to_string();
+            let _ = writeln!(output, "== Optimized Physical Unified Plan ==");
+            let _ = write!(output, "{target_tree}");
+            let _ = writeln!(output, "\n== Physical Plan ==");
+            let _ = write!(output, "{physical_with_stats}");
+        }
+        ExplainMode::Analyze => {
+            let physical_with_metrics =
+                DisplayableExecutionPlan::with_metrics(execution_plan.as_ref())
+                    .set_show_statistics(true)
+                    .set_show_schema(true)
+                    .indent(true)
+                    .to_string();
+            let _ = writeln!(output, "== Physical Plan ==");
+            let _ = write!(output, "{physical_with_metrics}");
+        }
+        ExplainMode::Extended | ExplainMode::Formatted => {
             let analyzed_display = observations
                 .and_then(|o| o.analyzed_graph.as_deref())
                 .unwrap_or(target_tree.as_str());
@@ -259,14 +272,6 @@ fn render_explain_text(
             let _ = write!(output, "{analyzed_display}");
             let _ = writeln!(output, "\n== Optimized Physical Unified Plan ==");
             let _ = write!(output, "{target_tree}");
-            let _ = writeln!(output, "\n== Backend Physical Optimization ==");
-            if backend_rule_names.is_empty() {
-                let _ = writeln!(output, "(none)");
-            } else {
-                for rule_name in &backend_rule_names {
-                    let _ = writeln!(output, "  backend: {rule_name}");
-                }
-            }
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
         }
@@ -482,6 +487,15 @@ fn format_relation(graph: &PlanGraph, relation_id: RelationId, depth: usize, out
                 output,
                 "{indent}FragmentInput[{}] -> [{columns}]",
                 input_id.0
+            );
+        }
+        RelationKind::SharedCteRef(cte) => {
+            let name =
+                require_symbol(graph.symbols(), cte.name).unwrap_or_else(|_| "?".to_string());
+            let _ = writeln!(
+                output,
+                "{indent}SharedCteRef[{name}#{}, body={}] -> [{columns}]",
+                cte.id.0, cte.body.0
             );
         }
         other => {

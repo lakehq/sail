@@ -7,13 +7,14 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CallArgument, ColumnReference, DataType, DataTypeId, Deferred, ExpressionId, ExpressionKind,
-    Field, Origin, PlanGraph, PlanRoot, Project, Relation, RelationId, RelationKind,
-    RelationSchema, SelectItem, SymbolId, SymbolTable, UnresolvedColumn,
+    Field, Metadata, Origin, PlanGraph, PlanRoot, Project, Relation, RelationId, RelationKind,
+    RelationSchema, SeededRandomColumn, SelectItem, SymbolId, SymbolTable, UnresolvedColumn,
 };
 
 use crate::analysis::desugar::generator::expr_is_map_producing;
 use crate::analysis::desugar::helpers::{
-    contains_symbol, derive_expression_name, extract_call_name_symbol, extract_utf8_literal_symbol,
+    contains_symbol, contains_usize, derive_expression_name, extract_call_name_symbol,
+    extract_function_syntax_output_fields, extract_utf8_literal_symbol,
     make_indexed_unresolved_col,
 };
 
@@ -24,8 +25,12 @@ pub(crate) struct ScopedColumn {
     pub(crate) plan_ids: Vec<i64>,
     pub(crate) data_type: Option<DataTypeId>,
     pub(crate) hidden_metadata: bool,
+    pub(crate) through_projection: bool,
+    pub(crate) bound_for_outer: bool,
     pub(crate) hidden_using_key: bool,
     pub(crate) origin: Option<(RelationId, u32)>,
+    pub(crate) from_unrenewed_cte: bool,
+    pub(crate) recovery_depth: usize,
 }
 
 impl ScopedColumn {
@@ -36,13 +41,21 @@ impl ScopedColumn {
             plan_ids: Vec::new(),
             data_type: None,
             hidden_metadata: false,
+            through_projection: false,
+            bound_for_outer: false,
             hidden_using_key: false,
             origin: None,
+            from_unrenewed_cte: false,
+            recovery_depth: 0,
         }
     }
 
     pub(crate) fn is_hidden(&self) -> bool {
         self.hidden_metadata || self.hidden_using_key
+    }
+
+    pub(crate) fn is_outer_accessible(&self) -> bool {
+        !self.hidden_metadata || !self.through_projection || self.bound_for_outer
     }
 
     pub(crate) fn has_plan_id(&self, plan_id: i64) -> bool {
@@ -76,14 +89,20 @@ impl ScopeInfo {
     ) -> Self {
         let mut columns = Vec::with_capacity(fields.len());
         for field in fields {
+            let (hidden_metadata, through_projection, bound_for_outer) =
+                field_hidden_metadata_flags(graph, field);
             columns.push(ScopedColumn {
                 name: field.name,
                 qualifier: qualifier.clone(),
                 plan_ids: Vec::new(),
                 data_type: Some(field.data_type),
-                hidden_metadata: field_is_hidden_metadata(graph, field),
+                hidden_metadata,
+                through_projection,
+                bound_for_outer,
                 hidden_using_key: false,
                 origin: None,
+                from_unrenewed_cte: false,
+                recovery_depth: 0,
             });
         }
         Self {
@@ -111,6 +130,8 @@ impl ScopeInfo {
             if i < self.columns.len() {
                 column.data_type = self.columns[i].data_type;
                 column.hidden_metadata = self.columns[i].hidden_metadata;
+                column.through_projection = self.columns[i].through_projection;
+                column.bound_for_outer = self.columns[i].bound_for_outer;
             }
             columns.push(column);
             i += 1;
@@ -140,8 +161,12 @@ impl ScopeInfo {
                 plan_ids: column.plan_ids.clone(),
                 data_type: column.data_type,
                 hidden_metadata: column.hidden_metadata,
+                through_projection: column.through_projection,
+                bound_for_outer: column.bound_for_outer,
                 hidden_using_key: column.hidden_using_key,
                 origin: column.origin,
+                from_unrenewed_cte: column.from_unrenewed_cte,
+                recovery_depth: column.recovery_depth,
             });
         }
         Self {
@@ -163,8 +188,12 @@ impl ScopeInfo {
                 plan_ids,
                 data_type: column.data_type,
                 hidden_metadata: column.hidden_metadata,
+                through_projection: column.through_projection,
+                bound_for_outer: column.bound_for_outer,
                 hidden_using_key: column.hidden_using_key,
                 origin: column.origin,
+                from_unrenewed_cte: false,
+                recovery_depth: column.recovery_depth,
             });
         }
         Self {
@@ -222,14 +251,20 @@ pub(crate) fn scope_from_deferred_schema(
 fn scope_from_relation_schema(graph: &PlanGraph, schema: &RelationSchema) -> ScopeInfo {
     let mut columns = Vec::with_capacity(schema.attributes.len());
     for attribute in &schema.attributes {
+        let (hidden_metadata, through_projection, bound_for_outer) =
+            field_hidden_metadata_flags(graph, &attribute.field);
         columns.push(ScopedColumn {
             name: attribute.field.name,
             qualifier: Vec::new(),
             plan_ids: Vec::new(),
             data_type: Some(attribute.field.data_type),
-            hidden_metadata: field_is_hidden_metadata(graph, &attribute.field),
+            hidden_metadata,
+            through_projection,
+            bound_for_outer,
             hidden_using_key: false,
             origin: None,
+            from_unrenewed_cte: false,
+            recovery_depth: 0,
         });
     }
     ScopeInfo {
@@ -245,16 +280,20 @@ fn is_hidden_metadata_key(graph: &PlanGraph, key: SymbolId) -> bool {
     }
 }
 
-fn field_is_hidden_metadata(graph: &PlanGraph, field: &Field) -> bool {
+fn field_hidden_metadata_flags(graph: &PlanGraph, field: &Field) -> (bool, bool, bool) {
     let mut i = 0usize;
     while i < field.metadata.entries.len() {
-        let key = field.metadata.entries[i].key;
-        if is_hidden_metadata_key(graph, key) {
-            return true;
+        let entry = &field.metadata.entries[i];
+        if is_hidden_metadata_key(graph, entry.key) {
+            return match graph.symbols().get(entry.value) {
+                Some("project") => (true, true, false),
+                Some("project_bound") => (true, true, true),
+                _ => (true, false, true),
+            };
         }
         i += 1;
     }
-    false
+    (false, false, false)
 }
 
 pub(crate) fn collect_plan_root_relations(graph: &PlanGraph) -> Vec<RelationId> {
@@ -426,22 +465,336 @@ pub(crate) fn shadow_hidden_metadata_by_aliases(
     case_sensitive: bool,
 ) -> ScopeInfo {
     let mut columns = Vec::with_capacity(scope.columns.len());
-    for column in &scope.columns {
-        if column.hidden_metadata && contains_symbol(graph, aliases, column.name, case_sensitive) {
+    let mut i = 0usize;
+    while i < scope.columns.len() {
+        let column = &scope.columns[i];
+        let is_file_metadata_struct = symbol_is_metadata_name(graph, column.name);
+        if column.hidden_metadata
+            && is_file_metadata_struct
+            && contains_symbol(graph, aliases, column.name, case_sensitive)
+        {
             let mut shadowed = column.clone();
-            // Keep slot count aligned with the input schema while preventing name matches.
+            // Keep slot count and qualifier aligned while preventing unqualified name matches
+            // so lateral aliases shadow unqualified `_metadata` without breaking `t._metadata`.
             shadowed.hidden_using_key = true;
-            shadowed.qualifier = Vec::new();
-            shadowed.plan_ids = Vec::new();
             columns.push(shadowed);
         } else {
             columns.push(column.clone());
         }
+        i += 1;
     }
     ScopeInfo {
         columns,
         transparent_parent: scope.transparent_parent,
     }
+}
+
+fn symbol_is_metadata_name(graph: &PlanGraph, sym: SymbolId) -> bool {
+    let Some(s) = graph.symbols().get(sym) else {
+        return false;
+    };
+    s.eq_ignore_ascii_case("_metadata")
+}
+
+pub(crate) fn update_shared_cte_scope_columns(
+    id: RelationId,
+    renewed: bool,
+    body_scope: &mut ScopeInfo,
+) {
+    let orig_columns = if renewed {
+        body_scope.columns.clone()
+    } else {
+        Vec::new()
+    };
+    let mut col_i = 0usize;
+    while col_i < body_scope.columns.len() {
+        if renewed {
+            body_scope.columns[col_i].plan_ids.clear();
+            body_scope.columns[col_i].from_unrenewed_cte = false;
+            let first_pos = match orig_columns[col_i].origin {
+                Some(orig) => find_first_origin_index(orig_columns.as_slice(), orig),
+                None => col_i,
+            };
+            body_scope.columns[col_i].origin = Some((id, first_pos as u32));
+        } else if !body_scope.columns[col_i].plan_ids.is_empty() {
+            body_scope.columns[col_i].from_unrenewed_cte = true;
+        }
+        col_i += 1;
+    }
+}
+
+fn infer_values_col_type(
+    graph: &mut PlanGraph,
+    rows: &[Vec<ExpressionId>],
+    col_idx: usize,
+    empty_scope: &ScopeInfo,
+    case_sensitive: bool,
+) -> PlanResult<Option<DataTypeId>> {
+    let mut row_idx = 0usize;
+    while row_idx < rows.len() {
+        if col_idx < rows[row_idx].len() {
+            let cell = rows[row_idx][col_idx];
+            if let Some(dt) = infer_struct_shape_data_type(graph, cell)? {
+                return Ok(Some(dt));
+            }
+            if expr_is_map_producing(graph, cell, empty_scope, case_sensitive) {
+                return Ok(Some(build_placeholder_map_type(graph)?));
+            }
+        }
+        row_idx += 1;
+    }
+    Ok(None)
+}
+
+pub(crate) fn populate_values_scope_types(
+    graph: &mut PlanGraph,
+    rows: &[Vec<ExpressionId>],
+    scope: &mut ScopeInfo,
+    empty_scope: &ScopeInfo,
+    case_sensitive: bool,
+) -> PlanResult<()> {
+    let mut col_idx = 0usize;
+    while col_idx < scope.columns.len() {
+        scope.columns[col_idx].data_type =
+            infer_values_col_type(graph, rows, col_idx, empty_scope, case_sensitive)?;
+        col_idx += 1;
+    }
+    Ok(())
+}
+
+pub(crate) fn append_seeded_random_scope_columns(
+    input_scope: &mut ScopeInfo,
+    columns: &[SeededRandomColumn],
+) {
+    let mut i = 0usize;
+    while i < columns.len() {
+        input_scope
+            .columns
+            .push(ScopedColumn::plain(columns[i].name));
+        i += 1;
+    }
+}
+
+pub(crate) fn scope_has_through_projection_metadata(scope: &ScopeInfo) -> bool {
+    let mut i = 0usize;
+    while i < scope.columns.len() {
+        if scope.columns[i].hidden_metadata && scope.columns[i].through_projection {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn collect_direct_resolved_indices_no_subqueries(
+    graph: &PlanGraph,
+    roots: &[ExpressionId],
+    out: &mut Vec<usize>,
+) {
+    let mut stack = roots.to_vec();
+    let mut visited = vec![false; graph.expressions().len()];
+    while let Some(id) = stack.pop() {
+        let idx = id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+                if let Some(col_idx) = u.resolved_index
+                    && !contains_usize(out.as_slice(), col_idx)
+                {
+                    out.push(col_idx);
+                }
+            }
+            ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => {}
+            ExpressionKind::InSubquery { expression, .. } => {
+                stack.push(*expression);
+            }
+            _ => expr.push_children(&mut stack),
+        }
+    }
+}
+
+pub(crate) fn mark_bound_through_projection_metadata_in_scope(
+    graph: &PlanGraph,
+    scope: &mut ScopeInfo,
+    roots: &[ExpressionId],
+) {
+    if !scope_has_through_projection_metadata(scope) {
+        return;
+    }
+    let mut used = Vec::new();
+    collect_direct_resolved_indices_no_subqueries(graph, roots, &mut used);
+    let mut i = 0usize;
+    while i < scope.columns.len() {
+        if scope.columns[i].hidden_metadata
+            && scope.columns[i].through_projection
+            && contains_usize(used.as_slice(), i)
+        {
+            scope.columns[i].bound_for_outer = true;
+        }
+        i += 1;
+    }
+}
+
+pub(crate) fn strip_hidden_metadata_on_explicit_project_items(
+    graph: &mut PlanGraph,
+    items: &mut [SelectItem],
+    input_scope: &ScopeInfo,
+) {
+    if !scope_has_hidden_metadata(input_scope) {
+        return;
+    }
+    let mut i = 0usize;
+    while i < items.len() {
+        if let SelectItem::Expression {
+            expression,
+            metadata,
+            ..
+        } = &mut items[i]
+            && metadata.is_none()
+            && let Some(expr) = graph.expression(*expression)
+            && let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind
+            && let Some(col_idx) = u.resolved_index
+            && col_idx < input_scope.columns.len()
+            && input_scope.columns[col_idx].hidden_metadata
+        {
+            *metadata = Some(Metadata::empty());
+        }
+        i += 1;
+    }
+}
+
+fn scope_has_connector_metadata(columns: &[ScopedColumn]) -> bool {
+    let mut i = 0usize;
+    while i < columns.len() {
+        if columns[i].hidden_metadata && !columns[i].through_projection {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn build_non_connector_metadata_projection(
+    graph: &mut PlanGraph,
+    columns: &[ScopedColumn],
+    origin: Origin,
+) -> PlanResult<(Vec<SelectItem>, Vec<ScopedColumn>)> {
+    let mut items = Vec::with_capacity(columns.len());
+    let mut kept_cols = Vec::with_capacity(columns.len());
+    let mut ci = 0usize;
+    while ci < columns.len() {
+        let col = &columns[ci];
+        if !(col.hidden_metadata && !col.through_projection) {
+            let expr = make_indexed_unresolved_col(graph, col.name, ci, origin)?;
+            items.push(SelectItem::Expression {
+                expression: expr,
+                alias: None,
+                metadata: None,
+            });
+            kept_cols.push(col.clone());
+        }
+        ci += 1;
+    }
+    Ok((items, kept_cols))
+}
+
+pub(crate) fn strip_connector_metadata_from_relation(
+    graph: &mut PlanGraph,
+    rel: RelationId,
+    scope: ScopeInfo,
+    origin: Origin,
+) -> PlanResult<(RelationId, ScopeInfo)> {
+    if !scope_has_connector_metadata(scope.columns.as_slice()) {
+        return Ok((rel, scope));
+    }
+    let (items, kept_cols) =
+        build_non_connector_metadata_projection(graph, scope.columns.as_slice(), origin)?;
+    let projected = graph.add_relation_detached(Relation::new(
+        RelationKind::Project(Project { input: rel, items }),
+        origin,
+    ))?;
+    Ok((
+        projected,
+        ScopeInfo {
+            columns: kept_cols,
+            transparent_parent: scope.transparent_parent,
+        },
+    ))
+}
+
+fn collect_select_item_expressions(items: &[SelectItem]) -> Vec<ExpressionId> {
+    let mut exprs = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        if let SelectItem::Expression { expression, .. } = &items[i] {
+            exprs.push(*expression);
+        }
+        i += 1;
+    }
+    exprs
+}
+
+pub(crate) fn carry_through_projection_metadata(
+    graph: &mut PlanGraph,
+    input_scope: &ScopeInfo,
+    desugared: &mut Vec<SelectItem>,
+    out_scope: &mut ScopeInfo,
+    origin: Origin,
+) -> PlanResult<()> {
+    let visible_exprs = collect_select_item_expressions(desugared.as_slice());
+    let mut bound_indices = Vec::new();
+    collect_direct_resolved_indices_no_subqueries(
+        graph,
+        visible_exprs.as_slice(),
+        &mut bound_indices,
+    );
+    let mut ci = 0usize;
+    while ci < input_scope.columns.len() {
+        let col = &input_scope.columns[ci];
+        if col.hidden_metadata && col.through_projection {
+            let pass_expr = make_indexed_unresolved_col(graph, col.name, ci, origin)?;
+            desugared.push(SelectItem::Expression {
+                expression: pass_expr,
+                alias: None,
+                metadata: None,
+            });
+            let mut carried = col.clone();
+            if contains_usize(bound_indices.as_slice(), ci) {
+                carried.bound_for_outer = true;
+            }
+            out_scope.columns.push(carried);
+        }
+        ci += 1;
+    }
+    Ok(())
+}
+
+pub(crate) fn strip_hidden_columns_from_subquery_root(
+    graph: &mut PlanGraph,
+    orig_subquery: RelationId,
+    mapped_subquery: RelationId,
+    scopes: &[Option<ScopeInfo>],
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    let idx = orig_subquery.0 as usize;
+    if idx >= scopes.len() {
+        return Ok(mapped_subquery);
+    }
+    let Some(scope) = &scopes[idx] else {
+        return Ok(mapped_subquery);
+    };
+    let scope = scope.clone();
+    if !scope_has_hidden_columns(&scope) {
+        return Ok(mapped_subquery);
+    }
+    let (stripped, _) = strip_hidden_columns_from_relation(graph, mapped_subquery, scope, origin)?;
+    Ok(stripped)
 }
 
 pub(crate) fn stamp_default_column_origins(scope: &mut ScopeInfo, relation_id: RelationId) {
@@ -454,7 +807,10 @@ pub(crate) fn stamp_default_column_origins(scope: &mut ScopeInfo, relation_id: R
     }
 }
 
-fn column_origin_matches(origin: Option<(RelationId, u32)>, target: (RelationId, u32)) -> bool {
+pub(crate) fn column_origin_matches(
+    origin: Option<(RelationId, u32)>,
+    target: (RelationId, u32),
+) -> bool {
     match origin {
         Some((relation_id, position)) => relation_id.0 == target.0.0 && position == target.1,
         None => false,
@@ -540,7 +896,7 @@ pub(crate) fn column_matches_target(
     )
 }
 
-fn qualifier_matches_suffix(
+pub(crate) fn qualifier_matches_suffix(
     graph: &PlanGraph,
     column_qualifier: &[SymbolId],
     target_qualifier: &[SymbolId],
@@ -714,25 +1070,140 @@ fn scope_contains_str_name(
     false
 }
 
+pub(crate) fn scope_has_matching_visible_column_in_prefix(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    prefix_len: usize,
+    unresolved: &UnresolvedColumn,
+    case_sensitive: bool,
+) -> bool {
+    let mut i = 0usize;
+    while i < prefix_len && i < scope.columns.len() {
+        let col = &scope.columns[i];
+        if !col.hidden_metadata
+            && column_matches_target(
+                graph,
+                col,
+                unresolved.qualifier.as_slice(),
+                unresolved.plan_id,
+                case_sensitive,
+            )
+            && graph
+                .symbols()
+                .matches(col.name, unresolved.name, case_sensitive)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn scope_has_matching_non_using_visible_column_in_prefix(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    prefix_len: usize,
+    unresolved: &UnresolvedColumn,
+    case_sensitive: bool,
+) -> bool {
+    let mut i = 0usize;
+    while i < prefix_len && i < scope.columns.len() {
+        let col = &scope.columns[i];
+        if !col.hidden_metadata
+            && !col.hidden_using_key
+            && column_matches_target(
+                graph,
+                col,
+                unresolved.qualifier.as_slice(),
+                unresolved.plan_id,
+                case_sensitive,
+            )
+            && graph
+                .symbols()
+                .matches(col.name, unresolved.name, case_sensitive)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn column_matches_unresolved_visibility(
+    col: &ScopedColumn,
+    is_metadata_column: bool,
+    prefer_visible_only: bool,
+) -> bool {
+    if is_metadata_column {
+        col.hidden_metadata
+    } else if prefer_visible_only {
+        !col.hidden_metadata
+    } else {
+        true
+    }
+}
+
+fn contains_origin(origins: &[(RelationId, u32)], target: (RelationId, u32)) -> bool {
+    let mut i = 0usize;
+    while i < origins.len() {
+        if origins[i] == target {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn count_matching_columns_in_scope(
     graph: &PlanGraph,
     scope: &ScopeInfo,
     unresolved: &UnresolvedColumn,
     case_sensitive: bool,
 ) -> usize {
-    let mut count = 0usize;
-    for column in &scope.columns {
-        if column_matches_target(
+    let prefer_non_using_visible = !unresolved.is_metadata_column
+        && scope_has_matching_non_using_visible_column_in_prefix(
             graph,
-            column,
-            unresolved.qualifier.as_slice(),
-            unresolved.plan_id,
+            scope,
+            scope.columns.len(),
+            unresolved,
             case_sensitive,
-        ) && graph
-            .symbols()
-            .matches(column.name, unresolved.name, case_sensitive)
+        );
+    let prefer_visible_only = !unresolved.is_metadata_column
+        && scope_has_matching_visible_column_in_prefix(
+            graph,
+            scope,
+            scope.columns.len(),
+            unresolved,
+            case_sensitive,
+        );
+    let mut count = 0usize;
+    let mut seen_origins: Vec<(RelationId, u32)> = Vec::new();
+    for column in &scope.columns {
+        if (!prefer_non_using_visible || !column.hidden_using_key)
+            && column_matches_unresolved_visibility(
+                column,
+                unresolved.is_metadata_column,
+                prefer_visible_only,
+            )
+            && column_matches_target(
+                graph,
+                column,
+                unresolved.qualifier.as_slice(),
+                unresolved.plan_id,
+                case_sensitive,
+            )
+            && graph
+                .symbols()
+                .matches(column.name, unresolved.name, case_sensitive)
         {
-            count += 1;
+            if let Some(orig) = column.origin {
+                if !contains_origin(seen_origins.as_slice(), orig) {
+                    seen_origins.push(orig);
+                    count += 1;
+                }
+            } else {
+                count += 1;
+            }
         }
     }
     count
@@ -744,8 +1215,20 @@ pub(crate) fn find_first_matching_column_in_scope(
     unresolved: &UnresolvedColumn,
     case_sensitive: bool,
 ) -> Option<usize> {
+    let prefer_visible_only = !unresolved.is_metadata_column
+        && scope_has_matching_visible_column_in_prefix(
+            graph,
+            scope,
+            scope.columns.len(),
+            unresolved,
+            case_sensitive,
+        );
     for (i, column) in scope.columns.iter().enumerate() {
-        if column_matches_target(
+        if column_matches_unresolved_visibility(
+            column,
+            unresolved.is_metadata_column,
+            prefer_visible_only,
+        ) && column_matches_target(
             graph,
             column,
             unresolved.qualifier.as_slice(),
@@ -767,21 +1250,44 @@ pub(crate) fn find_same_origin_matching_column_in_scope(
     unresolved: &UnresolvedColumn,
     case_sensitive: bool,
 ) -> Option<usize> {
+    let prefer_non_using_visible = !unresolved.is_metadata_column
+        && scope_has_matching_non_using_visible_column_in_prefix(
+            graph,
+            scope,
+            scope.columns.len(),
+            unresolved,
+            case_sensitive,
+        );
+    let prefer_visible_only = !unresolved.is_metadata_column
+        && scope_has_matching_visible_column_in_prefix(
+            graph,
+            scope,
+            scope.columns.len(),
+            unresolved,
+            case_sensitive,
+        );
     let mut first_index = None;
     let mut expected_origin = None;
     let mut all_same = true;
     let mut i = 0usize;
     while i < scope.columns.len() && all_same {
         let column = &scope.columns[i];
-        if column_matches_target(
-            graph,
-            column,
-            unresolved.qualifier.as_slice(),
-            unresolved.plan_id,
-            case_sensitive,
-        ) && graph
-            .symbols()
-            .matches(column.name, unresolved.name, case_sensitive)
+        if (!prefer_non_using_visible || !column.hidden_using_key)
+            && column_matches_unresolved_visibility(
+                column,
+                unresolved.is_metadata_column,
+                prefer_visible_only,
+            )
+            && column_matches_target(
+                graph,
+                column,
+                unresolved.qualifier.as_slice(),
+                unresolved.plan_id,
+                case_sensitive,
+            )
+            && graph
+                .symbols()
+                .matches(column.name, unresolved.name, case_sensitive)
         {
             match (expected_origin, column.origin) {
                 (None, Some(column_origin)) => {
@@ -806,20 +1312,43 @@ pub(crate) fn find_unique_matching_column_in_prefix(
     unresolved: &UnresolvedColumn,
     case_sensitive: bool,
 ) -> Option<usize> {
+    let prefer_non_using_visible = !unresolved.is_metadata_column
+        && scope_has_matching_non_using_visible_column_in_prefix(
+            graph,
+            scope,
+            prefix_len,
+            unresolved,
+            case_sensitive,
+        );
+    let prefer_visible_only = !unresolved.is_metadata_column
+        && scope_has_matching_visible_column_in_prefix(
+            graph,
+            scope,
+            prefix_len,
+            unresolved,
+            case_sensitive,
+        );
     let mut found = None;
     let mut count = 0usize;
     let mut i = 0usize;
     while i < prefix_len && i < scope.columns.len() {
         let column = &scope.columns[i];
-        if column_matches_target(
-            graph,
-            column,
-            unresolved.qualifier.as_slice(),
-            unresolved.plan_id,
-            case_sensitive,
-        ) && graph
-            .symbols()
-            .matches(column.name, unresolved.name, case_sensitive)
+        if (!prefer_non_using_visible || !column.hidden_using_key)
+            && column_matches_unresolved_visibility(
+                column,
+                unresolved.is_metadata_column,
+                prefer_visible_only,
+            )
+            && column_matches_target(
+                graph,
+                column,
+                unresolved.qualifier.as_slice(),
+                unresolved.plan_id,
+                case_sensitive,
+            )
+            && graph
+                .symbols()
+                .matches(column.name, unresolved.name, case_sensitive)
         {
             count += 1;
             if count == 1 {
@@ -969,7 +1498,7 @@ fn build_placeholder_map_type(graph: &mut PlanGraph) -> PlanResult<DataTypeId> {
     })
 }
 
-fn infer_struct_shape_data_type(
+pub(crate) fn infer_struct_shape_data_type(
     graph: &mut PlanGraph,
     expr_id: ExpressionId,
 ) -> PlanResult<Option<DataTypeId>> {
@@ -1012,6 +1541,10 @@ fn infer_direct_struct_data_type(
         return Ok(Some(data_type));
     }
     if let Some(data_type) = extract_literal_or_cast_data_type(graph, expr_id) {
+        return Ok(Some(data_type));
+    }
+    if let Some(names) = extract_function_syntax_output_fields(graph, expr_id) {
+        let data_type = build_placeholder_struct_type(graph, names.as_slice())?;
         return Ok(Some(data_type));
     }
     let Some(is_struct) = classify_struct_constructor(graph, expr_id) else {

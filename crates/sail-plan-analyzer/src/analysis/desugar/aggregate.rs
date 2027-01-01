@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::error::PlanResult;
@@ -16,7 +17,7 @@ use sail_plan_core::rewrite::{
 
 use crate::analysis::desugar::DesugarPlanRelationRewriter;
 use crate::analysis::desugar::generator::{
-    ProjectGeneratorsInput, extract_generators_from_project,
+    ProjectGeneratorsInput, extract_generators_from_project, is_generator_call,
 };
 use crate::analysis::desugar::grouping::{
     HavingAliasContext, build_grouping_passthrough_items, build_grouping_scoped_column,
@@ -25,16 +26,20 @@ use crate::analysis::desugar::grouping::{
     substitute_having_select_aliases,
 };
 use crate::analysis::desugar::helpers::{
-    collect_derived_names, contains_expression_id, derive_expression_name, make_unresolved_col,
-    push_usize_decimal, select_item_expr, unwrap_top_alias,
+    build_passthrough_items_by_index, collect_derived_names, contains_expression_id,
+    derive_expression_name, desugar_exprs_equal, make_indexed_unresolved_col, make_unresolved_col,
+    push_usize_decimal, select_item_expr, unwrap_desugar_cast_column_name, unwrap_top_alias,
 };
 use crate::analysis::desugar::partition::{
     PartitionOpKind, extract_partition_ops_from_aggregate, extract_partition_ops_from_expr,
     extract_partition_ops_from_project, replace_existing_partition_ops,
 };
-use crate::analysis::desugar::scope::{ScopeInfo, ScopedColumn, require_scope};
+use crate::analysis::desugar::recovery::collect_raw_unresolved_columns;
+use crate::analysis::desugar::scope::{
+    ScopeInfo, ScopedColumn, require_scope, scope_has_unqualified_col,
+};
 use crate::analysis::desugar::wildcard::{
-    ExpandedSelectItems, WildcardSpec, extract_wildcard_qualifier,
+    ExpandedSelectItems, WildcardSpec, extract_wildcard_with_options,
 };
 use crate::analysis::desugar::window::{
     collect_window_function_ids, extract_window_generators_from_aggregate,
@@ -221,11 +226,25 @@ impl DesugarPlanRelationRewriter {
             &input_scope,
             origin,
         )?;
+        let (input, grouping, aggregate_expressions) = if self.group_by_aliases {
+            materialize_lateral_grouping_aliases(
+                graph,
+                input,
+                &input_scope,
+                grouping,
+                desugared_aggregates.expressions,
+                desugared_aggregates.explicit_aliases.as_slice(),
+                self.case_sensitive,
+                origin,
+            )?
+        } else {
+            (input, grouping, desugared_aggregates.expressions)
+        };
         let partition_ops = extract_partition_ops_from_aggregate(
             graph,
             input,
             grouping,
-            desugared_aggregates.expressions,
+            aggregate_expressions,
             origin,
         )?;
         let window_generators = extract_window_generators_from_aggregate(
@@ -332,6 +351,8 @@ impl DesugarPlanRelationRewriter {
             having_context,
             &mut extracted.pure_aggregates,
         )?;
+        let agg_base_col_count =
+            spec.flat_grouping.len() + extracted.pure_aggregates.expressions.len();
         let aggregate_id = graph.add_relation_detached(Relation::new(
             RelationKind::Aggregate(Aggregate {
                 input: spec.input,
@@ -341,6 +362,7 @@ impl DesugarPlanRelationRewriter {
                 having: None,
                 with_grouping_expressions: true,
                 mode: spec.mode,
+                limit: None,
                 slot_mapping: None,
             }),
             spec.origin,
@@ -350,6 +372,7 @@ impl DesugarPlanRelationRewriter {
         let (windowed, project_items, output_names) = finish_mixed_aggregate_projection(
             graph,
             filtered,
+            agg_base_col_count,
             project_items,
             output_names,
             self.case_sensitive,
@@ -439,12 +462,17 @@ impl DesugarPlanRelationRewriter {
         for (i, &expr) in expressions.iter().enumerate() {
             let (inner, alias, _) = unwrap_top_alias(graph, expr)?;
             if alias.is_none()
-                && let Some(qualifier) = extract_wildcard_qualifier(graph, inner)
+                && let Some((qualifier, wildcard_opts)) =
+                    extract_wildcard_with_options(graph, inner)
             {
+                let opts = match wildcard_opts {
+                    Some(o) => o,
+                    None => empty_options.clone(),
+                };
                 let spec = WildcardSpec {
                     qualifier: qualifier.as_slice(),
                     plan_id: None,
-                    options: &empty_options,
+                    options: &opts,
                     origin,
                 };
                 let expanded = self.expand_wildcard(graph, spec, scope)?;
@@ -491,6 +519,7 @@ pub(crate) fn extract_global_aggregates_from_project(
             having: None,
             with_grouping_expressions: false,
             mode: AggregateMode::Single,
+            limit: None,
             slot_mapping: None,
         }),
         origin,
@@ -589,6 +618,7 @@ fn desugar_aggregate_bare(
             having: None,
             with_grouping_expressions: true,
             mode: spec.mode,
+            limit: None,
             slot_mapping: None,
         }),
         spec.origin,
@@ -648,7 +678,7 @@ fn extract_mixed_aggregate_items(
         let item_alias = match explicit {
             Some(a) => Some(a),
             None => {
-                if has_agg {
+                if has_agg || unwrap_desugar_cast_column_name(graph, expr).is_some() {
                     Some(fallback_name)
                 } else {
                     None
@@ -673,6 +703,7 @@ fn extract_mixed_aggregate_items(
 fn finish_mixed_aggregate_projection(
     graph: &mut PlanGraph,
     filtered: RelationId,
+    agg_base_col_count: usize,
     project_items: Vec<SelectItem>,
     output_names: Vec<SymbolId>,
     case_sensitive: bool,
@@ -688,6 +719,17 @@ fn finish_mixed_aggregate_projection(
         case_sensitive,
         origin,
     )?;
+    let (windowed, project_items) = if windowed == filtered {
+        materialize_aggregate_siblings_below_generator(
+            graph,
+            windowed,
+            agg_base_col_count,
+            project_items,
+            origin,
+        )?
+    } else {
+        (windowed, project_items)
+    };
     let (windowed, project_items, output_names) = extract_generators_from_project(
         graph,
         ProjectGeneratorsInput {
@@ -703,6 +745,680 @@ fn finish_mixed_aggregate_projection(
     let (windowed, project_items) =
         extract_partition_ops_from_project(graph, windowed, project_items, origin)?;
     Ok((windowed, project_items, output_names))
+}
+
+fn select_item_contains_generator(graph: &PlanGraph, item: &SelectItem) -> bool {
+    let SelectItem::Expression { expression, .. } = item else {
+        return false;
+    };
+    let mut stack = vec![*expression];
+    let mut steps = 0usize;
+    let limit = graph.expressions().len().saturating_add(16);
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        if is_generator_call(graph, id) {
+            return true;
+        }
+        if let Some(expr) = graph.expression(id) {
+            expr.push_children(&mut stack);
+        }
+    }
+    false
+}
+
+fn expr_contains_function_call(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    let limit = graph.expressions().len().saturating_add(16);
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        if let Some(expr) = graph.expression(id) {
+            if matches!(expr.kind, ExpressionKind::FunctionCall(_)) {
+                return true;
+            }
+            expr.push_children(&mut stack);
+        }
+    }
+    false
+}
+
+fn select_item_is_sibling_call(graph: &PlanGraph, item: &SelectItem) -> bool {
+    let SelectItem::Expression { expression, .. } = item else {
+        return false;
+    };
+    expr_contains_function_call(graph, *expression)
+}
+
+fn has_generator_and_sibling_call(graph: &PlanGraph, proj_items: &[SelectItem]) -> bool {
+    let mut has_generator = false;
+    let mut has_sibling_call = false;
+    let mut i = 0usize;
+    while i < proj_items.len() {
+        if select_item_contains_generator(graph, &proj_items[i]) {
+            has_generator = true;
+        } else if select_item_is_sibling_call(graph, &proj_items[i]) {
+            has_sibling_call = true;
+        }
+        i += 1;
+    }
+    has_generator && has_sibling_call
+}
+
+fn build_agg_base_passthrough_items(
+    graph: &mut PlanGraph,
+    base_col_count: usize,
+    extra_cap: usize,
+    origin: Origin,
+) -> PlanResult<Vec<SelectItem>> {
+    let mut pre_items = Vec::with_capacity(base_col_count + extra_cap);
+    let mut k = 0usize;
+    while k < base_col_count {
+        let mut passthrough_name = String::from("__sail_agg_base_");
+        push_usize_decimal(&mut passthrough_name, k);
+        let sym = graph.intern_symbol_owned(passthrough_name)?;
+        let col_expr = make_indexed_unresolved_col(graph, sym, k, origin)?;
+        pre_items.push(SelectItem::Expression {
+            expression: col_expr,
+            alias: None,
+            metadata: None,
+        });
+        k += 1;
+    }
+    Ok(pre_items)
+}
+
+fn stage_agg_sibling_calls(
+    graph: &mut PlanGraph,
+    pre_items: &mut Vec<SelectItem>,
+    proj_items: &mut [SelectItem],
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut sib_idx = 0usize;
+    let mut j = 0usize;
+    while j < proj_items.len() {
+        if !select_item_contains_generator(graph, &proj_items[j])
+            && let SelectItem::Expression {
+                expression,
+                alias,
+                metadata,
+            } = &proj_items[j]
+            && expr_contains_function_call(graph, *expression)
+        {
+            let mut sib_name = String::from("__sail_agg_sib_");
+            push_usize_decimal(&mut sib_name, sib_idx);
+            let sib_sym = graph.intern_symbol_owned(sib_name)?;
+            let pre_slot = pre_items.len();
+            pre_items.push(SelectItem::Expression {
+                expression: *expression,
+                alias: Some(sib_sym),
+                metadata: None,
+            });
+            let ref_expr = make_indexed_unresolved_col(graph, sib_sym, pre_slot, origin)?;
+            proj_items[j] = SelectItem::Expression {
+                expression: ref_expr,
+                alias: *alias,
+                metadata: metadata.clone(),
+            };
+            sib_idx += 1;
+        }
+        j += 1;
+    }
+    Ok(())
+}
+
+fn materialize_aggregate_siblings_below_generator(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    base_col_count: usize,
+    mut proj_items: Vec<SelectItem>,
+    origin: Origin,
+) -> PlanResult<(RelationId, Vec<SelectItem>)> {
+    if base_col_count == 0 || !has_generator_and_sibling_call(graph, proj_items.as_slice()) {
+        return Ok((input, proj_items));
+    }
+    let mut pre_items =
+        build_agg_base_passthrough_items(graph, base_col_count, proj_items.len(), origin)?;
+    stage_agg_sibling_calls(graph, &mut pre_items, proj_items.as_mut_slice(), origin)?;
+    let pre_proj = graph.add_relation_detached(Relation::new(
+        RelationKind::Project(Project {
+            input,
+            items: pre_items,
+        }),
+        origin,
+    ))?;
+    Ok((pre_proj, proj_items))
+}
+
+fn find_lateral_alias_replacement(
+    graph: &PlanGraph,
+    replacements: &[(SymbolId, usize, SymbolId)],
+    name: SymbolId,
+    case_sensitive: bool,
+) -> Option<(usize, SymbolId)> {
+    let mut i = replacements.len();
+    while i > 0 {
+        i -= 1;
+        if graph
+            .symbols()
+            .matches(replacements[i].0, name, case_sensitive)
+        {
+            return Some((replacements[i].1, replacements[i].2));
+        }
+    }
+    None
+}
+
+struct ReplaceLateralAliasesRewriter<'a> {
+    replacements: &'a [(SymbolId, usize, SymbolId)],
+    case_sensitive: bool,
+}
+
+impl ExpressionRewriter for ReplaceLateralAliasesRewriter<'_> {
+    fn rewrite(
+        &mut self,
+        graph: &mut PlanGraph,
+        _id: ExpressionId,
+        expression: Expression,
+        mapped: &[Option<ExpressionId>],
+    ) -> PlanResult<ExpressionId> {
+        let origin = expression.origin;
+        if let ExpressionKind::Column(ColumnReference::Unresolved(ref u)) = expression.kind
+            && u.qualifier.is_empty()
+            && u.plan_id.is_none()
+            && u.resolved_index.is_none()
+            && let Some((col_idx, col_name)) = find_lateral_alias_replacement(
+                graph,
+                self.replacements,
+                u.name,
+                self.case_sensitive,
+            )
+        {
+            return make_indexed_unresolved_col(graph, col_name, col_idx, origin);
+        }
+        rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
+    }
+}
+
+fn replace_lateral_aliases_in_expr(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    replacements: &[(SymbolId, usize, SymbolId)],
+    case_sensitive: bool,
+) -> PlanResult<ExpressionId> {
+    if replacements.is_empty() {
+        return Ok(expr_id);
+    }
+    let mut rewriter = ReplaceLateralAliasesRewriter {
+        replacements,
+        case_sensitive,
+    };
+    rewrite_expression(graph, expr_id, false, &mut rewriter)
+}
+
+fn expr_references_unresolved_name(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    target: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    let raw = collect_raw_unresolved_columns(graph, &[expr_id]);
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i].qualifier.is_empty()
+            && raw[i].plan_id.is_none()
+            && raw[i].resolved_index.is_none()
+            && graph.symbols().matches(raw[i].name, target, case_sensitive)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn grouping_references_alias(
+    graph: &PlanGraph,
+    grouping: &[ExpressionId],
+    alias: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    let mut g_i = 0usize;
+    while g_i < grouping.len() {
+        if expr_references_unresolved_name(graph, grouping[g_i], alias, case_sensitive) {
+            return true;
+        }
+        g_i += 1;
+    }
+    false
+}
+
+fn grouping_contains_expr_id(grouping: &[ExpressionId], target: ExpressionId) -> bool {
+    let mut g_i = 0usize;
+    while g_i < grouping.len() {
+        if grouping[g_i].0 == target.0 {
+            return true;
+        }
+        g_i += 1;
+    }
+    false
+}
+
+fn is_initial_needed_lateral_alias(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    grouping: &[ExpressionId],
+    alias_opt: &Option<SymbolId>,
+    case_sensitive: bool,
+) -> bool {
+    let Some(alias) = alias_opt else {
+        return false;
+    };
+    let alias = *alias;
+    if scope_has_unqualified_col(graph, input_scope, alias, case_sensitive) {
+        return false;
+    }
+    grouping_references_alias(graph, grouping, alias, case_sensitive)
+}
+
+fn collect_initial_needed_lateral_aliases(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    grouping: &[ExpressionId],
+    explicit_aliases: &[Option<SymbolId>],
+    n: usize,
+    case_sensitive: bool,
+) -> (Vec<bool>, bool) {
+    let mut needed = vec![false; n];
+    let mut any_needed = false;
+    let mut k = 0usize;
+    while k < n {
+        let flag = is_initial_needed_lateral_alias(
+            graph,
+            input_scope,
+            grouping,
+            &explicit_aliases[k],
+            case_sensitive,
+        );
+        needed[k] = flag;
+        any_needed |= flag;
+        k += 1;
+    }
+    (needed, any_needed)
+}
+
+fn is_direct_grouped_lateral_alias(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    grouping: &[ExpressionId],
+    agg_expr: ExpressionId,
+    alias_opt: &Option<SymbolId>,
+    case_sensitive: bool,
+) -> bool {
+    let Some(alias) = alias_opt else {
+        return false;
+    };
+    let alias = *alias;
+    if scope_has_unqualified_col(graph, input_scope, alias, case_sensitive) {
+        return false;
+    }
+    if expression_contains_aggregate(graph, agg_expr) {
+        return false;
+    }
+    grouping_contains_expr_id(grouping, agg_expr)
+}
+
+fn mark_direct_grouped_lateral_aliases(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    grouping: &[ExpressionId],
+    aggregates: &[ExpressionId],
+    explicit_aliases: &[Option<SymbolId>],
+    needed: &mut [bool],
+    case_sensitive: bool,
+) {
+    let mut item_i = 0usize;
+    while item_i < aggregates.len() {
+        let mark = is_direct_grouped_lateral_alias(
+            graph,
+            input_scope,
+            grouping,
+            aggregates[item_i],
+            &explicit_aliases[item_i],
+            case_sensitive,
+        );
+        needed[item_i] |= mark;
+        item_i += 1;
+    }
+}
+
+#[expect(clippy::collapsible_if)]
+fn propagate_needed_lateral_alias_for(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    agg_expr: ExpressionId,
+    rev: usize,
+    explicit_aliases: &[Option<SymbolId>],
+    needed: &mut [bool],
+    case_sensitive: bool,
+) {
+    let mut prev = 0usize;
+    while prev < rev {
+        if !needed[prev] {
+            if let Some(prev_alias) = &explicit_aliases[prev] {
+                let prev_alias = *prev_alias;
+                let not_in_scope =
+                    !scope_has_unqualified_col(graph, input_scope, prev_alias, case_sensitive);
+                if not_in_scope
+                    && expr_references_unresolved_name(graph, agg_expr, prev_alias, case_sensitive)
+                {
+                    needed[prev] = true;
+                }
+            }
+        }
+        prev += 1;
+    }
+}
+
+fn propagate_needed_backward(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    aggregates: &[ExpressionId],
+    explicit_aliases: &[Option<SymbolId>],
+    needed: &mut [bool],
+    case_sensitive: bool,
+) -> bool {
+    let mut rev = aggregates.len();
+    while rev > 0 {
+        rev -= 1;
+        if needed[rev] {
+            if expression_contains_aggregate(graph, aggregates[rev]) {
+                return false;
+            }
+            propagate_needed_lateral_alias_for(
+                graph,
+                input_scope,
+                aggregates[rev],
+                rev,
+                explicit_aliases,
+                needed,
+                case_sensitive,
+            );
+        }
+    }
+    true
+}
+
+fn any_needed_contains_aggregate(
+    graph: &PlanGraph,
+    aggregates: &[ExpressionId],
+    needed: &[bool],
+) -> bool {
+    let mut check_i = 0usize;
+    while check_i < aggregates.len() {
+        if needed[check_i] && expression_contains_aggregate(graph, aggregates[check_i]) {
+            return true;
+        }
+        check_i += 1;
+    }
+    false
+}
+
+fn propagate_needed_lateral_aliases(
+    graph: &PlanGraph,
+    input_scope: &ScopeInfo,
+    aggregates: &[ExpressionId],
+    explicit_aliases: &[Option<SymbolId>],
+    needed: &mut [bool],
+    case_sensitive: bool,
+) -> bool {
+    if !propagate_needed_backward(
+        graph,
+        input_scope,
+        aggregates,
+        explicit_aliases,
+        needed,
+        case_sensitive,
+    ) {
+        return false;
+    }
+    !any_needed_contains_aggregate(graph, aggregates, needed)
+}
+
+fn find_materialized_expr_col(
+    materialized_expr_map: &[(ExpressionId, usize, SymbolId)],
+    target: ExpressionId,
+) -> Option<(usize, SymbolId)> {
+    let mut matched = None;
+    let mut m_i = 0usize;
+    while m_i < materialized_expr_map.len() {
+        if materialized_expr_map[m_i].0.0 == target.0 {
+            matched = Some((materialized_expr_map[m_i].1, materialized_expr_map[m_i].2));
+        }
+        m_i += 1;
+    }
+    matched
+}
+
+fn expr_matches_any_grouping(
+    graph: &PlanGraph,
+    grouping: &[ExpressionId],
+    col_expr: ExpressionId,
+    case_sensitive: bool,
+) -> bool {
+    let mut g_i = 0usize;
+    while g_i < grouping.len() {
+        if desugar_exprs_equal(graph, grouping[g_i], col_expr, case_sensitive) {
+            return true;
+        }
+        g_i += 1;
+    }
+    false
+}
+
+fn rewrite_lateral_grouping_exprs(
+    graph: &mut PlanGraph,
+    grouping: &mut [ExpressionId],
+    materialized_expr_map: &[(ExpressionId, usize, SymbolId)],
+    replacements: &[(SymbolId, usize, SymbolId)],
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut g_i = 0usize;
+    while g_i < grouping.len() {
+        let orig_g = grouping[g_i];
+        if let Some((col_idx, col_name)) = find_materialized_expr_col(materialized_expr_map, orig_g)
+        {
+            grouping[g_i] = make_indexed_unresolved_col(graph, col_name, col_idx, origin)?;
+        } else {
+            grouping[g_i] =
+                replace_lateral_aliases_in_expr(graph, orig_g, replacements, case_sensitive)?;
+        }
+        g_i += 1;
+    }
+    Ok(())
+}
+
+fn rewrite_lateral_aggregate_exprs(
+    graph: &mut PlanGraph,
+    grouping: &[ExpressionId],
+    aggregates: &mut [ExpressionId],
+    materialized_expr_map: &[(ExpressionId, usize, SymbolId)],
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut a_i = 0usize;
+    while a_i < aggregates.len() {
+        let orig_a = aggregates[a_i];
+        if let Some((col_idx, col_name)) = find_materialized_expr_col(materialized_expr_map, orig_a)
+        {
+            let col_expr = make_indexed_unresolved_col(graph, col_name, col_idx, origin)?;
+            if expr_matches_any_grouping(graph, grouping, col_expr, case_sensitive) {
+                aggregates[a_i] = col_expr;
+            }
+        }
+        a_i += 1;
+    }
+    Ok(())
+}
+
+#[expect(clippy::question_mark)]
+fn unresolved_indexed_col_of(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<(usize, SymbolId)> {
+    let Some(e) = graph.expression(expr_id) else {
+        return None;
+    };
+    let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &e.kind else {
+        return None;
+    };
+    let idx = u.resolved_index?;
+    Some((idx, u.name))
+}
+
+#[expect(clippy::type_complexity, clippy::collapsible_if)]
+fn materialize_lateral_alias_projects(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    input_scope: &ScopeInfo,
+    aggregates: &[ExpressionId],
+    explicit_aliases: &[Option<SymbolId>],
+    needed: &[bool],
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<(
+    RelationId,
+    Vec<(SymbolId, usize, SymbolId)>,
+    Vec<(ExpressionId, usize, SymbolId)>,
+)> {
+    let mut cur_input = input;
+    let mut cur_scope = input_scope.clone();
+    let mut replacements: Vec<(SymbolId, usize, SymbolId)> = Vec::new();
+    let mut materialized_expr_map: Vec<(ExpressionId, usize, SymbolId)> = Vec::new();
+    let mut j = 0usize;
+    while j < aggregates.len() {
+        if needed[j] {
+            if let Some(alias) = &explicit_aliases[j] {
+                let alias = *alias;
+                let orig_expr = aggregates[j];
+                let rewritten = replace_lateral_aliases_in_expr(
+                    graph,
+                    orig_expr,
+                    replacements.as_slice(),
+                    case_sensitive,
+                )?;
+                let existing_col = unresolved_indexed_col_of(graph, rewritten);
+                let (col_idx, col_name) = if let Some((idx, name)) = existing_col {
+                    (idx, name)
+                } else {
+                    let mut items = build_passthrough_items_by_index(
+                        graph,
+                        cur_scope.columns.as_slice(),
+                        cur_scope.columns.len(),
+                        origin,
+                    )?;
+                    items.push(SelectItem::Expression {
+                        expression: rewritten,
+                        alias: Some(alias),
+                        metadata: None,
+                    });
+                    let new_idx = cur_scope.columns.len();
+                    cur_scope.columns.push(ScopedColumn::plain(alias));
+                    cur_input = graph.add_relation_detached(Relation::new(
+                        RelationKind::Project(Project {
+                            input: cur_input,
+                            items,
+                        }),
+                        origin,
+                    ))?;
+                    (new_idx, alias)
+                };
+                replacements.push((alias, col_idx, col_name));
+                materialized_expr_map.push((orig_expr, col_idx, col_name));
+            }
+        }
+        j += 1;
+    }
+    Ok((cur_input, replacements, materialized_expr_map))
+}
+
+fn materialize_lateral_grouping_aliases(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    input_scope: &ScopeInfo,
+    mut grouping: Vec<ExpressionId>,
+    mut aggregates: Vec<ExpressionId>,
+    explicit_aliases: &[Option<SymbolId>],
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<(RelationId, Vec<ExpressionId>, Vec<ExpressionId>)> {
+    let n = aggregates.len();
+    if n == 0 || grouping.is_empty() || explicit_aliases.len() < n {
+        return Ok((input, grouping, aggregates));
+    }
+    let (mut needed, any_needed) = collect_initial_needed_lateral_aliases(
+        graph,
+        input_scope,
+        grouping.as_slice(),
+        explicit_aliases,
+        n,
+        case_sensitive,
+    );
+    if !any_needed {
+        return Ok((input, grouping, aggregates));
+    }
+    mark_direct_grouped_lateral_aliases(
+        graph,
+        input_scope,
+        grouping.as_slice(),
+        aggregates.as_slice(),
+        explicit_aliases,
+        needed.as_mut_slice(),
+        case_sensitive,
+    );
+    if !propagate_needed_lateral_aliases(
+        graph,
+        input_scope,
+        aggregates.as_slice(),
+        explicit_aliases,
+        needed.as_mut_slice(),
+        case_sensitive,
+    ) {
+        return Ok((input, grouping, aggregates));
+    }
+    let (cur_input, replacements, materialized_expr_map) = materialize_lateral_alias_projects(
+        graph,
+        input,
+        input_scope,
+        aggregates.as_slice(),
+        explicit_aliases,
+        needed.as_slice(),
+        case_sensitive,
+        origin,
+    )?;
+    rewrite_lateral_grouping_exprs(
+        graph,
+        grouping.as_mut_slice(),
+        materialized_expr_map.as_slice(),
+        replacements.as_slice(),
+        case_sensitive,
+        origin,
+    )?;
+    rewrite_lateral_aggregate_exprs(
+        graph,
+        grouping.as_slice(),
+        aggregates.as_mut_slice(),
+        materialized_expr_map.as_slice(),
+        case_sensitive,
+        origin,
+    )?;
+    Ok((cur_input, grouping, aggregates))
 }
 
 fn append_expanded_aggregate_items(

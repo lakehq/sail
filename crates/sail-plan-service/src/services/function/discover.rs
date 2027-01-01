@@ -12,11 +12,20 @@ use sail_plan_backend::registry::{FunctionKernels, FunctionLookupStep, FunctionN
 use sail_plan_core::graph::{
     FunctionInvocationCapabilities, GeneratorOutputShape, HigherOrderSignature,
 };
-use sail_plan_engine::runtime::FunctionDiscoverLookupRequest;
+use sail_plan_engine::runtime::{FunctionDiscoverLookupRequest, FunctionDiscoveryResponse};
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::error::PlanServiceResult;
-use crate::operation::{CatalogLookupState, DiscoveredFunctionTarget, InlineUdfHandle};
+use crate::operation::{
+    CatalogLookupState, DiscoveredFunctionTarget, HostUdfKind, InlineUdfHandle,
+};
+
+fn struct_field_names_from_arrow(data_type: &arrow_schema::DataType) -> Vec<String> {
+    match data_type {
+        arrow_schema::DataType::Struct(fields) => fields.iter().map(|f| f.name().clone()).collect(),
+        _ => Vec::new(),
+    }
+}
 
 /// Discovers invocation capabilities for one pending function call before analyzer desugaring
 /// without mutating session state, pinning the selected definition into `catalog_state` so later
@@ -27,7 +36,7 @@ pub fn discover_function_request(
     kernels: &dyn FunctionKernels,
     catalog_state: &mut CatalogLookupState,
     request: &FunctionDiscoverLookupRequest,
-) -> PlanServiceResult<FunctionInvocationCapabilities> {
+) -> PlanServiceResult<FunctionDiscoveryResponse> {
     let lookup_plan = kernels.plan_function_lookup(
         request.name.as_slice(),
         request.inline_id,
@@ -38,27 +47,38 @@ pub fn discover_function_request(
         match step {
             FunctionLookupStep::InlineUdf(inline_id) => {
                 let inline_handle = InlineUdfHandle(inline_id);
-                let deterministic = catalog_state
+                let (deterministic, output_field_names) = catalog_state
                     .inline_udf(inline_handle)
-                    .map(|u| u.deterministic)
-                    .unwrap_or(false);
+                    .map(|u| {
+                        let fields = match &u.kind {
+                            HostUdfKind::Python { output_type, .. } => {
+                                struct_field_names_from_arrow(output_type)
+                            }
+                            _ => Vec::new(),
+                        };
+                        (u.deterministic, fields)
+                    })
+                    .unwrap_or((false, Vec::new()));
                 let handle = catalog_state.register_discovered_function(
                     DiscoveredFunctionTarget::Inline(inline_handle),
                 )?;
-                return Ok(FunctionInvocationCapabilities {
-                    is_scalar: !request.inline_is_aggregate,
-                    is_aggregate: request.inline_is_aggregate,
-                    is_window: request.inline_is_aggregate,
-                    aggregate_as_window: request.inline_is_aggregate,
-                    is_generator: false,
-                    is_outer_generator: false,
-                    generator_shape: GeneratorOutputShape::None,
-                    higher_order_signature: HigherOrderSignature::None,
-                    is_volatile: !deterministic,
-                    foldable_at_plan_time: false,
-                    produces_map: false,
-                    preserves_child_map_shape: false,
-                    target_handle: Some(handle.0),
+                return Ok(FunctionDiscoveryResponse {
+                    capabilities: FunctionInvocationCapabilities {
+                        is_scalar: !request.inline_is_aggregate,
+                        is_aggregate: request.inline_is_aggregate,
+                        is_window: request.inline_is_aggregate,
+                        aggregate_as_window: request.inline_is_aggregate,
+                        is_generator: false,
+                        is_outer_generator: false,
+                        generator_shape: GeneratorOutputShape::None,
+                        higher_order_signature: HigherOrderSignature::None,
+                        is_volatile: !deterministic,
+                        foldable_at_plan_time: false,
+                        produces_map: false,
+                        preserves_child_map_shape: false,
+                        target_handle: Some(handle.0),
+                    },
+                    output_field_names,
                 });
             }
             FunctionLookupStep::CatalogFunction {
@@ -83,6 +103,23 @@ pub fn discover_function_request(
                                         | PySparkUdfType::GroupedAggArrowIter
                                 )
                             });
+                        let is_udtf = catalog_udf
+                            .inner()
+                            .downcast_ref::<PySparkUnresolvedUDF>()
+                            .is_some_and(|u| {
+                                matches!(
+                                    u.eval_type(),
+                                    PySparkUdfType::Table
+                                        | PySparkUdfType::ArrowTable
+                                        | PySparkUdfType::ArrowUdtf
+                                )
+                            });
+                        let output_field_names = catalog_udf
+                            .inner()
+                            .downcast_ref::<PySparkUnresolvedUDF>()
+                            .and_then(|u| u.output_type())
+                            .map(struct_field_names_from_arrow)
+                            .unwrap_or_default();
                         let volatile = catalog_udf
                             .inner()
                             .downcast_ref::<PySparkUnresolvedUDF>()
@@ -96,20 +133,27 @@ pub fn discover_function_request(
                                 udf: Arc::new(catalog_udf),
                             },
                         )?;
-                        return Ok(FunctionInvocationCapabilities {
-                            is_scalar: !is_agg,
-                            is_aggregate: is_agg,
-                            is_window: is_agg,
-                            aggregate_as_window: is_agg,
-                            is_generator: false,
-                            is_outer_generator: false,
-                            generator_shape: GeneratorOutputShape::None,
-                            higher_order_signature: HigherOrderSignature::None,
-                            is_volatile: volatile,
-                            foldable_at_plan_time: false,
-                            produces_map: false,
-                            preserves_child_map_shape: false,
-                            target_handle: Some(handle.0),
+                        return Ok(FunctionDiscoveryResponse {
+                            capabilities: FunctionInvocationCapabilities {
+                                is_scalar: !is_agg && !is_udtf,
+                                is_aggregate: is_agg,
+                                is_window: is_agg,
+                                aggregate_as_window: is_agg,
+                                is_generator: is_udtf,
+                                is_outer_generator: false,
+                                generator_shape: if is_udtf {
+                                    GeneratorOutputShape::Stack
+                                } else {
+                                    GeneratorOutputShape::None
+                                },
+                                higher_order_signature: HigherOrderSignature::None,
+                                is_volatile: volatile,
+                                foldable_at_plan_time: false,
+                                produces_map: false,
+                                preserves_child_map_shape: false,
+                                target_handle: Some(handle.0),
+                            },
+                            output_field_names,
                         });
                     }
                 }
@@ -126,21 +170,23 @@ pub fn discover_function_request(
                     let handle = catalog_state.register_discovered_function(
                         DiscoveredFunctionTarget::SessionUdaf { raw_name, udaf },
                     )?;
-                    return Ok(FunctionInvocationCapabilities {
-                        is_scalar: false,
-                        is_aggregate: true,
-                        is_window: true,
-                        aggregate_as_window: true,
-                        is_generator: false,
-                        is_outer_generator: false,
-                        generator_shape: GeneratorOutputShape::None,
-                        higher_order_signature: HigherOrderSignature::None,
-                        is_volatile: volatile,
-                        foldable_at_plan_time: false,
-                        produces_map: false,
-                        preserves_child_map_shape: false,
-                        target_handle: Some(handle.0),
-                    });
+                    return Ok(FunctionDiscoveryResponse::from_capabilities(
+                        FunctionInvocationCapabilities {
+                            is_scalar: false,
+                            is_aggregate: true,
+                            is_window: true,
+                            aggregate_as_window: true,
+                            is_generator: false,
+                            is_outer_generator: false,
+                            generator_shape: GeneratorOutputShape::None,
+                            higher_order_signature: HigherOrderSignature::None,
+                            is_volatile: volatile,
+                            foldable_at_plan_time: false,
+                            produces_map: false,
+                            preserves_child_map_shape: false,
+                            target_handle: Some(handle.0),
+                        },
+                    ));
                 }
                 if let Ok(udf) = context
                     .udf(&raw_name)
@@ -150,21 +196,23 @@ pub fn discover_function_request(
                     let handle = catalog_state.register_discovered_function(
                         DiscoveredFunctionTarget::SessionUdf { raw_name, udf },
                     )?;
-                    return Ok(FunctionInvocationCapabilities {
-                        is_scalar: true,
-                        is_aggregate: false,
-                        is_window: false,
-                        aggregate_as_window: false,
-                        is_generator: false,
-                        is_outer_generator: false,
-                        generator_shape: GeneratorOutputShape::None,
-                        higher_order_signature: HigherOrderSignature::None,
-                        is_volatile: volatile,
-                        foldable_at_plan_time: false,
-                        produces_map: false,
-                        preserves_child_map_shape: false,
-                        target_handle: Some(handle.0),
-                    });
+                    return Ok(FunctionDiscoveryResponse::from_capabilities(
+                        FunctionInvocationCapabilities {
+                            is_scalar: true,
+                            is_aggregate: false,
+                            is_window: false,
+                            aggregate_as_window: false,
+                            is_generator: false,
+                            is_outer_generator: false,
+                            generator_shape: GeneratorOutputShape::None,
+                            higher_order_signature: HigherOrderSignature::None,
+                            is_volatile: volatile,
+                            foldable_at_plan_time: false,
+                            produces_map: false,
+                            preserves_child_map_shape: false,
+                            target_handle: Some(handle.0),
+                        },
+                    ));
                 }
             }
             FunctionLookupStep::Builtin(discovered) => {
@@ -176,10 +224,12 @@ pub fn discover_function_request(
                 )?;
                 let mut caps = discovered.capabilities;
                 caps.target_handle = Some(handle.0);
-                return Ok(caps);
+                return Ok(FunctionDiscoveryResponse::from_capabilities(caps));
             }
         }
     }
 
-    Ok(FunctionInvocationCapabilities::unknown())
+    Ok(FunctionDiscoveryResponse::from_capabilities(
+        FunctionInvocationCapabilities::unknown(),
+    ))
 }

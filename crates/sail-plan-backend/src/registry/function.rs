@@ -26,11 +26,25 @@ pub const LEASED_UDAF_PREFIX: &str = "sail.leased.udaf.";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoundFunctionId(pub u64);
 
+/// Immutable Python UDTF generator specification pinned to one operation for `LATERAL VIEW`.
+#[derive(Clone)]
+pub struct BoundPythonUdtfGenerator {
+    pub name: String,
+    pub python_version: String,
+    pub eval_type: sail_common::udf::PySparkUdfType,
+    pub command: Vec<u8>,
+    pub return_type: DataType,
+    pub deterministic: bool,
+    pub kwargs: Vec<Option<String>>,
+    pub config: Arc<sail_python_udf::config::PySparkUdfConfig>,
+}
+
 /// Immutable dynamic function implementation pinned to one operation and retained through execution.
 #[derive(Clone)]
 pub enum BoundFunctionImplementation {
     Scalar(Arc<ScalarUDF>),
     Aggregate(Arc<AggregateUDF>),
+    GeneratorUdtf(Arc<BoundPythonUdtfGenerator>),
 }
 
 pub fn leased_udf_primitive_name(id: BoundFunctionId) -> String {
@@ -80,6 +94,7 @@ impl BoundFunctionLookup for EmptyBoundFunctions {
 #[educe(Default)]
 pub struct FunctionPolicyOptions {
     pub case_sensitive: bool,
+    pub default_timestamp_type_ntz: bool,
     pub map_key_dedup_policy_last_win: bool,
     #[educe(Default = true)]
     pub legacy_size_of_null: bool,
@@ -92,6 +107,7 @@ impl FunctionPolicyOptions {
     pub fn from_semantic(semantic: &SemanticOptions) -> Self {
         Self {
             case_sensitive: semantic.case_sensitive,
+            default_timestamp_type_ntz: semantic.default_timestamp_type_ntz,
             map_key_dedup_policy_last_win: semantic.map_key_dedup_policy_last_win,
             legacy_size_of_null: semantic.legacy_size_of_null,
             json_generator_ignore_null_fields: semantic.json_generator_ignore_null_fields,

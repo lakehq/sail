@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_schema::{Field, Schema};
+use arrow_schema::Schema;
 use async_trait::async_trait;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
-use datafusion_expr::{Expr, LogicalPlanBuilder};
+use datafusion_expr::Expr;
 use sail_catalog::command;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
@@ -25,15 +25,18 @@ use sail_common_datafusion::lakesource::{
 };
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
-use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
+use sail_plan_analyzer::analysis::{
+    ExternalCommandAnalysis, ExternalDynamicExpression, ExternalSchemaDescription,
+};
 use sail_plan_backend::arrow::{data_type_to_arrow, metadata_to_arrow, relation_schema_to_arrow};
-use sail_plan_backend::error::PlanBackendResult;
+use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::kernel::build_datafusion_expression_for_schema;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
     AlterTable, AlterTableOperation, ColumnChange as GraphColumnChange,
     ColumnPosition as GraphColumnPosition, Command, CommandEffects, CommandId,
-    CommandResultContract, ExpressionId, PlanGraph,
+    CommandResultContract, Deferred, DynamicExpressionRole, ExpressionId, ExpressionScope,
+    ExpressionUseContext, PlanGraph,
     SnapshotReferenceCreateMode as GraphSnapshotReferenceCreateMode,
     SnapshotReferenceOperation as GraphSnapshotReferenceOp,
     SnapshotReferenceType as GraphSnapshotReferenceType,
@@ -52,6 +55,7 @@ use crate::services::command::write::constraint::{
     validate_resolved_delta_check_expression,
 };
 use crate::services::command::write::partition::convert_partition_transform;
+use crate::services::command::write::replace::same_delta_column_type;
 use crate::services::command::write::target::resolve_write_lakehouse_table;
 use crate::services::command::write::{is_expression_volatile, lake_write_capabilities};
 use crate::services::command::{
@@ -123,16 +127,71 @@ pub(crate) async fn resolve(
                 },
                 target_schema.is_some(),
             )?;
+            if let Some(binding) = desc.schema_bindings.first_mut()
+                && let Some(leaf) = table_parts.last()
+            {
+                binding.qualifier =
+                    Some(desc.symbols.intern(leaf).map_err(PlanBackendError::from)?);
+            }
             if target_schema.is_none() {
                 desc.skipped = true;
                 desc.executable_inputs = Some(Vec::new());
             }
             Ok(desc)
         }
+        AlterTableOperation::ReplaceColumns { columns } => {
+            let alter_options = convert_alter_table_op(
+                graph,
+                &AlterTableOperation::ReplaceColumns {
+                    columns: columns.clone(),
+                },
+                config.case_sensitive,
+            )?;
+            let requested_fields = match &alter_options {
+                AlterTableOptions::ReplaceColumns { fields, .. } => fields.clone(),
+                _ => unreachable!(),
+            };
+            let (gen_input_schema, gen_frags) =
+                collect_delta_replace_generated_column_frags(op, &table_parts, &requested_fields)
+                    .await?;
+            let (schema, effects, builder) = catalog_builder(
+                &op.context,
+                command::CatalogCommand::AlterTable {
+                    table: table_parts,
+                    if_exists: cmd.if_exists,
+                    options: alter_options,
+                },
+                CommandEffects::catalog_only(),
+            )?;
+            let req = builder.requires_driver_handle();
+            op.registry.register_site_builder(scope_id, site, builder);
+            let mut desc = build_schema_description_with_contract(
+                &schema,
+                None,
+                gen_input_schema.as_deref(),
+                effects,
+                req,
+            )?;
+            for (col_name, fragment) in gen_frags {
+                let label = desc
+                    .symbols
+                    .intern(&col_name)
+                    .map_err(PlanBackendError::from)?;
+                desc.dynamic_expressions.push(ExternalDynamicExpression {
+                    fragment,
+                    root_index: 0,
+                    role: DynamicExpressionRole::GeneratedColumn,
+                    label: Some(label),
+                    scope: ExpressionScope::schema(0, None),
+                    context: ExpressionUseContext::scalar(),
+                });
+            }
+            Ok(desc)
+        }
         other => {
             let alter_options = convert_alter_table_op(graph, other, config.case_sensitive)?;
             let (schema, effects, builder) = catalog_builder(
-                context,
+                &op.context,
                 command::CatalogCommand::AlterTable {
                     table: table_parts,
                     if_exists: cmd.if_exists,
@@ -153,28 +212,89 @@ pub(crate) async fn analyze(
     command_id: CommandId,
     cmd: &AlterTable,
 ) -> PlanServiceResult<ExternalCommandAnalysis> {
-    let AlterTableOperation::AddCheckConstraint {
-        name,
-        expression,
-        source,
-    } = &cmd.operation
-    else {
-        return Ok(ExternalCommandAnalysis::done());
-    };
-    let Some(command) = graph.command(command_id) else {
-        return Ok(ExternalCommandAnalysis::done());
-    };
-    if command.skipped {
-        return Ok(ExternalCommandAnalysis::done());
+    match &cmd.operation {
+        AlterTableOperation::AddCheckConstraint {
+            name,
+            expression,
+            source,
+        } => {
+            let Some(command) = graph.command(command_id) else {
+                return Ok(ExternalCommandAnalysis::done());
+            };
+            if command.skipped {
+                return Ok(ExternalCommandAnalysis::done());
+            }
+            let name_str = symbol_string(graph, *name)?;
+            let source_str = optional_symbol_string(graph, *source)?.ok_or_else(|| {
+                PlanServiceError::InvalidInput(format!(
+                    "ALTER TABLE ADD CONSTRAINT `{name_str}` requires SQL source text for the CHECK expression"
+                ))
+            })?;
+            validate_analyzed_delta_check_expression(
+                op,
+                graph,
+                &name_str,
+                &source_str,
+                *expression,
+            )?;
+            Ok(ExternalCommandAnalysis::done())
+        }
+        AlterTableOperation::ReplaceColumns { columns } => {
+            let Some(command) = graph.command(command_id) else {
+                return Ok(ExternalCommandAnalysis::done());
+            };
+            if command.dynamic_expressions.is_empty() {
+                return Ok(ExternalCommandAnalysis::done());
+            }
+            let alter_options = convert_alter_table_op(
+                graph,
+                &AlterTableOperation::ReplaceColumns {
+                    columns: columns.clone(),
+                },
+                op.config.case_sensitive,
+            )?;
+            let AlterTableOptions::ReplaceColumns { fields, .. } = alter_options else {
+                return Ok(ExternalCommandAnalysis::done());
+            };
+            for dyn_expr in &command.dynamic_expressions {
+                if dyn_expr.role != DynamicExpressionRole::GeneratedColumn {
+                    continue;
+                }
+                let Some(label_sym) = dyn_expr.label else {
+                    continue;
+                };
+                let Some(col_name) = graph.symbols().get(label_sym) else {
+                    continue;
+                };
+                let Some(expected_field) = fields
+                    .iter()
+                    .find(|f| f.name().eq_ignore_ascii_case(col_name))
+                else {
+                    continue;
+                };
+                let Some(expr_node) = graph.expression(dyn_expr.expression) else {
+                    continue;
+                };
+                if let Deferred::Ready(actual_field) = &expr_node.field {
+                    let actual_dt = data_type_to_arrow(
+                        graph.symbols(),
+                        graph.data_types(),
+                        actual_field.data_type,
+                    )?;
+                    if !same_delta_column_type(expected_field.data_type(), &actual_dt) {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "[DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH] Generated column '{}' has type {}, but its expression has type {}",
+                            expected_field.name(),
+                            expected_field.data_type(),
+                            actual_dt,
+                        )));
+                    }
+                }
+            }
+            Ok(ExternalCommandAnalysis::done())
+        }
+        _ => Ok(ExternalCommandAnalysis::done()),
     }
-    let name_str = symbol_string(graph, *name)?;
-    let source_str = optional_symbol_string(graph, *source)?.ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!(
-            "ALTER TABLE ADD CONSTRAINT `{name_str}` requires SQL source text for the CHECK expression"
-        ))
-    })?;
-    validate_analyzed_delta_check_expression(op, graph, &name_str, &source_str, *expression)?;
-    Ok(ExternalCommandAnalysis::done())
 }
 
 pub(crate) async fn prepare(
@@ -430,10 +550,6 @@ async fn build_delta_add_check_constraint(
     Ok(Arc::new(DeltaAddCheckConstraintBuilder {
         lake_source,
         source_info: probe_source_info,
-        table_name: table_parts
-            .last()
-            .cloned()
-            .unwrap_or_else(|| "t".to_string()),
         resolved_expr,
         validation_error_expr,
         command: catalog_command,
@@ -498,7 +614,6 @@ fn build_and_validate_add_check_expr(
 struct DeltaAddCheckConstraintBuilder {
     lake_source: Arc<dyn LakeSource>,
     source_info: SourceInfo,
-    table_name: String,
     resolved_expr: Expr,
     validation_error_expr: Expr,
     command: command::CatalogCommand,
@@ -508,7 +623,7 @@ struct DeltaAddCheckConstraintBuilder {
 #[async_trait]
 impl PinnedPlanBuilder for DeltaAddCheckConstraintBuilder {
     fn requires_driver_handle(&self) -> bool {
-        true
+        false
     }
 
     async fn build(
@@ -516,21 +631,47 @@ impl PinnedPlanBuilder for DeltaAddCheckConstraintBuilder {
         _inputs: Vec<Arc<dyn ExecutionPlan>>,
         state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        use datafusion::physical_plan::ExecutionPlanProperties;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+
         let table_source = self
             .lake_source
             .create_source(state, self.source_info.clone())
             .await?;
-        let validation_logical =
-            LogicalPlanBuilder::scan(self.table_name.clone(), table_source, None)?
-                .filter(Expr::IsNotTrue(Box::new(self.resolved_expr.clone())))?
-                .limit(0, Some(1))?
-                .project(vec![
-                    self.validation_error_expr
-                        .clone()
-                        .alias("__delta_constraint_validation"),
-                ])?
-                .build()?;
-        let validation_phys = state.create_physical_plan(&validation_logical).await?;
+        let scan = self
+            .lake_source
+            .create_physical_scan(state, table_source, None, &[], None)
+            .await?;
+        let df_schema = datafusion_common::DFSchema::try_from(scan.schema())?;
+        let predicate = state.create_physical_expr(
+            Expr::IsNotTrue(Box::new(self.resolved_expr.clone())),
+            &df_schema,
+        )?;
+        let filtered: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, scan)?);
+        let single_part: Arc<dyn ExecutionPlan> =
+            if filtered.output_partitioning().partition_count() > 1 {
+                Arc::new(CoalescePartitionsExec::new(filtered))
+            } else {
+                filtered
+            };
+        let limited: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(single_part, 0, Some(1)));
+        let err_expr =
+            state.create_physical_expr(self.validation_error_expr.clone(), &df_schema)?;
+        let validation_phys: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![ProjectionExpr::new(
+                err_expr,
+                "__delta_constraint_validation".to_string(),
+            )],
+            limited,
+        )?);
+        let validation_phys = sail_plan_backend::finalize::finalize_provider_execution_plan(
+            validation_phys,
+            state.config_options().as_ref(),
+        )?;
         let cmd_phys: Arc<dyn ExecutionPlan> = Arc::new(CatalogCommandExec::new(
             self.command.clone(),
             Arc::clone(&self.output_schema),
@@ -600,102 +741,21 @@ fn convert_alter_table_op(
             location: normalize_table_location_url(&symbol_string(graph, *location)?)?,
         }),
         AlterTableOperation::ReplaceColumns { columns } => {
-            let mut fields = Vec::with_capacity(columns.len());
+            let mut mapped = Vec::with_capacity(columns.len());
             for col in columns {
-                let GraphColumnChange::Add {
-                    path,
-                    data_type,
-                    metadata,
-                    nullable,
-                    comment,
-                    ..
-                } = col
-                else {
-                    return Err(PlanServiceError::InvalidInput(
-                        "REPLACE COLUMNS only supports column definitions".to_string(),
-                    ));
-                };
-                let path_strs = column_path_parts(graph, path)?;
-                let name = path_strs.last().cloned().ok_or_else(|| {
-                    PlanServiceError::InvalidInput(
-                        "empty column name in REPLACE COLUMNS".to_string(),
-                    )
-                })?;
-                let arrow_dt = data_type_to_arrow(graph.symbols(), graph.data_types(), *data_type)?;
-                let mut field_meta = metadata_to_arrow(graph.symbols(), metadata)?;
-                if let Some(c) = optional_symbol_string(graph, *comment)? {
-                    field_meta.insert("comment".to_string(), c);
-                }
-                fields.push(Arc::new(
-                    Field::new(name, arrow_dt, *nullable).with_metadata(field_meta),
-                ));
+                mapped.push(convert_graph_column_change(graph, col)?);
             }
+            let schema = sail_common_datafusion::column_change::replacement_schema(&mapped)
+                .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
             Ok(AlterTableOptions::ReplaceColumns {
-                fields: fields.into(),
+                fields: schema.fields().clone(),
                 case_sensitive,
             })
         }
         AlterTableOperation::AlterColumns { changes } => {
             let mut mapped = Vec::with_capacity(changes.len());
             for change in changes {
-                let converted = match change {
-                    GraphColumnChange::Add {
-                        path,
-                        data_type,
-                        metadata,
-                        nullable,
-                        comment,
-                        default_sql,
-                        position,
-                    } => {
-                        let arrow_dt =
-                            data_type_to_arrow(graph.symbols(), graph.data_types(), *data_type)?;
-                        let arrow_meta = metadata_to_arrow(graph.symbols(), metadata)?;
-                        let btree_meta: BTreeMap<String, String> = arrow_meta.into_iter().collect();
-                        ColumnChange::Add {
-                            path: column_path_parts(graph, path)?,
-                            data_type: arrow_dt,
-                            metadata: btree_meta,
-                            nullable: *nullable,
-                            comment: optional_symbol_string(graph, *comment)?,
-                            default: optional_symbol_string(graph, *default_sql)?,
-                            position: position
-                                .map(|p| convert_column_position(graph, p))
-                                .transpose()?,
-                        }
-                    }
-                    GraphColumnChange::Drop { path, if_exists } => ColumnChange::Drop {
-                        path: column_path_parts(graph, path)?,
-                        if_exists: *if_exists,
-                    },
-                    GraphColumnChange::Rename { path, new_name } => ColumnChange::Rename {
-                        path: column_path_parts(graph, path)?,
-                        name: symbol_string(graph, *new_name)?,
-                    },
-                    GraphColumnChange::UpdateComment { path, comment } => ColumnChange::Comment {
-                        path: column_path_parts(graph, path)?,
-                        comment: optional_symbol_string(graph, *comment)?,
-                    },
-                    GraphColumnChange::UpdateNullability { path, nullable } => {
-                        ColumnChange::Nullability {
-                            path: column_path_parts(graph, path)?,
-                            nullable: *nullable,
-                        }
-                    }
-                    GraphColumnChange::UpdatePosition { path, position } => {
-                        ColumnChange::Position {
-                            path: column_path_parts(graph, path)?,
-                            position: convert_column_position(graph, *position)?,
-                        }
-                    }
-                    GraphColumnChange::UpdateType { .. }
-                    | GraphColumnChange::UpdateDefault { .. } => {
-                        return Err(PlanServiceError::Unsupported(
-                            "column type or default change inside ALTER COLUMNS".to_string(),
-                        ));
-                    }
-                };
-                mapped.push(converted);
+                mapped.push(convert_graph_column_change(graph, change)?);
             }
             Ok(AlterTableOptions::AlterColumns {
                 changes: mapped,
@@ -822,4 +882,148 @@ fn convert_column_position(
         GraphColumnPosition::First => Ok(ColumnPosition::First),
         GraphColumnPosition::After(sym) => Ok(ColumnPosition::After(symbol_string(graph, sym)?)),
     }
+}
+
+fn convert_graph_column_change(
+    graph: &PlanGraph,
+    change: &GraphColumnChange,
+) -> PlanServiceResult<ColumnChange<arrow_schema::DataType>> {
+    match change {
+        GraphColumnChange::Add {
+            path,
+            data_type,
+            metadata,
+            nullable,
+            comment,
+            default_sql,
+            position,
+        } => {
+            let arrow_dt = data_type_to_arrow(graph.symbols(), graph.data_types(), *data_type)?;
+            let arrow_meta = metadata_to_arrow(graph.symbols(), metadata)?;
+            let btree_meta: BTreeMap<String, String> = arrow_meta.into_iter().collect();
+            Ok(ColumnChange::Add {
+                path: column_path_parts(graph, path)?,
+                data_type: arrow_dt,
+                metadata: btree_meta,
+                nullable: *nullable,
+                comment: optional_symbol_string(graph, *comment)?,
+                default: optional_symbol_string(graph, *default_sql)?,
+                position: position
+                    .map(|p| convert_column_position(graph, p))
+                    .transpose()?,
+            })
+        }
+        GraphColumnChange::Drop { path, if_exists } => Ok(ColumnChange::Drop {
+            path: column_path_parts(graph, path)?,
+            if_exists: *if_exists,
+        }),
+        GraphColumnChange::Rename { path, new_name } => Ok(ColumnChange::Rename {
+            path: column_path_parts(graph, path)?,
+            name: symbol_string(graph, *new_name)?,
+        }),
+        GraphColumnChange::UpdateComment { path, comment } => Ok(ColumnChange::Comment {
+            path: column_path_parts(graph, path)?,
+            comment: optional_symbol_string(graph, *comment)?,
+        }),
+        GraphColumnChange::UpdateNullability { path, nullable } => Ok(ColumnChange::Nullability {
+            path: column_path_parts(graph, path)?,
+            nullable: *nullable,
+        }),
+        GraphColumnChange::UpdatePosition { path, position } => Ok(ColumnChange::Position {
+            path: column_path_parts(graph, path)?,
+            position: convert_column_position(graph, *position)?,
+        }),
+        GraphColumnChange::UpdateType { .. } | GraphColumnChange::UpdateDefault { .. } => {
+            Err(PlanServiceError::Unsupported(
+                "column type or default change inside ALTER COLUMNS".to_string(),
+            ))
+        }
+    }
+}
+
+async fn collect_delta_replace_generated_column_frags(
+    op: &mut PlanningOperation,
+    table_parts: &[String],
+    requested: &arrow_schema::Fields,
+) -> PlanServiceResult<(
+    Option<Arc<Schema>>,
+    Vec<(String, sail_plan_core::graph::ExpressionFragment)>,
+)> {
+    let Ok(manager) = op.context.extension::<CatalogManager>() else {
+        return Ok((None, Vec::new()));
+    };
+    let status = match manager.get_table(table_parts).await {
+        Ok(status) => status,
+        Err(CatalogError::NotFound(_, _) | CatalogError::InvalidNamespace(_)) => {
+            return Ok((None, Vec::new()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let TableKind::Table {
+        format,
+        columns,
+        location,
+        properties,
+        ..
+    } = &status.kind
+    else {
+        return Ok((None, Vec::new()));
+    };
+    if !format.eq_ignore_ascii_case("delta") {
+        return Ok((None, Vec::new()));
+    }
+    let live_cols = if let Some(loc) = location.as_deref() {
+        let lakehouse_table =
+            resolve_write_lakehouse_table(&op.context, manager.as_ref(), table_parts)
+                .await
+                .ok()
+                .flatten();
+        let state = op.context.state();
+        if let Some((refreshed, _, _)) =
+            crate::services::command::write::target::infer_lake_path_metadata_with_ctx(
+                &op.context,
+                &state,
+                &op.config,
+                "delta",
+                loc,
+                lakehouse_table,
+                properties,
+            )
+            .await
+            && !refreshed.is_empty()
+        {
+            refreshed
+        } else {
+            columns.clone()
+        }
+    } else {
+        columns.clone()
+    };
+    let generated: Vec<(&arrow_schema::FieldRef, String)> = requested
+        .iter()
+        .filter_map(|field| {
+            live_cols
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(field.name()))
+                .and_then(|c| c.generated_always_as.as_ref())
+                .map(|expr| (field, expr.clone()))
+        })
+        .collect();
+    if generated.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let input_fields: Vec<arrow_schema::FieldRef> = requested
+        .iter()
+        .filter(|field| !generated.iter().any(|(g, _)| g.name() == field.name()))
+        .cloned()
+        .collect();
+    let input_schema = Arc::new(Schema::new(input_fields));
+    let frontend = op.require_sql_frontend_arc()?;
+    let mut frags = Vec::with_capacity(generated.len());
+    for (field, expr_sql) in generated {
+        let frag =
+            frontend.translate_sql_expr(&expr_sql, op.plan_context(), &mut op.catalog_state)?;
+        frags.push((field.name().clone(), frag));
+    }
+    Ok((Some(input_schema), frags))
 }

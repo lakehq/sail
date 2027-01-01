@@ -47,19 +47,64 @@ pub(crate) async fn resolve_row_level_target(
     context: &SessionContext,
     config: &ServicePlanConfig,
     table_parts: &[String],
+    catalog_state: Option<&mut crate::operation::CatalogLookupState>,
 ) -> PlanServiceResult<ResolvedWriteTarget> {
     let registry = context.extension::<DataSourceRegistry>()?;
     let manager = context.extension::<CatalogManager>()?;
-    let exists_in_catalog = match manager.get_table(table_parts).await {
-        Ok(_) => true,
-        Err(
-            CatalogError::NotFound(_, _)
-            | CatalogError::NotSupported(_)
-            | CatalogError::InvalidNamespace(_),
-        ) => false,
-        Err(err) => return Err(err.into()),
+    let snapshot_pins = catalog_state
+        .as_deref()
+        .and_then(|s| s.existing_lake_snapshot_pins());
+    let fqn_result = manager.resolve_fully_qualified_object_name(table_parts);
+    let primary_lookup = match fqn_result {
+        Ok(fqn_vec) => {
+            if let Some(cached) = catalog_state.as_deref().and_then(|s| {
+                s.get_cached(&fqn_vec, true)
+                    .or_else(|| s.get_cached(&fqn_vec, false))
+            }) && let Some(resolved) = cached.1.clone()
+            {
+                Ok(((cached.0.clone(), resolved), fqn_vec))
+            } else {
+                match manager
+                    .get_lakehouse_table(
+                        &fqn_vec,
+                        ResolveLakehouseTableRequest {
+                            catalog_table: fqn_vec.clone(),
+                            operation: LakehouseOperation::Write,
+                            requested_format: None,
+                            options: Vec::new(),
+                        },
+                    )
+                    .await
+                {
+                    Ok((status, resolved)) => {
+                        if let Some(state) = catalog_state {
+                            state.insert_cached(
+                                fqn_vec.clone(),
+                                (status.clone(), Some(resolved.clone())),
+                                true,
+                            );
+                            state.insert_cached(
+                                fqn_vec.clone(),
+                                (status.clone(), Some(resolved.clone())),
+                                false,
+                            );
+                        }
+                        Ok(((status, resolved), fqn_vec))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+        Err(err) => Err(err),
     };
-    if !exists_in_catalog && let [format_part, path_part] = table_parts {
+
+    if matches!(
+        &primary_lookup,
+        Err(CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::InvalidNamespace(_))
+    ) && let [format_part, path_part] = table_parts
+    {
         let format = format_part.to_ascii_lowercase();
         if let Ok(lake_source) = registry.get_lake_source(&format) {
             let location = path_part.clone();
@@ -73,7 +118,7 @@ pub(crate) async fn resolve_row_level_target(
                 sort_order: vec![],
                 options: vec![],
                 read_case_sensitive: config.case_sensitive,
-                snapshot_pins: None,
+                snapshot_pins: snapshot_pins.clone(),
             };
             let metadata = lake_source
                 .infer_metadata(&context.state(), probe_info)
@@ -94,7 +139,7 @@ pub(crate) async fn resolve_row_level_target(
                     items: metadata.properties.clone(),
                 }],
                 read_case_sensitive: config.case_sensitive,
-                snapshot_pins: None,
+                snapshot_pins: snapshot_pins.clone(),
             };
             let target = RowLevelTarget {
                 table_name: table_parts.to_vec(),
@@ -115,20 +160,8 @@ pub(crate) async fn resolve_row_level_target(
         }
     }
 
-    let fqn = manager.resolve_fully_qualified_object_name(table_parts)?;
-    let ((status, resolved), effective_fqn, lake_relation_options) = match manager
-        .get_lakehouse_table(
-            &fqn,
-            ResolveLakehouseTableRequest {
-                catalog_table: fqn.clone(),
-                operation: LakehouseOperation::Write,
-                requested_format: None,
-                options: Vec::new(),
-            },
-        )
-        .await
-    {
-        Ok(found) => (found, fqn, Vec::new()),
+    let ((status, resolved), effective_fqn, lake_relation_options) = match primary_lookup {
+        Ok((found, fqn)) => (found, fqn, Vec::new()),
         Err(
             error @ (CatalogError::NotFound(_, _)
             | CatalogError::NotSupported(_)
@@ -238,7 +271,7 @@ pub(crate) async fn resolve_row_level_target(
         sort_order: vec![],
         options: options.clone(),
         read_case_sensitive: config.case_sensitive,
-        snapshot_pins: None,
+        snapshot_pins: snapshot_pins.clone(),
     };
     let (schema, live_properties, effective_partition_cols) = match lake_source
         .infer_metadata(&context.state(), probe_info)
@@ -269,7 +302,7 @@ pub(crate) async fn resolve_row_level_target(
         sort_order: sort_by.into_iter().map(Into::into).collect(),
         options: options.clone(),
         read_case_sensitive: config.case_sensitive,
-        snapshot_pins: None,
+        snapshot_pins,
     };
     let target = RowLevelTarget {
         table_name: effective_fqn,
@@ -410,9 +443,9 @@ pub(crate) async fn resolve_write_lakehouse_table(
     };
     let (_, resolved) = match manager.get_lakehouse_table(&fqn, request).await {
         Ok(res) => res,
+        Err(err @ CatalogError::NotSupported(_)) => return Err(err.into()),
         Err(
             CatalogError::NotFound(_, _)
-            | CatalogError::NotSupported(_)
             | CatalogError::UnsupportedCapability(_)
             | CatalogError::InvalidNamespace(_)
             | CatalogError::InvalidArgument(_),
@@ -451,6 +484,29 @@ pub(crate) async fn infer_lake_path_metadata_with_ctx(
     lakehouse_table: Option<LakehouseExecutionContext>,
     table_props: &[(String, String)],
 ) -> Option<InferredLakeMetadata> {
+    infer_lake_path_metadata_pinned(
+        session_ctx,
+        state,
+        config,
+        format,
+        path,
+        lakehouse_table,
+        table_props,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn infer_lake_path_metadata_pinned(
+    session_ctx: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    format: &str,
+    path: &str,
+    lakehouse_table: Option<LakehouseExecutionContext>,
+    table_props: &[(String, String)],
+    snapshot_pins: Option<Arc<sail_common_datafusion::datasource::LakeSnapshotPins>>,
+) -> Option<InferredLakeMetadata> {
     let registry = session_ctx.extension::<DataSourceRegistry>().ok()?;
     let lake_source = registry.get_lake_source(format).ok()?;
     let options = if table_props.is_empty() {
@@ -473,17 +529,25 @@ pub(crate) async fn infer_lake_path_metadata_with_ctx(
                 sort_order: vec![],
                 options,
                 read_case_sensitive: config.case_sensitive,
-                snapshot_pins: None,
+                snapshot_pins,
             },
         )
         .await
         .ok()?;
+    let partition_by = metadata.partition_by.unwrap_or_default();
     let columns: Vec<TableColumnStatus> = metadata
         .schema
         .fields()
         .iter()
         .map(|field| {
             let features = ColumnFeatures::from_field(field);
+            let is_partition = partition_by.iter().any(|p| {
+                if config.case_sensitive {
+                    p.column == field.name().as_str()
+                } else {
+                    spark_case_insensitive_name_eq(&p.column, field.name())
+                }
+            });
             TableColumnStatus {
                 metadata: field
                     .metadata()
@@ -497,17 +561,13 @@ pub(crate) async fn infer_lake_path_metadata_with_ctx(
                 default: features.current_default(),
                 generated_always_as: features.generation_expression(),
                 identity: features.identity(),
-                is_partition: false,
+                is_partition,
                 is_bucket: false,
                 is_cluster: false,
             }
         })
         .collect();
-    Some((
-        columns,
-        metadata.partition_by.unwrap_or_default(),
-        metadata.properties,
-    ))
+    Some((columns, partition_by, metadata.properties))
 }
 
 pub(crate) fn merge_refreshed_target_columns(

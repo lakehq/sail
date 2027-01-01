@@ -270,8 +270,12 @@ fn scope_info_from_schema_binding(
             plan_ids: plan_ids.clone(),
             data_type: Some(attribute.field.data_type),
             hidden_metadata: false,
+            through_projection: false,
+            bound_for_outer: false,
             hidden_using_key: false,
             origin: None,
+            from_unrenewed_cte: false,
+            recovery_depth: 0,
         });
         i += 1;
     }

@@ -303,7 +303,7 @@ fn same_delta_positional_type(expected: &DataType, actual: &DataType) -> bool {
     }
 }
 
-fn same_delta_column_type(expected: &DataType, actual: &DataType) -> bool {
+pub(crate) fn same_delta_column_type(expected: &DataType, actual: &DataType) -> bool {
     match (expected, actual) {
         (DataType::Struct(left), DataType::Struct(right)) => {
             left.len() == right.len()

@@ -54,6 +54,27 @@ pub fn build_physical_cast(
     )
 }
 
+/// Builds a Spark-compatible physical cast matching nested struct fields by name (filling missing
+/// target fields with NULL and preserving Map/List/Struct containers).
+pub fn build_physical_cast_by_name(
+    child: Arc<dyn PhysicalExpr>,
+    target_type: DataType,
+    case_sensitive: bool,
+    is_try: bool,
+    ansi_mode: bool,
+    session_timezone: &str,
+) -> Arc<dyn PhysicalExpr> {
+    Arc::new(SparkNestedCastExpr {
+        child,
+        target_type,
+        by_name: true,
+        case_sensitive,
+        is_try,
+        ansi_mode,
+        session_timezone: session_timezone.to_string(),
+    })
+}
+
 pub(crate) fn build_physical_cast_with_interval_meta(
     child: Arc<dyn PhysicalExpr>,
     target_field: &Field,
@@ -62,6 +83,31 @@ pub(crate) fn build_physical_cast_with_interval_meta(
     session_timezone: &str,
     schema: &Schema,
     source_interval_meta: Option<String>,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    build_physical_cast_with_options(
+        child,
+        target_field,
+        is_try,
+        ansi_mode,
+        session_timezone,
+        schema,
+        source_interval_meta,
+        false,
+        false,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn build_physical_cast_with_options(
+    child: Arc<dyn PhysicalExpr>,
+    target_field: &Field,
+    is_try: bool,
+    ansi_mode: bool,
+    session_timezone: &str,
+    schema: &Schema,
+    source_interval_meta: Option<String>,
+    by_name: bool,
+    case_sensitive: bool,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
     let target_type = target_field.data_type().clone();
     if let Ok(source_field) = child.return_field(schema) {
@@ -115,7 +161,9 @@ pub(crate) fn build_physical_cast_with_interval_meta(
         let arrow_tz_label: Arc<str> = Arc::from(arrow_timezone_label(session_timezone).as_ref());
         let override_string_cast = matches!(
             source_type,
-            DataType::Date32
+            DataType::Float32
+                | DataType::Float64
+                | DataType::Date32
                 | DataType::Date64
                 | DataType::Time32(_)
                 | DataType::Time64(_)
@@ -162,16 +210,30 @@ pub(crate) fn build_physical_cast_with_interval_meta(
                 );
             }
             (DataType::Timestamp(unit, Some(src_tz)), DataType::Date32) => {
-                let relabeled: Arc<dyn PhysicalExpr> = if src_tz.as_ref() != arrow_tz_label.as_ref()
-                {
-                    Arc::new(CastExpr::new(
-                        child,
-                        DataType::Timestamp(*unit, Some(Arc::clone(&arrow_tz_label))),
-                        None,
-                    ))
-                } else {
-                    child
-                };
+                if let Some(offset) = subminute_offset_seconds(session_timezone) {
+                    let udf = ScalarUDF::from(Date::new(is_try));
+                    let offset_lit: Arc<dyn PhysicalExpr> =
+                        Arc::new(Literal::new(ScalarValue::Int32(Some(offset))));
+                    return wrap_scalar_udf_call(udf, vec![child, offset_lit], schema);
+                }
+                let is_utc = matches!(
+                    arrow_tz_label.as_ref(),
+                    "UTC" | "Etc/UTC" | "Z" | "+00:00" | "-00:00"
+                );
+                let relabeled: Arc<dyn PhysicalExpr> =
+                    if is_utc && matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond) {
+                        // For UTC, naive Timestamp(*unit, None) has identical epoch ticks and avoids
+                        // chrono date-range overflow for extreme i64 microsecond/nanosecond values.
+                        Arc::new(CastExpr::new(child, DataType::Timestamp(*unit, None), None))
+                    } else if src_tz.as_ref() != arrow_tz_label.as_ref() {
+                        Arc::new(CastExpr::new(
+                            child,
+                            DataType::Timestamp(*unit, Some(Arc::clone(&arrow_tz_label))),
+                            None,
+                        ))
+                    } else {
+                        child
+                    };
                 return if is_try || !ansi_mode {
                     Ok(Arc::new(TryCastExpr::new(relabeled, DataType::Date32)))
                 } else {
@@ -427,6 +489,18 @@ pub(crate) fn build_physical_cast_with_interval_meta(
             _ => {}
         }
 
+        if needs_spark_nested_cast(&source_type, &target_type, by_name) {
+            return Ok(Arc::new(SparkNestedCastExpr {
+                child,
+                target_type,
+                by_name,
+                case_sensitive,
+                is_try,
+                ansi_mode,
+                session_timezone: session_timezone.to_string(),
+            }));
+        }
+
         return cast_struct_positionally_physical(child, &target_type, is_try, ansi_mode, schema);
     }
     if is_try || !ansi_mode {
@@ -512,7 +586,7 @@ pub(crate) fn wrap_struct_rename(
     wrap_struct_rename_with_prepare(child, target_type, false, schema)
 }
 
-fn is_fixed_zero_offset_tz(timezone: &str) -> bool {
+pub(crate) fn is_fixed_zero_offset_tz(timezone: &str) -> bool {
     matches!(
         timezone,
         "UTC"
@@ -540,6 +614,20 @@ fn is_fixed_zero_offset_tz(timezone: &str) -> bool {
             | "UTC-0"
             | "UTC0"
     )
+}
+
+pub(crate) fn subminute_offset_seconds(session_timezone: &str) -> Option<i32> {
+    let label = arrow_timezone_label(session_timezone);
+    if label.as_ref() == "UTC" && !is_fixed_zero_offset_tz(session_timezone) {
+        match sail_common_datafusion::utils::datetime::SparkZone::parse(session_timezone).ok()? {
+            sail_common_datafusion::utils::datetime::SparkZone::Fixed(offset) => {
+                Some(offset.local_minus_utc())
+            }
+            sail_common_datafusion::utils::datetime::SparkZone::Named(_) => None,
+        }
+    } else {
+        None
+    }
 }
 
 fn cast_timestamp_ntz_to_ltz_physical(
@@ -630,7 +718,7 @@ fn cast_struct_positionally_physical(
     };
     let converted: Arc<dyn PhysicalExpr> = if renamed_type == target {
         renamed
-    } else if is_try || !ansi_mode {
+    } else if is_try || (!ansi_mode && !is_infallible_widening_arrow_cast(&renamed_type, &target)) {
         Arc::new(TryCastExpr::new(renamed, target.clone()))
     } else {
         Arc::new(CastExpr::new(renamed, target.clone(), None))
@@ -640,6 +728,44 @@ fn cast_struct_positionally_physical(
     } else {
         Ok(converted)
     }
+}
+
+fn is_infallible_widening_arrow_cast(from: &DataType, to: &DataType) -> bool {
+    if from == to {
+        return true;
+    }
+    matches!(
+        (from, to),
+        (
+            DataType::Int8,
+            DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64,
+        ) | (
+            DataType::Int16,
+            DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64,
+        ) | (
+            DataType::Int32,
+            DataType::Int64 | DataType::Float32 | DataType::Float64,
+        ) | (DataType::Int64, DataType::Float32 | DataType::Float64)
+            | (DataType::Float32, DataType::Float64)
+            | (
+                DataType::Decimal128(_, _) | DataType::Decimal256(_, _),
+                DataType::Float64,
+            )
+            | (
+                DataType::Boolean
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            )
+    )
 }
 
 fn unique_struct_field_names(data_type: &DataType) -> DataType {
@@ -780,5 +906,656 @@ fn arrow_type_to_spark_simple_string(dt: &DataType) -> String {
             }
         }
         _ => "string".to_string(),
+    }
+}
+
+fn leaf_needs_spark_cast(from: &DataType, to: &DataType) -> bool {
+    if from == to {
+        return false;
+    }
+    matches!(
+        (from, to),
+        (
+            DataType::Float32
+                | DataType::Float64
+                | DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Duration(_)
+                | DataType::Interval(_)
+                | DataType::Timestamp(_, _)
+                | DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::FixedSizeList(_, _)
+                | DataType::ListView(_)
+                | DataType::LargeListView(_)
+                | DataType::Struct(_)
+                | DataType::Map(_, _),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) | (
+            DataType::Date32 | DataType::Date64,
+            DataType::Timestamp(_, Some(_)),
+        ) | (
+            DataType::Timestamp(_, None),
+            DataType::Timestamp(_, Some(_)),
+        ) | (
+            DataType::Timestamp(_, Some(_)),
+            DataType::Timestamp(_, None),
+        ) | (DataType::Timestamp(_, Some(_)), DataType::Date32)
+            | (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Date32 | DataType::Timestamp(TimeUnit::Microsecond, _),
+            )
+    )
+}
+
+fn needs_spark_nested_cast(from: &DataType, to: &DataType, by_name: bool) -> bool {
+    match (from, to) {
+        (DataType::Struct(sf), DataType::Struct(tf)) => {
+            if by_name || sf.len() != tf.len() {
+                return true;
+            }
+            sf.iter().zip(tf.iter()).any(|(s, t)| {
+                leaf_needs_spark_cast(s.data_type(), t.data_type())
+                    || needs_spark_nested_cast(s.data_type(), t.data_type(), by_name)
+            })
+        }
+        (DataType::FixedSizeList(_, 0), DataType::FixedSizeList(_, 0)) => true,
+        (
+            DataType::List(s) | DataType::LargeList(s) | DataType::FixedSizeList(s, _),
+            DataType::List(t) | DataType::LargeList(t) | DataType::FixedSizeList(t, _),
+        ) => {
+            leaf_needs_spark_cast(s.data_type(), t.data_type())
+                || needs_spark_nested_cast(s.data_type(), t.data_type(), by_name)
+        }
+        (DataType::Map(s, _), DataType::Map(t, _)) => {
+            needs_spark_nested_cast(s.data_type(), t.data_type(), by_name)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug)]
+struct SparkNestedCastExpr {
+    child: Arc<dyn PhysicalExpr>,
+    target_type: DataType,
+    by_name: bool,
+    case_sensitive: bool,
+    is_try: bool,
+    ansi_mode: bool,
+    session_timezone: String,
+}
+
+impl PartialEq for SparkNestedCastExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.child.as_ref() == other.child.as_ref()
+            && self.target_type == other.target_type
+            && self.by_name == other.by_name
+            && self.case_sensitive == other.case_sensitive
+            && self.is_try == other.is_try
+            && self.ansi_mode == other.ansi_mode
+            && self.session_timezone == other.session_timezone
+    }
+}
+
+impl Eq for SparkNestedCastExpr {}
+
+impl std::hash::Hash for SparkNestedCastExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.child.hash(state);
+        self.target_type.hash(state);
+        self.by_name.hash(state);
+        self.case_sensitive.hash(state);
+        self.is_try.hash(state);
+        self.ansi_mode.hash(state);
+        self.session_timezone.hash(state);
+    }
+}
+
+impl std::fmt::Display for SparkNestedCastExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CAST({} AS {:?})", self.child, self.target_type)
+    }
+}
+
+impl PhysicalExpr for SparkNestedCastExpr {
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+
+    fn data_type(&self, _input_schema: &Schema) -> datafusion_common::Result<DataType> {
+        Ok(self.target_type.clone())
+    }
+
+    fn nullable(&self, input_schema: &Schema) -> datafusion_common::Result<bool> {
+        Ok(self.child.nullable(input_schema)? || self.is_try || !self.ansi_mode)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.child]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
+        if children.len() != 1 {
+            return datafusion_common::exec_err!(
+                "SparkNestedCastExpr expects 1 child, got {}",
+                children.len()
+            );
+        }
+        Ok(Arc::new(Self {
+            child: Arc::clone(&children[0]),
+            target_type: self.target_type.clone(),
+            by_name: self.by_name,
+            case_sensitive: self.case_sensitive,
+            is_try: self.is_try,
+            ansi_mode: self.ansi_mode,
+            session_timezone: self.session_timezone.clone(),
+        }))
+    }
+
+    fn evaluate(
+        &self,
+        batch: &datafusion::arrow::record_batch::RecordBatch,
+    ) -> datafusion_common::Result<datafusion_expr::ColumnarValue> {
+        let value = self.child.evaluate(batch)?;
+        match value {
+            datafusion_expr::ColumnarValue::Array(arr) => {
+                let cast = cast_array_spark(
+                    &arr,
+                    &self.target_type,
+                    self.by_name,
+                    self.case_sensitive,
+                    self.is_try,
+                    self.ansi_mode,
+                    &self.session_timezone,
+                )?;
+                Ok(datafusion_expr::ColumnarValue::Array(cast))
+            }
+            datafusion_expr::ColumnarValue::Scalar(scalar) => {
+                let arr = scalar.to_array_of_size(1)?;
+                let cast = cast_array_spark(
+                    &arr,
+                    &self.target_type,
+                    self.by_name,
+                    self.case_sensitive,
+                    self.is_try,
+                    self.ansi_mode,
+                    &self.session_timezone,
+                )?;
+                Ok(datafusion_expr::ColumnarValue::Scalar(
+                    ScalarValue::try_from_array(&cast, 0)?,
+                ))
+            }
+        }
+    }
+}
+
+fn cast_array_spark(
+    array: &datafusion::arrow::array::ArrayRef,
+    target_type: &DataType,
+    by_name: bool,
+    case_sensitive: bool,
+    is_try: bool,
+    ansi_mode: bool,
+    session_timezone: &str,
+) -> datafusion_common::Result<datafusion::arrow::array::ArrayRef> {
+    use datafusion::arrow::array::{
+        Array, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray,
+        new_empty_array, new_null_array,
+    };
+    use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
+
+    let from = array.data_type();
+    if from == target_type {
+        return Ok(Arc::clone(array));
+    }
+    match (from, target_type) {
+        (DataType::Struct(src_fields), DataType::Struct(tgt_fields)) => {
+            let struct_arr = array
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    datafusion_common::DataFusionError::Internal(
+                        "expected StructArray in nested Spark cast".to_string(),
+                    )
+                })?;
+            let num_rows = struct_arr.len();
+            let mut cols = Vec::with_capacity(tgt_fields.len());
+            for (t_idx, tgt_field) in tgt_fields.iter().enumerate() {
+                let src_idx = if by_name || src_fields.len() != tgt_fields.len() {
+                    src_fields.iter().position(|sf| {
+                        if case_sensitive {
+                            sf.name() == tgt_field.name()
+                        } else {
+                            sail_common::utils::string::spark_case_insensitive_name_eq(
+                                sf.name(),
+                                tgt_field.name(),
+                            )
+                        }
+                    })
+                } else {
+                    Some(t_idx)
+                };
+                match src_idx {
+                    Some(s_idx) => {
+                        cols.push(cast_array_spark(
+                            struct_arr.column(s_idx),
+                            tgt_field.data_type(),
+                            by_name,
+                            case_sensitive,
+                            is_try,
+                            ansi_mode,
+                            session_timezone,
+                        )?);
+                    }
+                    None => {
+                        cols.push(new_null_array(tgt_field.data_type(), num_rows));
+                    }
+                }
+            }
+            Ok(Arc::new(StructArray::try_new(
+                tgt_fields.clone(),
+                cols,
+                struct_arr.nulls().cloned(),
+            )?))
+        }
+        (DataType::List(_), DataType::List(tgt_item)) => {
+            let list_arr = array.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
+                datafusion_common::DataFusionError::Internal(
+                    "expected ListArray in nested Spark cast".to_string(),
+                )
+            })?;
+            let values = cast_array_spark(
+                list_arr.values(),
+                tgt_item.data_type(),
+                by_name,
+                case_sensitive,
+                is_try,
+                ansi_mode,
+                session_timezone,
+            )?;
+            Ok(Arc::new(ListArray::try_new(
+                Arc::clone(tgt_item),
+                list_arr.offsets().clone(),
+                values,
+                list_arr.nulls().cloned(),
+            )?))
+        }
+        (DataType::LargeList(_), DataType::LargeList(tgt_item)) => {
+            let list_arr = array
+                .as_any()
+                .downcast_ref::<LargeListArray>()
+                .ok_or_else(|| {
+                    datafusion_common::DataFusionError::Internal(
+                        "expected LargeListArray in nested Spark cast".to_string(),
+                    )
+                })?;
+            let values = cast_array_spark(
+                list_arr.values(),
+                tgt_item.data_type(),
+                by_name,
+                case_sensitive,
+                is_try,
+                ansi_mode,
+                session_timezone,
+            )?;
+            Ok(Arc::new(LargeListArray::try_new(
+                Arc::clone(tgt_item),
+                list_arr.offsets().clone(),
+                values,
+                list_arr.nulls().cloned(),
+            )?))
+        }
+        (DataType::FixedSizeList(_, 0), DataType::FixedSizeList(tgt_item, 0)) => {
+            let list_arr = array
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| {
+                    datafusion_common::DataFusionError::Internal(
+                        "expected FixedSizeListArray in nested Spark cast".to_string(),
+                    )
+                })?;
+            let empty_values = new_empty_array(tgt_item.data_type());
+            let mut builder = datafusion::arrow::array::ArrayDataBuilder::new(target_type.clone())
+                .len(list_arr.len())
+                .add_child_data(empty_values.into_data());
+            if let Some(nulls) = list_arr.nulls() {
+                builder = builder.nulls(Some(nulls.clone()));
+            }
+            let data = builder.build()?;
+            Ok(Arc::new(FixedSizeListArray::from(data)))
+        }
+        (DataType::FixedSizeList(_, src_len), DataType::FixedSizeList(tgt_item, tgt_len))
+            if src_len == tgt_len =>
+        {
+            let list_arr = array
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| {
+                    datafusion_common::DataFusionError::Internal(
+                        "expected FixedSizeListArray in nested Spark cast".to_string(),
+                    )
+                })?;
+            let values = cast_array_spark(
+                list_arr.values(),
+                tgt_item.data_type(),
+                by_name,
+                case_sensitive,
+                is_try,
+                ansi_mode,
+                session_timezone,
+            )?;
+            Ok(Arc::new(FixedSizeListArray::try_new(
+                Arc::clone(tgt_item),
+                *tgt_len,
+                values,
+                list_arr.nulls().cloned(),
+            )?))
+        }
+        (DataType::Map(_, _), DataType::Map(tgt_entries, keys_sorted)) => {
+            let map_arr = array.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
+                datafusion_common::DataFusionError::Internal(
+                    "expected MapArray in nested Spark cast".to_string(),
+                )
+            })?;
+            let entries_arr: datafusion::arrow::array::ArrayRef =
+                Arc::new(map_arr.entries().clone());
+            let cast_entries = cast_array_spark(
+                &entries_arr,
+                tgt_entries.data_type(),
+                by_name,
+                case_sensitive,
+                is_try,
+                ansi_mode,
+                session_timezone,
+            )?;
+            let entries_struct = cast_entries
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    datafusion_common::DataFusionError::Internal(
+                        "expected StructArray for map entries in nested Spark cast".to_string(),
+                    )
+                })?
+                .clone();
+            Ok(Arc::new(MapArray::try_new(
+                Arc::clone(tgt_entries),
+                map_arr.offsets().clone(),
+                entries_struct,
+                map_arr.nulls().cloned(),
+                *keys_sorted,
+            )?))
+        }
+        (
+            DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64,
+            DataType::Timestamp(unit, Some(target_tz)),
+        ) => {
+            let ntz_micros = datafusion::arrow::compute::cast_with_options(
+                array,
+                &DataType::Timestamp(TimeUnit::Microsecond, None),
+                &CastOptions {
+                    safe: is_try || !ansi_mode,
+                    ..CastOptions::default()
+                },
+            )?;
+            let instant = if is_fixed_zero_offset_tz(session_timezone) {
+                let micros = datafusion::arrow::compute::cast_with_options(
+                    &ntz_micros,
+                    &DataType::Int64,
+                    &CastOptions {
+                        safe: is_try || !ansi_mode,
+                        ..CastOptions::default()
+                    },
+                )?;
+                datafusion::arrow::compute::cast_with_options(
+                    &micros,
+                    &DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(target_tz))),
+                    &CastOptions {
+                        safe: is_try || !ansi_mode,
+                        ..CastOptions::default()
+                    },
+                )?
+            } else {
+                let udf = ConvertTz::cast(is_try).with_output_timezone(Some(Arc::clone(target_tz)));
+                let res = udf.invoke_with_args(ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+                            session_timezone.to_string(),
+                        ))),
+                        ColumnarValue::Scalar(ScalarValue::Utf8(Some("UTC".to_string()))),
+                        ColumnarValue::Array(ntz_micros),
+                    ],
+                    arg_fields: vec![
+                        Arc::new(Field::new("from_tz", DataType::Utf8, false)),
+                        Arc::new(Field::new("to_tz", DataType::Utf8, false)),
+                        Arc::new(Field::new(
+                            "ts",
+                            DataType::Timestamp(TimeUnit::Microsecond, None),
+                            true,
+                        )),
+                    ],
+                    number_rows: array.len(),
+                    return_field: Arc::new(Field::new(
+                        "ts",
+                        DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(target_tz))),
+                        true,
+                    )),
+                    config_options: Arc::default(),
+                })?;
+                res.into_array(array.len())?
+            };
+            if *unit != TimeUnit::Microsecond {
+                Ok(datafusion::arrow::compute::cast_with_options(
+                    &instant,
+                    target_type,
+                    &CastOptions {
+                        safe: is_try || !ansi_mode,
+                        ..CastOptions::default()
+                    },
+                )?)
+            } else {
+                Ok(instant)
+            }
+        }
+        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(unit, None)) => {
+            let utc_micros = datafusion::arrow::compute::cast_with_options(
+                array,
+                &DataType::Timestamp(TimeUnit::Microsecond, None),
+                &CastOptions {
+                    safe: is_try || !ansi_mode,
+                    ..CastOptions::default()
+                },
+            )?;
+            let local = if is_fixed_zero_offset_tz(session_timezone) {
+                utc_micros
+            } else {
+                let udf = ConvertTz::cast(is_try);
+                let res = udf.invoke_with_args(ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Scalar(ScalarValue::Utf8(Some("UTC".to_string()))),
+                        ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+                            session_timezone.to_string(),
+                        ))),
+                        ColumnarValue::Array(utc_micros),
+                    ],
+                    arg_fields: vec![
+                        Arc::new(Field::new("from_tz", DataType::Utf8, false)),
+                        Arc::new(Field::new("to_tz", DataType::Utf8, false)),
+                        Arc::new(Field::new(
+                            "ts",
+                            DataType::Timestamp(TimeUnit::Microsecond, None),
+                            true,
+                        )),
+                    ],
+                    number_rows: array.len(),
+                    return_field: Arc::new(Field::new(
+                        "ts",
+                        DataType::Timestamp(TimeUnit::Microsecond, None),
+                        true,
+                    )),
+                    config_options: Arc::default(),
+                })?;
+                res.into_array(array.len())?
+            };
+            if *unit != TimeUnit::Microsecond {
+                Ok(datafusion::arrow::compute::cast_with_options(
+                    &local,
+                    target_type,
+                    &CastOptions {
+                        safe: is_try || !ansi_mode,
+                        ..CastOptions::default()
+                    },
+                )?)
+            } else {
+                Ok(local)
+            }
+        }
+        (DataType::Timestamp(unit, Some(src_tz)), DataType::Date32) => {
+            if let Some(offset) = subminute_offset_seconds(session_timezone) {
+                let udf = Date::new(is_try);
+                let res = udf.invoke_with_args(ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Array(Arc::clone(array)),
+                        ColumnarValue::Scalar(ScalarValue::Int32(Some(offset))),
+                    ],
+                    arg_fields: vec![
+                        Arc::new(Field::new("ts", from.clone(), true)),
+                        Arc::new(Field::new("offset", DataType::Int32, false)),
+                    ],
+                    number_rows: array.len(),
+                    return_field: Arc::new(Field::new("date", DataType::Date32, true)),
+                    config_options: Arc::default(),
+                })?;
+                return res.into_array(array.len());
+            }
+            let arrow_tz_label: Arc<str> =
+                Arc::from(arrow_timezone_label(session_timezone).as_ref());
+            let is_utc = matches!(
+                arrow_tz_label.as_ref(),
+                "UTC" | "Etc/UTC" | "Z" | "+00:00" | "-00:00"
+            );
+            let relabeled =
+                if is_utc && matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond) {
+                    datafusion::arrow::compute::cast_with_options(
+                        array,
+                        &DataType::Timestamp(*unit, None),
+                        &CastOptions::default(),
+                    )?
+                } else if src_tz.as_ref() != arrow_tz_label.as_ref() {
+                    datafusion::arrow::compute::cast_with_options(
+                        array,
+                        &DataType::Timestamp(*unit, Some(arrow_tz_label)),
+                        &CastOptions::default(),
+                    )?
+                } else {
+                    Arc::clone(array)
+                };
+            Ok(datafusion::arrow::compute::cast_with_options(
+                &relabeled,
+                target_type,
+                &CastOptions {
+                    safe: is_try || !ansi_mode,
+                    ..CastOptions::default()
+                },
+            )?)
+        }
+        (
+            DataType::Time32(_) | DataType::Time64(_),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) => Ok(datafusion::arrow::compute::cast_with_options(
+            array,
+            target_type,
+            &CastOptions {
+                safe: is_try,
+                ..CastOptions::default()
+            },
+        )?),
+        (from, DataType::Utf8) if leaf_needs_spark_cast(from, &DataType::Utf8) => {
+            let tz_arc: Arc<str> = Arc::from(session_timezone);
+            let udf = ToUtf8::new().with_timezone(Some(tz_arc));
+            let res = udf.invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Arc::clone(array))],
+                arg_fields: vec![Arc::new(Field::new("x", from.clone(), true))],
+                number_rows: array.len(),
+                return_field: Arc::new(Field::new("x", DataType::Utf8, true)),
+                config_options: Arc::default(),
+            })?;
+            res.into_array(array.len())
+        }
+        (from, DataType::LargeUtf8) if leaf_needs_spark_cast(from, &DataType::LargeUtf8) => {
+            let tz_arc: Arc<str> = Arc::from(session_timezone);
+            let udf = ToLargeUtf8::new().with_timezone(Some(tz_arc));
+            let res = udf.invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Arc::clone(array))],
+                arg_fields: vec![Arc::new(Field::new("x", from.clone(), true))],
+                number_rows: array.len(),
+                return_field: Arc::new(Field::new("x", DataType::LargeUtf8, true)),
+                config_options: Arc::default(),
+            })?;
+            res.into_array(array.len())
+        }
+        (from, DataType::Utf8View) if leaf_needs_spark_cast(from, &DataType::Utf8View) => {
+            let tz_arc: Arc<str> = Arc::from(session_timezone);
+            let udf = ToUtf8View::new().with_timezone(Some(tz_arc));
+            let res = udf.invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Arc::clone(array))],
+                arg_fields: vec![Arc::new(Field::new("x", from.clone(), true))],
+                number_rows: array.len(),
+                return_field: Arc::new(Field::new("x", DataType::Utf8View, true)),
+                config_options: Arc::default(),
+            })?;
+            res.into_array(array.len())
+        }
+        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Date32) => {
+            let udf = Date::new(is_try || !ansi_mode);
+            let res = udf.invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Arc::clone(array))],
+                arg_fields: vec![Arc::new(Field::new("x", from.clone(), true))],
+                number_rows: array.len(),
+                return_field: Arc::new(Field::new("x", DataType::Date32, true)),
+                config_options: Arc::default(),
+            })?;
+            res.into_array(array.len())
+        }
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Timestamp(TimeUnit::Microsecond, tz),
+        ) => {
+            let tz_arc: Arc<str> = Arc::from(session_timezone);
+            let udf =
+                Timestamp::try_new(tz.as_ref().map(|_| Arc::clone(&tz_arc)), ansi_mode, is_try)?;
+            let res = udf.invoke_with_args(ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Arc::clone(array))],
+                arg_fields: vec![Arc::new(Field::new("x", from.clone(), true))],
+                number_rows: array.len(),
+                return_field: Arc::new(Field::new("x", target_type.clone(), true)),
+                config_options: Arc::default(),
+            })?;
+            let out = res.into_array(array.len())?;
+            if out.data_type() != target_type {
+                Ok(datafusion::arrow::compute::cast_with_options(
+                    &out,
+                    target_type,
+                    &CastOptions {
+                        safe: is_try || !ansi_mode,
+                        ..CastOptions::default()
+                    },
+                )?)
+            } else {
+                Ok(out)
+            }
+        }
+        _ => Ok(datafusion::arrow::compute::cast_with_options(
+            array,
+            target_type,
+            &CastOptions {
+                safe: is_try || !ansi_mode,
+                ..CastOptions::default()
+            },
+        )?),
     }
 }

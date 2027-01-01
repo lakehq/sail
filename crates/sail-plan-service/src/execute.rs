@@ -3,14 +3,11 @@
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
-use datafusion::config::ConfigOptions;
-use datafusion::execution::{SendableRecordBatchStream, SessionState};
+use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
-use sail_physical_optimizer::get_required_physical_optimizers;
-use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_to_arrow};
 use sail_plan_backend::datafusion::{
     build_execution_plan_for_optimization, finalize_execution_plan_output,
@@ -149,7 +146,6 @@ pub async fn build(
         &state,
     )
     .await?;
-    let execution_plan = optimize_physical_plan(execution_plan, &state)?;
     let execution_plan = finalize_execution_plan_output(
         &compiled.plan,
         compiled.output_schema().as_ref(),
@@ -242,31 +238,4 @@ pub fn analyzed_plan_output_schema(analyzed: &AnalyzedPlan) -> PlanServiceResult
             }
         }
     }
-}
-
-/// Applies the full session physical optimizer pipeline while preserving the `LakeProcedureExec`
-/// root bypass.
-pub(crate) fn optimize_physical_plan(
-    mut plan: Arc<dyn ExecutionPlan>,
-    state: &SessionState,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    if plan.is::<LakeProcedureExec>() {
-        return Ok(plan);
-    }
-    let config = state.config_options().as_ref();
-    for rule in state.physical_optimizers() {
-        plan = rule.optimize(plan, config)?;
-    }
-    Ok(plan)
-}
-
-/// Applies only the physical optimizer passes required for execution correctness.
-pub(crate) fn optimize_required_physical_plan(
-    mut plan: Arc<dyn ExecutionPlan>,
-    config: &ConfigOptions,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    for rule in get_required_physical_optimizers() {
-        plan = rule.optimize(plan, config)?;
-    }
-    Ok(plan)
 }

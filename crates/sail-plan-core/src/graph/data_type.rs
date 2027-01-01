@@ -128,6 +128,10 @@ pub enum DataType {
         key: DataTypeId,
         value: DataTypeId,
     },
+    RunEndEncoded {
+        run_ends: Field,
+        values: Field,
+    },
 }
 
 impl DataType {

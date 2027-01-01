@@ -253,7 +253,6 @@ pub fn normalize_insert_option_policy(
     let options = insert.input.options.options.as_slice();
     let replace_where_opt =
         find_command_option_ci(symbols, options, "replaceWhere", "replace_where");
-    let has_replace_where = context.honor_replace_where && replace_where_opt.is_some();
     let replace_using_opt =
         find_command_option_ci(symbols, options, "replaceUsing", "replace_using");
     let replace_on_opt = find_command_option_ci(symbols, options, "replaceOn", "replace_on");
@@ -266,7 +265,7 @@ pub fn normalize_insert_option_policy(
             options,
             &insert.mode,
             context,
-            has_replace_where,
+            replace_where_opt.is_some(),
             replace_using_opt,
             replace_on_opt,
             target_alias,

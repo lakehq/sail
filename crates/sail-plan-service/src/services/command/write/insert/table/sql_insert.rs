@@ -6,10 +6,10 @@ use datafusion::execution::{SessionState, TaskContext};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use datafusion_common::{
-    DataFusionError, Result as DataFusionResult, ScalarValue, not_impl_err, plan_datafusion_err,
-    plan_err,
+    DataFusionError, Result as DataFusionResult, not_impl_err, plan_datafusion_err, plan_err,
 };
 use sail_catalog::manager::CatalogManager;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, TableColumnStatus, TableKind, identity_partition_fields,
 };
@@ -25,7 +25,8 @@ use crate::services::command::write::constraint::{
 use crate::services::command::write::input::{InputAlignmentContext, align_input_to_table_columns};
 use crate::services::command::write::insert::normalize::resolve_insert_overwrite_mode_from_analyzed;
 use crate::services::command::write::insert::sink::{
-    PlannedInsertMode, PreparedTableDataWrite, StreamingWriterRequest, build_streaming_writer,
+    PlannedInsertMode, PreparedTableDataWrite, StreamingWriterRequest, build_catalog_file_commit,
+    build_streaming_writer,
 };
 use crate::services::command::write::partition::{
     ResolvedInsertPartitions, resolve_insert_partition_clause,
@@ -35,7 +36,7 @@ use crate::services::command::write::replace::{
     prepare_replace_matching_input,
 };
 use crate::services::command::write::target::{
-    infer_lake_path_metadata, infer_lake_path_metadata_with_ctx, merge_refreshed_target_columns,
+    infer_lake_path_metadata, infer_lake_path_metadata_pinned, merge_refreshed_target_columns,
     resolve_writable_table_or_lake_relation, resolve_write_lakehouse_table,
 };
 use crate::services::command::write::{PreAnalyzedWriteMetadata, lake_write_capabilities};
@@ -214,6 +215,9 @@ pub(crate) async fn execute_sql_insert_table(
                     overwrite_static_partition: Vec::new(),
                     cluster_by: None,
                     metadata_only: false,
+                    catalog_commit: None,
+                    snapshot_pins: pre_analyzed.snapshot_pins.clone(),
+                    delta_retry_validation_error: None,
                 },
             )
             .await;
@@ -221,9 +225,25 @@ pub(crate) async fn execute_sql_insert_table(
     }
 
     let manager = task_ctx.extension::<CatalogManager>()?;
-    let (status, effective_table_parts, lake_relation_options) =
-        resolve_writable_table_or_lake_relation(context, manager.as_ref(), &table_parts, true)
-            .await?;
+    let (status, effective_table_parts, lake_relation_options, cached_lakehouse) =
+        if let Some(cached) = plan.cached_target {
+            (
+                cached.status,
+                cached.effective_parts,
+                cached.lake_relation_options,
+                Some(cached.lakehouse_table),
+            )
+        } else {
+            let (status, effective_table_parts, lake_relation_options) =
+                resolve_writable_table_or_lake_relation(
+                    context,
+                    manager.as_ref(),
+                    &table_parts,
+                    true,
+                )
+                .await?;
+            (status, effective_table_parts, lake_relation_options, None)
+        };
     if matches!(
         status.kind,
         TableKind::TemporaryView { .. } | TableKind::GlobalTemporaryView { .. }
@@ -240,14 +260,19 @@ pub(crate) async fn execute_sql_insert_table(
                 partition_by,
                 properties,
                 ..
-            } => (
-                format.to_ascii_lowercase(),
-                loc,
-                columns,
-                partition_by,
-                properties,
-                Vec::new(),
-            ),
+            } => {
+                if let Ok(registry) = context.extension::<DataSourceRegistry>() {
+                    registry.get_data_source(&format)?;
+                }
+                (
+                    format.to_ascii_lowercase(),
+                    loc,
+                    columns,
+                    partition_by,
+                    properties,
+                    Vec::new(),
+                )
+            }
             TableKind::TemporaryView {
                 columns,
                 source: Some(src),
@@ -281,11 +306,13 @@ pub(crate) async fn execute_sql_insert_table(
             }
         };
     extra_options.extend(lake_relation_options);
-    let lakehouse_table =
-        resolve_write_lakehouse_table(context, manager.as_ref(), &effective_table_parts)
+    let lakehouse_table = match cached_lakehouse {
+        Some(cached) => cached,
+        None => resolve_write_lakehouse_table(context, manager.as_ref(), &effective_table_parts)
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    if let Some((refreshed_cols, refreshed_parts, _)) = infer_lake_path_metadata_with_ctx(
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+    };
+    if let Some((refreshed_cols, refreshed_parts, _)) = infer_lake_path_metadata_pinned(
         context,
         state,
         config,
@@ -293,6 +320,7 @@ pub(crate) async fn execute_sql_insert_table(
         &path,
         lakehouse_table.clone(),
         &table_props,
+        pre_analyzed.snapshot_pins.clone(),
     )
     .await
     {
@@ -459,10 +487,10 @@ pub(crate) async fn execute_sql_insert_table(
         resolve_listing_insert_overwrite_mode(
             config,
             overwrite,
-            &pre_analyzed.static_partitions,
             &resolved_parts,
             &target_columns,
             &partition_by,
+            &table_props,
         )?
     } else {
         let sm = resolve_insert_overwrite_mode_from_analyzed(
@@ -488,6 +516,36 @@ pub(crate) async fn execute_sql_insert_table(
         pre_analyzed,
     )
     .await?;
+    let mut static_partition_filter = vec![None; partition_by.len()];
+    for (col_idx, _, scalar) in &resolved_parts.static_values {
+        let target_field = target_columns[*col_idx].field();
+        if let Some(pos) = partition_by.iter().position(|p| {
+            if config.case_sensitive {
+                p.column == target_field.name().as_str()
+            } else {
+                p.column.eq_ignore_ascii_case(target_field.name())
+            }
+        }) {
+            let formatted = format_partition_scalar_value(
+                &target_field,
+                scalar,
+                Some(&config.session_timezone),
+                config.ansi_mode,
+            )?;
+            static_partition_filter[pos] = Some(formatted);
+        }
+    }
+    let catalog_commit = build_catalog_file_commit(
+        context,
+        manager.as_ref(),
+        &effective_table_parts,
+        &format,
+        &path,
+        &partition_by,
+        true,
+        static_partition_filter,
+        None,
+    )?;
     build_streaming_writer(
         context,
         state,
@@ -506,30 +564,63 @@ pub(crate) async fn execute_sql_insert_table(
             overwrite_static_partition,
             cluster_by: None,
             metadata_only: false,
+            catalog_commit,
+            snapshot_pins: pre_analyzed.snapshot_pins.clone(),
+            delta_retry_validation_error: None,
         },
     )
     .await
 }
 
+pub(crate) fn table_property_listing_overwrite_mode(
+    table_props: &[(String, String)],
+) -> DataFusionResult<Option<bool>> {
+    let mut last_value: Option<&str> = None;
+    for (key, value) in table_props {
+        if key.eq_ignore_ascii_case("option.partitionOverwriteMode")
+            || key.eq_ignore_ascii_case("option.partition_overwrite_mode")
+        {
+            last_value = Some(value.as_str());
+        }
+    }
+    match last_value.map(str::trim) {
+        None => Ok(None),
+        Some(value) if value.eq_ignore_ascii_case("dynamic") => Ok(Some(true)),
+        Some(value) if value.eq_ignore_ascii_case("static") => Ok(Some(false)),
+        Some(other) => plan_err!("Invalid partitionOverwriteMode: {other}"),
+    }
+}
+
 fn resolve_listing_insert_overwrite_mode(
     config: &ServicePlanConfig,
     overwrite: bool,
-    partition: &[(String, Option<ScalarValue>)],
     resolved_partitions: &ResolvedInsertPartitions,
     target_columns: &[TableColumnStatus],
     partition_by: &[CatalogPartitionField],
+    table_props: &[(String, String)],
 ) -> DataFusionResult<(SinkMode, Vec<(String, String)>)> {
     if !overwrite {
         return Ok((SinkMode::Append, Vec::new()));
     }
-    let has_dynamic = partition.iter().any(|(_, v)| v.is_none());
-    if has_dynamic
-        || (partition.is_empty() && config.dynamic_partition_overwrite && !partition_by.is_empty())
-    {
-        return Ok((SinkMode::OverwritePartitions, Vec::new()));
-    }
+    let dynamic_overwrite = table_property_listing_overwrite_mode(table_props)?
+        .unwrap_or(config.dynamic_partition_overwrite);
     let mut overwrite_static_partition = Vec::new();
-    for (col_idx, _, scalar) in &resolved_partitions.static_values {
+    for part in partition_by {
+        let Some((col_idx, _, scalar)) =
+            resolved_partitions
+                .static_values
+                .iter()
+                .find(|(col_idx, _, _)| {
+                    let name = target_columns[*col_idx].name.as_str();
+                    if config.case_sensitive {
+                        name == part.column
+                    } else {
+                        spark_case_insensitive_name_eq(name, &part.column)
+                    }
+                })
+        else {
+            continue;
+        };
         let target_field = target_columns[*col_idx].field();
         let formatted = format_partition_scalar_value(
             &target_field,
@@ -539,7 +630,7 @@ fn resolve_listing_insert_overwrite_mode(
         )?;
         overwrite_static_partition.push((target_field.name().clone(), formatted));
     }
-    if config.dynamic_partition_overwrite
+    if dynamic_overwrite
         && !partition_by.is_empty()
         && overwrite_static_partition.len() < partition_by.len()
     {

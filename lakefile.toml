@@ -11,6 +11,7 @@ defaultTargets = [
   "PlanAnalyzerColumns",
   "PlanAnalyzerTypes",
   "PlanOptimizerLogical",
+  "PlanOptimizerLogicalRules",
   "PlanOptimizerSubqueries",
   "PlanOptimizerPhysical",
   "PlanEngine",
@@ -51,6 +52,10 @@ srcDir = "scenarios/plan-analyzer-types"
 [[lean_lib]]
 name = "PlanOptimizerLogical"
 srcDir = "scenarios/plan-optimizer-logical"
+
+[[lean_lib]]
+name = "PlanOptimizerLogicalRules"
+srcDir = "scenarios/plan-optimizer-logical-rules"
 
 [[lean_lib]]
 name = "PlanOptimizerSubqueries"

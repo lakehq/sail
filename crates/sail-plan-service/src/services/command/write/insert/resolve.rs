@@ -3,10 +3,14 @@
 use std::sync::Arc;
 
 use arrow_schema::Schema;
-use sail_catalog::error::CatalogError;
+use sail_catalog::error::{CatalogError, CatalogObject};
+use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
+use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
 use sail_common::table::SaveMode;
-use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus, TableKind};
+use sail_common_datafusion::catalog::{
+    CatalogPartitionField, LakehouseOperation, TableColumnStatus, TableKind,
+};
 use sail_common_datafusion::datasource::{DataSourceRegistry, SinkMode};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{LakeWriteRequirementsRequest, WriteOutputKind};
@@ -29,10 +33,12 @@ use crate::services::command::write::constraint::{
 use crate::services::command::write::input::compute_insert_default_fragments;
 use crate::services::command::write::insert::helpers::extract_source_qualifier_in_graph;
 use crate::services::command::write::insert::normalize::{
-    find_option_ci, has_replace_matching_options, normalize_insert_options,
+    NormalizedInsertOptions, find_option_ci, has_replace_matching_options,
+    normalize_insert_options, parse_replace_on_expression, parse_replace_using_columns,
 };
 use crate::services::command::write::insert::sink::{
-    parse_cluster_by_identifiers, save_mode_to_sink_mode, validate_write_options_before_create,
+    CachedWriteTableTarget, parse_cluster_by_identifiers, save_mode_to_sink_mode,
+    validate_write_options_before_create,
 };
 use crate::services::command::write::partition::{
     convert_partition_transform, validate_insert_partition_literals,
@@ -182,26 +188,46 @@ async fn resolve_path_or_sink_insert(
         true,
     )?;
 
-    validate_write_options_before_create(
-        &op.context,
-        &op.context.state(),
-        &op.config,
-        &format,
-        &live_props,
-        &options,
-        false,
-    )?;
+    let skip_existing_option_conflicts = has_existing_target
+        && matches!(
+            base_sink_mode,
+            SinkMode::IgnoreIfExists | SinkMode::ErrorIfExists
+        );
+    let normalized = if skip_existing_option_conflicts {
+        if let Some(raw_cols) = find_option_ci(&options, &["replaceUsing", "replace_using"]) {
+            let _ = parse_replace_using_columns(op, raw_cols)?;
+        }
+        if let Some(raw_on) = find_option_ci(&options, &["replaceOn", "replace_on"]) {
+            let _ = parse_replace_on_expression(op, raw_on)?;
+        }
+        NormalizedInsertOptions {
+            insert_mode_override: None,
+            target_alias: None,
+            normalized_overwrite_mode: None,
+            replace_using_columns: None,
+        }
+    } else {
+        validate_write_options_before_create(
+            &op.context,
+            &op.context.state(),
+            &op.config,
+            &format,
+            &live_props,
+            &options,
+            false,
+        )?;
 
-    let normalized = normalize_insert_options(
-        op,
-        graph,
-        cmd,
-        is_overwrite,
-        true,
-        has_existing_target,
-        caps.replace_on,
-        &mut desc.symbols,
-    )?;
+        normalize_insert_options(
+            op,
+            graph,
+            cmd,
+            is_overwrite,
+            true,
+            has_existing_target,
+            caps.replace_on,
+            &mut desc.symbols,
+        )?
+    };
 
     let mut defer_exprs = false;
     let mut deferred_replace_where_target_alias = None;
@@ -315,17 +341,23 @@ async fn resolve_table_insert(
     if let WriteExistencePolicy::TableSave { save_mode } = cmd.existence {
         let (has_catalog_manager, is_path_table, existing_table) =
             if let Ok(manager) = op.context.extension::<CatalogManager>() {
-                let is_path_table = manager.delta_table_path(table_parts).await?.is_some()
-                    || (table_parts.len() == 2
-                        && op
-                            .context
-                            .extension::<DataSourceRegistry>()
-                            .ok()
-                            .and_then(|reg| {
-                                reg.get_lake_source(&table_parts[0].to_ascii_lowercase())
-                                    .ok()
-                            })
-                            .is_some());
+                let format_matches_path = requested_format.as_deref().is_none_or(|req| {
+                    table_parts
+                        .first()
+                        .is_some_and(|p| req.eq_ignore_ascii_case(p))
+                });
+                let is_path_table = format_matches_path
+                    && (manager.delta_table_path(table_parts).await?.is_some()
+                        || (table_parts.len() == 2
+                            && op
+                                .context
+                                .extension::<DataSourceRegistry>()
+                                .ok()
+                                .and_then(|reg| {
+                                    reg.get_lake_source(&table_parts[0].to_ascii_lowercase())
+                                        .ok()
+                                })
+                                .is_some()));
                 let existing_table = if is_path_table {
                     None
                 } else {
@@ -350,6 +382,20 @@ async fn resolve_table_insert(
             } else {
                 (false, false, None)
             };
+        if !is_path_table
+            && existing_table.is_none()
+            && matches!(save_mode, Some(WriteSaveMode::Overwrite))
+            && has_replace_matching_options(&options)
+        {
+            let formatted = table_parts
+                .iter()
+                .map(|part| format!("`{}`", part.replace('`', "``")))
+                .collect::<Vec<_>>()
+                .join(".");
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[TABLE_OR_VIEW_NOT_FOUND] The table or view {formatted} cannot be found"
+            )));
+        }
         existing_in_place_overwrite = matches!(save_mode, Some(WriteSaveMode::Overwrite))
             && existing_table.as_ref().is_some_and(|status| {
                 let TableKind::Table {
@@ -416,6 +462,10 @@ async fn resolve_table_insert(
                 external,
                 effects: create_effects,
             } => {
+                op.catalog_state.mark_save_as_table_v1(SiteId(site));
+                if matches!(save_mode, Some(WriteSaveMode::Append)) {
+                    op.catalog_state.mark_save_as_table_append(SiteId(site));
+                }
                 let mut desc = build_schema_description_with_contract(
                     output_schema,
                     Some(CommandResultContract::empty()),
@@ -468,6 +518,7 @@ async fn resolve_table_insert(
 
     let target_meta = resolve_insert_target_meta(
         op,
+        site,
         requested_format.as_deref(),
         &qualified_parts,
         true,
@@ -483,14 +534,29 @@ async fn resolve_table_insert(
         if let Some(reason) = target_meta.unwritable_reason.as_deref() {
             return Err(PlanServiceError::InvalidInput(reason.to_string()));
         }
-        if !target_meta.has_existing_target
-            && let Some(err_msg) = target_meta.not_found_error.as_deref()
-        {
-            return Err(PlanServiceError::InvalidInput(err_msg.to_string()));
+        if !target_meta.has_existing_target && target_meta.not_found_error.is_some() {
+            let name = qualified_parts.join(".");
+            return Err(PlanServiceError::Catalog(CatalogError::NotFound(
+                CatalogObject::Table,
+                format!("[TABLE_OR_VIEW_NOT_FOUND] The table or view `{name}` cannot be found"),
+            )));
         }
     }
     let caps = lake_write_capabilities(&op.context, &target_meta.format);
-    if target_meta.has_existing_target || is_format_path {
+    let is_delta_layout = target_meta.format.eq_ignore_ascii_case("delta")
+        && find_option_ci(&options, &["dataChange", "data_change"])
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+    if is_format_path
+        && target_meta.format.eq_ignore_ascii_case("delta")
+        && let [_, path_part] = qualified_parts.as_slice()
+        && let Some(requested_path) = find_option_ci(&options, &["path"])
+        && requested_path.trim_end_matches('/') != path_part.trim_end_matches('/')
+    {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_AMBIGUOUS_PATHS_IN_CREATE_TABLE] Cannot specify conflicting paths `{path_part}` and `{requested_path}`"
+        )));
+    }
+    if target_meta.has_existing_target || is_format_path || is_delta_layout {
         validate_write_options_before_create(
             &op.context,
             &op.context.state(),
@@ -500,6 +566,15 @@ async fn resolve_table_insert(
             &options,
             existing_in_place_overwrite,
         )?;
+    }
+    if is_delta_layout
+        && !target_meta.has_existing_target
+        && matches!(cmd.existence, WriteExistencePolicy::TableSave { .. })
+    {
+        return Err(PlanServiceError::InvalidInput(
+            "[DELTA_DATA_CHANGE_FALSE] Cannot create a Delta table with dataChange=false"
+                .to_string(),
+        ));
     }
 
     let insert_defaults = if cmd.is_sql_insert && has_default_column_value(graph) {
@@ -585,15 +660,81 @@ async fn resolve_table_insert(
             && overwrite_schema
             && find_option_ci(&options, &["replaceWhere", "replace_where"]).is_none()
             && !has_replace_matching_options(&options);
-        if !skip_option_norm {
+        if is_delta_layout && is_table_save_overwrite && overwrite_schema {
+            let is_dynamic_overwrite = find_option_ci(
+                &options,
+                &["partitionOverwriteMode", "partition_overwrite_mode"],
+            )
+            .map(|v| v.eq_ignore_ascii_case("dynamic"))
+            .unwrap_or(op.config.dynamic_partition_overwrite);
+            if is_dynamic_overwrite
+                && (!cmd.partition.is_empty() || !target_meta.partition_columns.is_empty())
+            {
+                return Err(PlanServiceError::InvalidInput(
+                    "[DELTA_OVERWRITE_SCHEMA_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot use overwriteSchema with dynamic partition overwrite mode".to_string(),
+                ));
+            }
+        }
+        if is_delta_layout
+            && let Some(rw_sql) = find_option_ci(&options, &["replaceWhere", "replace_where"])
+        {
+            match &cmd.mode {
+                InsertMode::ReplaceWhere(_) => {
+                    return Err(PlanServiceError::InvalidInput(
+                        "[DELTA_REPLACE_WHERE_IN_OVERWRITE] Cannot combine replaceWhere with overwrite by filter"
+                            .to_string(),
+                    ));
+                }
+                InsertMode::OverwritePartitions => {
+                    if !target_meta.partition_columns.is_empty() {
+                        return Err(PlanServiceError::InvalidInput(
+                            "[DELTA_REPLACE_WHERE_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot combine dynamic partition overwrite with replaceWhere"
+                                .to_string(),
+                        ));
+                    }
+                    // Delta Spark ignores dynamic mode on unpartitioned tables and checks replaceWhere.
+                    let frontend = op.require_sql_frontend()?;
+                    let mut child_catalog = op.catalog_state.clone();
+                    let frag = frontend
+                        .translate_sql_expr(rw_sql, op.plan_context(), &mut child_catalog)
+                        .map_err(|e| {
+                            PlanServiceError::InvalidInput(format!("invalid replaceWhere: {e}"))
+                        })?;
+                    let src_sym = desc
+                        .symbols
+                        .intern(rw_sql)
+                        .map_err(PlanBackendError::from)?;
+                    desc.insert_mode_override = Some(Box::new(ExternalInsertMode::ReplaceWhere {
+                        condition: frag,
+                        condition_source: Some(src_sym),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        let session_dynamic_delta_insert = is_delta_layout
+            && is_v1_insert_into
+            && matches!(cmd.mode, InsertMode::Overwrite)
+            && op.config.dynamic_partition_overwrite
+            && !target_meta.partition_columns.is_empty();
+        if session_dynamic_delta_insert {
+            if find_option_ci(&options, &["replaceWhere", "replace_where"]).is_some() {
+                return Err(PlanServiceError::InvalidInput(
+                    "[DELTA_REPLACE_WHERE_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot combine dynamic partition overwrite with replaceWhere"
+                        .to_string(),
+                ));
+            }
+            normalized_overwrite_mode = Some(SinkMode::OverwritePartitions);
+        } else if !skip_option_norm && desc.insert_mode_override.is_none() {
             let is_overwrite = match cmd.existence {
                 WriteExistencePolicy::TableSave { save_mode } => {
                     matches!(save_mode, Some(WriteSaveMode::Overwrite))
                 }
                 _ => matches!(cmd.mode, InsertMode::Overwrite),
             };
-            let honor_replace_where =
-                is_format_path || (!is_v1_insert_into && !is_table_save_append);
+            let honor_replace_where = is_format_path
+                || (is_delta_layout && is_v1_insert_into)
+                || (!is_v1_insert_into && !is_table_save_append);
             let norm = normalize_insert_options(
                 op,
                 graph,
@@ -725,14 +866,15 @@ struct ResolvedInsertTargetMeta {
 }
 
 async fn resolve_insert_target_meta(
-    op: &PlanningOperation,
+    op: &mut PlanningOperation,
+    site: u32,
     format_hint: Option<&str>,
     table_parts: &[String],
     allow_format_path: bool,
     sql_insert: bool,
 ) -> PlanServiceResult<ResolvedInsertTargetMeta> {
-    let context = &op.context;
-    let config = &op.config;
+    let context = op.context.clone();
+    let config = op.config.clone();
     let state = context.state();
 
     if allow_format_path && let [format_part, path_part] = table_parts {
@@ -741,7 +883,7 @@ async fn resolve_insert_target_meta(
             && registry.get_data_source(&format).is_ok()
         {
             if let Some((cols, parts, props)) =
-                infer_lake_path_metadata(context, &state, config, &format, path_part).await
+                infer_lake_path_metadata(&context, &state, &config, &format, path_part).await
             {
                 let schema = (!cols.is_empty()).then(|| {
                     Arc::new(Schema::new(
@@ -780,142 +922,280 @@ async fn resolve_insert_target_meta(
     let mut unwritable_reason = None;
     let mut not_found_error = None;
     if let Ok(manager) = context.extension::<CatalogManager>() {
-        match find_writable_table_or_lake_relation(
-            context,
-            manager.as_ref(),
-            table_parts,
-            sql_insert,
-        )
-        .await?
-        {
-            WritableTargetLookup::Found {
-                status,
-                effective_parts,
-                ..
-            } => match status.kind {
-                TableKind::Table {
-                    columns,
-                    location: Some(loc),
-                    format,
-                    partition_by,
-                    properties,
-                    ..
-                } => {
-                    let fmt = format.to_ascii_lowercase();
-                    let lakehouse_table =
-                        resolve_write_lakehouse_table(context, manager.as_ref(), &effective_parts)
-                            .await?;
-                    let (cols, parts, live_props) =
-                        if let Some((refreshed_cols, refreshed_parts, refreshed_props)) =
-                            infer_lake_path_metadata_with_ctx(
-                                context,
-                                &state,
-                                config,
-                                &fmt,
-                                &loc,
-                                lakehouse_table,
-                                &properties,
-                            )
-                            .await
-                        {
-                            let mut merged_props = properties.clone();
-                            merged_props.extend(refreshed_props);
-                            let cols = if refreshed_cols.is_empty() {
-                                columns
-                            } else {
-                                merge_refreshed_target_columns(
-                                    refreshed_cols,
-                                    &columns,
-                                    config.case_sensitive,
+        let temp_view_hit = if sql_insert || table_parts.len() == 1 {
+            manager
+                .find_ddl_temporary_view(table_parts, config.case_sensitive)
+                .await?
+        } else {
+            None
+        };
+        let fqn = op
+            .eval_context
+            .qualify_object_name(table_parts)
+            .or_else(|| {
+                manager
+                    .resolve_fully_qualified_object_name(table_parts)
+                    .ok()
+            })
+            .unwrap_or_else(|| table_parts.to_vec());
+        let cached_entry = if temp_view_hit.is_some() {
+            None
+        } else if let Some(entry) = op.catalog_state.get_cached(&fqn, !sql_insert) {
+            Some(entry.clone())
+        } else if sql_insert {
+            op.catalog_state.get_cached(&fqn, true).cloned()
+        } else {
+            None
+        };
+        let lookup_result = if let Some(tv_status) = temp_view_hit {
+            Ok((tv_status, None, table_parts.to_vec(), Vec::new()))
+        } else if let Some((status, resolved)) = cached_entry {
+            Ok((status, resolved, fqn.clone(), Vec::new()))
+        } else {
+            let request = ResolveLakehouseTableRequest {
+                catalog_table: fqn.clone(),
+                operation: LakehouseOperation::Write,
+                requested_format: None,
+                options: Vec::new(),
+            };
+            let primary = if sql_insert {
+                manager
+                    .get_catalog_lakehouse_table_or_view(&fqn, request)
+                    .await
+            } else {
+                manager
+                    .get_lakehouse_table(&fqn, request)
+                    .await
+                    .map(|(status, resolved)| (status, Some(resolved)))
+            };
+            match primary {
+                Ok((status, resolved)) => {
+                    op.catalog_state.insert_cached(
+                        fqn.clone(),
+                        (status.clone(), resolved.clone()),
+                        false,
+                    );
+                    if matches!(status.kind, TableKind::Table { .. }) {
+                        op.catalog_state.insert_cached(
+                            fqn.clone(),
+                            (status.clone(), resolved.clone()),
+                            true,
+                        );
+                    }
+                    Ok((status, resolved, fqn.clone(), Vec::new()))
+                }
+                Err(CatalogError::NotSupported(msg))
+                    if msg.contains("cannot be read or written as a table") =>
+                {
+                    return Err(CatalogError::NotSupported(msg).into());
+                }
+                Err(_) => match find_writable_table_or_lake_relation(
+                    &context,
+                    manager.as_ref(),
+                    table_parts,
+                    sql_insert,
+                )
+                .await?
+                {
+                    WritableTargetLookup::Found {
+                        status,
+                        effective_parts,
+                        options,
+                    } => Ok((*status, None, effective_parts, options)),
+                    WritableTargetLookup::NotFound(error) => Err(error),
+                },
+            }
+        };
+        match lookup_result {
+            Ok((status, resolved, effective_parts, lake_relation_options)) => {
+                let status_clone = status.clone();
+                match status.kind {
+                    TableKind::Table {
+                        columns,
+                        location: Some(loc),
+                        format,
+                        partition_by,
+                        properties,
+                        ..
+                    } => {
+                        let fmt = format.to_ascii_lowercase();
+                        let lakehouse_table = if let Some(resolved) = resolved {
+                            let catalog_table = resolved.execution.catalog_table.clone();
+                            let write_exec =
+                                resolved.execution.for_operation(LakehouseOperation::Write);
+                            Some(
+                                begin_table_access_and_install_credentials(
+                                    &context,
+                                    &catalog_table,
+                                    None,
+                                    write_exec,
+                                    TableAccessPurpose::DataWrite,
+                                    resolved.initial_credentials,
                                 )
-                            };
-                            let parts = if refreshed_parts.is_empty() {
-                                partition_by
-                            } else {
-                                refreshed_parts
-                            };
-                            (cols, parts, merged_props)
+                                .await?,
+                            )
                         } else {
-                            (columns, partition_by, properties)
+                            resolve_write_lakehouse_table(
+                                &context,
+                                manager.as_ref(),
+                                &effective_parts,
+                            )
+                            .await?
                         };
-                    let schema = (!cols.is_empty()).then(|| {
-                        Arc::new(Schema::new(
-                            cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
-                        ))
-                    });
-                    let partition_columns = parts.iter().map(|p| p.column.clone()).collect();
-                    return Ok(ResolvedInsertTargetMeta {
-                        format: fmt,
-                        columns: cols,
-                        schema,
-                        partition_by: parts,
-                        partition_columns,
-                        live_properties: live_props,
-                        has_existing_target: true,
-                        is_temp_view: false,
-                        unwritable_reason: None,
-                        not_found_error: None,
-                    });
-                }
-                TableKind::TemporaryView {
-                    columns, source, ..
-                }
-                | TableKind::GlobalTemporaryView {
-                    columns, source, ..
-                } => {
-                    if let Some(src) = source {
-                        let has_path = src
-                            .options
-                            .iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case("path"));
-                        if !has_path {
-                            unwritable_reason =
-                                Some("temporary view source has no path option".to_string());
+                        op.catalog_state.pin_insert_target(
+                            SiteId(site),
+                            CachedWriteTableTarget {
+                                status: status_clone,
+                                lakehouse_table: lakehouse_table.clone(),
+                                effective_parts: effective_parts.clone(),
+                                lake_relation_options,
+                            },
+                        );
+                        let (cols, parts, live_props) =
+                            if let Some((refreshed_cols, refreshed_parts, refreshed_props)) =
+                                infer_lake_path_metadata_with_ctx(
+                                    &context,
+                                    &state,
+                                    &config,
+                                    &fmt,
+                                    &loc,
+                                    lakehouse_table,
+                                    &properties,
+                                )
+                                .await
+                            {
+                                let mut merged_props = properties.clone();
+                                merged_props.extend(refreshed_props);
+                                let cols = if refreshed_cols.is_empty() {
+                                    columns
+                                } else {
+                                    merge_refreshed_target_columns(
+                                        refreshed_cols,
+                                        &columns,
+                                        config.case_sensitive,
+                                    )
+                                };
+                                let parts = if refreshed_parts.is_empty() {
+                                    partition_by
+                                } else {
+                                    refreshed_parts
+                                };
+                                (cols, parts, merged_props)
+                            } else {
+                                (columns, partition_by, properties)
+                            };
+                        let schema = (!cols.is_empty()).then(|| {
+                            Arc::new(Schema::new(
+                                cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                            ))
+                        });
+                        let partition_columns = parts.iter().map(|p| p.column.clone()).collect();
+                        return Ok(ResolvedInsertTargetMeta {
+                            format: fmt,
+                            columns: cols,
+                            schema,
+                            partition_by: parts,
+                            partition_columns,
+                            live_properties: live_props,
+                            has_existing_target: true,
+                            is_temp_view: false,
+                            unwritable_reason: None,
+                            not_found_error: None,
+                        });
+                    }
+                    TableKind::TemporaryView {
+                        columns, source, ..
+                    }
+                    | TableKind::GlobalTemporaryView {
+                        columns, source, ..
+                    } => {
+                        if let Some(src) = source {
+                            let view_path = src
+                                .options
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                                .map(|(_, v)| v.clone());
+                            if let Some(loc) = view_path {
+                                let fmt = src.format.to_ascii_lowercase();
+                                let (cols, parts, live_props) = if let Some((
+                                    refreshed_cols,
+                                    refreshed_parts,
+                                    refreshed_props,
+                                )) =
+                                    infer_lake_path_metadata_with_ctx(
+                                        &context,
+                                        &state,
+                                        &config,
+                                        &fmt,
+                                        &loc,
+                                        None,
+                                        &[],
+                                    )
+                                    .await
+                                {
+                                    let cols = if refreshed_cols.is_empty() {
+                                        columns
+                                    } else {
+                                        merge_refreshed_target_columns(
+                                            refreshed_cols,
+                                            &columns,
+                                            config.case_sensitive,
+                                        )
+                                    };
+                                    (cols, refreshed_parts, refreshed_props)
+                                } else {
+                                    (columns, Vec::new(), Vec::new())
+                                };
+                                let schema = (!cols.is_empty()).then(|| {
+                                    Arc::new(Schema::new(
+                                        cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                                    ))
+                                });
+                                let partition_columns =
+                                    parts.iter().map(|p| p.column.clone()).collect();
+                                return Ok(ResolvedInsertTargetMeta {
+                                    format: fmt,
+                                    columns: cols,
+                                    schema,
+                                    partition_by: parts,
+                                    partition_columns,
+                                    live_properties: live_props,
+                                    has_existing_target: true,
+                                    is_temp_view: true,
+                                    unwritable_reason: None,
+                                    not_found_error: None,
+                                });
+                            } else {
+                                unwritable_reason =
+                                    Some("temporary view source has no path option".to_string());
+                            }
                         } else {
-                            let fmt = src.format.to_ascii_lowercase();
-                            let schema = (!columns.is_empty()).then(|| {
-                                Arc::new(Schema::new(
-                                    columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
-                                ))
-                            });
-                            return Ok(ResolvedInsertTargetMeta {
-                                format: fmt,
-                                columns,
-                                schema,
-                                partition_by: Vec::new(),
-                                partition_columns: Vec::new(),
-                                live_properties: Vec::new(),
-                                has_existing_target: true,
-                                is_temp_view: true,
-                                unwritable_reason: None,
-                                not_found_error: None,
-                            });
+                            unwritable_reason =
+                                Some("target table does not have a writable location".to_string());
                         }
-                    } else {
+                        return Ok(ResolvedInsertTargetMeta {
+                            format: format_hint.map(str::to_ascii_lowercase).unwrap_or_else(|| {
+                                config.default_table_file_format.to_ascii_lowercase()
+                            }),
+                            columns: Vec::new(),
+                            schema: None,
+                            partition_by: Vec::new(),
+                            partition_columns: Vec::new(),
+                            live_properties: Vec::new(),
+                            has_existing_target: false,
+                            is_temp_view: true,
+                            unwritable_reason,
+                            not_found_error: None,
+                        });
+                    }
+                    _ => {
                         unwritable_reason =
                             Some("target table does not have a writable location".to_string());
                     }
-                    return Ok(ResolvedInsertTargetMeta {
-                        format: format_hint.map(str::to_ascii_lowercase).unwrap_or_else(|| {
-                            config.default_table_file_format.to_ascii_lowercase()
-                        }),
-                        columns: Vec::new(),
-                        schema: None,
-                        partition_by: Vec::new(),
-                        partition_columns: Vec::new(),
-                        live_properties: Vec::new(),
-                        has_existing_target: false,
-                        is_temp_view: true,
-                        unwritable_reason,
-                        not_found_error: None,
-                    });
                 }
-                _ => {
-                    unwritable_reason =
-                        Some("target table does not have a writable location".to_string());
-                }
-            },
-            WritableTargetLookup::NotFound(error) => {
+            }
+            Err(error) => {
                 not_found_error = Some(error.to_string());
             }
         }

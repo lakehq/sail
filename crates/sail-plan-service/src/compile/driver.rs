@@ -511,6 +511,37 @@ pub(crate) fn drive_schedule_observed<'a, 'b>(
     scope_override: Option<ScopeId>,
     observer: Option<StepObserver<'a, 'b>>,
 ) -> Pin<Box<dyn Future<Output = PlanServiceResult<PlanningOutput>> + Send + 'a>> {
+    if op.catalog_state.creating_persistent_view().is_none()
+        && let PlanRoot::Command(cmd_id) = graph.root()
+        && let Some(cmd) = graph.command(cmd_id)
+        && let CommandKind::Catalog(sail_plan_core::graph::CatalogCommand::CreateView(c)) =
+            &cmd.kind
+    {
+        let raw_parts: Vec<String> = c
+            .view
+            .parts()
+            .iter()
+            .filter_map(|s| graph.symbols().get(*s).map(ToString::to_string))
+            .collect();
+        let qualified = op
+            .eval_context
+            .qualify_object_name(&raw_parts)
+            .unwrap_or(raw_parts);
+        let view_name = qualified.join(".");
+        if crate::services::command::catalog::view::relation_contains_with_relations(
+            &graph, c.input,
+        ) {
+            return Box::pin(async move {
+                Err(PlanServiceError::DataFusion(
+                    datafusion_common::DataFusionError::Plan(format!(
+                        "Cannot create view {view_name} that references a temporary relation parameter"
+                    )),
+                ))
+            });
+        }
+        op.catalog_state
+            .set_creating_persistent_view(Some(view_name));
+    }
     let progress = if observer.is_some() {
         start_observable(mode, graph)
     } else {

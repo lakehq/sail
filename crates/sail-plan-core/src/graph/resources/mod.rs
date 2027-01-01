@@ -49,6 +49,9 @@ pub struct SourceDefinition {
     pub key: SourceKey,
     pub schema: Schema,
     pub capabilities: SourceCapabilities,
+    /// Optional primary-key column positions (0-based in `schema.fields`) relied upon for
+    /// unique-key inference (for example Iceberg `identifier-fields` with `rely=true`).
+    pub primary_key: Vec<u32>,
 }
 
 /// Portable identity for a pinned source snapshot.

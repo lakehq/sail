@@ -55,6 +55,13 @@ fn assert_true(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         )));
     };
 
+    let col_dt = col.data_type()?;
+    if !matches!(col_dt, DataType::Boolean | DataType::Null) {
+        return Err(PlanFunctionError::invalid(format!(
+            "assert_true expects a boolean condition, got {col_dt}"
+        )));
+    }
+
     when(
         not(col),
         call_udf(ScalarUDF::from(RaiseError::new()), vec![err_msg]),
@@ -127,7 +134,15 @@ fn type_of(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         function_context,
     } = input;
     let expr = arguments.one()?;
-    let data_type = expr.data_type()?;
+    let field = expr.field_ref()?;
+    if let Some(raw) = field
+        .metadata()
+        .get(sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY)
+        && let Ok(meta) = sail_common::metadata::SparkIntervalMetadata::from_json(raw)
+    {
+        return Ok(lit(format_spark_interval_metadata(meta)));
+    }
+    let data_type = field.data_type().clone();
     if let Some(session) = function_context.session_context
         && let Ok(service) = session.extension::<PlanService>()
     {
@@ -137,6 +152,44 @@ fn type_of(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         return Ok(lit(formatted));
     }
     Ok(lit(format_arrow_type_simple(&data_type)))
+}
+
+fn format_spark_interval_metadata(meta: sail_common::metadata::SparkIntervalMetadata) -> String {
+    use sail_common::metadata::{
+        DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField,
+    };
+    let ym = |f: YearMonthIntervalField| match f {
+        YearMonthIntervalField::Year => "year",
+        YearMonthIntervalField::Month => "month",
+    };
+    let dt = |f: DayTimeIntervalField| match f {
+        DayTimeIntervalField::Day => "day",
+        DayTimeIntervalField::Hour => "hour",
+        DayTimeIntervalField::Minute => "minute",
+        DayTimeIntervalField::Second => "second",
+    };
+    match meta {
+        SparkIntervalMetadata::YearMonth {
+            start_field,
+            end_field,
+        } => {
+            if start_field == end_field {
+                format!("interval {}", ym(start_field))
+            } else {
+                format!("interval {} to {}", ym(start_field), ym(end_field))
+            }
+        }
+        SparkIntervalMetadata::DayTime {
+            start_field,
+            end_field,
+        } => {
+            if start_field == end_field {
+                format!("interval {}", dt(start_field))
+            } else {
+                format!("interval {} to {}", dt(start_field), dt(end_field))
+            }
+        }
+    }
 }
 
 fn format_arrow_type_simple(dt: &DataType) -> String {
@@ -193,6 +246,13 @@ fn format_arrow_type_simple(dt: &DataType) -> String {
             }
             "map<string,string>".to_string()
         }
+        DataType::Interval(arrow_schema::IntervalUnit::YearMonth) => {
+            "interval year to month".to_string()
+        }
+        DataType::Duration(arrow_schema::TimeUnit::Microsecond) => {
+            "interval day to second".to_string()
+        }
+        DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => "interval".to_string(),
         other => format!("{other:?}").to_ascii_lowercase(),
     }
 }
@@ -331,12 +391,63 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
                 } else {
                     arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::YearMonth)
                 };
-                let inner = if input_dt == target_dt {
-                    value_expression
-                } else if is_try {
-                    try_cast(value_expression, target_dt)
+                let scaled = if is_day_time && input_dt.is_numeric() {
+                    let multiplier: i64 = match meta {
+                        sail_common::metadata::SparkIntervalMetadata::DayTime {
+                            end_field, ..
+                        } => match end_field {
+                            sail_common::metadata::DayTimeIntervalField::Day => 86_400_000_000,
+                            sail_common::metadata::DayTimeIntervalField::Hour => 3_600_000_000,
+                            sail_common::metadata::DayTimeIntervalField::Minute => 60_000_000,
+                            sail_common::metadata::DayTimeIntervalField::Second => 1_000_000,
+                        },
+                        _ => 1_000_000,
+                    };
+                    if input_dt.is_integer() {
+                        let as_i64 = if matches!(input_dt, arrow_schema::DataType::Int64) {
+                            value_expression
+                        } else {
+                            cast(value_expression, arrow_schema::DataType::Int64)
+                        };
+                        as_i64 * lit(multiplier)
+                    } else {
+                        let as_f64 = if matches!(input_dt, arrow_schema::DataType::Float64) {
+                            value_expression
+                        } else {
+                            cast(value_expression, arrow_schema::DataType::Float64)
+                        };
+                        cast(
+                            as_f64 * lit(multiplier as f64),
+                            arrow_schema::DataType::Int64,
+                        )
+                    }
+                } else if !is_day_time && input_dt.is_numeric() {
+                    let multiplier: i32 = match meta {
+                        sail_common::metadata::SparkIntervalMetadata::YearMonth {
+                            end_field: sail_common::metadata::YearMonthIntervalField::Year,
+                            ..
+                        } => 12,
+                        _ => 1,
+                    };
+                    let as_i32 = if matches!(input_dt, arrow_schema::DataType::Int32) {
+                        value_expression
+                    } else {
+                        cast(value_expression, arrow_schema::DataType::Int32)
+                    };
+                    if multiplier == 1 {
+                        as_i32
+                    } else {
+                        as_i32 * lit(multiplier)
+                    }
                 } else {
-                    cast(value_expression, target_dt)
+                    value_expression
+                };
+                let inner = if scaled.field_ref()?.data_type() == &target_dt {
+                    scaled
+                } else if is_try {
+                    try_cast(scaled, target_dt)
+                } else {
+                    cast(scaled, target_dt)
                 };
                 let json = meta.to_json().map_err(|e| {
                     PlanFunctionError::invalid(format!("invalid interval qualifier: {e}"))
@@ -414,7 +525,6 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("current_path", F::unknown("current_path")),
         ("current_schema", F::custom(current_database)),
         ("current_user", F::custom(current_user)),
-        ("from_avro", F::unknown("from_avro")),
         ("from_protobuf", F::unknown("from_protobuf")),
         ("equal_null", F::binary_op(Operator::IsNotDistinctFrom)),
         ("hmac", F::udf(Hmac::new())),

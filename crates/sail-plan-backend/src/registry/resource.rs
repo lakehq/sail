@@ -108,6 +108,10 @@ impl ResourceRegistry {
         &self.pins
     }
 
+    pub fn next_unique_binding_nonce(&self) -> u64 {
+        self.next_bound_function_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Registers a pinned source under `scope_id`.
     pub fn register_source(&mut self, scope_id: u32, source: PinnedSource) {
         let key = source.binding_key.clone();

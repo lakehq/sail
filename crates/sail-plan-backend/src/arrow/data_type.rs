@@ -137,6 +137,11 @@ pub fn data_type_to_arrow(
                 Box::new(value),
             ))
         }
+        DataType::RunEndEncoded { run_ends, values } => {
+            let run_ends = Arc::new(field_to_arrow(symbols, data_types, run_ends)?);
+            let values = Arc::new(field_to_arrow(symbols, data_types, values)?);
+            Ok(arrow_schema::DataType::RunEndEncoded(run_ends, values))
+        }
     }
 }
 
@@ -267,10 +272,10 @@ pub fn data_type_from_arrow(
             let value = data_type_from_arrow(symbols, data_types, value)?;
             DataType::Dictionary { key, value }
         }
-        other => {
-            return Err(PlanBackendError::Unsupported(format!(
-                "Arrow data type {other:?}"
-            )));
+        arrow_schema::DataType::RunEndEncoded(run_ends, values) => {
+            let run_ends = field_from_arrow(symbols, data_types, run_ends)?;
+            let values = field_from_arrow(symbols, data_types, values)?;
+            DataType::RunEndEncoded { run_ends, values }
         }
     };
     let id = DataTypeId(data_types.len() as u32);

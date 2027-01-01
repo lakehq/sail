@@ -298,11 +298,30 @@ impl ExtensionQueryPlanner {
         // rewritten scan its own source. The rewritten bodies remain equal, so DataFusion
         // still executes them once.
         let mut logical_plan = share_equivalent_scalar_subqueries(logical_plan.clone())?;
-        for rewriter in rewriters {
-            logical_plan = rewriter.rewrite(logical_plan, session).await?.data;
+        if !session.physical_optimizers().is_empty() {
+            for rewriter in rewriters {
+                logical_plan = rewriter.rewrite(logical_plan, session).await?.data;
+            }
         }
         logical_plan = sail_plan::function::prepare_async_functions(logical_plan)?;
         logical_plan = rewrite_nested_nullability_casts(logical_plan)?;
+        if session.physical_optimizers().is_empty() {
+            logical_plan = logical_plan
+                .transform_up(|plan| match plan {
+                    LogicalPlan::Distinct(datafusion_expr::Distinct::All(input)) => {
+                        let group_expr: Vec<datafusion_expr::Expr> = input
+                            .schema()
+                            .columns()
+                            .into_iter()
+                            .map(datafusion_expr::Expr::Column)
+                            .collect();
+                        let agg = datafusion_expr::Aggregate::try_new(input, group_expr, vec![])?;
+                        Ok(Transformed::yes(LogicalPlan::Aggregate(agg)))
+                    }
+                    other => Ok(Transformed::no(other)),
+                })?
+                .data;
+        }
         let extension_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
             Arc::new(DeltaPhysicalPlanner),
             Arc::new(IcebergPhysicalPlanner),
@@ -314,9 +333,647 @@ impl ExtensionQueryPlanner {
             Arc::new(ExtensionPhysicalPlanner),
             Arc::new(shared_ctes.clone()),
         ];
+        let extension_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> =
+            if session.physical_optimizers().is_empty() {
+                extension_planners
+                    .into_iter()
+                    .map(|inner| {
+                        Arc::new(FinalizingExtensionPlanner { inner })
+                            as Arc<dyn ExtensionPlanner + Send + Sync>
+                    })
+                    .collect()
+            } else {
+                extension_planners
+            };
         let planner = DefaultPhysicalPlanner::with_extension_planners(extension_planners);
-        let plan = planner.create_physical_plan(&logical_plan, session).await?;
+        let plan = if session.physical_optimizers().is_empty() {
+            let prepared = prepare_provider_logical_plan_for_direct_execution(logical_plan)?;
+            let raw = planner.create_physical_plan(&prepared, session).await?;
+            sail_plan_backend::finalize::finalize_provider_execution_plan(
+                raw,
+                session.config_options(),
+            )
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+        } else {
+            planner.create_physical_plan(&logical_plan, session).await?
+        };
         ensure_scalar_subquery_nullability(plan)
+    }
+}
+
+/// Prepares provider-constructed logical plans for direct execution without DataFusion logical or
+/// physical optimizer rules:
+/// 1. Decorrelates `InSubquery`, `Exists`, and `ScalarSubquery` expressions inside `Filter` and
+///    `Projection` nodes into joins.
+/// 2. Inserts explicit single-partitioning and sorting below `LogicalPlan::Window` nodes so
+///    `DefaultPhysicalPlanner`'s built-in sanity check sees satisfied window orderings.
+fn prepare_provider_logical_plan_for_direct_execution(
+    plan: LogicalPlan,
+) -> datafusion::common::Result<LogicalPlan> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion_expr::logical_plan::{Partitioning as LogicalPartitioning, Repartition, Sort};
+    use datafusion_expr::{Expr, SortExpr};
+
+    let mut subq_counter = 0usize;
+    let plan = decorrelate_provider_subqueries(plan, &mut subq_counter)?;
+
+    plan.transform_up(|node| match node {
+        LogicalPlan::Window(mut window) => {
+            let mut sort_exprs: Vec<SortExpr> = Vec::new();
+            if let Some(Expr::WindowFunction(wf)) = window.window_expr.first() {
+                for expr in &wf.params.partition_by {
+                    sort_exprs.push(SortExpr::new(expr.clone(), true, false));
+                }
+                for ord in &wf.params.order_by {
+                    sort_exprs.push(ord.clone());
+                }
+            }
+            let single = Arc::new(LogicalPlan::Repartition(Repartition {
+                input: Arc::clone(&window.input),
+                partitioning_scheme: LogicalPartitioning::RoundRobinBatch(1),
+            }));
+            window.input = if sort_exprs.is_empty() {
+                single
+            } else {
+                Arc::new(LogicalPlan::Sort(Sort {
+                    expr: sort_exprs,
+                    input: single,
+                    fetch: None,
+                }))
+            };
+            Ok(Transformed::yes(LogicalPlan::Window(window)))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|t| t.data)
+}
+
+fn expr_has_provider_subquery(expr: &datafusion_expr::Expr) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_expr::Expr;
+
+    let mut found = false;
+    let _ = expr.apply(|e| {
+        if matches!(
+            e,
+            Expr::InSubquery(_) | Expr::Exists(_) | Expr::ScalarSubquery(_)
+        ) {
+            found = true;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    });
+    found
+}
+
+fn resolve_provider_outer_column(
+    schema: &DFSchema,
+    col: &datafusion_common::Column,
+) -> datafusion_common::Column {
+    if schema.has_column(col) {
+        return col.clone();
+    }
+    for (qual, field) in schema.iter() {
+        if field.name() == &col.name {
+            return datafusion_common::Column::new(qual.cloned(), field.name().clone());
+        }
+    }
+    for (qual, field) in schema.iter() {
+        if field.name().eq_ignore_ascii_case(&col.name) {
+            return datafusion_common::Column::new(qual.cloned(), field.name().clone());
+        }
+    }
+    col.clone()
+}
+
+fn split_conjuncts_df(expr: datafusion_expr::Expr, out: &mut Vec<datafusion_expr::Expr>) {
+    use datafusion_expr::{BinaryExpr, Expr, Operator};
+
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        }) => {
+            split_conjuncts_df(*left, out);
+            split_conjuncts_df(*right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn expr_has_outer_ref(expr: &datafusion_expr::Expr) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_expr::Expr;
+
+    let mut found = false;
+    let _ = expr.apply(|e| {
+        if matches!(e, Expr::OuterReferenceColumn(_, _)) {
+            found = true;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    });
+    found
+}
+
+fn strip_outer_filters_for_exists(
+    plan: LogicalPlan,
+    drop_top_projection: bool,
+) -> datafusion::common::Result<(LogicalPlan, Vec<datafusion_expr::Expr>)> {
+    use datafusion_expr::LogicalPlanBuilder;
+
+    match plan {
+        LogicalPlan::SubqueryAlias(alias) => {
+            let (inner, preds) =
+                strip_outer_filters_for_exists(alias.input.as_ref().clone(), drop_top_projection)?;
+            let rebuilt = LogicalPlanBuilder::from(inner)
+                .alias(alias.alias)?
+                .build()?;
+            Ok((rebuilt, preds))
+        }
+        LogicalPlan::Projection(proj) if drop_top_projection => {
+            // EXISTS only checks row presence, so drop top-level projection when pulling outer
+            // filters from beneath it.
+            strip_outer_filters_for_exists(proj.input.as_ref().clone(), true)
+        }
+        LogicalPlan::Filter(filter) => {
+            let mut conjuncts = Vec::new();
+            split_conjuncts_df(filter.predicate, &mut conjuncts);
+            let mut outer_preds = Vec::new();
+            let mut inner_preds = Vec::new();
+            for c in conjuncts {
+                if expr_has_outer_ref(&c) {
+                    outer_preds.push(c);
+                } else {
+                    inner_preds.push(c);
+                }
+            }
+            let (mut inner, mut below_outer) =
+                strip_outer_filters_for_exists(filter.input.as_ref().clone(), false)?;
+            if let Some(combined_inner) = inner_preds.into_iter().reduce(datafusion_expr::Expr::and)
+            {
+                inner = LogicalPlanBuilder::from(inner)
+                    .filter(combined_inner)?
+                    .build()?;
+            }
+            below_outer.extend(outer_preds);
+            Ok((inner, below_outer))
+        }
+        other => Ok((other, Vec::new())),
+    }
+}
+
+fn rewrite_outer_and_qualify_inner(
+    expr: datafusion_expr::Expr,
+    outer_schema: &DFSchema,
+    lhs_alias: &str,
+    rhs_alias: &str,
+) -> datafusion::common::Result<datafusion_expr::Expr> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion_common::Column as DfColumn;
+    use datafusion_expr::Expr;
+
+    expr.transform_up(|e| match e {
+        Expr::OuterReferenceColumn(_, col) => {
+            let resolved = resolve_provider_outer_column(outer_schema, &col);
+            Ok(Transformed::yes(Expr::Column(DfColumn::new(
+                Some(lhs_alias.to_string()),
+                resolved.name,
+            ))))
+        }
+        Expr::Column(col) => Ok(Transformed::yes(Expr::Column(DfColumn::new(
+            Some(rhs_alias.to_string()),
+            col.name,
+        )))),
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|t| t.data)
+}
+
+fn extract_corr_equi_pair(
+    pred: &datafusion_expr::Expr,
+) -> Option<(datafusion_expr::Expr, datafusion_common::Column)> {
+    use datafusion_expr::{BinaryExpr, Expr, Operator};
+
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Eq,
+        right,
+    }) = pred
+    else {
+        return None;
+    };
+    match (left.as_ref(), right.as_ref()) {
+        (inner, Expr::OuterReferenceColumn(_, outer_col)) if !expr_has_outer_ref(inner) => {
+            Some((inner.clone(), outer_col.clone()))
+        }
+        (Expr::OuterReferenceColumn(_, outer_col), inner) if !expr_has_outer_ref(inner) => {
+            Some((inner.clone(), outer_col.clone()))
+        }
+        _ => None,
+    }
+}
+
+type DecorrelatedScalarPlan = (LogicalPlan, Vec<(String, datafusion_common::Column)>);
+
+fn decorrelate_correlated_scalar_plan(
+    plan: LogicalPlan,
+) -> datafusion::common::Result<Option<DecorrelatedScalarPlan>> {
+    use datafusion_expr::{Expr, LogicalPlanBuilder};
+
+    match plan {
+        LogicalPlan::SubqueryAlias(alias) => {
+            let Some((inner, corr)) =
+                decorrelate_correlated_scalar_plan(alias.input.as_ref().clone())?
+            else {
+                return Ok(None);
+            };
+            let rebuilt = LogicalPlanBuilder::from(inner)
+                .alias(alias.alias)?
+                .build()?;
+            Ok(Some((rebuilt, corr)))
+        }
+        LogicalPlan::Projection(proj) => {
+            let Some((inner, corr)) =
+                decorrelate_correlated_scalar_plan(proj.input.as_ref().clone())?
+            else {
+                return Ok(None);
+            };
+            let mut exprs = proj.expr;
+            for (corr_name, _) in &corr {
+                exprs.push(datafusion_expr::col(corr_name.as_str()));
+            }
+            let rebuilt = LogicalPlanBuilder::from(inner).project(exprs)?.build()?;
+            Ok(Some((rebuilt, corr)))
+        }
+        LogicalPlan::Aggregate(agg) => {
+            let (stripped_input, outer_preds) =
+                strip_outer_filters_for_exists(agg.input.as_ref().clone(), false)?;
+            if outer_preds.is_empty() {
+                return Ok(None);
+            }
+            let mut group_exprs = agg.group_expr;
+            let mut corr_keys = Vec::new();
+            for (idx, pred) in outer_preds.iter().enumerate() {
+                let Some((inner_expr, outer_col)) = extract_corr_equi_pair(pred) else {
+                    return Ok(None);
+                };
+                let corr_name = format!("__corr_key_{idx}");
+                group_exprs.push(inner_expr.alias(corr_name.clone()));
+                corr_keys.push((corr_name, outer_col));
+            }
+            let orig_agg_names: Vec<String> = agg
+                .schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            let rebuilt_agg = LogicalPlanBuilder::from(stripped_input)
+                .aggregate(group_exprs, agg.aggr_expr)?
+                .build()?;
+            // Preserve the original scalar output column first followed by the correlation keys.
+            let mut out_exprs: Vec<Expr> = Vec::with_capacity(1 + corr_keys.len());
+            let scalar_col = rebuilt_agg
+                .schema()
+                .fields()
+                .iter()
+                .position(|f| orig_agg_names.first().is_some_and(|n| n == f.name()))
+                .unwrap_or(rebuilt_agg.schema().fields().len() - 1);
+            let scalar_field = rebuilt_agg.schema().field(scalar_col);
+            out_exprs.push(Expr::Column(datafusion_common::Column::from_name(
+                scalar_field.name().clone(),
+            )));
+            for (corr_name, _) in &corr_keys {
+                out_exprs.push(Expr::Column(datafusion_common::Column::from_name(
+                    corr_name.clone(),
+                )));
+            }
+            let projected = LogicalPlanBuilder::from(rebuilt_agg)
+                .project(out_exprs)?
+                .build()?;
+            Ok(Some((projected, corr_keys)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn rewrite_provider_subquery_expr(
+    expr: datafusion_expr::Expr,
+    input: &mut LogicalPlan,
+    counter: &mut usize,
+) -> datafusion::common::Result<datafusion_expr::Expr> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::functions_aggregate::expr_fn::count;
+    use datafusion_common::{Column as DfColumn, ScalarValue};
+    use datafusion_expr::{Expr, JoinType, LogicalPlanBuilder, lit, when};
+
+    expr.transform_up(|node| match node {
+        Expr::InSubquery(in_subq) => {
+            let id = *counter;
+            *counter += 1;
+            let rhs_alias = format!("__subq_in_{id}");
+            let stats_alias = format!("__subq_in_stats_{id}");
+            let subq = decorrelate_provider_subqueries(
+                in_subq.subquery.subquery.as_ref().clone(),
+                counter,
+            )?;
+            let first_col = subq
+                .schema()
+                .columns()
+                .into_iter()
+                .next()
+                .ok_or_else(|| internal_datafusion_err!("IN subquery has empty schema"))?;
+            let subq_proj = LogicalPlanBuilder::from(subq)
+                .project(vec![Expr::Column(first_col).alias("__in_val")])?
+                .build()?;
+            let stats_plan = LogicalPlanBuilder::from(subq_proj.clone())
+                .aggregate(
+                    Vec::<Expr>::new(),
+                    vec![
+                        count(lit(1i64)).alias("__cnt"),
+                        count(Expr::Column(DfColumn::from_name("__in_val"))).alias("__nn_cnt"),
+                    ],
+                )?
+                .alias(stats_alias.clone())?
+                .build()?;
+            let rhs_aliased = LogicalPlanBuilder::from(subq_proj)
+                .alias(rhs_alias.clone())?
+                .build()?;
+            let lhs = (*in_subq.expr).clone();
+            let rhs_col = Expr::Column(DfColumn::new(Some(rhs_alias.clone()), "__in_val"));
+            let left_plan = std::mem::replace(
+                input,
+                LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::new(DFSchema::empty()),
+                }),
+            );
+            let joined = LogicalPlanBuilder::from(left_plan)
+                .join_on(
+                    rhs_aliased,
+                    JoinType::LeftMark,
+                    vec![lhs.clone().eq(rhs_col)],
+                )?
+                .cross_join(stats_plan)?
+                .build()?;
+            *input = joined;
+
+            let cnt_col = Expr::Column(DfColumn::new(Some(stats_alias.clone()), "__cnt"));
+            let nn_cnt_col = Expr::Column(DfColumn::new(Some(stats_alias), "__nn_cnt"));
+            let mark_col = Expr::Column(DfColumn::new(Some(rhs_alias), "mark"));
+            let in_result = when(cnt_col.clone().eq(lit(0i64)), lit(false))
+                .when(mark_col, lit(true))
+                .when(
+                    lhs.is_null().or(nn_cnt_col.lt(cnt_col)),
+                    lit(ScalarValue::Boolean(None)),
+                )
+                .otherwise(lit(false))?;
+            let final_expr = if in_subq.negated {
+                Expr::Not(Box::new(in_result))
+            } else {
+                in_result
+            };
+            Ok(Transformed::yes(final_expr))
+        }
+        Expr::Exists(exists) => {
+            let id = *counter;
+            *counter += 1;
+            let rhs_alias = format!("__subq_exists_{id}");
+            let subq = decorrelate_provider_subqueries(
+                exists.subquery.subquery.as_ref().clone(),
+                counter,
+            )?;
+            let (stripped, outer_preds) = strip_outer_filters_for_exists(subq, true)?;
+            let left_plan = std::mem::replace(
+                input,
+                LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::new(DFSchema::empty()),
+                }),
+            );
+            let exists_expr = if !outer_preds.is_empty() {
+                let outer_schema = left_plan.schema().clone();
+                let lhs_alias = format!("__subq_lhs_{id}");
+                let left_aliased = LogicalPlanBuilder::from(left_plan)
+                    .alias(lhs_alias.clone())?
+                    .build()?;
+                let rhs_aliased = LogicalPlanBuilder::from(stripped)
+                    .alias(rhs_alias.clone())?
+                    .build()?;
+                let mut join_preds = Vec::with_capacity(outer_preds.len());
+                for pred in outer_preds {
+                    join_preds.push(rewrite_outer_and_qualify_inner(
+                        pred,
+                        outer_schema.as_ref(),
+                        &lhs_alias,
+                        &rhs_alias,
+                    )?);
+                }
+                let joined = LogicalPlanBuilder::from(left_aliased)
+                    .join_on(rhs_aliased, JoinType::LeftMark, join_preds)?
+                    .build()?;
+                let mut restored_proj: Vec<Expr> = outer_schema
+                    .iter()
+                    .map(|(qual, field)| {
+                        Expr::Column(DfColumn::new(Some(lhs_alias.clone()), field.name().clone()))
+                            .alias_qualified(qual.cloned(), field.name().clone())
+                    })
+                    .collect();
+                restored_proj.push(Expr::Column(DfColumn::new(Some(rhs_alias.clone()), "mark")));
+                *input = LogicalPlanBuilder::from(joined)
+                    .project(restored_proj)?
+                    .build()?;
+                let mark = Expr::Column(DfColumn::new(Some(rhs_alias), "mark"));
+                when(mark.clone().is_not_null(), mark).otherwise(lit(false))?
+            } else {
+                let stats_plan = LogicalPlanBuilder::from(stripped)
+                    .aggregate(
+                        Vec::<Expr>::new(),
+                        vec![count(lit(1i64)).gt(lit(0i64)).alias("__exists")],
+                    )?
+                    .alias(rhs_alias.clone())?
+                    .build()?;
+                *input = LogicalPlanBuilder::from(left_plan)
+                    .cross_join(stats_plan)?
+                    .build()?;
+                Expr::Column(DfColumn::new(Some(rhs_alias), "__exists"))
+            };
+            let final_expr = if exists.negated {
+                Expr::Not(Box::new(exists_expr))
+            } else {
+                exists_expr
+            };
+            Ok(Transformed::yes(final_expr))
+        }
+        Expr::ScalarSubquery(subq) => {
+            let id = *counter;
+            *counter += 1;
+            let rhs_alias = format!("__subq_scalar_{id}");
+            let subq_plan =
+                decorrelate_provider_subqueries(subq.subquery.as_ref().clone(), counter)?;
+            let left_plan = std::mem::replace(
+                input,
+                LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::new(DFSchema::empty()),
+                }),
+            );
+            let outer_schema = left_plan.schema().clone();
+            if let Some((grouped, corr_keys)) =
+                decorrelate_correlated_scalar_plan(subq_plan.clone())?
+            {
+                let scalar_col_name = grouped.schema().field(0).name().clone();
+                let rhs_aliased = LogicalPlanBuilder::from(grouped)
+                    .alias(rhs_alias.clone())?
+                    .build()?;
+                let mut on_exprs = Vec::with_capacity(corr_keys.len());
+                for (corr_name, outer_col) in corr_keys {
+                    let resolved_outer =
+                        resolve_provider_outer_column(outer_schema.as_ref(), &outer_col);
+                    on_exprs.push(Expr::Column(resolved_outer).eq(Expr::Column(DfColumn::new(
+                        Some(rhs_alias.clone()),
+                        corr_name,
+                    ))));
+                }
+                *input = LogicalPlanBuilder::from(left_plan)
+                    .join_on(rhs_aliased, JoinType::Left, on_exprs)?
+                    .build()?;
+                Ok(Transformed::yes(Expr::Column(DfColumn::new(
+                    Some(rhs_alias),
+                    scalar_col_name,
+                ))))
+            } else {
+                let scalar_col_name = subq_plan.schema().field(0).name().clone();
+                let rhs_aliased = LogicalPlanBuilder::from(subq_plan)
+                    .alias(rhs_alias.clone())?
+                    .build()?;
+                *input = LogicalPlanBuilder::from(left_plan)
+                    .join_on(rhs_aliased, JoinType::Left, vec![lit(true)])?
+                    .build()?;
+                Ok(Transformed::yes(Expr::Column(DfColumn::new(
+                    Some(rhs_alias),
+                    scalar_col_name,
+                ))))
+            }
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|t| t.data)
+}
+
+fn decorrelate_provider_subqueries(
+    plan: LogicalPlan,
+    counter: &mut usize,
+) -> datafusion::common::Result<LogicalPlan> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion_expr::{Expr, LogicalPlanBuilder};
+
+    plan.transform_up(|node| match node {
+        LogicalPlan::Filter(filter) => {
+            if !expr_has_provider_subquery(&filter.predicate) {
+                return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+            }
+            let orig_cols: Vec<Expr> = filter
+                .input
+                .schema()
+                .columns()
+                .into_iter()
+                .map(Expr::Column)
+                .collect();
+            let mut extended_input = filter.input.as_ref().clone();
+            let new_pred =
+                rewrite_provider_subquery_expr(filter.predicate, &mut extended_input, counter)?;
+            let rebuilt = LogicalPlanBuilder::from(extended_input)
+                .filter(new_pred)?
+                .project(orig_cols)?
+                .build()?;
+            Ok(Transformed::yes(rebuilt))
+        }
+        LogicalPlan::Projection(proj) => {
+            if !proj.expr.iter().any(expr_has_provider_subquery) {
+                return Ok(Transformed::no(LogicalPlan::Projection(proj)));
+            }
+            let orig_fields: Vec<(Option<datafusion_common::TableReference>, String)> = proj
+                .schema
+                .iter()
+                .map(|(q, f)| (q.cloned(), f.name().clone()))
+                .collect();
+            let mut extended_input = proj.input.as_ref().clone();
+            let mut new_exprs = Vec::with_capacity(proj.expr.len());
+            for (expr, (qual, name)) in proj.expr.into_iter().zip(orig_fields) {
+                let rewritten = rewrite_provider_subquery_expr(expr, &mut extended_input, counter)?;
+                new_exprs.push(rewritten.alias_qualified(qual, name));
+            }
+            let rebuilt = LogicalPlanBuilder::from(extended_input)
+                .project(new_exprs)?
+                .build()?;
+            Ok(Transformed::yes(rebuilt))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|t| t.data)
+}
+
+struct FinalizingExtensionPlanner {
+    inner: Arc<dyn ExtensionPlanner + Send + Sync>,
+}
+
+#[async_trait]
+impl ExtensionPlanner for FinalizingExtensionPlanner {
+    async fn plan_extension(
+        &self,
+        planner: &dyn PhysicalPlanner,
+        node: &dyn UserDefinedLogicalNode,
+        logical_inputs: &[&LogicalPlan],
+        physical_inputs: &[Arc<dyn ExecutionPlan>],
+        session_state: &dyn Session,
+        planning_ctx: &PhysicalPlanningContext,
+    ) -> datafusion::common::Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Some(plan) = self
+            .inner
+            .plan_extension(
+                planner,
+                node,
+                logical_inputs,
+                physical_inputs,
+                session_state,
+                planning_ctx,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let finalized = sail_plan_backend::finalize::finalize_provider_execution_plan(
+            plan,
+            session_state.config_options(),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(Some(finalized))
+    }
+
+    async fn plan_table_scan(
+        &self,
+        planner: &dyn PhysicalPlanner,
+        scan: &datafusion_expr::TableScan,
+        session_state: &dyn Session,
+        planning_ctx: &PhysicalPlanningContext,
+    ) -> datafusion::common::Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Some(plan) = self
+            .inner
+            .plan_table_scan(planner, scan, session_state, planning_ctx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let finalized = sail_plan_backend::finalize::finalize_provider_execution_plan(
+            plan,
+            session_state.config_options(),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(Some(finalized))
     }
 }
 

@@ -27,6 +27,7 @@ pub(crate) struct TopLimitSortInfo {
     offset: u64,
     fetch: Option<u64>,
     has_limit_or_sort: bool,
+    mapped_first_attr: Option<Attribute>,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +59,36 @@ pub(crate) fn effective_subquery_after_top_sort(
     }
 }
 
+fn has_limit_or_sort_below(graph: &PlanGraph, mut rel_id: RelationId) -> bool {
+    let mut steps = 0usize;
+    while steps < 16 {
+        steps += 1;
+        let Some(rel) = graph.relation(rel_id) else {
+            return false;
+        };
+        match &rel.kind {
+            RelationKind::Limit(_) | RelationKind::Sort(_) => return true,
+            RelationKind::SubqueryAlias(a) => rel_id = a.input,
+            RelationKind::Project(p) => {
+                if p.items.len() == 1
+                    && let SelectItem::Expression { expression, .. } = p.items[0]
+                    && let Some(expr_node) = graph.expression(expression)
+                    && matches!(
+                        expr_node.kind,
+                        ExpressionKind::Column(ColumnReference::Resolved(_))
+                    )
+                {
+                    rel_id = p.input;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub(crate) fn extract_top_limit_and_sort(
     graph: &PlanGraph,
     subquery: RelationId,
@@ -67,6 +98,7 @@ pub(crate) fn extract_top_limit_and_sort(
     let mut offset = 0u64;
     let mut fetch = None;
     let mut has_limit_or_sort = false;
+    let mut mapped_first_attr = None;
     let mut visited = vec![false; graph.relations().len()];
     loop {
         let idx = cur.0 as usize;
@@ -107,6 +139,23 @@ pub(crate) fn extract_top_limit_and_sort(
             RelationKind::SubqueryAlias(alias) => {
                 cur = alias.input;
             }
+            RelationKind::Project(proj)
+                if !has_limit_or_sort
+                    && proj.items.len() == 1
+                    && has_limit_or_sort_below(graph, proj.input) =>
+            {
+                if let SelectItem::Expression { expression, .. } = proj.items[0]
+                    && let Some(expr) = graph.expression(expression)
+                    && let ExpressionKind::Column(ColumnReference::Resolved(attr_id)) = expr.kind
+                    && let Some(in_schema) = graph.relation_schema(proj.input)
+                    && let Some(attr) = in_schema.find_attribute(attr_id)
+                {
+                    mapped_first_attr = Some(attr.clone());
+                    cur = proj.input;
+                } else {
+                    break;
+                }
+            }
             _ => break,
         }
     }
@@ -116,6 +165,7 @@ pub(crate) fn extract_top_limit_and_sort(
         offset,
         fetch,
         has_limit_or_sort,
+        mapped_first_attr,
     }
 }
 
@@ -326,10 +376,14 @@ pub(crate) fn try_handle_scalar_subquery_top_limit(
         schema: Deferred::Ready(out_schema),
         origin,
     })?;
-    let mut col_field = first_attr.field.clone();
+    let eff_attr = match &top.mapped_first_attr {
+        Some(a) => a,
+        None => first_attr,
+    };
+    let mut col_field = eff_attr.field.clone();
     col_field.nullable = orig_nullable;
     let col_expr = graph.add_expression(Expression {
-        kind: ExpressionKind::Column(ColumnReference::Resolved(first_attr.id)),
+        kind: ExpressionKind::Column(ColumnReference::Resolved(eff_attr.id)),
         field: Deferred::Ready(col_field),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin,
@@ -403,7 +457,7 @@ fn build_attribute_passthrough_items(
     Ok(items)
 }
 
-fn build_row_number_window_relation(
+pub(crate) fn build_row_number_window_relation(
     graph: &mut PlanGraph,
     input: RelationId,
     input_schema: &RelationSchema,

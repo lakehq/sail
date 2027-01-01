@@ -87,7 +87,7 @@ pub(crate) fn build_write_expression(
         op.kernels.as_ref(),
         &op.registry,
     )? {
-        return Ok(expr);
+        return Ok(fold_write_literal_casts(expr));
     }
     build_datafusion_filter_expression(
         graph,
@@ -95,11 +95,30 @@ pub(crate) fn build_write_expression(
         arrow_schema.as_ref(),
         Some(relation_schema),
     )?
+    .map(fold_write_literal_casts)
     .ok_or_else(|| {
         PlanServiceError::Unsupported(
             "write expression cannot be built as DataFusion expression".to_string(),
         )
     })
+}
+
+fn fold_write_literal_casts(expr: Expr) -> Expr {
+    match expr.clone().transform_up(|node| {
+        if let Expr::Cast(Cast {
+            expr: ref inner,
+            ref field,
+        }) = node
+            && let Expr::Literal(ref scalar, _) = **inner
+            && let Ok(casted) = scalar.cast_to(field.data_type())
+        {
+            return Ok(Transformed::yes(Expr::Literal(casted, None)));
+        }
+        Ok(Transformed::no(node))
+    }) {
+        Ok(t) => t.data,
+        Err(_) => expr,
+    }
 }
 
 fn build_analyzed_expr_with_subqueries(

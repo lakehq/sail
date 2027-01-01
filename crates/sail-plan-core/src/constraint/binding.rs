@@ -137,6 +137,13 @@ fn are_relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
             };
             are_window_items_bound(graph, window.items.as_slice(), child_schema)
         }
+        RelationKind::PartitionedTopK(top_k) => {
+            let Some(child_schema) = graph.relation_schema(top_k.input) else {
+                return false;
+            };
+            are_expression_list_bound(graph, top_k.partition_by.as_slice(), child_schema)
+                && are_sort_orders_bound(graph, top_k.order_by.as_slice(), child_schema)
+        }
         RelationKind::Sort(sort) => {
             let Some(child_schema) = graph.relation_schema(sort.input) else {
                 return false;
@@ -159,13 +166,26 @@ fn are_relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
             is_expression_bound_to_relation(graph, generate.generator, child_schema)
         }
         RelationKind::Repartition(repartition) => match &repartition.kind {
-            RepartitionKind::Hash(exprs) => {
+            RepartitionKind::Hash(exprs)
+            | RepartitionKind::OptimizerHash { keys: exprs, .. }
+            | RepartitionKind::KeyDistribution(exprs) => {
                 let Some(child_schema) = graph.relation_schema(repartition.input) else {
                     return false;
                 };
                 are_expression_list_bound(graph, exprs.as_slice(), child_schema)
             }
-            RepartitionKind::RoundRobin | RepartitionKind::Coalesce => true,
+            RepartitionKind::Range { order }
+            | RepartitionKind::SortPreservingMerge { order, .. } => {
+                let Some(child_schema) = graph.relation_schema(repartition.input) else {
+                    return false;
+                };
+                are_sort_orders_bound(graph, order.as_slice(), child_schema)
+            }
+            RepartitionKind::RoundRobin
+            | RepartitionKind::Coalesce
+            | RepartitionKind::OptimizerRoundRobin
+            | RepartitionKind::LoweredCoalesce
+            | RepartitionKind::Single { .. } => true,
         },
         RelationKind::Values(values) => {
             let empty_schema = RelationSchema::new(Vec::new());
@@ -192,7 +212,16 @@ fn are_relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
             }
             _ => true,
         },
+        RelationKind::SeededRandom(node) => match graph.relation_schema(node.input) {
+            Some(child_schema) => {
+                are_seeded_random_columns_bound(graph, node.columns.as_slice(), child_schema)
+            }
+            None => false,
+        },
         RelationKind::Limit(_)
+        | RelationKind::LocalLimit(_)
+        | RelationKind::Buffer(_)
+        | RelationKind::Cooperative(_)
         | RelationKind::SetOperation(_)
         | RelationKind::Range(_)
         | RelationKind::LocalRelation(_)
@@ -201,13 +230,28 @@ fn are_relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
         | RelationKind::Tail(_)
         | RelationKind::MonotonicId(_)
         | RelationKind::SparkPartitionId(_)
-        | RelationKind::SeededRandom(_)
         | RelationKind::SchemaPivot(_)
         | RelationKind::Extension(_)
+        | RelationKind::SharedCteRef(_)
         | RelationKind::ExchangeRead(_)
         | RelationKind::FragmentInput(_) => true,
         _ => false,
     }
+}
+
+fn are_seeded_random_columns_bound(
+    graph: &PlanGraph,
+    columns: &[crate::graph::SeededRandomColumn],
+    child_schema: &RelationSchema,
+) -> bool {
+    let mut i = 0usize;
+    while i < columns.len() {
+        if !is_expression_bound_to_relation(graph, columns[i].expression, child_schema) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn are_join_keys_bound(

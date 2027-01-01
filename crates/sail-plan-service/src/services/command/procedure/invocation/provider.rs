@@ -20,9 +20,10 @@ use sail_common_datafusion::lakeprocedure::{
 };
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
+use sail_plan_backend::finalize::{
+    finalize_provider_execution_plan, without_datafusion_optimizers,
+};
 use sail_plan_backend::registry::PinnedPlanBuilder;
-
-use crate::execute::optimize_physical_plan;
 
 pub(super) struct LakeProcedureBuilder {
     pub(super) provider: Arc<dyn LakeProcedureProvider>,
@@ -44,19 +45,22 @@ impl PinnedPlanBuilder for LakeProcedureBuilder {
             && !inputs.is_empty()
             && let LakeProcedurePlanningTarget::Table { input, .. } = &mut planning_target
         {
-            let physical = optimize_physical_plan(inputs.remove(0), state)
-                .map_err(|e| PlanBackendError::Analysis(e.to_string()))?;
+            let physical =
+                finalize_provider_execution_plan(inputs.remove(0), state.config_options().as_ref())
+                    .map_err(|e| PlanBackendError::Analysis(e.to_string()))?;
             let provider = Arc::new(ExecutionPlanTableProvider { plan: physical });
             let logical =
                 LogicalPlanBuilder::scan(name.clone(), provider_as_source(provider), None)?
                     .build()?;
             *input = Some(Box::new(logical));
         }
+        let no_opt_state = without_datafusion_optimizers(state);
         let plan = self
             .provider
-            .plan_physical_procedure(state, planning_target, &self.call)
+            .plan_physical_procedure(&no_opt_state, planning_target, &self.call)
             .await?;
-        let mut implementation = plan.implementation;
+        let mut implementation =
+            finalize_provider_execution_plan(plan.implementation, state.config_options().as_ref())?;
         if plan.root_placement == LakeProcedureRootPlacement::Coordinator
             && implementation.output_partitioning().partition_count() != 1
         {

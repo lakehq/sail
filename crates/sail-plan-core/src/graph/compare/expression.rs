@@ -150,6 +150,33 @@ impl<'a> ExpressionCompareContext<'a> {
             ExpressionKind::ArgumentSlot(index) => {
                 matches!(right, ExpressionKind::ArgumentSlot(other) if *index == *other)
             }
+            ExpressionKind::ScalarSubquery { subquery } => {
+                matches!(right, ExpressionKind::ScalarSubquery { subquery: other } if *subquery == *other)
+            }
+            ExpressionKind::Exists { subquery, negated } => {
+                matches!(
+                    right,
+                    ExpressionKind::Exists {
+                        subquery: other,
+                        negated: other_negated,
+                    } if *subquery == *other && *negated == *other_negated
+                )
+            }
+            ExpressionKind::InSubquery {
+                expression,
+                subquery,
+                negated,
+            } => match right {
+                ExpressionKind::InSubquery {
+                    expression: other_expression,
+                    subquery: other_subquery,
+                    negated: other_negated,
+                } if *subquery == *other_subquery && *negated == *other_negated => {
+                    stack.push((*expression, *other_expression));
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         }
     }

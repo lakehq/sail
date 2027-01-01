@@ -14,6 +14,7 @@ use sail_catalog::storage_credentials::begin_table_access_and_install_credential
 use sail_catalog::utils::quote_name_if_needed;
 use sail_common_datafusion::catalog::{
     TableColumnStatus, TableKind, TemporaryViewPlan, UnifiedViewCapturedSource,
+    ViewResolutionContext,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -25,20 +26,25 @@ use sail_plan_backend::registry::{
     LogicalPlanScanAdapter, PinnedScanProvider, PinnedSource, ResourceBindingKey, ResourceRegistry,
     SnapshotAcquisitionKey, TableProviderScanAdapter,
 };
-use sail_plan_core::graph::Origin;
+use sail_plan_core::graph::{
+    Deferred, Origin, PlanGraph, PlanRoot, RelationId, RelationKind, SourceSyntax,
+};
 
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::{CatalogLookupState, CatalogScopeHandle, StoredUnifiedView};
 use crate::services::source::SourceResolutionContext;
 use crate::services::source::catalog::not_format_table_error;
-use crate::services::source::helpers::{DataSourceScanAdapter, build_external_description};
+use crate::services::source::helpers::{
+    DataSourceScanAdapter, build_external_description, resolve_catalog_table_constraints,
+};
 
 pub(in crate::services::source) struct CatalogViewResolution<'a> {
     pub identifier: &'a str,
     pub name: &'a str,
     pub definition: &'a str,
     pub columns: &'a [TableColumnStatus],
+    pub resolution_context: Option<&'a ViewResolutionContext>,
 }
 
 pub(in crate::services::source) struct TemporaryViewResolution<'a> {
@@ -71,6 +77,15 @@ impl SourceResolutionContext<'_> {
             ),
             catalog_state,
         )?;
+        if let Some(view_ctx) = view.resolution_context {
+            let catalog_manager = self.context.extension::<CatalogManager>()?;
+            qualify_view_fragment_table_scans(
+                &mut fragment,
+                &catalog_manager,
+                view_ctx,
+                self.config.case_sensitive,
+            )?;
+        }
         let mut scope_stack = origins
             .get(parent_origin)
             .map(|entry| entry.scope_stack.clone())
@@ -280,6 +295,7 @@ impl SourceResolutionContext<'_> {
             })?;
             let TableKind::Table {
                 columns,
+                constraints,
                 location,
                 format,
                 partition_by,
@@ -306,66 +322,89 @@ impl SourceResolutionContext<'_> {
             let current_schema = if let Some(existing) = registry.pins().get(&acquisition_key) {
                 Arc::clone(&existing.arrow_schema)
             } else {
-                let data_source = data_source_registry.get_data_source(&format)?;
+                let data_source_opt =
+                    data_source_registry.get_data_source_if_registered(&format)?;
                 let catalog_schema = Schema::new(
                     columns
                         .iter()
                         .map(|column| column.field())
                         .collect::<Vec<_>>(),
                 );
-                let lakehouse_table = if let Some(resolved) = resolved {
-                    let catalog_table = resolved.execution.catalog_table.clone();
-                    Some(
-                        begin_table_access_and_install_credentials(
-                            self.context,
-                            &catalog_table,
-                            None,
-                            resolved.execution,
-                            TableAccessPurpose::DataRead,
-                            resolved.initial_credentials,
-                        )
-                        .await?,
-                    )
+                let is_registered_partitioned = !partition_by.is_empty()
+                    && data_source_opt
+                        .as_ref()
+                        .is_some_and(|ds| ds.supports_registered_partitions())
+                    && catalog_manager.tracks_file_partitions(fqn).unwrap_or(false);
+                if is_registered_partitioned {
+                    Arc::new(catalog_schema)
                 } else {
-                    None
-                };
-                let source_info = SourceInfo {
-                    paths: location.into_iter().collect(),
-                    lakehouse_table,
-                    schema: Some(catalog_schema),
-                    constraints: Default::default(),
-                    partition_by: partition_by.into_iter().map(|p| p.column).collect(),
-                    bucket_by: bucket_by.map(Into::into),
-                    sort_order: sort_by.into_iter().map(Into::into).collect(),
-                    options: vec![
-                        OptionLayer::TablePropertyList { items: properties },
-                        OptionLayer::OptionList {
-                            items: captured.options.clone(),
+                    let data_source = match data_source_opt {
+                        Some(ds) => ds,
+                        None => data_source_registry.get_data_source(&format)?,
+                    };
+                    let lakehouse_table = if let Some(resolved) = resolved {
+                        let catalog_table = resolved.execution.catalog_table.clone();
+                        Some(
+                            begin_table_access_and_install_credentials(
+                                self.context,
+                                &catalog_table,
+                                None,
+                                resolved.execution,
+                                TableAccessPurpose::DataRead,
+                                resolved.initial_credentials,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    let lake_pins_snapshot = data_source_registry
+                        .get_lake_source_if_supported(&format)?
+                        .is_some_and(|source| source.pins_snapshot(&captured.options));
+                    let resolved_constraints =
+                        resolve_catalog_table_constraints(&constraints, &catalog_schema);
+                    let source_info = SourceInfo {
+                        paths: location.into_iter().collect(),
+                        lakehouse_table,
+                        schema: Some(catalog_schema),
+                        constraints: resolved_constraints,
+                        partition_by: partition_by.into_iter().map(|p| p.column).collect(),
+                        bucket_by: bucket_by.map(Into::into),
+                        sort_order: sort_by.into_iter().map(Into::into).collect(),
+                        options: vec![
+                            OptionLayer::TablePropertyList { items: properties },
+                            OptionLayer::OptionList {
+                                items: captured.options.clone(),
+                            },
+                        ],
+                        read_case_sensitive: captured.read_case_sensitive,
+                        snapshot_pins: lake_pins_snapshot
+                            .then(|| catalog_state.lake_snapshot_pins()),
+                    };
+                    let table_source = data_source
+                        .create_source(&self.context.state(), source_info)
+                        .await?;
+                    let provider = DataSourceScanAdapter::into_pinned_provider(
+                        &self.context.state(),
+                        Arc::clone(&data_source),
+                        table_source,
+                        Arc::clone(&self.listing_planner),
+                    )
+                    .await;
+                    let arrow_schema = provider.schema();
+                    let pinned = PinnedSource {
+                        binding_key: ResourceBindingKey {
+                            format,
+                            identifier,
+                            snapshot_version: None,
                         },
-                    ],
-                    read_case_sensitive: captured.read_case_sensitive,
-                    snapshot_pins: None,
-                };
-                let table_source = data_source
-                    .create_source(&self.context.state(), source_info)
-                    .await?;
-                let provider = DataSourceScanAdapter::into_pinned_provider(
-                    Arc::clone(&data_source),
-                    table_source,
-                );
-                let arrow_schema = provider.schema();
-                let pinned = PinnedSource {
-                    binding_key: ResourceBindingKey {
-                        format,
-                        identifier,
+                        provider,
+                        arrow_schema: Arc::clone(&arrow_schema),
                         snapshot_version: None,
-                    },
-                    provider,
-                    arrow_schema: Arc::clone(&arrow_schema),
-                    snapshot_version: None,
-                };
-                let pinned = registry.pins().get_or_insert(acquisition_key, pinned);
-                Arc::clone(&pinned.arrow_schema)
+                    };
+                    let pinned = registry.pins().get_or_insert(acquisition_key, pinned);
+                    Arc::clone(&pinned.arrow_schema)
+                }
             };
             (current_schema, table_display)
         } else {
@@ -374,6 +413,9 @@ impl SourceResolutionContext<'_> {
             };
             let table_display = format!("{}.`{}`", format, captured.paths.join(","));
             let data_source = data_source_registry.get_data_source(format)?;
+            let lake_pins_snapshot = data_source_registry
+                .get_lake_source_if_supported(format)?
+                .is_some_and(|source| source.pins_snapshot(&captured.options));
             let source_info = SourceInfo {
                 paths: captured.paths.clone(),
                 lakehouse_table: None,
@@ -386,7 +428,7 @@ impl SourceResolutionContext<'_> {
                     items: captured.options.clone(),
                 }],
                 read_case_sensitive: captured.read_case_sensitive,
-                snapshot_pins: None,
+                snapshot_pins: lake_pins_snapshot.then(|| catalog_state.lake_snapshot_pins()),
             };
             let table_source = data_source
                 .create_source(&self.context.state(), source_info)
@@ -720,4 +762,170 @@ fn quote_names<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
         .map(|name| quote_name_if_needed(name.as_ref()))
         .collect::<Vec<_>>()
         .join(".")
+}
+
+fn qualify_view_fragment_table_scans(
+    fragment: &mut PlanGraph,
+    manager: &CatalogManager,
+    view_ctx: &ViewResolutionContext,
+    case_sensitive: bool,
+) -> PlanServiceResult<()> {
+    let mut cte_names: Vec<String> = Vec::new();
+    let mut rewrites: Vec<(RelationId, Vec<String>)> = Vec::new();
+    let mut visited_rels = vec![false; fragment.relations().len()];
+    if let PlanRoot::Relation(root_rel) = fragment.root() {
+        collect_view_scan_rewrites(
+            fragment,
+            root_rel,
+            manager,
+            view_ctx,
+            case_sensitive,
+            &mut cte_names,
+            &mut visited_rels,
+            &mut rewrites,
+        )?;
+    }
+    for (rel_id, qualified_parts) in rewrites {
+        let mut syms = Vec::with_capacity(qualified_parts.len());
+        for part in &qualified_parts {
+            syms.push(
+                fragment
+                    .intern_symbol(part)
+                    .map_err(PlanBackendError::from)?,
+            );
+        }
+        if let Some(rel) = fragment.relation_mut(rel_id)
+            && let RelationKind::Scan(scan) = &mut rel.kind
+            && let Deferred::Pending(SourceSyntax::NamedTable { name, .. }) = &mut scan.source
+        {
+            *name = syms;
+        }
+    }
+    Ok(())
+}
+
+fn collect_view_scan_rewrites(
+    graph: &PlanGraph,
+    rel_id: RelationId,
+    manager: &CatalogManager,
+    view_ctx: &ViewResolutionContext,
+    case_sensitive: bool,
+    cte_names: &mut Vec<String>,
+    visited_rels: &mut [bool],
+    rewrites: &mut Vec<(RelationId, Vec<String>)>,
+) -> PlanServiceResult<()> {
+    let idx = rel_id.0 as usize;
+    if idx >= visited_rels.len() || visited_rels[idx] {
+        return Ok(());
+    }
+    visited_rels[idx] = true;
+    let Some(rel) = graph.relation(rel_id) else {
+        return Ok(());
+    };
+    match &rel.kind {
+        RelationKind::WithCtes(with_ctes) => {
+            let saved_len = cte_names.len();
+            for (name_sym, cte_rel) in &with_ctes.ctes {
+                if with_ctes.recursive
+                    && let Some(name) = graph.symbols().get(*name_sym)
+                {
+                    cte_names.push(name.to_string());
+                }
+                collect_view_scan_rewrites(
+                    graph,
+                    *cte_rel,
+                    manager,
+                    view_ctx,
+                    case_sensitive,
+                    cte_names,
+                    visited_rels,
+                    rewrites,
+                )?;
+                if !with_ctes.recursive
+                    && let Some(name) = graph.symbols().get(*name_sym)
+                {
+                    cte_names.push(name.to_string());
+                }
+            }
+            collect_view_scan_rewrites(
+                graph,
+                with_ctes.input,
+                manager,
+                view_ctx,
+                case_sensitive,
+                cte_names,
+                visited_rels,
+                rewrites,
+            )?;
+            cte_names.truncate(saved_len);
+            return Ok(());
+        }
+        RelationKind::Scan(scan) => {
+            if let Deferred::Pending(SourceSyntax::NamedTable { name, .. }) = &scan.source {
+                let raw_parts: Vec<String> = name
+                    .iter()
+                    .filter_map(|s| graph.symbols().get(*s).map(ToString::to_string))
+                    .collect();
+                let is_cte = raw_parts.len() == 1
+                    && cte_names.iter().any(|c| {
+                        if case_sensitive {
+                            c == &raw_parts[0]
+                        } else {
+                            c.eq_ignore_ascii_case(&raw_parts[0])
+                        }
+                    });
+                if !is_cte && !raw_parts.is_empty() {
+                    let qualified = manager.resolve_view_dependency(view_ctx, &raw_parts)?;
+                    if qualified != raw_parts {
+                        rewrites.push((rel_id, qualified));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut child_rels = Vec::new();
+    rel.kind.push_inputs(&mut child_rels);
+    for child in child_rels {
+        collect_view_scan_rewrites(
+            graph,
+            child,
+            manager,
+            view_ctx,
+            case_sensitive,
+            cte_names,
+            visited_rels,
+            rewrites,
+        )?;
+    }
+    let mut exprs = Vec::new();
+    rel.kind.push_root_expressions(&mut exprs);
+    let mut expr_stack = exprs;
+    let mut visited_exprs = vec![false; graph.expressions().len()];
+    while let Some(eid) = expr_stack.pop() {
+        let eidx = eid.0 as usize;
+        if eidx >= visited_exprs.len() || visited_exprs[eidx] {
+            continue;
+        }
+        visited_exprs[eidx] = true;
+        let Some(expr) = graph.expression(eid) else {
+            continue;
+        };
+        let mut sub_rels = Vec::new();
+        expr.push_subquery_relations(&mut sub_rels);
+        for sub_rel in sub_rels {
+            collect_view_scan_rewrites(
+                graph,
+                sub_rel,
+                manager,
+                view_ctx,
+                case_sensitive,
+                cte_names,
+                visited_rels,
+                rewrites,
+            )?;
+        }
+        expr.push_children(&mut expr_stack);
+    }
+    Ok(())
 }

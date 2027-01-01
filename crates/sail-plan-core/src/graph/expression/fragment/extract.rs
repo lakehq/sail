@@ -13,9 +13,11 @@ use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression, ColumnReference,
     Expression, ExpressionKind, FunctionCall, FunctionSyntax, GetStructField, InListExpression,
     LambdaExpression, LambdaParameter, LikeExpression, MultiAliasSyntax, SortOrderExpression,
-    UnresolvedColumn, UpdateFields, WindowExpression, WindowSpec,
+    UnresolvedColumn, UpdateFields, WildcardOptions, WildcardReplaceColumn, WindowExpression,
+    WindowSpec,
 };
 use crate::graph::id::{ExpressionId, FunctionId, SymbolId};
+use crate::graph::metadata::Metadata;
 use crate::graph::origin::Origin;
 use crate::graph::remap::{GraphIdMaps, RemapErrorKind};
 use crate::graph::resources::{FunctionDefinition, FunctionKey, FunctionPrimitiveKey};
@@ -243,6 +245,11 @@ impl<'a> FragmentExtractContext<'a> {
                         filter: maps.opt_expression(syntax.filter, origin)?,
                         order_by: maps.sort_orders(syntax.order_by.as_slice(), origin)?,
                         capabilities: syntax.capabilities,
+                        output_field_names: copy_symbol_slice(
+                            &graph.symbols,
+                            &mut state.tables,
+                            syntax.output_field_names.as_slice(),
+                        )?,
                     }),
                 };
                 let arguments = self.copy_call_arguments(
@@ -256,11 +263,17 @@ impl<'a> FragmentExtractContext<'a> {
                     &mut state.tables,
                     call.argument_constants.as_slice(),
                 )?;
+                let argument_metadata = copy_optional_metadata_slice(
+                    call.argument_metadata.as_slice(),
+                    &graph.symbols,
+                    &mut state.tables.symbols,
+                )?;
                 Ok(ExpressionKind::FunctionCall(FunctionCall {
                     site: call.site,
                     function,
                     arguments,
                     argument_constants,
+                    argument_metadata,
                     is_distinct: call.is_distinct,
                     ignore_nulls: call.ignore_nulls,
                     filter: maps.opt_expression(call.filter, origin)?,
@@ -294,13 +307,26 @@ impl<'a> FragmentExtractContext<'a> {
             ExpressionKind::GroupingSet(grouping) => Ok(ExpressionKind::GroupingSet(
                 maps.grouping_set_expression(grouping, origin)?,
             )),
-            ExpressionKind::Wildcard { qualifier } => Ok(ExpressionKind::Wildcard {
-                qualifier: copy_symbol_slice(
-                    &graph.symbols,
-                    &mut state.tables,
-                    qualifier.as_slice(),
-                )?,
-            }),
+            ExpressionKind::Wildcard { qualifier, options } => {
+                let options = match options {
+                    Some(options) => Some(copy_wildcard_options_into_fragment(
+                        &graph.symbols,
+                        &mut state.tables,
+                        options,
+                        maps,
+                        origin,
+                    )?),
+                    None => None,
+                };
+                Ok(ExpressionKind::Wildcard {
+                    qualifier: copy_symbol_slice(
+                        &graph.symbols,
+                        &mut state.tables,
+                        qualifier.as_slice(),
+                    )?,
+                    options,
+                })
+            }
             ExpressionKind::Alias(alias) => Ok(ExpressionKind::Alias(AliasSyntax {
                 expression: maps.expression(alias.expression, origin)?,
                 name: state.tables.copy_symbol(&graph.symbols, alias.name)?,
@@ -653,4 +679,105 @@ fn copy_optional_typed_values_into_fragment(
         i += 1;
     }
     Ok(out)
+}
+
+fn copy_optional_metadata_slice(
+    items: &[Option<Metadata>],
+    src_symbols: &SymbolTable,
+    dest_symbols: &mut SymbolTable,
+) -> PlanResult<Vec<Option<Metadata>>> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut i = 0usize;
+    while i < items.len() {
+        out.push(copy_optional_metadata(
+            &items[i],
+            src_symbols,
+            dest_symbols,
+        )?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn copy_wildcard_replaces_into_fragment(
+    src_symbols: &SymbolTable,
+    tables: &mut CompactTableBuilder,
+    replaces: &[WildcardReplaceColumn],
+    maps: GraphIdMaps<'_>,
+    origin: Origin,
+) -> PlanResult<Vec<WildcardReplaceColumn>> {
+    let mut out = Vec::with_capacity(replaces.len());
+    let mut i = 0usize;
+    while i < replaces.len() {
+        out.push(WildcardReplaceColumn {
+            expression: maps.expression(replaces[i].expression, origin)?,
+            column_name: tables.copy_symbol(src_symbols, replaces[i].column_name)?,
+            as_keyword: replaces[i].as_keyword,
+        });
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn copy_wildcard_renames_into_fragment(
+    src_symbols: &SymbolTable,
+    tables: &mut CompactTableBuilder,
+    renames: &[(SymbolId, SymbolId)],
+) -> PlanResult<Vec<(SymbolId, SymbolId)>> {
+    let mut out = Vec::with_capacity(renames.len());
+    let mut i = 0usize;
+    while i < renames.len() {
+        out.push((
+            tables.copy_symbol(src_symbols, renames[i].0)?,
+            tables.copy_symbol(src_symbols, renames[i].1)?,
+        ));
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn copy_wildcard_options_into_fragment(
+    src_symbols: &SymbolTable,
+    tables: &mut CompactTableBuilder,
+    options: &WildcardOptions,
+    maps: GraphIdMaps<'_>,
+    origin: Origin,
+) -> PlanResult<WildcardOptions> {
+    let ilike_pattern = match options.ilike_pattern {
+        Some(pattern) => Some(tables.copy_symbol(src_symbols, pattern)?),
+        None => None,
+    };
+    let exclude_columns = match &options.exclude_columns {
+        Some(columns) => Some(copy_symbol_slice(src_symbols, tables, columns.as_slice())?),
+        None => None,
+    };
+    let except_columns = match &options.except_columns {
+        Some(columns) => Some(copy_symbol_slice(src_symbols, tables, columns.as_slice())?),
+        None => None,
+    };
+    let replace_columns = match &options.replace_columns {
+        Some(replaces) => Some(copy_wildcard_replaces_into_fragment(
+            src_symbols,
+            tables,
+            replaces.as_slice(),
+            maps,
+            origin,
+        )?),
+        None => None,
+    };
+    let rename_columns = match &options.rename_columns {
+        Some(renames) => Some(copy_wildcard_renames_into_fragment(
+            src_symbols,
+            tables,
+            renames.as_slice(),
+        )?),
+        None => None,
+    };
+    Ok(WildcardOptions {
+        ilike_pattern,
+        exclude_columns,
+        except_columns,
+        replace_columns,
+        rename_columns,
+    })
 }

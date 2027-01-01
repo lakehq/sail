@@ -47,6 +47,7 @@ pub struct ExternalSourceDescription {
     pub key_identifier: SymbolId,
     pub schema: Schema,
     pub capabilities: SourceCapabilities,
+    pub primary_key: Vec<u32>,
     pub snapshot_version: Option<SymbolId>,
     pub snapshot_row_count_exact: Option<u64>,
 }
@@ -195,6 +196,7 @@ pub struct ExternalSchemaDescription {
     pub insert_defaults: Option<Vec<Option<ExpressionFragment>>>,
     pub action: CommandResolutionAction,
     pub effects: CommandEffects,
+    pub volatile: bool,
     pub skipped: bool,
     pub executable_inputs: Option<Vec<RelationId>>,
     pub requires_driver_handle: bool,

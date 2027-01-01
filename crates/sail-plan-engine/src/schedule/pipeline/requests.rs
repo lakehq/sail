@@ -87,7 +87,7 @@ pub(super) fn decode_discovery_responses(
     let mut discovered = Vec::with_capacity(waits.len());
     for wait in waits {
         let response = batch.get(wait.slot)?;
-        let ResponsePayload::FunctionDiscovered(capabilities) = &response.payload else {
+        let ResponsePayload::FunctionDiscovered(discovered_response) = &response.payload else {
             return Err(PlanError::InvalidResponse {
                 origin: wait.origin,
             });
@@ -95,7 +95,8 @@ pub(super) fn decode_discovery_responses(
         discovered.push(DiscoveredFunctionEntry {
             expression: wait.item.expression,
             site: wait.item.site,
-            capabilities: *capabilities,
+            capabilities: discovered_response.capabilities,
+            output_field_names: discovered_response.output_field_names.clone(),
         });
     }
     Ok(discovered)
@@ -300,6 +301,9 @@ pub(super) fn decode_scan_read_responses(
             filter_statuses: planned.filter_statuses.clone(),
             required_from_above: wait.item.required_from_above,
             partition_count: planned.partition_count,
+            statistics: planned.statistics.clone(),
+            is_file_scan: planned.is_file_scan,
+            supports_limit_pushdown: planned.supports_limit_pushdown,
         });
     }
     Ok(decisions)

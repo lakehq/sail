@@ -233,6 +233,9 @@ fn base_message(error: &PlanError) -> &'static str {
         PlanError::TypeMismatch { .. } => "expression data type mismatch",
         PlanError::InvalidPredicate { .. } => "filter condition must evaluate to BOOLEAN",
         PlanError::InvalidProjection { .. } => "invalid projection expression",
+        PlanError::MultiSourcesUnsupported { .. } => {
+            "The expression does not support more than one source"
+        }
         PlanError::InvalidResponse { .. } => "invalid planning service response",
         PlanError::ResourceLimit { .. } => "planning resource limit exceeded",
         PlanError::ConstraintViolation { .. } => "plan invariant constraint violation",

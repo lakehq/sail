@@ -23,6 +23,7 @@ use crate::services::command::write::replace::align::{
     align_replace_matching_columns, extend_replace_matching_schema,
 };
 use crate::services::command::write::replace::types::replace_matching_nested_type;
+pub(crate) use crate::services::command::write::replace::types::same_delta_column_type;
 use crate::services::command::write::replace::validate::validate_replace_matching;
 
 pub(crate) struct ReplaceMatchingContext<'a> {

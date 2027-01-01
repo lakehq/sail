@@ -6,8 +6,9 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     AttributeId, ColumnReference, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind,
-    Field, GetStructField, JoinCondition, LambdaId, Origin, PlanGraph, RelationId, RelationKind,
-    RelationSchema, SelectItem, SortOrderExpression, SymbolId, WindowItem,
+    Field, GetStructField, JoinCondition, LambdaId, LambdaParameter, Origin, PlanGraph, RelationId,
+    RelationKind, RelationSchema, SelectItem, SortOrderExpression, SymbolId, UnresolvedColumn,
+    WindowItem,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, ExpressionVisitor, WalkControl, rewrite_expression, walk_expression_unique,
@@ -16,8 +17,8 @@ use sail_plan_core::rewrite::{
 use crate::analysis::command::push_analyzed_command_expressions;
 use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 use crate::analysis::resolve_columns::expression::{
-    build_extract_value_chain, find_column_optional, find_visible_column_optional,
-    is_null_or_map_data_type, resolve_struct_field_steps,
+    build_extract_value_chain, find_visible_column_optional, is_null_or_map_data_type,
+    is_unbound_project_metadata_field, resolve_struct_field_steps, symbol_equals_bytes,
 };
 
 #[derive(Clone, Copy)]
@@ -25,6 +26,56 @@ pub(crate) struct OuterBindContext<'a> {
     pub(crate) outer_schema: &'a RelationSchema,
     pub(crate) case_sensitive: bool,
     pub(crate) placeholder_null_type: DataTypeId,
+}
+
+#[expect(clippy::collapsible_if)]
+fn has_duplicate_lambda_param_from(
+    graph: &PlanGraph,
+    params: &[LambdaParameter],
+    sym_i: SymbolId,
+    start: usize,
+) -> bool {
+    let mut j = start;
+    while j < params.len() {
+        if let Some(sym_j) = slice_last_symbol(params[j].name.as_slice()) {
+            if graph.symbols().matches(sym_i, sym_j, false) {
+                return true;
+            }
+        }
+        j += 1;
+    }
+    false
+}
+
+#[expect(clippy::collapsible_if)]
+fn lambda_has_duplicate_param_names(graph: &PlanGraph, params: &[LambdaParameter]) -> bool {
+    let mut i = 0usize;
+    while i < params.len() {
+        if let Some(sym_i) = slice_last_symbol(params[i].name.as_slice()) {
+            if has_duplicate_lambda_param_from(graph, params, sym_i, i + 1) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[expect(clippy::collapsible_if)]
+pub(crate) fn validate_lambda_param_names(graph: &PlanGraph) -> PlanResult<()> {
+    let expressions = graph.expressions();
+    let mut e = 0usize;
+    while e < expressions.len() {
+        if let ExpressionKind::Lambda(lambda) = &expressions[e].kind {
+            if lambda_has_duplicate_param_names(graph, lambda.parameters.as_slice()) {
+                return Err(PlanError::AmbiguousColumn {
+                    origin: expressions[e].origin,
+                });
+            }
+        }
+        e += 1;
+    }
+    Ok(())
 }
 
 pub(crate) fn bind_lambda_vars_in_graph(graph: &mut PlanGraph, case_sensitive: bool) {
@@ -84,7 +135,7 @@ pub(crate) fn verify_no_unresolved_columns(graph: &PlanGraph) -> PlanResult<()> 
 }
 
 pub(crate) fn is_outer_index_sentinel(graph: &PlanGraph, qualifier: &[SymbolId]) -> bool {
-    if qualifier.len() != 1 {
+    if qualifier.is_empty() {
         return false;
     }
     match graph.symbols().get(qualifier[0]) {
@@ -160,6 +211,11 @@ pub(crate) fn bind_outer_refs_in_relation_tree(
     root_relation: RelationId,
     context: OuterBindContext<'_>,
 ) -> PlanResult<()> {
+    let has_local_input = subquery_has_local_input(graph, root_relation);
+    let sub_context = SubqueryOuterContext {
+        bind: context,
+        has_local_input,
+    };
     let mut relation_stack = vec![root_relation];
     let mut expression_stack = Vec::new();
     let mut visited_relations = Vec::new();
@@ -179,14 +235,62 @@ pub(crate) fn bind_outer_refs_in_relation_tree(
             &mut relation_stack,
             &mut expression_stack,
             expression_visited.as_mut_slice(),
-            context,
+            sub_context,
             &mut has_outer_struct,
         )?;
     }
     if has_outer_struct {
-        rewrite_outer_struct_in_relations(graph, visited_relations.as_slice(), context)?;
+        rewrite_outer_struct_in_relations(graph, visited_relations.as_slice(), sub_context)?;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct SubqueryOuterContext<'a> {
+    bind: OuterBindContext<'a>,
+    has_local_input: bool,
+}
+
+fn is_non_one_row_empty_child(graph: &PlanGraph, id: RelationId) -> bool {
+    let Some(child) = graph.relation(id) else {
+        return false;
+    };
+    match &child.kind {
+        RelationKind::Empty(e) => !e.produce_one_row,
+        _ => true,
+    }
+}
+
+fn subquery_has_local_input(graph: &PlanGraph, root_relation: RelationId) -> bool {
+    let mut stack = vec![root_relation];
+    let mut visited = vec![false; graph.relations().len()];
+    while let Some(relation_id) = stack.pop() {
+        let idx = relation_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(relation) = graph.relation(relation_id) else {
+            continue;
+        };
+        match &relation.kind {
+            RelationKind::Scan(_)
+            | RelationKind::Range(_)
+            | RelationKind::Values(_)
+            | RelationKind::LocalRelation(_)
+            | RelationKind::FragmentInput(_)
+            | RelationKind::SharedCteRef(_) => return true,
+            RelationKind::Filter(filter) => {
+                if is_non_one_row_empty_child(graph, filter.input) {
+                    return true;
+                }
+                stack.push(filter.input);
+            }
+            RelationKind::Empty(empty) if !empty.produce_one_row => return true,
+            _ => relation.kind.push_inputs(&mut stack),
+        }
+    }
+    false
 }
 
 enum LambdaBindAction {
@@ -523,6 +627,7 @@ fn find_outer_column_preferring_visible(
     outer_schema: &RelationSchema,
     name: SymbolId,
     case_sensitive: bool,
+    has_local_input: bool,
     origin: Origin,
 ) -> PlanResult<Option<AttributeId>> {
     if let Some(attribute_id) =
@@ -530,7 +635,22 @@ fn find_outer_column_preferring_visible(
     {
         return Ok(Some(attribute_id));
     }
-    find_column_optional(graph, outer_schema, name, case_sensitive, origin)
+    let mut found: Option<AttributeId> = None;
+    for attribute in &outer_schema.attributes {
+        if !has_local_input && is_unbound_project_metadata_field(graph, &attribute.field) {
+            continue;
+        }
+        if graph
+            .symbols()
+            .matches(attribute.field.name, name, case_sensitive)
+        {
+            if found.is_some() {
+                return Err(PlanError::AmbiguousColumn { origin });
+            }
+            found = Some(attribute.id);
+        }
+    }
+    Ok(found)
 }
 
 fn try_outer_struct_path_at(
@@ -538,28 +658,32 @@ fn try_outer_struct_path_at(
     qualifier: &[SymbolId],
     start: usize,
     leaf: SymbolId,
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
     origin: Origin,
 ) -> PlanResult<Option<OuterStructPath>> {
     let root_name = qualifier[start];
     let Some(root_attribute_id) = find_outer_column_preferring_visible(
         graph,
-        context.outer_schema,
+        context.bind.outer_schema,
         root_name,
-        context.case_sensitive,
+        context.bind.case_sensitive,
+        context.has_local_input,
         origin,
     )?
     else {
         return Ok(None);
     };
-    let Some(root_attribute) = context.outer_schema.find_attribute(root_attribute_id) else {
+    let Some(root_attribute) = context.bind.outer_schema.find_attribute(root_attribute_id) else {
         return Ok(None);
     };
     let root_type = root_attribute.field.data_type;
     let path = copy_symbol_suffix(qualifier, start + 1, leaf);
-    if let Some(steps) =
-        resolve_struct_field_steps(graph, root_type, path.as_slice(), context.case_sensitive)
-    {
+    if let Some(steps) = resolve_struct_field_steps(
+        graph,
+        root_type,
+        path.as_slice(),
+        context.bind.case_sensitive,
+    ) {
         return Ok(Some((
             root_attribute_id,
             OuterStructSteps::StructFields(steps),
@@ -578,7 +702,7 @@ fn find_outer_struct_path_steps(
     graph: &mut PlanGraph,
     qualifier: &[SymbolId],
     leaf: SymbolId,
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
     origin: Origin,
 ) -> PlanResult<Option<OuterStructPath>> {
     if qualifier.is_empty() {
@@ -593,8 +717,41 @@ fn find_outer_struct_path_steps(
     Ok(found)
 }
 
+fn try_sentinel_outer_struct_path(
+    graph: &PlanGraph,
+    unresolved: &UnresolvedColumn,
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+) -> Option<OuterStructPath> {
+    if unresolved.qualifier.is_empty()
+        || !symbol_equals_bytes(graph, unresolved.qualifier[0], b"__sail_outer_index")
+    {
+        return None;
+    }
+    let idx_i64 = unresolved.plan_id?;
+    if idx_i64 < 0 {
+        return None;
+    }
+    let idx = idx_i64 as usize;
+    if idx >= outer_schema.attributes.len() {
+        return None;
+    }
+    let root_attr = &outer_schema.attributes[idx];
+    let path = copy_symbol_suffix(unresolved.qualifier.as_slice(), 1, unresolved.name);
+    let root_type = root_attr.field.data_type;
+    if let Some(steps) =
+        resolve_struct_field_steps(graph, root_type, path.as_slice(), case_sensitive)
+    {
+        return Some((root_attr.id, OuterStructSteps::StructFields(steps)));
+    }
+    if is_null_or_map_data_type(graph, root_type) {
+        return Some((root_attr.id, OuterStructSteps::ExtractPath(path)));
+    }
+    None
+}
+
 struct OuterStructRefRewriter<'a> {
-    context: OuterBindContext<'a>,
+    context: SubqueryOuterContext<'a>,
 }
 
 impl ExpressionRewriter for OuterStructRefRewriter<'_> {
@@ -608,15 +765,36 @@ impl ExpressionRewriter for OuterStructRefRewriter<'_> {
         let origin = expression.origin;
         if let Some(unresolved) = expression.kind.as_unresolved_column()
             && !unresolved.qualifier.is_empty()
-            && let Some((root_attribute_id, steps)) = find_outer_struct_path_steps(
+        {
+            if let Some((root_attribute_id, steps)) = try_sentinel_outer_struct_path(
+                graph,
+                unresolved,
+                self.context.bind.outer_schema,
+                self.context.bind.case_sensitive,
+            ) {
+                return build_outer_struct_chain(
+                    graph,
+                    root_attribute_id,
+                    steps,
+                    self.context.bind,
+                    origin,
+                );
+            }
+            if let Some((root_attribute_id, steps)) = find_outer_struct_path_steps(
                 graph,
                 unresolved.qualifier.as_slice(),
                 unresolved.name,
                 self.context,
                 origin,
-            )?
-        {
-            return build_outer_struct_chain(graph, root_attribute_id, steps, self.context, origin);
+            )? {
+                return build_outer_struct_chain(
+                    graph,
+                    root_attribute_id,
+                    steps,
+                    self.context.bind,
+                    origin,
+                );
+            }
         }
         rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
     }
@@ -668,7 +846,7 @@ fn build_outer_struct_chain(
 fn rewrite_outer_struct_expr(
     graph: &mut PlanGraph,
     expression_id: ExpressionId,
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
 ) -> PlanResult<ExpressionId> {
     let mut rewriter = OuterStructRefRewriter { context };
     rewrite_expression(graph, expression_id, false, &mut rewriter)
@@ -677,7 +855,7 @@ fn rewrite_outer_struct_expr(
 fn rewrite_outer_struct_expr_list(
     graph: &mut PlanGraph,
     expressions: &mut [ExpressionId],
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
 ) -> PlanResult<()> {
     let mut i = 0usize;
     while i < expressions.len() {
@@ -690,7 +868,7 @@ fn rewrite_outer_struct_expr_list(
 fn rewrite_outer_struct_select_items(
     graph: &mut PlanGraph,
     items: &mut [SelectItem],
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
 ) -> PlanResult<()> {
     let mut i = 0usize;
     while i < items.len() {
@@ -705,7 +883,7 @@ fn rewrite_outer_struct_select_items(
 fn rewrite_outer_struct_join_condition(
     graph: &mut PlanGraph,
     condition: &mut JoinCondition,
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
 ) -> PlanResult<()> {
     let mut i = 0usize;
     while i < condition.equi_keys.len() {
@@ -724,7 +902,7 @@ fn rewrite_outer_struct_join_condition(
 fn rewrite_outer_struct_sort_orders(
     graph: &mut PlanGraph,
     orders: &mut [SortOrderExpression],
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
 ) -> PlanResult<()> {
     let mut i = 0usize;
     while i < orders.len() {
@@ -737,7 +915,7 @@ fn rewrite_outer_struct_sort_orders(
 fn rewrite_outer_struct_window_items(
     graph: &mut PlanGraph,
     items: &mut [WindowItem],
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
 ) -> PlanResult<()> {
     let mut i = 0usize;
     while i < items.len() {
@@ -750,7 +928,7 @@ fn rewrite_outer_struct_window_items(
 fn rewrite_outer_struct_kind(
     graph: &mut PlanGraph,
     kind: &mut RelationKind,
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
 ) -> PlanResult<bool> {
     match kind {
         RelationKind::Filter(filter) => {
@@ -789,7 +967,7 @@ fn rewrite_outer_struct_kind(
 fn rewrite_outer_struct_in_relation(
     graph: &mut PlanGraph,
     relation_id: RelationId,
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
 ) -> PlanResult<()> {
     let Some(relation) = graph.relation(relation_id) else {
         return Ok(());
@@ -823,40 +1001,11 @@ fn bind_expression_to_outer_attribute(
     }
 }
 
-fn find_outer_index_sentinel_attribute(
-    graph: &PlanGraph,
-    qualifier: &[SymbolId],
-    column_name: SymbolId,
-    plan_id: Option<i64>,
-    context: OuterBindContext<'_>,
-) -> Option<AttributeId> {
-    if !is_outer_index_sentinel(graph, qualifier) {
-        return None;
-    }
-    let idx_i64 = plan_id?;
-    if idx_i64 < 0 {
-        return None;
-    }
-    let idx = idx_i64 as usize;
-    if idx >= context.outer_schema.attributes.len() {
-        return None;
-    }
-    if graph.symbols().matches(
-        context.outer_schema.attributes[idx].field.name,
-        column_name,
-        context.case_sensitive,
-    ) {
-        Some(context.outer_schema.attributes[idx].id)
-    } else {
-        None
-    }
-}
-
 fn has_outer_struct_path(
     graph: &mut PlanGraph,
     qualifier: &[SymbolId],
     column_name: SymbolId,
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
     origin: Origin,
 ) -> PlanResult<bool> {
     if qualifier.is_empty() {
@@ -872,14 +1021,35 @@ fn bind_unresolved_subquery_expression(
     column_name: SymbolId,
     plan_id: Option<i64>,
     origin: Origin,
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
     has_outer_struct: &mut bool,
 ) -> PlanResult<()> {
-    if let Some(attribute_id) =
-        find_outer_index_sentinel_attribute(graph, qualifier, column_name, plan_id, context)
+    if !qualifier.is_empty()
+        && symbol_equals_bytes(graph, qualifier[0], b"__sail_outer_index")
+        && let Some(idx_i64) = plan_id
+        && idx_i64 >= 0
     {
-        bind_expression_to_outer_attribute(graph, expression_id, attribute_id, context);
-        return Ok(());
+        let idx = idx_i64 as usize;
+        if idx < context.bind.outer_schema.attributes.len() {
+            if qualifier.len() == 1
+                && graph.symbols().matches(
+                    context.bind.outer_schema.attributes[idx].field.name,
+                    column_name,
+                    context.bind.case_sensitive,
+                )
+            {
+                let attribute_id = context.bind.outer_schema.attributes[idx].id;
+                bind_expression_to_outer_attribute(
+                    graph,
+                    expression_id,
+                    attribute_id,
+                    context.bind,
+                );
+                return Ok(());
+            }
+            *has_outer_struct = true;
+            return Ok(());
+        }
     }
     if has_outer_struct_path(graph, qualifier, column_name, context, origin)? {
         *has_outer_struct = true;
@@ -887,12 +1057,13 @@ fn bind_unresolved_subquery_expression(
     }
     if let Some(attribute_id) = find_outer_column_preferring_visible(
         graph,
-        context.outer_schema,
+        context.bind.outer_schema,
         column_name,
-        context.case_sensitive,
+        context.bind.case_sensitive,
+        context.has_local_input,
         origin,
     )? {
-        bind_expression_to_outer_attribute(graph, expression_id, attribute_id, context);
+        bind_expression_to_outer_attribute(graph, expression_id, attribute_id, context.bind);
     }
     Ok(())
 }
@@ -902,7 +1073,7 @@ fn drain_subquery_expressions(
     relation_stack: &mut Vec<RelationId>,
     expression_stack: &mut Vec<ExpressionId>,
     expression_visited: &mut [bool],
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
     has_outer_struct: &mut bool,
 ) -> PlanResult<()> {
     while let Some(expression_id) = expression_stack.pop() {
@@ -933,7 +1104,7 @@ fn drain_subquery_expressions(
 fn rewrite_outer_struct_in_relations(
     graph: &mut PlanGraph,
     visited_relations: &[RelationId],
-    context: OuterBindContext<'_>,
+    context: SubqueryOuterContext<'_>,
 ) -> PlanResult<()> {
     let mut i = 0usize;
     while i < visited_relations.len() {

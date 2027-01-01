@@ -10,8 +10,8 @@ use crate::graph::deferred::Deferred;
 use crate::graph::expression::fragment::ExpressionFragment;
 use crate::graph::expression::{
     CallArgument, CaseExpression, ColumnReference, Expression, ExpressionKind, FunctionCall,
-    GroupingSetExpression, LambdaParameter, SortOrderExpression, WindowFrame, WindowFrameBoundary,
-    WindowSpec,
+    GroupingSetExpression, LambdaParameter, SortOrderExpression, WildcardOptions, WindowFrame,
+    WindowFrameBoundary, WindowSpec,
 };
 use crate::graph::id::{AttributeId, ExpressionId, SymbolId, ValueId};
 use crate::graph::metadata::Metadata;
@@ -153,7 +153,13 @@ impl<'a> FragmentValidateContext<'a> {
             ExpressionKind::GroupingSet(grouping) => {
                 is_grouping_set_valid(grouping, max_expression_rank)
             }
-            ExpressionKind::Wildcard { qualifier } => self.are_symbols_valid(qualifier.as_slice()),
+            ExpressionKind::Wildcard { qualifier, options } => {
+                let options_valid = match options {
+                    Some(options) => self.is_wildcard_options_valid(options, max_expression_rank),
+                    None => true,
+                };
+                self.are_symbols_valid(qualifier.as_slice()) && options_valid
+            }
             ExpressionKind::Alias(alias) => {
                 (alias.expression.0 as usize) < max_expression_rank
                     && self.fragment.symbols.contains(alias.name)
@@ -203,6 +209,7 @@ impl<'a> FragmentValidateContext<'a> {
             Deferred::Ready(id) => (id.0 as usize) < self.fragment.functions.len(),
             Deferred::Pending(syntax) => {
                 self.are_symbols_valid(syntax.name.as_slice())
+                    && self.are_symbols_valid(syntax.output_field_names.as_slice())
                     && is_optional_expression_below(syntax.filter, max_expression_rank)
                     && are_sort_orders_below(syntax.order_by.as_slice(), max_expression_rank)
             }
@@ -210,6 +217,7 @@ impl<'a> FragmentValidateContext<'a> {
         function_valid
             && self.are_call_arguments_valid(call.arguments.as_slice(), max_expression_rank)
             && self.are_optional_typed_values_valid(call.argument_constants.as_slice())
+            && self.are_optional_metadata_valid(call.argument_metadata.as_slice())
             && is_optional_expression_below(call.filter, max_expression_rank)
             && are_sort_orders_below(call.order_by.as_slice(), max_expression_rank)
     }
@@ -327,6 +335,69 @@ impl<'a> FragmentValidateContext<'a> {
         }
     }
 
+    fn are_optional_metadata_valid(self, items: &[Option<Metadata>]) -> bool {
+        let mut i = 0usize;
+        while i < items.len() {
+            if !self.is_optional_metadata_valid(&items[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn is_wildcard_options_valid(
+        self,
+        options: &WildcardOptions,
+        max_expression_rank: usize,
+    ) -> bool {
+        let ilike_valid = match options.ilike_pattern {
+            Some(pattern) => self.fragment.symbols.contains(pattern),
+            None => true,
+        };
+        let exclude_valid = match &options.exclude_columns {
+            Some(columns) => self.are_symbols_valid(columns.as_slice()),
+            None => true,
+        };
+        let except_valid = match &options.except_columns {
+            Some(columns) => self.are_symbols_valid(columns.as_slice()),
+            None => true,
+        };
+        let replace_valid = match &options.replace_columns {
+            Some(replaces) => {
+                let mut ok = true;
+                let mut i = 0usize;
+                while ok && i < replaces.len() {
+                    if !self.fragment.symbols.contains(replaces[i].column_name)
+                        || (replaces[i].expression.0 as usize) >= max_expression_rank
+                    {
+                        ok = false;
+                    }
+                    i += 1;
+                }
+                ok
+            }
+            None => true,
+        };
+        let rename_valid = match &options.rename_columns {
+            Some(renames) => {
+                let mut ok = true;
+                let mut i = 0usize;
+                while ok && i < renames.len() {
+                    if !self.fragment.symbols.contains(renames[i].0)
+                        || !self.fragment.symbols.contains(renames[i].1)
+                    {
+                        ok = false;
+                    }
+                    i += 1;
+                }
+                ok
+            }
+            None => true,
+        };
+        ilike_valid && exclude_valid && except_valid && replace_valid && rename_valid
+    }
+
     fn is_field_valid(self, data_type_count: usize, field: &Field) -> bool {
         self.fragment.symbols.contains(field.name)
             && (field.data_type.0 as usize) < data_type_count
@@ -372,6 +443,10 @@ impl<'a> FragmentValidateContext<'a> {
             DataType::Dictionary { key, value } => {
                 (key.0 as usize) < max_type_rank && (value.0 as usize) < max_type_rank
             }
+            DataType::RunEndEncoded { run_ends, values } => {
+                self.is_field_valid(max_type_rank, run_ends)
+                    && self.is_field_valid(max_type_rank, values)
+            }
             _ => true,
         }
     }
@@ -379,6 +454,10 @@ impl<'a> FragmentValidateContext<'a> {
     fn is_value_valid(self, value: &Value, max_value_rank: usize) -> bool {
         match value {
             Value::Utf8(symbol) => self.fragment.symbols.contains(*symbol),
+            Value::Timestamp {
+                display: Some(symbol),
+                ..
+            } => self.fragment.symbols.contains(*symbol),
             Value::List(items) | Value::Struct(items) => {
                 are_optional_values_below(items.as_slice(), max_value_rank)
             }

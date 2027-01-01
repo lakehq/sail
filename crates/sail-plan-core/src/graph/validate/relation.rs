@@ -103,12 +103,22 @@ impl PlanGraph {
             }
             RelationKind::MonotonicId(node) => self.symbols.contains(node.column_name),
             RelationKind::SparkPartitionId(node) => self.symbols.contains(node.column_name),
-            RelationKind::SeededRandom(node) => self.symbols.contains(node.column_name),
+            RelationKind::SeededRandom(node) => {
+                let mut i = 0usize;
+                while i < node.columns.len() {
+                    if !self.symbols.contains(node.columns[i].name) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
             RelationKind::SchemaPivot(node) => {
                 self.are_symbols_valid(node.names.as_slice())
                     && self.are_symbols_valid(node.values.as_slice())
             }
             RelationKind::Extension(extension) => self.symbols.contains(extension.kind),
+            RelationKind::SharedCteRef(cte) => self.symbols.contains(cte.name),
             RelationKind::SubqueryAlias(alias) => {
                 self.symbols.contains(alias.alias)
                     && self.are_symbols_valid(alias.qualifier.as_slice())
@@ -129,9 +139,14 @@ impl PlanGraph {
                 self.are_optional_symbols_valid(aggregate.aggregate_aliases.as_slice())
                     && self.is_valid_aggregate_slot_mapping(aggregate)
             }
+            RelationKind::PartitionedTopK(top_k) => match top_k.emit_rank_column {
+                Some(name) => self.symbols.contains(name),
+                None => true,
+            },
             RelationKind::Filter(_)
             | RelationKind::Sort(_)
             | RelationKind::Limit(_)
+            | RelationKind::LocalLimit(_)
             | RelationKind::Distinct(_)
             | RelationKind::SetOperation(_)
             | RelationKind::Values(_)
@@ -139,6 +154,9 @@ impl PlanGraph {
             | RelationKind::Empty(_)
             | RelationKind::LateralJoin(_)
             | RelationKind::Repartition(_)
+            | RelationKind::Buffer(_)
+            | RelationKind::Cooperative(_)
+            | RelationKind::OutputRequirement(_)
             | RelationKind::Sample(_)
             | RelationKind::Tail(_)
             | RelationKind::ExchangeWrite(_)
@@ -211,7 +229,7 @@ impl PlanGraph {
         true
     }
 
-    fn are_symbol_pairs_valid(&self, pairs: &[(SymbolId, SymbolId)]) -> bool {
+    pub(crate) fn are_symbol_pairs_valid(&self, pairs: &[(SymbolId, SymbolId)]) -> bool {
         for &(left, right) in pairs {
             if !self.symbols.contains(left) || !self.symbols.contains(right) {
                 return false;
@@ -319,16 +337,54 @@ impl PlanGraph {
                 columns: column_names,
                 ..
             }
-            | SurfaceRelationOp::StatSummary {
-                statistics: column_names,
-                ..
-            }
-            | SurfaceRelationOp::StatDescribe {
-                columns: column_names,
-                ..
-            }
             | SurfaceRelationOp::Deduplicate { column_names, .. } => {
                 self.are_symbols_valid(column_names.as_slice())
+            }
+            SurfaceRelationOp::StatSummary {
+                statistics,
+                resolved,
+                ..
+            } => {
+                let resolved_ok = match resolved {
+                    Deferred::Pending(_) => true,
+                    Deferred::Ready(columns) => {
+                        let mut ok = true;
+                        let mut i = 0usize;
+                        while i < columns.len() {
+                            if !self.symbols.contains(columns[i].0)
+                                || self.data_type(columns[i].1).is_none()
+                            {
+                                ok = false;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        ok
+                    }
+                };
+                self.are_symbols_valid(statistics.as_slice()) && resolved_ok
+            }
+            SurfaceRelationOp::StatDescribe {
+                columns, resolved, ..
+            } => {
+                let resolved_ok = match resolved {
+                    Deferred::Pending(_) => true,
+                    Deferred::Ready(resolved_columns) => {
+                        let mut ok = true;
+                        let mut i = 0usize;
+                        while i < resolved_columns.len() {
+                            if !self.symbols.contains(resolved_columns[i].0)
+                                || self.data_type(resolved_columns[i].1).is_none()
+                            {
+                                ok = false;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        ok
+                    }
+                };
+                self.are_symbols_valid(columns.as_slice()) && resolved_ok
             }
             SurfaceRelationOp::WithColumnsRenamed { renames, .. } => {
                 self.are_symbol_pairs_valid(renames.as_slice())
@@ -368,9 +424,18 @@ impl PlanGraph {
             SurfaceRelationOp::StatCrosstab {
                 left_column,
                 right_column,
+                resolved,
                 ..
+            } => {
+                let resolved_ok = match resolved {
+                    Deferred::Pending(_) => true,
+                    Deferred::Ready(values) => self.are_symbols_valid(values.as_slice()),
+                };
+                self.symbols.contains(*left_column)
+                    && self.symbols.contains(*right_column)
+                    && resolved_ok
             }
-            | SurfaceRelationOp::StatCov {
+            SurfaceRelationOp::StatCov {
                 left_column,
                 right_column,
                 ..
@@ -388,9 +453,9 @@ impl PlanGraph {
             SurfaceRelationOp::StatSampleBy { fractions, .. } => {
                 self.are_sample_fractions_valid(fractions.as_slice())
             }
+            SurfaceRelationOp::MissingInputBoundary { .. } => true,
             SurfaceRelationOp::LateralView {
-                function,
-                arguments,
+                generator,
                 table_alias,
                 column_aliases,
                 ..
@@ -399,8 +464,7 @@ impl PlanGraph {
                     Some(columns) => self.are_symbols_valid(columns.as_slice()),
                     None => true,
                 };
-                self.are_symbols_valid(function.as_slice())
-                    && self.are_call_arguments_valid(arguments.as_slice(), self.expressions.len())
+                (generator.0 as usize) < self.expressions.len()
                     && self.are_symbols_valid(table_alias.as_slice())
                     && columns_valid
             }

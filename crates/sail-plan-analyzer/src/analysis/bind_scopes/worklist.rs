@@ -5,8 +5,9 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Deferred, Expression, ExpressionId, ExpressionKind, Origin, PlanGraph, Relation, RelationId,
-    RelationKind, Scan, SourceSyntax, SubqueryAlias, SymbolId, WindowSpec,
+    CteId, Deferred, Expression, ExpressionId, ExpressionKind, Origin, PlanGraph, Relation,
+    RelationId, RelationKind, Scan, SharedCteRef, SourceSyntax, SubqueryAlias, SurfaceRelationOp,
+    SymbolId, WindowSpec,
 };
 use sail_plan_core::rewrite::{ExpressionVisitor, WalkControl, walk_expressions_unique};
 
@@ -17,9 +18,20 @@ use crate::analysis::bind_scopes::helpers::{
 use crate::analysis::bind_scopes::rewrite::{bind_window_spec, rebuild_relation_with_bound_scope};
 
 #[derive(Clone)]
+pub(crate) struct CteBinding {
+    pub(crate) name: SymbolId,
+    pub(crate) cte_id: CteId,
+    pub(crate) body: RelationId,
+    pub(crate) is_parameter_view: bool,
+    pub(crate) nested: bool,
+    pub(crate) from_view: bool,
+    pub(crate) dep_cte_ids: Vec<CteId>,
+}
+
+#[derive(Clone)]
 pub(crate) struct LexicalScope {
     pub(crate) case_sensitive: bool,
-    pub(crate) ctes: Vec<(SymbolId, RelationId)>,
+    pub(crate) ctes: Vec<CteBinding>,
     pub(crate) plan_relations: Vec<(i64, RelationId)>,
     pub(crate) positional_params: Vec<ExpressionId>,
     pub(crate) named_params: Vec<(SymbolId, ExpressionId)>,
@@ -38,13 +50,16 @@ impl LexicalScope {
         }
     }
 
-    pub(crate) fn find_cte(&self, graph: &PlanGraph, name: SymbolId) -> Option<RelationId> {
+    pub(crate) fn find_cte(&self, graph: &PlanGraph, name: SymbolId) -> Option<CteBinding> {
         let mut i = self.ctes.len();
         while i > 0 {
             i -= 1;
-            let (cte_name, cte_relation) = self.ctes[i];
-            if graph.symbols().matches(cte_name, name, self.case_sensitive) {
-                return Some(cte_relation);
+            let binding = &self.ctes[i];
+            if graph
+                .symbols()
+                .matches(binding.name, name, self.case_sensitive)
+            {
+                return Some(binding.clone());
             }
         }
         None
@@ -103,11 +118,14 @@ pub(crate) fn bind_relation_iterative(
     root: RelationId,
     initial_scope: LexicalScope,
 ) -> PlanResult<RelationId> {
+    let next_cte_id = next_available_cte_id(graph);
     let mut state = BindScopeState {
         scope_stack: vec![initial_scope],
         work_stack: vec![WorkItem::EvalRelation(root)],
         value_stack: Vec::new(),
         active_relations: vec![false; graph.relations().len()],
+        next_cte_id,
+        used_ctes: Vec::new(),
     };
     state.run(graph)?;
     state.value_stack.pop().ok_or(PlanError::InvalidGraph {
@@ -120,7 +138,8 @@ enum WorkItem {
     ExitRelation(RelationId),
     PushScope(LexicalScope),
     PopScope,
-    BindCteResult(SymbolId),
+    WrapMissingInputBoundary(Origin),
+    BindCteResult(SymbolId, bool),
     BindPlanRelationResult(Option<i64>),
     BindNamedWindow {
         name: SymbolId,
@@ -139,6 +158,8 @@ struct BindScopeState {
     work_stack: Vec<WorkItem>,
     value_stack: Vec<RelationId>,
     active_relations: Vec<bool>,
+    next_cte_id: u32,
+    used_ctes: Vec<CteId>,
 }
 
 impl BindScopeState {
@@ -166,7 +187,20 @@ impl BindScopeState {
                 self.scope_stack.pop();
                 Ok(())
             }
-            WorkItem::BindCteResult(name) => {
+            WorkItem::WrapMissingInputBoundary(origin) => {
+                let Some(relation) = self.value_stack.pop() else {
+                    return Err(PlanError::InvalidGraph { origin });
+                };
+                let wrapped = graph.add_relation_detached(Relation::new(
+                    RelationKind::SurfaceOp(SurfaceRelationOp::MissingInputBoundary {
+                        input: relation,
+                    }),
+                    origin,
+                ))?;
+                self.value_stack.push(wrapped);
+                Ok(())
+            }
+            WorkItem::BindCteResult(name, from_view) => {
                 let Some(relation) = self.value_stack.pop() else {
                     return Err(PlanError::InvalidGraph {
                         origin: Origin::none(),
@@ -174,7 +208,20 @@ impl BindScopeState {
                 };
                 if !self.scope_stack.is_empty() {
                     let top_idx = self.scope_stack.len() - 1;
-                    self.scope_stack[top_idx].ctes.push((name, relation));
+                    let cte_id = CteId(self.next_cte_id);
+                    self.next_cte_id = self.next_cte_id.saturating_add(1);
+                    let mut dep_cte_ids = collect_reachable_cte_ids(graph, relation);
+                    push_unique_cte_id(&mut dep_cte_ids, cte_id);
+                    let nested = cte_body_has_non_trivial_shared_cte_ref(graph, relation);
+                    self.scope_stack[top_idx].ctes.push(CteBinding {
+                        name,
+                        cte_id,
+                        body: relation,
+                        is_parameter_view: false,
+                        nested,
+                        from_view,
+                        dep_cte_ids,
+                    });
                 }
                 Ok(())
             }
@@ -193,7 +240,17 @@ impl BindScopeState {
                             .push((id, relation));
                     }
                     if let Some(alias) = alias_sym {
-                        self.scope_stack[top_idx].ctes.push((alias, relation));
+                        let cte_id = CteId(self.next_cte_id);
+                        self.next_cte_id = self.next_cte_id.saturating_add(1);
+                        self.scope_stack[top_idx].ctes.push(CteBinding {
+                            name: alias,
+                            cte_id,
+                            body: relation,
+                            is_parameter_view: true,
+                            nested: false,
+                            from_view: false,
+                            dep_cte_ids: Vec::new(),
+                        });
                     }
                 }
                 Ok(())
@@ -302,19 +359,42 @@ impl BindScopeState {
                     return Err(PlanError::NotImplemented { origin });
                 }
                 let next_scope = scope.clone();
+                self.work_stack
+                    .push(WorkItem::WrapMissingInputBoundary(origin));
                 self.work_stack.push(WorkItem::PopScope);
                 self.work_stack
                     .push(WorkItem::EvalRelation(with_ctes.input));
-                push_cte_work_items(with_ctes.ctes.as_slice(), &mut self.work_stack);
+                push_cte_work_items(
+                    with_ctes.ctes.as_slice(),
+                    with_ctes.from_view,
+                    &mut self.work_stack,
+                );
                 self.work_stack.push(WorkItem::PushScope(next_scope));
                 Ok(())
             }
             RelationKind::Scan(ref scan) => {
-                if let Some((alias, cte_relation)) = find_scan_cte(graph, scan, scope) {
-                    let cloned = clone_relation_with_fresh_sites(graph, cte_relation, origin)?;
+                if let Some((alias, binding)) = find_scan_cte(graph, scan, scope) {
+                    let renewed = mark_cte_renewed(&binding, &mut self.used_ctes);
+                    let cte_input = if graph.context().planning.share_cte_definitions
+                        && !binding.is_parameter_view
+                    {
+                        graph.add_relation_detached(Relation::new(
+                            RelationKind::SharedCteRef(SharedCteRef {
+                                id: binding.cte_id,
+                                name: alias,
+                                body: binding.body,
+                                renewed,
+                                nested: binding.nested,
+                                from_view: binding.from_view,
+                            }),
+                            origin,
+                        ))?
+                    } else {
+                        clone_relation_with_fresh_sites(graph, binding.body, origin)?
+                    };
                     let aliased = graph.add_relation_detached(Relation::new(
                         RelationKind::SubqueryAlias(SubqueryAlias {
-                            input: cloned,
+                            input: cte_input,
                             alias,
                             qualifier: Vec::new(),
                             columns: Vec::new(),
@@ -324,11 +404,11 @@ impl BindScopeState {
                     self.value_stack.push(aliased);
                     return Ok(());
                 }
-                schedule_general_relation(graph, id, &relation, &mut self.work_stack);
+                schedule_general_relation(graph, id, &relation, scope, &mut self.work_stack);
                 Ok(())
             }
             _ => {
-                schedule_general_relation(graph, id, &relation, &mut self.work_stack);
+                schedule_general_relation(graph, id, &relation, scope, &mut self.work_stack);
                 Ok(())
             }
         }
@@ -411,21 +491,221 @@ fn push_named_window_work_items(
     }
 }
 
-fn push_cte_work_items(ctes: &[(SymbolId, RelationId)], work_stack: &mut Vec<WorkItem>) {
+fn next_available_cte_id(graph: &PlanGraph) -> u32 {
+    let mut next_id = 0u32;
+    let relations = graph.relations();
+    let mut i = 0usize;
+    while i < relations.len() {
+        let cte_id = match &relations[i].kind {
+            RelationKind::SharedCteRef(cte) => Some(cte.id.0),
+            _ => None,
+        };
+        if let Some(id) = cte_id {
+            let candidate = id.saturating_add(1);
+            if candidate > next_id {
+                next_id = candidate;
+            }
+        }
+        i += 1;
+    }
+    next_id
+}
+
+fn push_cte_work_items(
+    ctes: &[(SymbolId, RelationId)],
+    from_view: bool,
+    work_stack: &mut Vec<WorkItem>,
+) {
     let mut i = ctes.len();
     while i > 0 {
         i -= 1;
         let (name, cte_relation) = ctes[i];
-        work_stack.push(WorkItem::BindCteResult(name));
+        work_stack.push(WorkItem::BindCteResult(name, from_view));
         work_stack.push(WorkItem::EvalRelation(cte_relation));
     }
+}
+
+fn cte_body_is_trivial_passthrough(graph: &PlanGraph, start: RelationId) -> bool {
+    let mut cur = start;
+    let mut steps = 0usize;
+    while steps < 32 {
+        steps += 1;
+        let Some(rel) = graph.relation(cur) else {
+            return false;
+        };
+        match &rel.kind {
+            RelationKind::Scan(_)
+            | RelationKind::Range(_)
+            | RelationKind::Values(_)
+            | RelationKind::LocalRelation(_)
+            | RelationKind::Empty(_) => return true,
+            RelationKind::Project(p) => cur = p.input,
+            RelationKind::Filter(f) => cur = f.input,
+            RelationKind::SubqueryAlias(a) => cur = a.input,
+            RelationKind::PlanIdScope(s) => cur = s.input,
+            RelationKind::Hint(h) => cur = h.input,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn cte_body_has_non_trivial_shared_cte_ref(graph: &PlanGraph, root: RelationId) -> bool {
+    let mut stack = vec![root];
+    let mut visited = vec![false; graph.relations().len()];
+    let mut steps = 0usize;
+    let limit = graph.relations().len().saturating_mul(2).saturating_add(64);
+    while let Some(rel_id) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        let idx = rel_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(rel) = graph.relation(rel_id) else {
+            continue;
+        };
+        if let RelationKind::SharedCteRef(cte) = &rel.kind {
+            if !cte_body_is_trivial_passthrough(graph, cte.body) {
+                return true;
+            }
+            stack.push(cte.body);
+        } else {
+            rel.kind.push_inputs(&mut stack);
+            let mut exprs = Vec::new();
+            rel.kind.push_root_expressions(&mut exprs);
+            let mut ei = 0usize;
+            while ei < exprs.len() {
+                push_subquery_relations_in_expr(graph, exprs[ei], &mut stack);
+                ei += 1;
+            }
+        }
+    }
+    false
+}
+
+fn push_subquery_relations_in_expr(
+    graph: &PlanGraph,
+    root: ExpressionId,
+    out_rels: &mut Vec<RelationId>,
+) {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    let limit = graph
+        .expressions()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(32);
+    while let Some(eid) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        let Some(expr) = graph.expression(eid) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::ScalarSubquery { subquery } => out_rels.push(*subquery),
+            ExpressionKind::Exists { subquery, .. } => out_rels.push(*subquery),
+            ExpressionKind::InSubquery {
+                expression,
+                subquery,
+                ..
+            } => {
+                out_rels.push(*subquery);
+                stack.push(*expression);
+            }
+            _ => expr.push_children(&mut stack),
+        }
+    }
+}
+
+fn push_unique_cte_id(list: &mut Vec<CteId>, target: CteId) {
+    let mut i = 0usize;
+    while i < list.len() {
+        if list[i].0 == target.0 {
+            return;
+        }
+        i += 1;
+    }
+    list.push(target);
+}
+
+fn contains_cte_id(haystack: &[CteId], needle: CteId) -> bool {
+    let mut j = 0usize;
+    while j < haystack.len() {
+        if needle.0 == haystack[j].0 {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn extend_unique_cte_ids(dest: &mut Vec<CteId>, src: &[CteId]) {
+    let mut k = 0usize;
+    while k < src.len() {
+        push_unique_cte_id(dest, src[k]);
+        k += 1;
+    }
+}
+
+fn mark_cte_renewed(binding: &CteBinding, used_ctes: &mut Vec<CteId>) -> bool {
+    if binding.is_parameter_view {
+        return false;
+    }
+    if any_cte_id_present(binding.dep_cte_ids.as_slice(), used_ctes.as_slice()) {
+        return true;
+    }
+    extend_unique_cte_ids(used_ctes, binding.dep_cte_ids.as_slice());
+    false
+}
+
+fn any_cte_id_present(needles: &[CteId], haystack: &[CteId]) -> bool {
+    let mut i = 0usize;
+    while i < needles.len() {
+        if contains_cte_id(haystack, needles[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn collect_reachable_cte_ids(graph: &PlanGraph, root: RelationId) -> Vec<CteId> {
+    let mut out = Vec::new();
+    let mut visited = vec![false; graph.relations().len()];
+    let mut stack = vec![root];
+    while let Some(rel_id) = stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        if let Some(rel) = graph.relation(rel_id) {
+            if let RelationKind::SharedCteRef(cte) = &rel.kind {
+                push_unique_cte_id(&mut out, cte.id);
+            }
+            rel.kind.push_inputs(&mut stack);
+            let subs = collect_subquery_relations_for_relation(graph, rel);
+            let mut s = 0usize;
+            while s < subs.len() {
+                stack.push(subs[s]);
+                s += 1;
+            }
+        }
+    }
+    out
 }
 
 fn find_scan_cte(
     graph: &PlanGraph,
     scan: &Scan,
     scope: &LexicalScope,
-) -> Option<(SymbolId, RelationId)> {
+) -> Option<(SymbolId, CteBinding)> {
     let Deferred::Pending(SourceSyntax::NamedTable { name, options }) = &scan.source else {
         return None;
     };
@@ -433,14 +713,15 @@ fn find_scan_cte(
         return None;
     }
     let sym = name[0];
-    let cte_relation = scope.find_cte(graph, sym)?;
-    Some((sym, cte_relation))
+    let binding = scope.find_cte(graph, sym)?;
+    Some((sym, binding))
 }
 
 fn schedule_general_relation(
     graph: &PlanGraph,
     id: RelationId,
     relation: &Relation,
+    scope: &LexicalScope,
     work_stack: &mut Vec<WorkItem>,
 ) {
     let mut direct_children = Vec::new();
@@ -453,15 +734,25 @@ fn schedule_general_relation(
         subquery_children: subquery_children.clone(),
     });
     // Push in reverse so first child is evaluated first and pushed onto `value_stack` in order.
+    let sub_scope = scope.clone();
     let mut j = subquery_children.len();
     while j > 0 {
         j -= 1;
+        work_stack.push(WorkItem::PopScope);
         work_stack.push(WorkItem::EvalRelation(subquery_children[j]));
+        work_stack.push(WorkItem::PushScope(sub_scope.clone()));
     }
+    let is_lateral_join = matches!(relation.kind, RelationKind::LateralJoin(_));
     let mut i = direct_children.len();
     while i > 0 {
         i -= 1;
-        work_stack.push(WorkItem::EvalRelation(direct_children[i]));
+        if is_lateral_join && i == 1 {
+            work_stack.push(WorkItem::PopScope);
+            work_stack.push(WorkItem::EvalRelation(direct_children[i]));
+            work_stack.push(WorkItem::PushScope(sub_scope.clone()));
+        } else {
+            work_stack.push(WorkItem::EvalRelation(direct_children[i]));
+        }
     }
 }
 

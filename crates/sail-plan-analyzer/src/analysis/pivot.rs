@@ -115,6 +115,27 @@ fn step_collect_pending_pivot(
                 None
             }
         }
+        RelationKind::SurfaceOp(SurfaceRelationOp::StatSummary { site, resolved, .. }) => {
+            if resolved.is_pending() {
+                Some(*site)
+            } else {
+                None
+            }
+        }
+        RelationKind::SurfaceOp(SurfaceRelationOp::StatDescribe { site, resolved, .. }) => {
+            if resolved.is_pending() {
+                Some(*site)
+            } else {
+                None
+            }
+        }
+        RelationKind::SurfaceOp(SurfaceRelationOp::StatCrosstab { site, resolved, .. }) => {
+            if resolved.is_pending() {
+                Some(*site)
+            } else {
+                None
+            }
+        }
         _ => None,
     };
     has_pending_pivot[idx] = child_pending || self_pending.is_some();
@@ -214,19 +235,45 @@ fn import_resolved_pivot(graph: &mut PlanGraph, entry: &ResolvedPivotEntry) -> P
         });
     };
     let origin = relation.origin;
-    let RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(pivot)) = &mut relation.kind else {
-        return Err(PlanError::InvalidResponse { origin });
-    };
-    if !is_valid_pending_pivot(pivot, entry.site) {
-        return Err(PlanError::InvalidResponse { origin });
+    match &mut relation.kind {
+        RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(pivot)) => {
+            if !is_valid_pending_pivot(pivot, entry.site) {
+                return Err(PlanError::InvalidResponse { origin });
+            }
+            pivot.resolved = Deferred::Ready(ResolvedPivotData {
+                pivot_col_types,
+                aggregate_names,
+                uses_pivot_first: res.uses_pivot_first,
+                values,
+            });
+            Ok(())
+        }
+        RelationKind::SurfaceOp(SurfaceRelationOp::StatSummary { site, resolved, .. })
+        | RelationKind::SurfaceOp(SurfaceRelationOp::StatDescribe { site, resolved, .. }) => {
+            if *site != entry.site
+                || !resolved.is_pending()
+                || aggregate_names.len() != pivot_col_types.len()
+            {
+                return Err(PlanError::InvalidResponse { origin });
+            }
+            let mut cols = Vec::with_capacity(aggregate_names.len());
+            let mut i = 0usize;
+            while i < aggregate_names.len() {
+                cols.push((aggregate_names[i], pivot_col_types[i]));
+                i += 1;
+            }
+            *resolved = Deferred::Ready(cols);
+            Ok(())
+        }
+        RelationKind::SurfaceOp(SurfaceRelationOp::StatCrosstab { site, resolved, .. }) => {
+            if *site != entry.site || !resolved.is_pending() {
+                return Err(PlanError::InvalidResponse { origin });
+            }
+            *resolved = Deferred::Ready(aggregate_names);
+            Ok(())
+        }
+        _ => Err(PlanError::InvalidResponse { origin }),
     }
-    pivot.resolved = Deferred::Ready(ResolvedPivotData {
-        pivot_col_types,
-        aggregate_names,
-        uses_pivot_first: res.uses_pivot_first,
-        values,
-    });
-    Ok(())
 }
 
 fn remap_pivot_col_types(

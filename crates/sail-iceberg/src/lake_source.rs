@@ -106,6 +106,23 @@ impl DataSource for IcebergLakeSource {
         Some(self)
     }
 
+    fn with_input_file_metadata_required(
+        &self,
+        source: Arc<dyn TableSource>,
+    ) -> Arc<dyn TableSource> {
+        if let Some(iceberg_source) = source.downcast_ref::<IcebergTableSource>() {
+            Arc::new(iceberg_source.with_input_file_metadata_required())
+        } else {
+            source
+        }
+    }
+
+    fn metadata_rewriter(
+        &self,
+    ) -> Option<Box<dyn sail_common_datafusion::logical_rewriter::LogicalRewriter>> {
+        Some(Box::new(crate::logical::IcebergMetadataAggregateRewriter))
+    }
+
     async fn create_source(
         &self,
         ctx: &dyn Session,
@@ -238,6 +255,7 @@ impl DataSource for IcebergLakeSource {
         let PhysicalSinkInfo {
             identity_columns_to_track: _,
             delta_append_predicate: _,
+            delta_retry_validation_error: _,
             input,
             sql_insert,
             metadata_only: _,

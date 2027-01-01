@@ -22,6 +22,7 @@ use sail_common_datafusion::array::record_batch::cast_record_batch_positionally;
 use sail_common_datafusion::catalog::{TableKind, TemporaryViewPlan};
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_data_source::listing::ListingPhysicalPlanner;
 use sail_plan_analyzer::analysis::{
     CommandResolutionAction, ExternalSchemaDescription, ExternalSourceDescription,
     ResolvedSourcePayload,
@@ -74,14 +75,17 @@ pub async fn resolve_source_request(
             name,
             arguments,
             argument_names,
+            table_arguments,
             ..
         } => {
             return resolve_table_function_source(
                 op,
+                origins,
                 scope_id,
-                request.site.0,
+                request,
                 arguments.as_deref(),
                 argument_names.as_slice(),
+                table_arguments.as_slice(),
                 name,
             )
             .await;
@@ -107,6 +111,7 @@ pub async fn resolve_source_request(
         eval_context: &op.eval_context,
         kernels: Arc::clone(&op.kernels),
         sql_frontend: op.sql_frontend.clone(),
+        listing_planner: Arc::clone(&op.listing_planner),
         scope_id,
         selector_key: selector_tag(&request.selector),
         selector: &request.selector,
@@ -183,10 +188,16 @@ pub async fn resolve_source_request(
                         .await;
                 }
             } else if !path_option.is_empty() {
-                if paths.is_empty() {
-                    paths.push(path_option[0].clone());
+                let is_builtin_file = matches!(
+                    format.as_str(),
+                    "parquet" | "csv" | "json" | "avro" | "text" | "binaryfile" | "arrow" | "orc"
+                );
+                if is_builtin_file {
+                    if paths.is_empty() {
+                        paths.push(path_option[0].clone());
+                    }
+                    options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
                 }
-                options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
             }
             let explicit_schema = schema
                 .as_ref()
@@ -254,6 +265,7 @@ pub async fn resolve_source_request(
                     key_identifier,
                     schema: portable_schema,
                     capabilities: SourceCapabilities::batch_default(),
+                    primary_key: Vec::new(),
                     snapshot_version: None,
                     snapshot_row_count_exact: None,
                 }));
@@ -319,15 +331,69 @@ pub async fn resolve_source_request(
                 insert_defaults: None,
                 action: CommandResolutionAction::Keep,
                 effects: CommandEffects::read_only(),
+                volatile: false,
                 skipped: false,
                 executable_inputs: None,
                 requires_driver_handle: false,
                 physical_requirements: None,
             }))
         }
-        SourceLookupSyntax::DynamicTable { .. } => Err(PlanServiceError::Unsupported(
-            "dynamic table identifiers are not yet supported".to_string(),
-        )),
+        SourceLookupSyntax::DynamicTable {
+            name_expression,
+            options,
+            ..
+        } => {
+            let Some(name_frag) = name_expression.as_deref() else {
+                return Err(PlanServiceError::InvalidInput(
+                    "dynamic table identifier expression is missing".to_string(),
+                ));
+            };
+            let scalar = resolution
+                .evaluate_temporal_fragment(name_frag, false, catalog_state)
+                .await?;
+            let raw_name = match scalar.try_as_str() {
+                Some(Some(s)) => s.to_string(),
+                _ => {
+                    return Err(PlanServiceError::InvalidInput(
+                        "IDENTIFIER clause must evaluate to a non-null string".to_string(),
+                    ));
+                }
+            };
+            let name = parse_multipart_identifier(&raw_name)?;
+            let options = option_pairs(options);
+            if let [format_part, path_part] = name.as_slice() {
+                let format = format_part.to_ascii_lowercase();
+                if let Ok(data_source_registry) =
+                    resolution.context.extension::<DataSourceRegistry>()
+                    && data_source_registry.get_data_source(&format).is_ok()
+                {
+                    let desc = resolution
+                        .resolve_data_source_by_path(
+                            registry,
+                            catalog_state,
+                            format,
+                            vec![path_part.clone()],
+                            options,
+                            None,
+                        )
+                        .await?;
+                    return Ok(ResolvedSourcePayload::Table(desc));
+                }
+            }
+            resolution
+                .resolve_named_table(
+                    registry,
+                    catalog_state,
+                    origins,
+                    NamedTableRequest {
+                        parent_origin: request.origin,
+                        parts: name,
+                        options,
+                        format_required: None,
+                    },
+                )
+                .await
+        }
         SourceLookupSyntax::Command { .. }
         | SourceLookupSyntax::TableFunction { .. }
         | SourceLookupSyntax::Extension { .. } => unreachable!(),
@@ -340,6 +406,7 @@ pub(in crate::services::source) struct SourceResolutionContext<'a> {
     pub eval_context: &'a EvaluationContext,
     pub kernels: Arc<dyn FunctionKernels>,
     pub sql_frontend: Option<Arc<dyn SqlFrontend>>,
+    pub listing_planner: Arc<ListingPhysicalPlanner>,
     pub scope_id: u32,
     pub selector_key: String,
     pub selector: &'a SnapshotLookupSelector,
