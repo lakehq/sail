@@ -1,0 +1,22 @@
+digraph planner {
+  node [shape=box, fontname="Sans-Serif", style=rounded];
+  edge [arrowsize=0.8];
+  ranksep=0.54;
+  nodesep=0.35;
+
+  service [label="sail-plan-service"];
+  engine [label="sail-plan-engine"];
+  analyzer [label="sail-plan-analyzer"];
+  optimizer [label="sail-plan-optimizer"];
+  core [label="sail-plan-core"];
+  macros [label="sail-plan-macros"];
+  backend [label="sail-plan-backend"];
+  functions [label="sail-plan-function"];
+
+  service -> {engine core backend};
+  engine -> {analyzer optimizer core};
+  {analyzer optimizer} -> core;
+  {analyzer optimizer} -> macros [style=dashed];
+  functions -> {backend core};
+  backend -> core;
+}
