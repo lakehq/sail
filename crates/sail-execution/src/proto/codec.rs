@@ -198,7 +198,7 @@ use sail_function::scalar::collection::element::CollectionElement;
 use sail_function::scalar::collection::reverse::Reverse;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::correlation_cast::CorrelationCast;
 use sail_function::scalar::csv::SchemaOfCsv;
@@ -4907,16 +4907,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 return Ok(Arc::new(udf));
             }
-            UdfKind::SparkFloatToDecimal(r#gen::SparkFloatToDecimalUdf {
-                precision,
-                scale,
-                null_on_overflow,
+            UdfKind::SparkCast(r#gen::SparkCastUdf {
+                target_type,
+                ansi_mode,
             }) => {
-                let precision = u8::try_from(precision)
-                    .map_err(|_| plan_datafusion_err!("invalid decimal precision: {precision}"))?;
-                let scale = i8::try_from(scale)
-                    .map_err(|_| plan_datafusion_err!("invalid decimal scale: {scale}"))?;
-                let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
+                let target_type = self.try_decode_data_type(&target_type)?;
+                let udf = SparkCast::new(target_type, ansi_mode);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
@@ -5631,11 +5627,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 session_timezone,
                 ansi_mode,
             })
-        } else if let Some(func) = node.inner().downcast_ref::<FloatToDecimal>() {
-            UdfKind::SparkFloatToDecimal(r#gen::SparkFloatToDecimalUdf {
-                precision: u32::from(func.precision()),
-                scale: i32::from(func.scale()),
-                null_on_overflow: func.null_on_overflow(),
+        } else if let Some(func) = node.inner().downcast_ref::<SparkCast>() {
+            let target_type = self.try_encode_data_type(func.target_type())?;
+            UdfKind::SparkCast(r#gen::SparkCastUdf {
+                target_type,
+                ansi_mode: func.ansi_mode(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<DateFormat>() {
             let session_timezone = func.session_timezone().to_string();
@@ -13933,13 +13929,18 @@ mod tests {
     }
 
     #[test]
-    fn test_round_trip_float_to_decimal_preserves_options() -> Result<()> {
-        let decoded = round_trip_udf(ScalarUDF::from(FloatToDecimal::new(38, -2, true)))?;
+    fn test_round_trip_spark_cast_preserves_options() -> Result<()> {
+        for (target_type, ansi_mode) in [
+            (DataType::Decimal128(38, -2), true),
+            (DataType::new_list(DataType::Int16, true), false),
+        ] {
+            let udf = ScalarUDF::from(SparkCast::new(target_type.clone(), ansi_mode));
+            let decoded = round_trip_udf(udf)?;
 
-        let decoded = downcast_udf::<FloatToDecimal>(&decoded, "FloatToDecimal")?;
-        assert_eq!(decoded.precision(), 38);
-        assert_eq!(decoded.scale(), -2);
-        assert!(decoded.null_on_overflow());
+            let decoded = downcast_udf::<SparkCast>(&decoded, "SparkCast")?;
+            assert_eq!(decoded.target_type(), &target_type);
+            assert_eq!(decoded.ansi_mode(), ansi_mode);
+        }
 
         Ok(())
     }

@@ -381,7 +381,7 @@ message ExtendedScalarUdf {
     SparkSchemaOfXmlUdf spark_schema_of_xml = 43;
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
-    SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    SparkCastUdf spark_cast = 46;
     SparkFromAvroUdf spark_from_avro = 47;
   }
 }
@@ -518,10 +518,9 @@ message SparkToStringUdf {
   optional string timezone = 1;
 }
 
-message SparkFloatToDecimalUdf {
-  uint32 precision = 1;
-  int32 scale = 2;
-  bool null_on_overflow = 3;
+message SparkCastUdf {
+  bytes target_type = 1;
+  bool ansi_mode = 2;
 }
 
 message SparkDateFormatUdf {

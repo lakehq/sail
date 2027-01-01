@@ -17,14 +17,14 @@ use datafusion_expr::utils::{
     split_conjunction,
 };
 use datafusion_expr::{
-    Expr, ExprSchemable, JoinType, LogicalPlan, Operator, ScalarUDF, Volatility, bitwise_and, lit,
+    Expr, ExprSchemable, JoinType, LogicalPlan, Operator, ScalarUDF, bitwise_and, lit,
 };
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
-use crate::float_decimal_keys::restore_cast_keys;
+use crate::spark_cast_keys::project_cast_keys;
 
 mod projection;
 
@@ -131,10 +131,7 @@ fn normalize_subqueries(
                     &mut reserved,
                     kind,
                 )?
-                .transform_data(|plan| match kind {
-                    SubqueryKind::Scalar => restore_cast_keys(&plan),
-                    SubqueryKind::Predicate => Ok(Transformed::no(plan)),
-                })?;
+                .transform_data(|plan| project_cast_keys(plan, config, &reserved))?;
                 if result.transformed {
                     query.subquery = Arc::new(result.data);
                 }
@@ -156,7 +153,7 @@ fn native_equality(expression: &Expr) -> Option<(&Expr, &Expr)> {
             || matches!(expression, Expr::Cast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::TryCast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::ScalarFunction(function)
-                if function.func.inner().is::<FloatToDecimal>()
+                if function.func.inner().is::<SparkCast>()
                     && matches!(function.args.as_slice(), [Expr::Column(_)]))
     };
     let (left, right) = (
@@ -202,7 +199,7 @@ fn expressions_exist(plan: &LogicalPlan, mut matches: impl FnMut(&Expr) -> bool)
 }
 
 /// Reserve the field names that a generated key name could collide with.
-fn reserve_key_names(reserved: &mut BTreeSet<String>, schema: &DFSchema) {
+pub(crate) fn reserve_key_names(reserved: &mut BTreeSet<String>, schema: &DFSchema) {
     reserved.extend(
         schema
             .fields()
@@ -429,18 +426,6 @@ fn lift_keys(
                         .unwrap_or(true)
             }
             Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => true,
-            Expr::ScalarFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
-            }
-            Expr::HigherOrderFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
-            }
-            Expr::AggregateFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
-            }
-            Expr::WindowFunction(function) => {
-                function.fun.signature().volatility == Volatility::Volatile
-            }
             _ => false,
         })?;
         if let LogicalPlan::Filter(filter) = node {
@@ -572,14 +557,14 @@ fn lift_keys(
 enum KeyCast {
     Cast(FieldRef),
     TryCast(FieldRef),
-    /// A FLOAT or DOUBLE to DECIMAL cast that Sail plans as a function rounding like Spark.
-    FloatToDecimal(FieldRef, Arc<ScalarUDF>),
+    /// A cast that Sail plans as a [`SparkCast`] function.
+    Function(FieldRef, Arc<ScalarUDF>),
 }
 
 impl KeyCast {
     fn field(&self) -> &FieldRef {
         match self {
-            Self::Cast(field) | Self::TryCast(field) | Self::FloatToDecimal(field, _) => field,
+            Self::Cast(field) | Self::TryCast(field) | Self::Function(field, _) => field,
         }
     }
 
@@ -589,7 +574,7 @@ impl KeyCast {
             Self::TryCast(field) => {
                 Expr::TryCast(TryCast::new_from_field(Box::new(expression), field))
             }
-            Self::FloatToDecimal(_, function) => {
+            Self::Function(_, function) => {
                 Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expression]))
             }
         }
@@ -626,23 +611,14 @@ fn lifted_key<'a>(
             ))
         }
         Expr::ScalarFunction(function) => {
-            let decimal = function.func.inner().downcast_ref::<FloatToDecimal>()?;
+            let cast = function.func.inner().downcast_ref::<SparkCast>()?;
             let [Expr::Column(column)] = function.args.as_slice() else {
                 return None;
             };
-            let field = Arc::new(Field::new(
-                "",
-                DataType::Decimal128(decimal.precision(), decimal.scale()),
-                true,
-            ));
-            // The null-on-overflow form is a key like TRY_CAST, the strict form like CAST.
-            (decimal.null_on_overflow() || !pinned.contains(&column.name)).then(|| {
-                (
-                    Some(KeyCast::FloatToDecimal(field, Arc::clone(&function.func))),
-                    column,
-                    outer,
-                )
-            })
+            let field = Arc::new(Field::new("", cast.target_type().clone(), true));
+            let cast = KeyCast::Function(field, Arc::clone(&function.func));
+            // Unlike a plain cast, native pull-up does not take this one for a pinned column.
+            Some((Some(cast), column, outer))
         }
         _ => None,
     }

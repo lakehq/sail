@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion::functions_aggregate::expr_fn::count;
@@ -9,7 +8,7 @@ use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result, plan_datafusion_err};
-use datafusion_expr::expr::{Sort, WindowFunction, WindowFunctionParams};
+use datafusion_expr::expr::{BinaryExpr, Sort, WindowFunction, WindowFunctionParams};
 use datafusion_expr::logical_plan::{FetchType, SkipType};
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
@@ -230,7 +229,7 @@ impl OptimizerRule for DecorrelateLimit {
         else {
             return Ok(Transformed::no(plan));
         };
-        let mut keys = BTreeSet::new();
+        let mut keys = vec![];
         let mut eligible = true;
         limit.input.apply(|node| {
             if let LogicalPlan::Filter(filter) = node {
@@ -238,8 +237,13 @@ impl OptimizerRule for DecorrelateLimit {
                     if !predicate.contains_outer() {
                         continue;
                     }
-                    if let Some(key) = correlated_equality_key(predicate, false) {
-                        keys.insert(key.clone());
+                    if correlated_equality_key(predicate, true).is_some()
+                        && let Expr::BinaryExpr(BinaryExpr { left, right, .. }) = predicate
+                    {
+                        let key = if left.contains_outer() { right } else { left };
+                        if !keys.contains(key.as_ref()) {
+                            keys.push(key.as_ref().clone());
+                        }
                     } else {
                         eligible = false;
                     }
@@ -272,7 +276,7 @@ impl OptimizerRule for DecorrelateLimit {
             fun: WindowFunctionDefinition::WindowUDF(row_number_udwf()),
             params: WindowFunctionParams {
                 args: vec![],
-                partition_by: keys.into_iter().map(Expr::Column).collect(),
+                partition_by: keys,
                 order_by: order.unwrap_or_default(),
                 window_frame: WindowFrame::new(None),
                 filter: None,

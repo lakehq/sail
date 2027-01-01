@@ -211,6 +211,17 @@ Feature: Numeric casts to Decimal handle precision overflow
         | 10.00  |
         | NULL   |
 
+    @sail-bug
+    Scenario: DOUBLE values in an array round half up
+      When query
+        """
+        SELECT CAST(array(d, NULL) AS ARRAY<DECIMAL(10,2)>) AS result
+        FROM VALUES (0.145D) AS t(d)
+        """
+      Then query result
+        | result       |
+        | [0.15, NULL] |
+
     Scenario: A cast over a DOUBLE to DECIMAL cast keeps the column name
       When dataframe for cast of a double to decimal to string
       Then dataframe schema

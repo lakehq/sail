@@ -10,7 +10,7 @@ use datafusion_common::{Column, Result};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
 use crate::scalar_subquery_keys::normalize_user_window_keys;
@@ -598,19 +598,11 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
     }
 }
 
-/// The column that a key casts. Sail plans a strict FLOAT or DOUBLE to DECIMAL cast
-/// as a function that rounds like Spark, so key it like the cast it replaces; its
-/// null-on-overflow form, like TRY_CAST, is not a key.
+/// The column that a key casts, including a cast that Sail plans as a function.
 pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
     let input = match expression {
         Expr::Cast(cast) => cast.expr.as_ref(),
-        Expr::ScalarFunction(function)
-            if function
-                .func
-                .inner()
-                .downcast_ref::<FloatToDecimal>()
-                .is_some_and(|function| !function.null_on_overflow()) =>
-        {
+        Expr::ScalarFunction(function) if function.func.inner().is::<SparkCast>() => {
             function.args.first()?
         }
         _ => return None,
@@ -656,7 +648,7 @@ mod tests {
     use datafusion::datasource::provider_as_source;
     use datafusion::functions_aggregate::expr_fn::sum;
     use datafusion::optimizer::OptimizerContext;
-    use datafusion_expr::{JoinType, ScalarUDF, binary_expr, col, out_ref_col, scalar_subquery};
+    use datafusion_expr::{JoinType, ScalarUDF, col, out_ref_col, scalar_subquery};
 
     use super::*;
 
@@ -702,17 +694,13 @@ mod tests {
     }
 
     #[test]
-    fn strict_float_to_decimal_cast_is_a_correlation_key() {
-        let equality = |null_on_overflow| {
-            binary_expr(
-                ScalarUDF::from(FloatToDecimal::new(10, 2, null_on_overflow)).call(vec![col("d")]),
-                Operator::Eq,
-                out_ref_col(DataType::Decimal128(10, 2), "k"),
-            )
-        };
+    fn spark_cast_is_a_correlation_key() {
+        let key = SparkCast::new(DataType::Int32, false);
+        let equality = ScalarUDF::from(key)
+            .call(vec![col("d")])
+            .eq(out_ref_col(DataType::Int32, "k"));
         let d = Column::from_name("d");
-        assert_eq!(correlated_equality_key(&equality(false), true), Some(&d));
-        assert_eq!(correlated_equality_key(&equality(true), true), None);
-        assert_eq!(correlated_equality_key(&equality(false), false), None);
+        assert_eq!(correlated_equality_key(&equality, true), Some(&d));
+        assert_eq!(correlated_equality_key(&equality, false), None);
     }
 }

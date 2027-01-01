@@ -3,8 +3,10 @@
 import json
 from contextlib import nullcontext
 from datetime import UTC, date, datetime
+from decimal import Decimal
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pandas.testing import assert_frame_equal
@@ -2082,6 +2084,35 @@ def test_delta_io_replace_using_key_conversions(spark, tmp_path, policy, target_
         spark.sql(f"INSERT INTO {target} REPLACE USING (k) SELECT {source} AS k, 2 AS v")
     assert len(_delta_commits(path)) == len(before) + 1
     assert spark.read.format("delta").load(str(path)).orderBy("v").collect() == expected
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Arrow IPC format is a Sail extension")
+@pytest.mark.parametrize("replace", ["REPLACE USING (k)", "AS t REPLACE ON t.k = s.v * 6"])
+@pytest.mark.parametrize(
+    "source_type",
+    [pa.float16(), pa.decimal32(9, 2), pa.decimal64(18, 2), pa.decimal128(10, 2), pa.decimal256(10, 2)],
+    ids=str,
+)
+def test_delta_io_replace_legacy_integer_from_arrow_types(spark, tmp_path, source_type, replace):
+    source = tmp_path / "source"
+    source.mkdir()
+    values = [12.25, 257.25]
+    if pa.types.is_decimal(source_type):
+        values = [Decimal(str(value)) for value in values]
+    keys = pa.array(values, type=source_type)
+    table = pa.table({"k": keys, "b": keys, "v": pa.array([2, 3], type=pa.int32())})
+    with pa.OSFile(str(source / "part0.arrow"), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+    spark.read.format("arrow").load(str(source)).createOrReplaceTempView("replace_arrow_source")
+
+    path = tmp_path / "target"
+    target = f"delta.`{escape_sql_identifier(str(path))}`"
+    spark.sql(f"CREATE TABLE {target} (k INT, b TINYINT, v INT) USING DELTA")
+    spark.sql(f"INSERT INTO {target} VALUES (12, 12Y, 1), (13, 13Y, 1)")  # noqa: S608
+    with _settings(spark, **{"spark.sql.storeAssignmentPolicy": "LEGACY"}):
+        spark.sql(f"INSERT INTO {target} {replace} SELECT * FROM replace_arrow_source AS s")  # noqa: S608
+    result = spark.read.format("delta").load(str(path)).orderBy("k")
+    assert result.collect() == [(12, 12, 2), (13, 13, 1), (257, 1, 3)]
 
 
 def test_delta_io_replace_using_rejects_scalar_for_array_key(spark, tmp_path):
