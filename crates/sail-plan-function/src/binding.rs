@@ -6,7 +6,10 @@
 use std::collections::HashMap;
 
 use arrow_schema::FieldRef;
-use sail_common::metadata::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
+use sail_common::metadata::{
+    SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY,
+    SPARK_TIME_PRECISION_METADATA_KEY,
+};
 use sail_plan_backend::arrow::data_type_from_arrow;
 use sail_plan_backend::registry::FunctionBindInput;
 use sail_plan_core::graph::{
@@ -24,6 +27,7 @@ pub(crate) fn is_type_metadata_key(key: &str) -> bool {
         key,
         SAIL_SPARK_INTERVAL_METADATA_KEY
             | SAIL_SPARK_UDT_METADATA_KEY
+            | SPARK_TIME_PRECISION_METADATA_KEY
             | "ARROW:extension:name"
             | "ARROW:extension:metadata"
     )

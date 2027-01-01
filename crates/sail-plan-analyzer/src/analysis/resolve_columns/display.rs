@@ -156,7 +156,15 @@ fn unwrap_single_cast_or_uuid_cast(
         ExpressionKind::FunctionCall(call) if call.arguments.len() == 1 => {
             let raw_name = function_call_display_name(graph, call);
             if raw_name == "spark_cast_to_uuid" || raw_name == "spark_try_cast_to_uuid" {
-                Some(call.arguments[0].expression)
+                call.arguments.first().map(|arg| arg.expression)
+            } else {
+                None
+            }
+        }
+        ExpressionKind::FunctionCall(call) if call.arguments.len() == 2 => {
+            let raw_name = function_call_display_name(graph, call);
+            if raw_name == "spark_cast_to_time" || raw_name == "spark_try_cast_to_time" {
+                call.arguments.first().map(|arg| arg.expression)
             } else {
                 None
             }
@@ -346,6 +354,25 @@ fn uuid_cast_display_prefix(graph: &PlanGraph, call: &FunctionCall) -> Option<&'
     }
 }
 
+fn time_cast_display_parts(
+    graph: &PlanGraph,
+    call: &FunctionCall,
+) -> Option<(&'static str, ExpressionId, ExpressionId)> {
+    if call.arguments.len() != 2 {
+        return None;
+    }
+    let first = call.arguments.first()?;
+    let second = call.arguments.get(1)?;
+    let raw_name = function_call_display_name(graph, call);
+    if raw_name == "spark_cast_to_time" {
+        Some(("CAST(", first.expression, second.expression))
+    } else if raw_name == "spark_try_cast_to_time" {
+        Some(("TRY_CAST(", first.expression, second.expression))
+    } else {
+        None
+    }
+}
+
 #[expect(clippy::single_char_add_str)]
 fn push_format_function_call_work(
     graph: &PlanGraph,
@@ -356,6 +383,14 @@ fn push_format_function_call_work(
     if let Some(prefix) = uuid_cast_display_prefix(graph, call) {
         work.push(FormatWork::Static(" AS UUID)"));
         work.push(FormatWork::Expr(call.arguments[0].expression));
+        work.push(FormatWork::Static(prefix));
+        return;
+    }
+    if let Some((prefix, expr_id, prec_id)) = time_cast_display_parts(graph, call) {
+        work.push(FormatWork::Static("))"));
+        work.push(FormatWork::Expr(prec_id));
+        work.push(FormatWork::Static(" AS TIME("));
+        work.push(FormatWork::Expr(expr_id));
         work.push(FormatWork::Static(prefix));
         return;
     }

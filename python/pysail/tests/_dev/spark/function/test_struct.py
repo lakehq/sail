@@ -556,7 +556,12 @@ def test_nested_nullability_preservation_map_concat_and_deep_nesting(spark):
     assert deep_rows[1].inter_sz == 0
 
     # INTERSECT, VALUES, Window, IF, and HigherOrderFunction (lambda) with nested nullability preservation.
-    intersect_rows = spark.sql(f"SELECT {const_deep} AS s INTERSECT SELECT {dyn_deep} AS s FROM RANGE(2)").collect()
+    intersect_rows = (
+        spark.range(1)
+        .selectExpr(f"{const_deep} AS s")
+        .intersect(spark.range(2).selectExpr(f"{dyn_deep} AS s"))
+        .collect()
+    )
     assert len(intersect_rows) == 1
 
     extra_rows = (
@@ -765,3 +770,106 @@ def test_struct_union_ree_map_null_buffer_and_dict_unreferenced_nested_cast(spar
         assert [tuple(r) for r in m_rows] == [(0, False), (1, True), (2, False)]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers lambda-body nested nullability preservation across HOFs and same-name Dictionary<Struct> coercion with unreferenced invalid entries",
+)
+def test_lambda_nested_nullability_and_dict_struct_same_name_coercion(spark, tmp_path):
+    # 1. Lambda-body nested nullability preservation across HOF shapes (both constant and dynamic inputs).
+    hof_rows = (
+        spark.range(2)
+        .selectExpr(
+            "id",
+            # filter with folded struct referencing lambda var vs nullable struct
+            "filter(array(1, 2), x -> named_struct('a', CASE WHEN true THEN x ELSE NULL END) = named_struct('a', CASE WHEN x = 1 THEN 1 END)) AS f_eq",
+            # filter with array_intersect / array_except inside lambda body
+            "filter(array(1, 2), x -> size(array_intersect(array(named_struct('a', CASE WHEN true THEN x ELSE NULL END)), array(named_struct('a', CASE WHEN x = 1 THEN 1 END)))) = 1) AS f_inter",
+            "filter(array(1, 2), x -> size(array_except(array(named_struct('a', CASE WHEN true THEN x ELSE NULL END)), array(named_struct('a', CASE WHEN x = 1 THEN 1 END)))) = 1) AS f_exc",
+            # transform with IF / CASE mixing folded nested struct referencing lambda var and nullable struct
+            "transform(array(id, id + 1L), x -> IF(x = 0L, named_struct('a', CASE WHEN true THEN x ELSE NULL END), named_struct('a', CASE WHEN x = 9L THEN 2L END)).a) AS tr_if",
+            # transform with array_intersect / array_except over folded structs referencing lambda var
+            "transform(array(id, id + 1L), x -> size(array_intersect(array(named_struct('a', CASE WHEN true THEN x ELSE NULL END)), array(named_struct('a', CASE WHEN x = 1L THEN 1L END))))) AS tr_inter",
+            "transform(array(id, id + 1L), x -> size(array_except(array(named_struct('a', CASE WHEN true THEN x ELSE NULL END)), array(named_struct('a', CASE WHEN x = 1L THEN 1L END))))) AS tr_exc",
+            # transform_values on map with folded nested struct referencing lambda var
+            "CAST(transform_values(map('a', id, 'b', id + 1L), (k, v) -> IF(v = 0L, named_struct('x', CASE WHEN true THEN v ELSE NULL END), named_struct('x', CASE WHEN v = 9L THEN 2L END))) AS STRING) AS tv_map",
+            # exists / forall with folded nested struct referencing lambda var
+            "exists(array(id, id + 1L), x -> named_struct('a', CASE WHEN true THEN x ELSE NULL END) = named_struct('a', CASE WHEN x = 1L THEN 1L END)) AS ex_eq",
+            "forall(array(id, id + 1L), x -> named_struct('a', CASE WHEN true THEN x ELSE NULL END) = named_struct('a', CASE WHEN x >= 0L THEN x END)) AS fa_eq",
+            # zip_with with folded nested struct referencing both lambda vars
+            "zip_with(array(id, id + 1L), array(10L, 20L), (x, y) -> IF(x = 0L, named_struct('s', CASE WHEN true THEN x + y ELSE NULL END), named_struct('s', CASE WHEN y = 99L THEN 0L END)).s) AS zw_if",
+            # aggregate (reduce) with folded nested struct accumulator referencing lambda vars
+            "aggregate(array(id, id + 1L), named_struct('s', CAST(NULL AS BIGINT)), (acc, x) -> IF(x = 0L, named_struct('s', CASE WHEN true THEN x ELSE NULL END), named_struct('s', CASE WHEN x = 9L THEN 2L END))).s AS agg_s",
+            # nested lambdas referencing both outer and inner lambda vars
+            "transform(array(id, id + 1L), x -> transform(array(10L, 20L), y -> IF(x = 0L, named_struct('s', CASE WHEN true THEN x + y ELSE NULL END), named_struct('s', CASE WHEN y = 99L THEN 0L END)).s)) AS nested_lam",
+            # all-constant HOF still constant-folds cleanly with preserved nullability
+            "transform(array(1, 2), x -> named_struct('a', CASE WHEN true THEN x ELSE NULL END).a) AS const_hof",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [tuple(r) for r in hof_rows] == [
+        (
+            0,
+            [1],
+            [1],
+            [2],
+            [0, None],
+            [0, 1],
+            [1, 0],
+            "{a -> {0}, b -> {null}}",
+            True,
+            True,
+            [10, None],
+            None,
+            [[10, 20], [None, None]],
+            [1, 2],
+        ),
+        (
+            1,
+            [1],
+            [1],
+            [2],
+            [None, None],
+            [1, 0],
+            [0, 1],
+            "{a -> {null}, b -> {null}}",
+            True,
+            True,
+            [None, None],
+            None,
+            [[None, None], [None, None]],
+            [1, 2],
+        ),
+    ]
+
+    # 2. Same-name UNION ALL and array() of Dictionary<Int32, Struct<x: nullable Utf8>>
+    #    with an unreferenced invalid dictionary entry ("not_an_int") + Struct<x: Int64>.
+    dict_struct_vals = pa.StructArray.from_arrays(
+        [pa.array(["42", "not_an_int"], type=pa.string())],
+        fields=[pa.field("x", pa.string(), nullable=True)],
+    )
+    dict_struct = pa.DictionaryArray.from_arrays(
+        pa.array([0, None], type=pa.int32()),
+        dict_struct_vals,
+    )
+    dict_path = tmp_path / "dict_same_name_unreferenced.arrow"
+    dict_tbl = pa.table({"id": pa.array([0, 1], type=pa.int32()), "s": dict_struct})
+    with pa.ipc.new_file(str(dict_path), dict_tbl.schema) as writer:
+        writer.write_table(dict_tbl)
+
+    left_df = spark.read.format("arrow").load(str(dict_path))
+    right_df = spark.range(1).selectExpr("CAST(2 AS INT) AS id", "named_struct('x', CAST(7 AS BIGINT)) AS s")
+    union_rows = left_df.unionAll(right_df).orderBy("id").collect()
+    assert union_rows == [
+        Row(id=0, s=Row(x=42)),
+        Row(id=1, s=None),
+        Row(id=2, s=Row(x=7)),
+    ]
+
+    arr_rows = left_df.selectExpr("id", "array(s, named_struct('x', CAST(7 AS BIGINT))) AS arr").orderBy("id").collect()
+    assert arr_rows == [
+        Row(id=0, arr=[Row(x=42), Row(x=7)]),
+        Row(id=1, arr=[None, Row(x=7)]),
+    ]

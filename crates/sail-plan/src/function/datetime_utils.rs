@@ -148,6 +148,15 @@ pub(crate) fn add_interval_in_session_timezone(
     ])
 }
 
+fn coerced_time_unit(lhs: TimeUnit, rhs: TimeUnit) -> TimeUnit {
+    match (lhs, rhs) {
+        (TimeUnit::Second, TimeUnit::Second) => TimeUnit::Second,
+        (TimeUnit::Nanosecond, _) | (_, TimeUnit::Nanosecond) => TimeUnit::Nanosecond,
+        (TimeUnit::Microsecond, _) | (_, TimeUnit::Microsecond) => TimeUnit::Microsecond,
+        (TimeUnit::Millisecond, _) | (_, TimeUnit::Millisecond) => TimeUnit::Millisecond,
+    }
+}
+
 /// Spark's TIMESTAMP - TIMESTAMP, which subtracts the wall-clock times in the session time zone
 /// (`DateTimeUtils.subtractTimestamps`). Arrow subtracts the instants. Returns `None` when they
 /// agree, or when the operands are not both TIMESTAMP.
@@ -161,23 +170,31 @@ pub(crate) fn session_timestamp_subtraction(
     let left_leaf = unwrap_dictionary_and_ree(left_type);
     let right_leaf = unwrap_dictionary_and_ree(right_type);
     match (left_leaf, right_leaf) {
-        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, Some(_))) => {
+        (DataType::Timestamp(lu, Some(ltz)), DataType::Timestamp(ru, Some(rtz))) => {
             if !has_constant_offset(session_timezone) {
                 let timestamp_ntz = DataType::Timestamp(TimeUnit::Microsecond, None);
                 Some(
                     session_wall_clock(left.clone(), &timestamp_ntz, session_timezone)
                         - session_wall_clock(right.clone(), &timestamp_ntz, session_timezone),
                 )
-            } else if left_type != left_leaf || right_type != right_leaf {
-                let lhs = if left_type == left_leaf {
+            } else if (lu != ru && ltz != rtz) || left_type != left_leaf || right_type != right_leaf
+            {
+                let (lhs_target, rhs_target) = if lu != ru && ltz != rtz {
+                    let target =
+                        DataType::Timestamp(coerced_time_unit(*lu, *ru), Some(Arc::from("UTC")));
+                    (target.clone(), target)
+                } else {
+                    (left_leaf.clone(), right_leaf.clone())
+                };
+                let lhs = if left_type == &lhs_target {
                     left.clone()
                 } else {
-                    cast(left.clone(), left_leaf.clone())
+                    cast(left.clone(), lhs_target)
                 };
-                let rhs = if right_type == right_leaf {
+                let rhs = if right_type == &rhs_target {
                     right.clone()
                 } else {
-                    cast(right.clone(), right_leaf.clone())
+                    cast(right.clone(), rhs_target)
                 };
                 Some(lhs - rhs)
             } else {

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Operator, ScalarUDF};
@@ -25,7 +27,7 @@ use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::{BoundExpr, builtin, call_udf, cast, lit, not, try_cast, when};
+use crate::kernel::{BoundExpr, builtin, call_udf, cast, lit, not, private_cast, try_cast, when};
 
 fn assert_true(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let ScalarFunctionInput {
@@ -350,6 +352,75 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
     })
 }
 
+fn spark_cast_to_time(is_try: bool) -> ScalarFunction {
+    crate::builtin::common::ScalarFunctionBuilder::custom(move |input| {
+        let (value_expression, precision_expr) = input.arguments.two()?;
+        let precision = match precision_expr.as_literal() {
+            Some(ScalarValue::Int32(Some(p))) if (0..=9).contains(p) => {
+                u8::try_from(*p).map_err(|_| {
+                    PlanFunctionError::invalid(
+                        "time cast precision must be an integer literal in 0..=9",
+                    )
+                })?
+            }
+            _ => {
+                return Err(PlanFunctionError::invalid(
+                    "time cast precision must be an integer literal in 0..=9",
+                ));
+            }
+        };
+        let target_dt = sail_common_datafusion::metadata::time_data_type_for_precision(precision);
+        let target_field = sail_common_datafusion::metadata::field_with_time_precision(
+            arrow_schema::Field::new("time", target_dt.clone(), true),
+            precision,
+        );
+        let source_field = value_expression.field_ref()?;
+        let ansi_mode = input.function_context.plan_config.ansi_mode;
+        let inner = match source_field.data_type() {
+            dt if dt == &target_dt => value_expression,
+            arrow_schema::DataType::Timestamp(_, Some(_)) => {
+                if let Some(udf) = sail_function::scalar::datetime::timestamp_cast::TimestampToTime::try_from_target_type(
+                    &target_dt,
+                    is_try,
+                ) {
+                    let tz = input.function_context.plan_config.session_timezone.as_ref();
+                    call_udf(
+                        ScalarUDF::from(udf),
+                        vec![value_expression, lit(tz.to_string())],
+                    )
+                } else if is_try || !ansi_mode {
+                    try_cast(value_expression, target_dt.clone())
+                } else {
+                    private_cast(value_expression, target_dt.clone())
+                }
+            }
+            _ if is_try || !ansi_mode => try_cast(value_expression, target_dt.clone()),
+            _ => private_cast(value_expression, target_dt.clone()),
+        };
+        if sail_common_datafusion::time_truncate::field_needs_time_truncation(
+            Some(source_field.as_ref()),
+            &target_field,
+        ) {
+            Ok(call_udf(
+                ScalarUDF::from(sail_common_datafusion::time_truncate::TimeTruncate::new(
+                    Arc::new(target_field),
+                )),
+                vec![inner],
+            ))
+        } else if let Some(p) = target_field
+            .metadata()
+            .get(sail_common_datafusion::metadata::SPARK_TIME_PRECISION_METADATA_KEY)
+        {
+            Ok(inner.with_metadata(std::collections::HashMap::from([(
+                sail_common_datafusion::metadata::SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
+                p.clone(),
+            )])))
+        } else {
+            Ok(inner)
+        }
+    })
+}
+
 fn spark_cast_to_udt(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (value_expression, target_expr) = input.arguments.two()?;
     let target_json = match target_expr.as_literal() {
@@ -437,6 +508,8 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
             "spark_try_cast_to_day_time_interval",
             spark_cast_to_interval(true, true),
         ),
+        ("spark_cast_to_time", spark_cast_to_time(false)),
+        ("spark_try_cast_to_time", spark_cast_to_time(true)),
         ("approx_top_k_estimate", F::unknown("approx_top_k_estimate")),
         (
             "kll_sketch_get_n_bigint",

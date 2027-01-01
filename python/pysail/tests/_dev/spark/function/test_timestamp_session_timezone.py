@@ -2501,3 +2501,91 @@ def test_nanosecond_timestamp_constant_offset_arithmetic_preserves_precision(spa
             assert out_tbl.column("enc_diff_ns").cast(pa.int64()).to_pylist() == [t2_ns - t1_ns]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers convert_timezone/from_utc_timestamp/to_utc_timestamp on Dictionary/REE Utf8 and mixed-unit mixed-tz timestamp subtraction",
+)
+def test_encoded_utf8_timezone_udfs_and_mixed_unit_tz_subtraction(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+
+    # 1. Dictionary and RunEndEncoded Utf8 columns with convert_timezone / from_utc_timestamp / to_utc_timestamp.
+    dict_utf8 = pa.DictionaryArray.from_arrays(
+        pa.array([0, None], type=pa.int32()),
+        pa.array(["2024-07-15 12:30:00"], type=pa.string()),
+    )
+    ree_utf8 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], type=pa.int32()),
+        pa.array(["2024-07-15 12:30:00", None], type=pa.string()),
+    )
+    utf8_path = tmp_path / "encoded_utf8_tz.arrow"
+    utf8_tbl = pa.table(
+        {
+            "id": pa.array([0, 1], type=pa.int32()),
+            "d_s": dict_utf8,
+            "r_s": ree_utf8,
+        }
+    )
+    with pa.ipc.new_file(str(utf8_path), utf8_tbl.schema) as writer:
+        writer.write_table(utf8_tbl)
+
+    # 2. Mixed-unit + mixed-timezone Timestamp(ns, America/New_York) - Timestamp(us, UTC) in constant-offset sessions.
+    t_ny_ns = 1_700_000_001_123_456_789
+    t_utc_us = 1_700_000_000_123_456
+    ts_ny_ns = pa.array([t_ny_ns], type=pa.timestamp("ns", tz="America/New_York"))
+    ts_utc_us = pa.array([t_utc_us], type=pa.timestamp("us", tz="UTC"))
+    mixed_path = tmp_path / "mixed_unit_tz_sub.arrow"
+    mixed_tbl = pa.table({"ts_ny": ts_ny_ns, "ts_utc": ts_utc_us})
+    with pa.ipc.new_file(str(mixed_path), mixed_tbl.schema) as writer:
+        writer.write_table(mixed_tbl)
+
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        rows = (
+            spark.read.format("arrow")
+            .load(str(utf8_path))
+            .selectExpr(
+                "id",
+                "CAST(convert_timezone('UTC', 'America/New_York', d_s) AS STRING) AS d_ctz",
+                "CAST(convert_timezone('UTC', 'America/New_York', r_s) AS STRING) AS r_ctz",
+                "CAST(from_utc_timestamp(d_s, 'America/New_York') AS STRING) AS d_from",
+                "CAST(from_utc_timestamp(r_s, 'America/New_York') AS STRING) AS r_from",
+                "CAST(to_utc_timestamp(d_s, 'America/New_York') AS STRING) AS d_to",
+                "CAST(to_utc_timestamp(r_s, 'America/New_York') AS STRING) AS r_to",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [tuple(r) for r in rows] == [
+            (
+                0,
+                "2024-07-15 08:30:00",
+                "2024-07-15 08:30:00",
+                "2024-07-15 08:30:00",
+                "2024-07-15 08:30:00",
+                "2024-07-15 16:30:00",
+                "2024-07-15 16:30:00",
+            ),
+            (1, None, None, None, None, None, None),
+        ]
+
+        for tz in ("UTC", "+05:30"):
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            out_dir = tmp_path / f"mixed_sub_{tz.replace('+', 'p').replace(':', '_')}"
+            (
+                spark.read.format("arrow")
+                .load(str(mixed_path))
+                .selectExpr("ts_ny - ts_utc AS diff_ns")
+                .coalesce(1)
+                .write.format("arrow")
+                .save(str(out_dir))
+            )
+            out_files = sorted(out_dir.glob("*.arrow"))
+            assert len(out_files) == 1
+            with pa.ipc.open_file(str(out_files[0])) as reader:
+                out_tbl = reader.read_all()
+            assert out_tbl.schema.field("diff_ns").type == pa.duration("ns")
+            assert out_tbl.column("diff_ns").cast(pa.int64()).to_pylist() == [t_ny_ns - t_utc_us * 1_000]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

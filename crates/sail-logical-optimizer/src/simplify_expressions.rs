@@ -9,7 +9,10 @@ use datafusion::optimizer::simplify_expressions::{
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchema, DFSchemaRef, Result, ScalarValue};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, Result, ScalarValue, TableReference, internal_err,
+};
+use datafusion_expr::expr::LambdaVariable;
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
@@ -223,30 +226,46 @@ fn plan_schema_for_simplify(plan: &LogicalPlan) -> Result<DFSchemaRef> {
     Ok(Arc::new(DFSchema::empty()))
 }
 
+fn may_have_nested_field(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::RunEndEncoded(_, _) => true,
+        DataType::Dictionary(_, value_type) => may_have_nested_field(value_type),
+        other => other.is_nested(),
+    }
+}
+
 fn plan_may_produce_nested_type(plan: &LogicalPlan, schema: &DFSchema) -> Result<bool> {
-    if schema.fields().iter().any(|f| f.data_type().is_nested()) {
+    if schema
+        .fields()
+        .iter()
+        .any(|f| may_have_nested_field(f.data_type()))
+    {
         return Ok(true);
     }
     let mut found = false;
     plan.apply_expressions(|expr| {
         found = expr.exists(|node| {
             Ok(match node {
-                Expr::Literal(sv, _) => sv.data_type().is_nested(),
-                Expr::Cast(c) => c.field.data_type().is_nested(),
-                Expr::TryCast(c) => c.field.data_type().is_nested(),
+                Expr::Literal(sv, _) => may_have_nested_field(&sv.data_type()),
+                Expr::Cast(c) => may_have_nested_field(c.field.data_type()),
+                Expr::TryCast(c) => may_have_nested_field(c.field.data_type()),
                 Expr::OuterReferenceColumn(f, _) | Expr::ScalarVariable(f, _) => {
-                    f.data_type().is_nested()
+                    may_have_nested_field(f.data_type())
                 }
-                Expr::Placeholder(p) => p.field.as_ref().is_some_and(|f| f.data_type().is_nested()),
+                Expr::Placeholder(p) => p
+                    .field
+                    .as_ref()
+                    .is_some_and(|f| may_have_nested_field(f.data_type())),
                 Expr::ScalarSubquery(subq) => subq
                     .subquery
                     .schema()
                     .fields()
                     .iter()
-                    .any(|f| f.data_type().is_nested()),
+                    .any(|f| may_have_nested_field(f.data_type())),
                 Expr::HigherOrderFunction(_) => true,
                 Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) => {
-                    node.get_type(schema).map_or(true, |dt| dt.is_nested())
+                    node.get_type(schema)
+                        .map_or(true, |dt| may_have_nested_field(&dt))
                 }
                 _ => false,
             })
@@ -267,32 +286,129 @@ fn unalias_expr_ref(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn has_unbound_lambda_var(expr: &Expr) -> bool {
-    fn visit<'a>(expr: &'a Expr, bound: &mut Vec<&'a str>) -> bool {
+const UNBOUND_LAMBDA_VAR_SENTINEL: &str = "__sail_unbound_lambda_var";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnboundLambdaScan {
+    None,
+    Maskable,
+    Unmaskable,
+}
+
+fn is_lambda_mask_sentinel(col: &Column) -> bool {
+    matches!(
+        col.relation.as_ref(),
+        Some(TableReference::Bare { table }) if table.as_ref() == UNBOUND_LAMBDA_VAR_SENTINEL
+    )
+}
+
+fn scan_unbound_lambda_vars(expr: &Expr) -> UnboundLambdaScan {
+    fn visit<'a>(expr: &'a Expr, bound: &mut Vec<&'a str>) -> UnboundLambdaScan {
         match expr {
-            Expr::LambdaVariable(lv) => !bound.contains(&lv.name.as_str()),
+            Expr::OuterReferenceColumn(_, col) if is_lambda_mask_sentinel(col) => {
+                UnboundLambdaScan::Unmaskable
+            }
+            Expr::LambdaVariable(lv) => {
+                if bound.contains(&lv.name.as_str()) {
+                    UnboundLambdaScan::None
+                } else if lv.field.is_some() {
+                    UnboundLambdaScan::Maskable
+                } else {
+                    UnboundLambdaScan::Unmaskable
+                }
+            }
             Expr::Lambda(lambda) => {
                 let prev_len = bound.len();
                 bound.extend(lambda.params.iter().map(String::as_str));
-                let found = visit(&lambda.body, bound);
+                let status = visit(&lambda.body, bound);
                 bound.truncate(prev_len);
-                found
+                status
             }
             _ => {
-                let mut found = false;
-                let _ = expr.apply_children(|child| {
-                    if visit(child, bound) {
-                        found = true;
-                        Ok(TreeNodeRecursion::Stop)
-                    } else {
+                let mut status = UnboundLambdaScan::None;
+                let _ = expr.apply_children(|child| match visit(child, bound) {
+                    UnboundLambdaScan::None => Ok(TreeNodeRecursion::Continue),
+                    UnboundLambdaScan::Maskable => {
+                        status = UnboundLambdaScan::Maskable;
                         Ok(TreeNodeRecursion::Continue)
                     }
+                    UnboundLambdaScan::Unmaskable => {
+                        status = UnboundLambdaScan::Unmaskable;
+                        Ok(TreeNodeRecursion::Stop)
+                    }
                 });
-                found
+                status
             }
         }
     }
     visit(expr, &mut Vec::new())
+}
+
+fn mask_unbound_lambda_vars(expr: Expr) -> Result<(Expr, Vec<LambdaVariable>)> {
+    fn visit(expr: Expr, bound: &mut Vec<String>, saved: &mut Vec<LambdaVariable>) -> Result<Expr> {
+        match expr {
+            Expr::OuterReferenceColumn(_, ref col) if is_lambda_mask_sentinel(col) => {
+                internal_err!("unexpected unbound lambda variable sentinel in expression")
+            }
+            Expr::LambdaVariable(lv) => {
+                if bound.iter().any(|name| name == &lv.name) {
+                    return Ok(Expr::LambdaVariable(lv));
+                }
+                let Some(field) = lv.field.clone() else {
+                    return internal_err!(
+                        "unbound lambda variable `{}` missing resolved field",
+                        lv.name
+                    );
+                };
+                let idx = match saved.iter().position(|existing| existing == &lv) {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = saved.len();
+                        saved.push(lv);
+                        idx
+                    }
+                };
+                Ok(Expr::OuterReferenceColumn(
+                    field,
+                    Column::new(Some(UNBOUND_LAMBDA_VAR_SENTINEL), idx.to_string()),
+                ))
+            }
+            Expr::Lambda(mut lambda) => {
+                let prev_len = bound.len();
+                bound.extend(lambda.params.iter().cloned());
+                let body = visit(*lambda.body, bound, saved)?;
+                bound.truncate(prev_len);
+                *lambda.body = body;
+                Ok(Expr::Lambda(lambda))
+            }
+            other => Ok(other
+                .map_children(|child| Ok(Transformed::yes(visit(child, bound, saved)?)))?
+                .data),
+        }
+    }
+
+    let mut bound = Vec::new();
+    let mut saved = Vec::new();
+    let masked = visit(expr, &mut bound, &mut saved)?;
+    Ok((masked, saved))
+}
+
+fn unmask_lambda_vars(expr: Expr, saved: &[LambdaVariable]) -> Result<Expr> {
+    if saved.is_empty() {
+        return Ok(expr);
+    }
+    Ok(expr
+        .transform_up(|node| {
+            if let Expr::OuterReferenceColumn(_, ref col) = node
+                && is_lambda_mask_sentinel(col)
+                && let Ok(idx) = col.name.parse::<usize>()
+                && let Some(lv) = saved.get(idx)
+            {
+                return Ok(Transformed::yes(Expr::LambdaVariable(lv.clone())));
+            }
+            Ok(Transformed::no(node))
+        })?
+        .data)
 }
 
 /// Simplifies expressions in `plan` in a single bottom-up pass while preserving pre-simplification
@@ -338,22 +454,31 @@ fn simplify_plan_preserving_nested_nullability(
             ) {
                 return Ok(Transformed::no(node));
             }
-            if has_hof && has_unbound_lambda_var(&node) {
-                return Ok(Transformed::no(node));
-            }
             let Ok((_, before_field)) = node.to_field(schema.as_ref()) else {
                 return Ok(Transformed::no(node));
             };
             if !has_nullable_nested_field(before_field.data_type()) {
                 return Ok(Transformed::no(node));
             }
-            let res = simplifier.simplify_with_cycle_count_transformed(node)?.0;
+            let (simplifier_input, saved_lambda_vars) = if has_hof {
+                match scan_unbound_lambda_vars(&node) {
+                    UnboundLambdaScan::None => (node, Vec::new()),
+                    UnboundLambdaScan::Unmaskable => return Ok(Transformed::no(node)),
+                    UnboundLambdaScan::Maskable => mask_unbound_lambda_vars(node)?,
+                }
+            } else {
+                (node, Vec::new())
+            };
+            let res = simplifier
+                .simplify_with_cycle_count_transformed(simplifier_input)?
+                .0;
+            let unmasked = unmask_lambda_vars(res.data, &saved_lambda_vars)?;
             if !res.transformed {
-                return Ok(Transformed::no(res.data));
+                return Ok(Transformed::no(unmasked));
             }
-            let restored = match res.data.get_type(schema.as_ref()) {
-                Ok(after_dt) => restore_nested_type(res.data, &after_dt, &before_field),
-                Err(_) => res.data,
+            let restored = match unmasked.get_type(schema.as_ref()) {
+                Ok(after_dt) => restore_nested_type(unmasked, &after_dt, &before_field),
+                Err(_) => unmasked,
             };
             Ok(Transformed::yes(restored))
         })?;

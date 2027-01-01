@@ -256,6 +256,55 @@ impl SpecTranslator<'_> {
                         )
                         .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins));
                 }
+                if let spec::DataType::Time64 {
+                    time_unit,
+                    precision: Some(precision),
+                } = cast_to_type
+                {
+                    let default_p = match time_unit {
+                        spec::TimeUnit::Microsecond => 6,
+                        spec::TimeUnit::Nanosecond => 9,
+                        _ => 0,
+                    };
+                    if *precision < default_p {
+                        let origin = self.origins.record("CastToTime", plan_id);
+                        let inner_id = self.translate_expression(inner, plan_id)?;
+                        let prec_lit = self.translate_expression(
+                            &spec::Expr::Literal(spec::Literal::Int32 {
+                                value: Some(i32::from(*precision)),
+                            }),
+                            plan_id,
+                        )?;
+                        let fn_name = self.intern(if *is_try {
+                            "spark_try_cast_to_time"
+                        } else {
+                            "spark_cast_to_time"
+                        })?;
+                        return self
+                            .graph
+                            .add_named_call(
+                                vec![fn_name],
+                                vec![
+                                    CallArgument {
+                                        name: None,
+                                        expression: inner_id,
+                                    },
+                                    CallArgument {
+                                        name: None,
+                                        expression: prec_lit,
+                                    },
+                                ],
+                                false,
+                                false,
+                                Some(true),
+                                None,
+                                None,
+                                Vec::new(),
+                                origin,
+                            )
+                            .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins));
+                    }
+                }
                 let origin = self.origins.record("Cast", plan_id);
                 let inner_id = self.translate_expression(inner, plan_id)?;
                 let target_type = self.translate_data_type(cast_to_type)?;
@@ -681,6 +730,16 @@ impl SpecTranslator<'_> {
                 ))
             }
             spec::Expr::UnresolvedTime { value } => {
+                if let Ok((nanoseconds, frac_digits)) =
+                    sail_common::datetime::parse::parse_time_string_with_precision(value)
+                    && frac_digits > 6
+                {
+                    let literal = spec::Literal::Time64Nanosecond {
+                        nanoseconds: Some(nanoseconds),
+                        precision: (frac_digits != 9).then_some(frac_digits),
+                    };
+                    return self.translate_literal(&literal, plan_id);
+                }
                 let origin = self.origins.record("UnresolvedTime", plan_id);
                 let sym = self.intern(value)?;
                 self.add_expression(Expression::new(

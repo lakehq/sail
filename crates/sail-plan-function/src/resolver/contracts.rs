@@ -269,9 +269,8 @@ pub fn explicit_builtin_contract(canonical: &str) -> Option<BuiltinEvaluationCon
         | "try_aes_encrypt"
         | "spark_try_cast_to_uuid"
         | "spark_try_cast_to_day_time_interval"
-        | "spark_try_cast_to_year_month_interval" => {
-            BuiltinEvaluationContract::pure_foldable(true, Never)
-        }
+        | "spark_try_cast_to_year_month_interval"
+        | "spark_try_cast_to_time" => BuiltinEvaluationContract::pure_foldable(true, Never),
 
         // Non-strict total constructors and null-tolerant pure foldable builtins.
         "array"
@@ -439,9 +438,8 @@ pub fn explicit_builtin_contract(canonical: &str) -> Option<BuiltinEvaluationCon
         | "to_binary"
         | "validate_utf8"
         | "spark_cast_to_day_time_interval"
-        | "spark_cast_to_year_month_interval" => {
-            BuiltinEvaluationContract::pure_foldable(true, InAnsiMode)
-        }
+        | "spark_cast_to_year_month_interval"
+        | "spark_cast_to_time" => BuiltinEvaluationContract::pure_foldable(true, InAnsiMode),
 
         // Foldable builtins that can fail on invalid pattern/argument/key even outside ANSI mode.
         "regexp"

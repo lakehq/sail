@@ -289,7 +289,7 @@ fn all_nested_structs_native_castable_inner(
             inside_nested,
         );
     }
-    if matches!(from, DataType::RunEndEncoded(..)) {
+    if matches!(from, DataType::Dictionary(..) | DataType::RunEndEncoded(..)) {
         return false;
     }
     match (

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_schema::Schema;
+use arrow_schema::{Field, Schema};
 use datafusion::functions::core::get_field;
 use datafusion_common::Column as LogicalColumn;
 use datafusion_expr::{
@@ -13,6 +13,7 @@ use datafusion_physical_expr::expressions::{
     LambdaVariable, LikeExpr, Literal, NegativeExpr, NotExpr, TryCastExpr,
 };
 use datafusion_physical_expr::{HigherOrderFunctionExpr, PhysicalExpr, ScalarFunctionExpr};
+use sail_common_datafusion::time_truncate::field_needs_time_truncation;
 use sail_plan_core::graph::{
     ColumnReference, ExpressionId, ExpressionKind, PlanGraph, RelationSchema, UnaryOperator,
 };
@@ -163,6 +164,9 @@ pub fn build_datafusion_filter_expression(
             };
             let target_type =
                 data_type_to_arrow(graph.symbols(), graph.data_types(), cast.target_type)?;
+            if field_needs_time_truncation(None, &Field::new("cast", target_type.clone(), true)) {
+                return Ok(None);
+            }
             if cast.is_try {
                 Ok(Some(Expr::TryCast(TryCast::new(
                     Box::new(child),

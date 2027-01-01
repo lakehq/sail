@@ -1167,7 +1167,8 @@ fn ntz_timestamp_and_unit(
     ansi_mode: bool,
 ) -> PlanResult<(Expr, TimeUnit)> {
     let raw_type = ts.get_type(schema)?;
-    match unwrap_dictionary_and_ree(&raw_type) {
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    match leaf {
         DataType::Timestamp(_, Some(_)) => Ok((
             cast_timestamp_ltz_to_ntz(ts, timezone, false),
             TimeUnit::Microsecond,
@@ -1183,6 +1184,11 @@ fn ntz_timestamp_and_unit(
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             let unit = TimeUnit::Microsecond;
+            let ts = if &raw_type == leaf {
+                ts
+            } else {
+                cast(ts, leaf.clone())
+            };
             let ts = ScalarUDF::from(Timestamp::try_new(None, ansi_mode, false)?).call(vec![ts]);
             Ok((ts, unit))
         }
@@ -1247,7 +1253,8 @@ fn utc_ntz_timestamp_and_unit(
     ansi_mode: bool,
 ) -> PlanResult<(Expr, TimeUnit)> {
     let raw_type = ts.get_type(schema)?;
-    let (ts, unit) = match unwrap_dictionary_and_ree(&raw_type) {
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    let (ts, unit) = match leaf {
         DataType::Timestamp(unit, Some(_)) => (ts, *unit),
         DataType::Timestamp(unit, None) => {
             let ts = cast(ts, DataType::Timestamp(*unit, Some(session_label.clone())));
@@ -1260,6 +1267,11 @@ fn utc_ntz_timestamp_and_unit(
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             let unit = TimeUnit::Microsecond;
+            let ts = if &raw_type == leaf {
+                ts
+            } else {
+                cast(ts, leaf.clone())
+            };
             let ts = ScalarUDF::from(Timestamp::try_new(
                 Some(session_tz.clone()),
                 ansi_mode,

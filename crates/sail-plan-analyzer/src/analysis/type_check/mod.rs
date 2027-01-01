@@ -400,6 +400,7 @@ pub(crate) fn require_expression_properties(
 fn is_type_metadata_key(key: &str) -> bool {
     key == "SAIL::spark::interval"
         || key == "SAIL::spark::udt"
+        || key == "SPARK::time::precision"
         || key == "ARROW:extension:name"
         || key == "ARROW:extension:metadata"
 }
