@@ -355,6 +355,10 @@ impl RewriteCommitter {
         }
         // Match every live file on this branch, including files outside the rewrite predicate
         // and groups whose rewrites failed. Puffin siblings are distinct by blob range.
+        let mapping = metadata
+            .name_mapping()
+            .map_err(datafusion_common::DataFusionError::Plan)?;
+        let trusted_imports = crate::spec::TrustedImports::new(&metadata, mapping.as_ref())?;
         let selection = EntrySelection::live_data();
         let data_manifests: Vec<_> = manifests
             .entries()
@@ -372,7 +376,12 @@ impl RewriteCommitter {
         let mut entry_stream =
             stream::iter(entry_futures).buffered(crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY);
         while let Some(entries) = entry_stream.try_next().await? {
-            for entry in entries.into_iter().filter(|e| selection.matches(e)) {
+            for mut entry in entries.into_iter().filter(|e| selection.matches(e)) {
+                trusted_imports.discard_unverified_metrics(
+                    &mut entry.data_file,
+                    entry.snapshot_id,
+                    metadata.current_schema(),
+                );
                 let sequence = entry.sequence_number.ok_or_else(|| {
                     internal_datafusion_err!("Missing Iceberg data sequence number")
                 })?;

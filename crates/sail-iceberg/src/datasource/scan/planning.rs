@@ -323,6 +323,13 @@ impl IcebergScan {
                     continue;
                 }
                 let mut df = entry.data_file.clone();
+                let added_snapshot_id =
+                    entry.snapshot_id.unwrap_or(manifest_file.added_snapshot_id);
+                self.trusted_imports.discard_unverified_metrics(
+                    &mut df,
+                    Some(added_snapshot_id),
+                    Some(&manifest.metadata().schema),
+                );
                 df.partition_spec_id = partition_spec_id;
                 if df.first_row_id.is_none() {
                     df.first_row_id = inherited_next_row_id;
@@ -337,8 +344,6 @@ impl IcebergScan {
                         })?;
                     }
                 }
-                let added_snapshot_id =
-                    entry.snapshot_id.unwrap_or(manifest_file.added_snapshot_id);
                 if let Some(appends) = &self.append_snapshots
                     && (entry.status != ManifestStatus::Added
                         || !appends.contains_key(&added_snapshot_id))

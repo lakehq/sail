@@ -538,6 +538,22 @@ impl Predicate {
         }
     }
 
+    /// Raw manifest entries have not passed the scan's name-mapping check.
+    /// A deleted entry identifies the deleting snapshot, so conflict checks
+    /// cannot use that ID to prove the original footer mapping.
+    pub(crate) fn raw_file_may_match(
+        &self,
+        file: &DataFile,
+        spec: Option<&PartitionSpec>,
+        trusted_import: bool,
+    ) -> bool {
+        if !trusted_import && crate::spec::may_have_imported_metrics(file, None) {
+            return file.record_count > 0
+                && spec.is_none_or(|spec| self.partition(spec, &file.partition).may_match());
+        }
+        self.file(file, spec).may_match()
+    }
+
     pub(crate) fn file(&self, file: &DataFile, spec: Option<&PartitionSpec>) -> Truth {
         if file.record_count == 0 {
             return Truth(0);

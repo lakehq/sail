@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
+
 use arrow_schema::{DataType, Fields, Schema as ArrowSchema};
 use datafusion_common::{DataFusionError, Result, plan_err};
 use object_store::path::Path;
+use parquet::arrow::{ARROW_SCHEMA_META_KEY, parquet_to_arrow_schema};
+use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::schema::types::{SchemaDescriptor, TypePtr};
 use parquet::schema::visitor::TypeVisitor;
+use sail_common_datafusion::schema_evolution::struct_field_id;
+use sail_common_datafusion::variant::VARIANT_METADATA_FIELD_NAME;
 use serde_json::Value;
 
-use crate::spec::{NestedField, Schema, StructType, Type};
+use crate::spec::{NestedField, PrimitiveType, Schema, StructType, Type};
 
 pub(super) struct ImportSchema {
     iceberg: Schema,
@@ -22,18 +28,10 @@ impl ImportSchema {
     }
 
     pub(super) fn validate_parquet(&self, actual: &SchemaDescriptor, path: &Path) -> Result<()> {
-        let arrow = parquet::arrow::parquet_to_arrow_schema(actual, None)?;
+        let arrow = parquet_to_arrow_schema(actual, None)?;
         if has_physical_ids(actual.root_schema()) {
-            let mut check = ParquetIds(path);
-            for child in actual.root_schema().get_fields() {
-                check.field(
-                    child,
-                    self.iceberg
-                        .as_struct()
-                        .field_by_name(child.name())
-                        .map(AsRef::as_ref),
-                )?;
-            }
+            ParquetIds::Validate(path)
+                .fields(actual.root_schema(), Some(self.iceberg.as_struct()))?;
         }
         validate_struct_names(arrow.fields(), self.iceberg.as_struct(), path, "Parquet")
     }
@@ -96,19 +94,153 @@ fn has_physical_ids(field: &parquet::schema::types::Type) -> bool {
                 .any(|child| has_physical_ids(child)))
 }
 
+/// A field ID identifies a column only within the matching parent. The reader
+/// materializes missing parents as null even if another subtree reuses a leaf ID.
+pub(super) fn parquet_field_ids(
+    file: &parquet::file::metadata::FileMetaData,
+    target: &Schema,
+    aliases: &HashMap<i32, Vec<String>>,
+) -> Result<Vec<Option<i32>>> {
+    let actual = file.schema_descr();
+    // The Arrow reader also recognizes field IDs embedded in ARROW:schema.
+    // If these change the identities, a reader may select a different column
+    // than Iceberg. No per-column statistics are portable for that mapping.
+    if let Some(kv) = file.key_value_metadata()
+        && kv.iter().any(|entry| entry.key == ARROW_SCHEMA_META_KEY)
+    {
+        let physical = parquet_to_arrow_schema(actual, None)?;
+        let embedded = parquet_to_arrow_schema(actual, Some(kv))?;
+        if physical
+            .flattened_fields()
+            .into_iter()
+            .map(struct_field_id)
+            .ne(embedded.flattened_fields().into_iter().map(struct_field_id))
+        {
+            return Ok(vec![None; actual.num_columns()]);
+        }
+    }
+    let mut ids = Vec::with_capacity(actual.num_columns());
+    ParquetIds::Metrics {
+        aliases: (!has_physical_ids(actual.root_schema())).then_some(aliases),
+        ids: &mut ids,
+    }
+    .fields(actual.root_schema(), Some(target.as_struct()))?;
+    Ok(ids)
+}
+
 // The Parquet visitor unwraps both standard and legacy LIST encodings. Read
 // IDs from the physical element: Arrow can synthesize a legacy element without its ID.
-struct ParquetIds<'a>(&'a Path);
+enum ParquetIds<'a> {
+    Validate(&'a Path),
+    Metrics {
+        aliases: Option<&'a HashMap<i32, Vec<String>>>,
+        ids: &'a mut Vec<Option<i32>>,
+    },
+}
 
 impl ParquetIds<'_> {
-    fn field(&mut self, actual: &TypePtr, expected: Option<&NestedField>) -> ParquetResult<()> {
+    fn fields(
+        &mut self,
+        group: &parquet::schema::types::Type,
+        expected: Option<&StructType>,
+    ) -> ParquetResult<()> {
+        // Build the reverse name index in the scope of this struct. A name can
+        // occur under several parents, and aliases may contain literal dots.
+        let mut names = HashMap::new();
+        if let (
+            Self::Metrics {
+                aliases: Some(aliases),
+                ..
+            },
+            Some(expected),
+        ) = (&*self, expected)
+        {
+            let aliases = *aliases;
+            for field in expected.fields() {
+                if let Some(aliases) = aliases.get(&field.id) {
+                    for alias in aliases {
+                        if names.insert(alias.as_str(), field.as_ref()).is_some() {
+                            return Err(ParquetError::General(format!(
+                                "Ambiguous Iceberg name mapping for '{alias}'"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        for child in group.get_fields() {
+            let field = expected.and_then(|s| match self {
+                Self::Validate(_) => s.field_by_name(child.name()).map(AsRef::as_ref),
+                Self::Metrics {
+                    aliases: Some(_), ..
+                } => names.get(child.name()).copied(),
+                Self::Metrics { aliases: None, .. } => {
+                    let info = child.get_basic_info();
+                    info.has_id()
+                        .then(|| info.id())
+                        .and_then(|id| s.field_by_id(id))
+                        .map(AsRef::as_ref)
+                }
+            });
+            self.field(child, field)?;
+        }
+        Ok(())
+    }
+
+    fn field(&mut self, actual: &TypePtr, mut expected: Option<&NestedField>) -> ParquetResult<()> {
         let info = actual.get_basic_info();
         if info.has_id().then(|| info.id()) != expected.map(|f| f.id) {
-            return Err(ParquetError::General(format!(
-                "Incompatible Parquet field ID for {} in {}",
-                actual.name(),
-                self.0
-            )));
+            match self {
+                Self::Validate(path) => {
+                    return Err(ParquetError::General(format!(
+                        "Incompatible Parquet field ID for {} in {path}",
+                        actual.name(),
+                    )));
+                }
+                Self::Metrics { aliases: None, .. } => expected = None,
+                Self::Metrics {
+                    aliases: Some(_), ..
+                } => {}
+            }
+        }
+        // A Variant is a single Iceberg field. Its required metadata leaf
+        // carries the parent nulls, including when the value is shredded.
+        if matches!(self, Self::Metrics { .. })
+            && let Some(field) = expected
+            && matches!(
+                field.field_type.as_ref(),
+                Type::Primitive(PrimitiveType::Variant)
+            )
+            && matches!(info.logical_type_ref(), Some(LogicalType::Variant(_)))
+            && actual.is_group()
+        {
+            for child in actual.get_fields() {
+                if child.name() == VARIANT_METADATA_FIELD_NAME
+                    && child.is_primitive()
+                    && child.get_physical_type() == PhysicalType::BYTE_ARRAY
+                    && child.get_basic_info().repetition() == Repetition::REQUIRED
+                    && let Self::Metrics { ids, .. } = self
+                {
+                    ids.push(Some(field.id));
+                } else {
+                    self.field(child, None)?;
+                }
+            }
+            return Ok(());
+        }
+        if actual.is_primitive()
+            && let Self::Metrics { ids, .. } = self
+        {
+            ids.push(
+                expected
+                    .filter(|f| {
+                        !matches!(
+                            f.field_type.as_ref(),
+                            Type::Primitive(PrimitiveType::Variant)
+                        )
+                    })
+                    .map(|f| f.id),
+            );
         }
         self.dispatch(actual.clone(), expected.map(|f| f.field_type.as_ref()))
     }
@@ -120,14 +252,11 @@ impl TypeVisitor<(), Option<&Type>> for ParquetIds<'_> {
     }
 
     fn visit_struct(&mut self, group: TypePtr, expected: Option<&Type>) -> ParquetResult<()> {
-        for child in group.get_fields() {
-            let field = match expected {
-                Some(Type::Struct(s)) => s.field_by_name(child.name()),
-                _ => None,
-            };
-            self.field(child, field.map(AsRef::as_ref))?;
-        }
-        Ok(())
+        let expected = match expected {
+            Some(Type::Struct(s)) => Some(s),
+            _ => None,
+        };
+        self.fields(&group, expected)
     }
 
     fn visit_list_with_item(
@@ -144,7 +273,12 @@ impl TypeVisitor<(), Option<&Type>> for ParquetIds<'_> {
     }
 
     fn visit_map(&mut self, group: TypePtr, expected: Option<&Type>) -> ParquetResult<()> {
-        let entries = &group.get_fields()[0];
+        let [entries] = group.get_fields() else {
+            return self.visit_list(group, expected);
+        };
+        if !entries.is_group() {
+            return self.visit_list(group, expected);
+        }
         let [key, value] = entries.get_fields() else {
             // Arrow exposes a key-only Parquet map as a list.
             return self.visit_list(group, expected);

@@ -245,6 +245,14 @@ impl IcebergChangelogScan {
                             if entry_snapshot_id != snapshot_id {
                                 continue;
                             }
+                            // Deleted entries identify the deleting snapshot, not the import.
+                            let added = (manifest_entry.status == ManifestStatus::Added)
+                                .then_some(entry_snapshot_id);
+                            self.base_scan.trusted_imports.discard_unverified_metrics(
+                                &mut df,
+                                added,
+                                Some(&manifest.metadata().schema),
+                            );
                             match manifest_entry.status {
                                 ManifestStatus::Added => {
                                     added_data_files.push(ManifestDataFile {

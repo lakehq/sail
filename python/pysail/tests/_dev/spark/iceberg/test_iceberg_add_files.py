@@ -3,15 +3,20 @@
 
 # ruff: noqa: S608
 import hashlib
+import json
 import os
+import struct
+from decimal import Decimal
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyiceberg.manifest import ManifestContent
 from pyspark.sql.types import LongType, StructField, StructType
 
 from pysail.testing._dev.spark.steps.iceberg import _find_latest_metadata
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.iceberg.utils import _current_manifest_entries, _local_file_path
 
 
 def _add(spark, name, source, arguments=""):
@@ -65,6 +70,407 @@ def test_add_files_import_duplicates_and_reopen(spark, tmp_path, version, partit
         assert {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in source.rglob("*.parquet")} == before
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_add_files_parquet_footer_metrics(spark, tmp_path, version):
+    source = tmp_path / "part.parquet"
+    target = tmp_path / "target"
+    table = pa.table(
+        {
+            "label": ["zeta", "abacus", None, "zero"],
+            "extra": [8, 9, 10, 11],
+            "id": [9, None, -2, 3],
+            "s": [{"k": 7}, {"k": 9}, None, {"k": 3}],
+            "xs": [[1], [2, 3], [], None],
+            "d": [3.0, 4.0, None, 5.0],
+            "no_stats": [1, 2, 3, 4],
+            "ignored": [5, 6, 7, 8],
+            "lookup": pa.array([[("a", 10)], [], None, [("b", 20)]], type=pa.map_(pa.string(), pa.int64())),
+            "empty": pa.nulls(4, type=pa.int64()),
+        }
+    )
+    pq.write_table(
+        table,
+        source,
+        row_group_size=2,
+        write_statistics=["id", "label", "s.k", "xs.list.element", "d", "ignored", "empty"],
+    )
+    spark.sql(
+        f"CREATE TABLE imported_metrics (id BIGINT, label STRING, s STRUCT<k: BIGINT>, xs ARRAY<BIGINT>, "
+        "d DOUBLE, no_stats BIGINT, ignored BIGINT, lookup MAP<STRING, BIGINT>, empty BIGINT) "
+        f"USING iceberg LOCATION '{escape_sql_string_literal(str(target))}' "
+        f"TBLPROPERTIES ('format-version'='{version}', 'write.metadata.metrics.column.label'='truncate(2)', "
+        "'write.metadata.metrics.column.d'='counts', 'write.metadata.metrics.column.ignored'='none')"
+    )
+    try:
+        assert _add(spark, "imported_metrics", f"parquet.`{source}`")[0] == 1
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        file = entry.data_file
+        assert file.record_count == table.num_rows
+        footer = pq.read_metadata(source)
+        # Spark 4.1.4 + Iceberg 1.12.0 reports sizes only for repeated leaves and missing statistics.
+        assert file.column_sizes == {
+            field_id: sum(footer.row_group(i).column(index).total_compressed_size for i in range(footer.num_row_groups))
+            for index, field_id in [(0, 2), (2, 1), (3, 10), (4, 11), (5, 5), (6, 6), (8, 12), (9, 13), (10, 9)]
+        }
+        assert file.value_counts == dict.fromkeys([1, 2, 5, 9, 10], 4)
+        assert file.null_value_counts == {1: 1, 2: 1, 5: 1, 9: 4, 10: 1}
+        assert not file.nan_value_counts
+        assert not file.split_offsets
+        assert file.lower_bounds == {1: struct.pack("<q", -2), 2: b"ab", 10: struct.pack("<q", 3)}
+        assert file.upper_bounds == {1: struct.pack("<q", 9), 2: b"zf", 10: struct.pack("<q", 9)}
+        result = spark.read.format("iceberg").load(str(target))
+        assert result.filter("label = 'zero' AND s.k = 3").select("id").collect() == [(3,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS imported_metrics")
+
+
+def test_add_files_parquet_field_ids_and_aliases(spark, tmp_path):
+    target = tmp_path / "target"
+    spark.sql(
+        f"CREATE TABLE import_ids (id BIGINT, ts TIMESTAMP_NTZ) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(target))}'"
+    )
+    try:
+        source = tmp_path / "original.parquet"
+        pq.write_table(pa.table({"id": [1]}), source)
+        _add(spark, "import_ids", f"parquet.`{source}`")
+        spark.sql("ALTER TABLE import_ids RENAME COLUMN id TO new_id")
+        alias = tmp_path / "alias.parquet"
+        pq.write_table(pa.table({"id": [2]}), alias)
+        _add(spark, "import_ids", f"parquet.`{alias}`")
+        physical = tmp_path / "physical.parquet"
+        schema = pa.schema(
+            [
+                pa.field("old", pa.int64(), metadata={b"PARQUET:field_id": b"1"}),
+                pa.field("ts", pa.timestamp("ms"), metadata={b"PARQUET:field_id": b"2"}),
+            ]
+        )
+        pq.write_table(pa.Table.from_arrays([[3], [55555]], schema=schema), physical)
+        _add(spark, "import_ids", f"parquet.`{physical}`")
+        files = {
+            _local_file_path(entry.data_file.file_path).name: entry.data_file
+            for entry in _current_manifest_entries(target, ManifestContent.DATA)
+        }
+        assert files[alias.name].lower_bounds == {1: struct.pack("<q", 2)}
+        assert files[physical.name].upper_bounds == {1: struct.pack("<q", 3), 2: struct.pack("<q", 55_555_000)}
+        result = spark.read.format("iceberg").load(str(target))
+        assert result.orderBy("new_id").select("new_id").collect() == [(1,), (2,), (3,)]
+        assert result.filter("ts > TIMESTAMP_NTZ '1970-01-01 00:00:50'").select("new_id").collect() == [(3,)]
+
+        before = _find_latest_metadata(target)
+        ambiguous = tmp_path / "ambiguous.parquet"
+        pq.write_table(pa.table({"id": [4], "new_id": [5]}), ambiguous)
+        with pytest.raises(Exception, match="Multiple Parquet columns map to Iceberg field ID 1"):
+            _add(spark, "import_ids", f"parquet.`{ambiguous}`")
+        assert _find_latest_metadata(target) == before
+    finally:
+        spark.sql("DROP TABLE IF EXISTS import_ids")
+
+
+def test_add_files_metrics_require_matching_parent_ids(spark, tmp_path):
+    target = tmp_path / "target"
+    spark.sql(
+        f"CREATE TABLE metric_parents (id BIGINT, s STRUCT<k: BIGINT>) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(target))}'"
+    )
+    try:
+        source = tmp_path / "part.parquet"
+        # The nested leaf reuses a top-level ID. The reader resolves the
+        # unannotated top-level column by name and never uses this leaf for id.
+        leaf = pa.field("k", pa.int64(), metadata={b"PARQUET:field_id": b"1"})
+        nested = pa.array([{"k": 7}, {"k": 7}], type=pa.struct([leaf]))
+        pq.write_table(pa.table({"id": [3, None], "s": nested}), source)
+        _add(spark, "metric_parents", f"parquet.`{source}`")
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        assert not entry.data_file.column_sizes
+        assert not entry.data_file.null_value_counts
+        assert not entry.data_file.lower_bounds
+        assert not entry.data_file.upper_bounds
+        assert spark.sql("SELECT id FROM metric_parents WHERE id = 3").collect() == [(3,)]
+        assert spark.sql("SELECT id FROM metric_parents WHERE id IS NULL").collect() == [(None,)]
+        assert spark.sql("SELECT count(id), min(id), max(id) FROM metric_parents").collect() == [(1, 3, 3)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS metric_parents")
+
+
+@pytest.mark.parametrize("key", [b"parquet.field.id", b"delta.columnMapping.id"])
+def test_add_files_conflicting_embedded_field_ids(spark, tmp_path, key):
+    target = tmp_path / "target"
+    source = tmp_path / "part.parquet"
+    schema = pa.schema(
+        [pa.field("a", pa.int64(), metadata={key: b"2"}), pa.field("b", pa.int64(), metadata={key: b"1"})]
+    )
+    pq.write_table(pa.Table.from_arrays([[7, 7], [42, None]], schema=schema), source)
+    spark.sql(
+        f"CREATE TABLE metric_conflicts (a BIGINT, b BIGINT) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(target))}'"
+    )
+    try:
+        _add(spark, "metric_conflicts", f"parquet.`{source}`")
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        assert entry.data_file.record_count == 2
+        assert not entry.data_file.null_value_counts
+        assert not entry.data_file.lower_bounds
+        assert not entry.data_file.upper_bounds
+        # Compare projections and predicates with the data read by a full scan.
+        values = [row.a for row in spark.table("metric_conflicts").collect()]
+        assert spark.sql("SELECT a FROM metric_conflicts WHERE a IS NULL").collect() == [
+            (v,) for v in values if v is None
+        ]
+        assert spark.sql("SELECT a FROM metric_conflicts WHERE a = 42").collect() == [(v,) for v in values if v == 42]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS metric_conflicts")
+
+
+@pytest.mark.parametrize("mode", ["counts", "full"])
+@pytest.mark.parametrize(
+    ("unit", "sql_type", "extreme", "error"),
+    [("ms", "TIMESTAMP_NTZ", 2**54, "Overflow"), ("us", "TIMESTAMP", 2**63 - 1, "Cannot cast timezone")],
+)
+def test_add_files_metrics_timestamp_overflow(spark, tmp_path, mode, unit, sql_type, extreme, error):
+    target = tmp_path / "target"
+    source = tmp_path / "part.parquet"
+    pq.write_table(pa.table({"ts": pa.array([1, extreme], type=pa.timestamp(unit))}), source, row_group_size=1)
+    spark.sql(
+        f"CREATE TABLE metric_overflow (ts {sql_type}) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(target))}' TBLPROPERTIES ('write.metadata.metrics.default'='{mode}')"
+    )
+    try:
+        _add(spark, "metric_overflow", f"parquet.`{source}`")
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        assert set(entry.data_file.column_sizes) == {1}
+        assert not entry.data_file.value_counts
+        assert not entry.data_file.null_value_counts
+        assert not entry.data_file.lower_bounds
+        assert not entry.data_file.upper_bounds
+        with pytest.raises(Exception, match=error):
+            spark.sql("SELECT count(ts) FROM metric_overflow").collect()
+    finally:
+        spark.sql("DROP TABLE IF EXISTS metric_overflow")
+
+
+@pytest.mark.parametrize("physical", [["old", "old"], [None, None], ["new", "new"]])
+def test_add_files_metrics_respect_identity_partition(spark, tmp_path, physical):
+    source = tmp_path / "source"
+    directory = source / "p=new"
+    directory.mkdir(parents=True)
+    pq.write_table(pa.table({"id": [1, 2], "p": pa.array(physical, pa.string())}), directory / "file.parquet")
+    target = tmp_path / "target"
+    spark.sql(
+        f"CREATE TABLE import_identity (id BIGINT, p STRING) USING iceberg PARTITIONED BY (p) "
+        f"LOCATION '{escape_sql_string_literal(str(target))}'"
+    )
+    try:
+        _add(spark, "import_identity", f"parquet.`{source}`")
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        file = entry.data_file
+        assert file.column_sizes[2] > 0
+        assert file.lower_bounds[1] == struct.pack("<q", 1)
+        if physical[0] == "new":
+            assert file.lower_bounds[2] == file.upper_bounds[2] == b"new"
+            assert file.null_value_counts[2] == 0
+        else:
+            for values in (file.value_counts, file.null_value_counts, file.lower_bounds, file.upper_bounds):
+                assert 2 not in values
+        assert spark.sql("SELECT id FROM import_identity WHERE p = 'new' ORDER BY id").collect() == [(1,), (2,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS import_identity")
+
+
+@pytest.mark.parametrize("action", ["reuse", "unset", "empty", "partial", "custom"])
+def test_add_files_metrics_after_mapping_change(spark, tmp_path, action):
+    source = tmp_path / "source"
+    source.mkdir()
+    physical = "original" if action == "custom" else "a"
+    pq.write_table(pa.table({physical: [42, 42], "b": [1, 2]}), source / "data.parquet")
+    target = tmp_path / "target"
+    spark.sql(
+        f"CREATE TABLE mapped_metrics (a BIGINT, b BIGINT) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(target))}'"
+    )
+
+    def set_mapping(fields):
+        mapping = json.dumps([{"field-id": i, "names": names} for i, names in fields])
+        spark.sql(f"ALTER TABLE mapped_metrics SET TBLPROPERTIES ('schema.name-mapping.default'='{mapping}')")
+
+    try:
+        if action == "custom":
+            set_mapping([(1, ["a", "original"]), (2, ["b"])])
+        _add(spark, "mapped_metrics", f"parquet.`{source}`")
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        assert entry.data_file.lower_bounds[1] == struct.pack("<q", 42)
+        column = "a"
+        if action == "reuse":
+            spark.sql("ALTER TABLE mapped_metrics RENAME COLUMN a TO old")
+            spark.sql("ALTER TABLE mapped_metrics ADD COLUMN a BIGINT")
+            column = "old"
+        elif action == "unset":
+            spark.sql("ALTER TABLE mapped_metrics UNSET TBLPROPERTIES ('schema.name-mapping.default')")
+        elif action == "empty":
+            set_mapping([])
+        elif action == "partial":
+            set_mapping([(2, ["b"])])
+        else:
+            set_mapping([(1, ["a"]), (2, ["b"])])
+        for mode in ["true", "false"]:
+            frame = spark.read.format("iceberg").option("metadataAsDataRead", mode).load(str(target))
+            rows = frame.collect()
+            assert len(rows) == 2
+            assert all(row[column] is None for row in rows)
+            assert frame.select(column).collect() == [(None,), (None,)]
+            assert frame.selectExpr(f"count({column})", f"min({column})", f"max({column})").collect() == [
+                (0, None, None)
+            ]
+            assert frame.filter(f"{column} IS NULL").collect() == rows
+            assert frame.filter(f"{column} = 42").collect() == []
+        if action == "custom":
+            # Stale singleton bounds must not authorize a metadata-only file deletion.
+            spark.sql("DELETE FROM mapped_metrics WHERE a = 42")
+            assert spark.sql("SELECT * FROM mapped_metrics ORDER BY b").collect() == [(None, 1), (None, 2)]
+            result = spark.sql(
+                "CALL system.rewrite_data_files('mapped_metrics', where => 'a IS NULL', "
+                "options => map('rewrite-all', 'true'))"
+            ).first()
+            assert result.rewritten_data_files_count == 1
+            assert spark.sql("SELECT * FROM mapped_metrics ORDER BY b").collect() == [(None, 1), (None, 2)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS mapped_metrics")
+
+
+def test_add_files_metrics_required_child_of_nullable_struct(spark, tmp_path):
+    target = tmp_path / "target"
+    source = tmp_path / "part.parquet"
+    nested = pa.struct([pa.field("k", pa.int64(), nullable=False)])
+    pq.write_table(pa.table({"s": pa.array([{"k": 56}, None, {"k": 42}], type=nested)}), source, row_group_size=2)
+    spark.sql(
+        f"CREATE TABLE required_child (s STRUCT<k: BIGINT NOT NULL>) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(target))}'"
+    )
+    try:
+        _add(spark, "required_child", f"parquet.`{source}`")
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        file = entry.data_file
+        assert file.value_counts == {2: 3}
+        assert file.null_value_counts == {2: 1}
+        assert file.lower_bounds == {2: struct.pack("<q", 42)}
+        assert file.upper_bounds == {2: struct.pack("<q", 56)}
+        assert spark.sql("SELECT s FROM required_child WHERE s.k IS NULL").collect() == [(None,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS required_child")
+
+
+def test_add_files_metrics_preserve_required_column_validation(spark, tmp_path):
+    target = tmp_path / "target"
+    source = tmp_path / "part.parquet"
+    pq.write_table(pa.table({"x": [None, 42]}), source, row_group_size=1)
+    spark.sql(
+        f"CREATE TABLE required_values (x BIGINT NOT NULL) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(target))}'"
+    )
+    try:
+        _add(spark, "required_values", f"parquet.`{source}`")
+        # The only non-null value is 42. Its singleton bounds must not let
+        # metadata-only aggregation bypass the reader's nullability check.
+        for expr in ["x", "min(x), max(x)"]:
+            with pytest.raises(Exception, match=r"non-nullable.*contains null values"):
+                spark.sql(f"SELECT {expr} FROM required_values").collect()
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        assert not entry.data_file.null_value_counts
+        assert not entry.data_file.lower_bounds
+        assert not entry.data_file.upper_bounds
+    finally:
+        spark.sql("DROP TABLE IF EXISTS required_values")
+
+
+@pytest.mark.parametrize("singleton", [False, True])
+def test_add_files_uuid_bounds_require_singleton(spark, tmp_path, singleton):
+    target = tmp_path / "target"
+    spark.sql(f"CREATE TABLE import_uuid (u UUID) USING iceberg LOCATION '{escape_sql_string_literal(str(target))}'")
+    try:
+        source = tmp_path / "source.parquet"
+        first = bytes.fromhex("40000000000040008000000000000001")
+        second = first if singleton else bytes.fromhex("80000000000040008000000000000002")
+        pq.write_table(pa.table({"u": pa.array([first, second], type=pa.uuid())}), source, row_group_size=1)
+        _add(spark, "import_uuid", f"parquet.`{source}`")
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        file = entry.data_file
+        assert file.value_counts[1] == 2
+        assert file.null_value_counts[1] == 0
+        if singleton:
+            assert file.lower_bounds[1] == file.upper_bounds[1] == first
+        else:
+            assert not file.lower_bounds
+            assert not file.upper_bounds
+    finally:
+        spark.sql("DROP TABLE IF EXISTS import_uuid")
+
+
+@pytest.mark.parametrize("shredded", [False, True])
+def test_add_files_variant_metrics(spark, tmp_path, shredded):
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    try:
+        for name, path in [("variant_src", source), ("variant_dst", target)]:
+            shred = str(shredded and name == "variant_src").lower()
+            spark.sql(
+                f"CREATE TABLE {name} (id BIGINT, v VARIANT) USING iceberg "
+                f"LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES "
+                f"('format-version'='3', 'write.parquet.shred-variants'='{shred}')"
+            )
+        frame = spark.sql(
+            """SELECT id, CASE WHEN id > 0 THEN parse_json('{"x":123}') ELSE CAST(NULL AS VARIANT) END AS v
+               FROM range(3)"""
+        )
+        frame.coalesce(1).write.format("iceberg").mode("append").save(source.as_uri())
+        (src,) = _current_manifest_entries(source, ManifestContent.DATA)
+        _add(spark, "variant_dst", f"parquet.`{_local_file_path(src.data_file.file_path)}`")
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        file = entry.data_file
+        assert file.value_counts[2] == 3
+        assert file.null_value_counts[2] == 1
+        assert 2 not in file.column_sizes
+        if shredded:
+            assert b"$['x']" in file.lower_bounds[2]
+            assert file.lower_bounds[2] == file.upper_bounds[2]
+        else:
+            assert 2 not in file.lower_bounds
+            assert 2 not in file.upper_bounds
+        assert spark.sql("SELECT id FROM variant_dst WHERE v IS NULL").collect() == [(0,)]
+        assert spark.sql("SELECT count(v) FROM variant_dst").collect() == [(2,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS variant_dst")
+        spark.sql("DROP TABLE IF EXISTS variant_src")
+
+
+def test_add_files_metrics_respect_logical_types(spark, tmp_path):
+    target = tmp_path / "target"
+    spark.sql(
+        f"CREATE TABLE metric_types (label STRING, amount DECIMAL(24,2), id BIGINT) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(target))}'"
+    )
+    try:
+        source = tmp_path / "part.parquet"
+        table = pa.table(
+            {
+                "label": pa.array([Decimal(65), Decimal(66)], type=pa.decimal128(2, 0)),
+                "amount": pa.array([Decimal("-1.23"), Decimal("4.56")], type=pa.decimal128(20, 2)),
+                "id": pa.array([5, 7], type=pa.int32()),
+            }
+        )
+        pq.write_table(table, source, row_group_size=1)
+        _add(spark, "metric_types", f"parquet.`{source}`")
+        (entry,) = _current_manifest_entries(target, ManifestContent.DATA)
+        file = entry.data_file
+        # The decimal bytes for 65 and 66 spell A and B, while the cast produces "65" and "66".
+        assert set(file.column_sizes) == {1, 2, 3}
+        assert file.value_counts == {2: 2, 3: 2}
+        assert file.lower_bounds == {2: b"\x85", 3: struct.pack("<q", 5)}
+        assert file.upper_bounds == {2: b"\x01\xc8", 3: struct.pack("<q", 7)}
+        assert spark.sql("SELECT id FROM metric_types WHERE label = '65'").collect() == [(5,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS metric_types")
 
 
 def test_add_files_protects_source_directory(spark, tmp_path):

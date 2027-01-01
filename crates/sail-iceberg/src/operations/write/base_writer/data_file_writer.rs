@@ -4,7 +4,10 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use ordered_float::OrderedFloat;
+use parquet::basic::{ConvertedType, LogicalType, TimeUnit, Type as PhysicalType};
+use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::{Statistics, ValueStatistics};
+use parquet::schema::types::ColumnDescriptor;
 
 use crate::operations::write::WriteOutcome;
 use crate::operations::write::arrow_parquet::ParquetFileMeta;
@@ -12,6 +15,8 @@ use crate::operations::write::metrics::{MetricsConfig, MetricsMode};
 use crate::spec::types::values::{Literal, PrimitiveLiteral};
 use crate::spec::types::{PrimitiveType, Type};
 use crate::spec::{DataContentType, DataFile, DataFileFormat, Datum, Schema};
+
+mod variant;
 
 pub struct DataFileWriter {
     pub partition_spec_id: i32,
@@ -75,13 +80,14 @@ impl DataFileWriter {
     }
 }
 
-struct AggregatedMetadata {
-    column_sizes: HashMap<i32, u64>,
-    value_counts: HashMap<i32, u64>,
-    null_value_counts: HashMap<i32, u64>,
-    nan_value_counts: HashMap<i32, u64>,
-    lower_bounds: HashMap<i32, Datum>,
-    upper_bounds: HashMap<i32, Datum>,
+#[derive(Default)]
+pub(crate) struct AggregatedMetadata {
+    pub(crate) column_sizes: HashMap<i32, u64>,
+    pub(crate) value_counts: HashMap<i32, u64>,
+    pub(crate) null_value_counts: HashMap<i32, u64>,
+    pub(crate) nan_value_counts: HashMap<i32, u64>,
+    pub(crate) lower_bounds: HashMap<i32, Datum>,
+    pub(crate) upper_bounds: HashMap<i32, Datum>,
     split_offsets: Vec<i64>,
 }
 
@@ -267,11 +273,10 @@ fn update_bound(
 }
 
 fn aggregate_from_parquet_metadata(
-    parquet_meta: &parquet::file::metadata::ParquetMetaData,
+    parquet_meta: &ParquetMetaData,
     iceberg_schema: &Schema,
     metrics: &MetricsConfig,
 ) -> Result<AggregatedMetadata, String> {
-    let row_groups = parquet_meta.row_groups();
     let schema_descr = parquet_meta.file_metadata().schema_descr();
     let metric_fields = schema_descr
         .columns()
@@ -321,6 +326,233 @@ fn aggregate_from_parquet_metadata(
         })
         .collect::<Vec<_>>();
 
+    aggregate_columns(parquet_meta, metrics, &metric_fields, false)
+}
+
+pub(crate) fn imported_parquet_metrics(
+    metadata: &ParquetMetaData,
+    schema: &Schema,
+    config: &MetricsConfig,
+    ids: &[Option<i32>],
+) -> Result<AggregatedMetadata, String> {
+    let columns = metadata.file_metadata().schema_descr().columns();
+    if columns.len() != ids.len() {
+        return Err("Invalid Parquet leaf column mapping".into());
+    }
+    let mut seen = HashSet::new();
+    let mut fields = Vec::with_capacity(columns.len());
+    for (index, (column, id)) in columns.iter().zip(ids).enumerate() {
+        let Some(field) = id.and_then(|id| schema.field_by_id(id)) else {
+            fields.push(None);
+            continue;
+        };
+        let Type::Primitive(ty) = field.field_type.as_ref() else {
+            fields.push(None);
+            continue;
+        };
+        if !seen.insert(field.id) {
+            return Err(format!(
+                "Multiple Parquet columns map to Iceberg field ID {}",
+                field.id
+            ));
+        }
+        // Iceberg's footer reader retains only the compressed size for repeated
+        // leaves, INT96, and columns missing statistics in any row group.
+        let count_values = column.max_rep_level() == 0
+            && (matches!(ty, PrimitiveType::Variant) || compatible_import_type(column, ty))
+            && metadata.row_groups().iter().all(|rg| {
+                rg.column(index).statistics().is_some_and(|stats| {
+                    // Required leaves can have nulls from an optional parent.
+                    // Only a nullable physical leaf can violate the required
+                    // target field itself. Variant counts come from a separate
+                    // required metadata child, so check the group's nullability.
+                    if field.required
+                        && (column.self_type().is_optional()
+                            || (matches!(ty, PrimitiveType::Variant) && column.max_def_level() > 0))
+                        && stats.null_count_opt() != Some(0)
+                    {
+                        return false;
+                    }
+                    if stats.null_count_opt().is_none()
+                        && stats.min_bytes_opt().is_none()
+                        && stats.max_bytes_opt().is_none()
+                    {
+                        return false;
+                    }
+                    // A naive timestamp cast to UTC also has to fit chrono's
+                    // datetime range, even without a change in units.
+                    let attach_utc = matches!(ty, PrimitiveType::Timestamptz)
+                        && matches!(column.logical_type_ref(), Some(LogicalType::Timestamp(t)) if !t.is_adjusted_to_u_t_c);
+                    if let Some(scale) = timestamp_scale(column, ty)
+                        && (scale > 1 || attach_utc)
+                        && stats.null_count_opt() != u64::try_from(rg.num_rows()).ok()
+                    {
+                        let Statistics::Int64(values) = stats else {
+                            return false;
+                        };
+                        let fits = |value: &i64| {
+                            value.checked_mul(scale).is_some_and(|v| {
+                                !attach_utc || chrono::DateTime::from_timestamp_micros(v).is_some()
+                            })
+                        };
+                        return values.min_opt().is_some_and(fits) && values.max_opt().is_some_and(fits);
+                    }
+                    true
+                })
+            });
+        fields.push(Some(MetricColumnInfo {
+            field_id: field.id,
+            count_values,
+            repeated: column.max_rep_level() > 0,
+            primitive_type: Some(ty),
+        }));
+    }
+    let mut result = aggregate_columns(metadata, config, &fields, true)?;
+    for (index, field) in fields.iter().enumerate() {
+        let Some(field) = field else { continue };
+        // Java compares UUIDs as two signed longs, Parquet as unsigned bytes.
+        // Only singleton ranges are safe for both readers.
+        if matches!(field.primitive_type, Some(PrimitiveType::Uuid))
+            && result.lower_bounds.get(&field.field_id) != result.upper_bounds.get(&field.field_id)
+        {
+            result.lower_bounds.remove(&field.field_id);
+            result.upper_bounds.remove(&field.field_id);
+        }
+        let mode = config.mode(field.field_id);
+        if matches!(field.primitive_type, Some(PrimitiveType::Variant))
+            && !field.repeated
+            && mode.has_bounds()
+            && let Some((lower, upper)) = variant::bounds(metadata, index, mode)
+        {
+            result.lower_bounds.insert(field.field_id, lower);
+            result.upper_bounds.insert(field.field_id, upper);
+        }
+    }
+    Ok(result)
+}
+
+// A cast that can fail or change nullability must not be bypassed by
+// metadata-only COUNT, MIN or MAX. Keep just the size for such imports.
+fn compatible_import_type(column: &ColumnDescriptor, ty: &PrimitiveType) -> bool {
+    use ConvertedType as C;
+    use PhysicalType as T;
+    use PrimitiveType as P;
+
+    let converted = column.converted_type();
+    let logical = column.logical_type_ref();
+    let plain = converted == C::NONE && logical.is_none();
+    match (column.physical_type(), ty) {
+        (T::BOOLEAN, P::Boolean) | (T::FLOAT, P::Float | P::Double) | (T::DOUBLE, P::Double) => {
+            plain
+        }
+        (T::INT32, P::Int | P::Long) => {
+            plain
+                || matches!(
+                    converted,
+                    C::INT_8 | C::INT_16 | C::INT_32 | C::UINT_8 | C::UINT_16
+                )
+        }
+        (T::INT64, P::Long) => plain || converted == C::INT_64,
+        (_, P::Decimal { precision, scale }) => {
+            converted == C::DECIMAL
+                && column.type_scale() == *scale as i32
+                && column.type_precision() <= *precision as i32
+        }
+        (T::INT32, P::Date) => converted == C::DATE,
+        (T::INT64, P::Time) => converted == C::TIME_MICROS,
+        (T::INT64, P::Timestamp | P::Timestamptz | P::TimestampNs | P::TimestamptzNs) => {
+            matches!(converted, C::TIMESTAMP_MILLIS | C::TIMESTAMP_MICROS)
+                || matches!(logical, Some(LogicalType::Timestamp(_)))
+        }
+        (T::BYTE_ARRAY, P::String) => converted == C::UTF8,
+        (T::BYTE_ARRAY, P::Binary) => plain || converted == C::UTF8,
+        (T::FIXED_LEN_BYTE_ARRAY, P::Fixed(width)) => {
+            plain && column.type_length() as u64 == *width
+        }
+        (T::FIXED_LEN_BYTE_ARRAY, P::Uuid) => {
+            column.type_length() == 16 && (plain || matches!(logical, Some(LogicalType::Uuid)))
+        }
+        _ => matches!(logical, Some(LogicalType::Unknown)),
+    }
+}
+
+fn timestamp_scale(column: &ColumnDescriptor, ty: &PrimitiveType) -> Option<i64> {
+    use PrimitiveType as P;
+    let nanos = match ty {
+        P::Timestamp | P::Timestamptz => false,
+        P::TimestampNs | P::TimestamptzNs => true,
+        _ => return None,
+    };
+    match column.converted_type() {
+        ConvertedType::TIMESTAMP_MILLIS => Some(if nanos { 1_000_000 } else { 1_000 }),
+        ConvertedType::TIMESTAMP_MICROS => Some(if nanos { 1_000 } else { 1 }),
+        _ if nanos
+            && matches!(column.logical_type_ref(), Some(LogicalType::Timestamp(t)) if t.unit == TimeUnit::NANOS) =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+fn imported_statistics_bounds(
+    statistics: &Statistics,
+    column: &ColumnDescriptor,
+    ty: &PrimitiveType,
+) -> (Option<Datum>, Option<Datum>) {
+    use PrimitiveType as P;
+
+    let (mut lower, mut upper) = match (statistics, ty) {
+        (
+            Statistics::Int64(stats),
+            P::Timestamp | P::Timestamptz | P::TimestampNs | P::TimestamptzNs,
+        ) => {
+            let Some(scale) = timestamp_scale(column, ty) else {
+                return (None, None);
+            };
+            typed_statistics_bounds(stats, ty, |v| {
+                v.checked_mul(scale).map(PrimitiveLiteral::Long)
+            })
+        }
+        (Statistics::Int32(stats), P::Long) => {
+            typed_statistics_bounds(stats, ty, |v| Some(PrimitiveLiteral::Long(i64::from(*v))))
+        }
+        (Statistics::Float(stats), P::Double) => typed_statistics_bounds(stats, ty, |v| {
+            (!v.is_nan()).then_some(PrimitiveLiteral::Double(OrderedFloat(f64::from(*v))))
+        }),
+        (Statistics::ByteArray(_) | Statistics::FixedLenByteArray(_), _) => {
+            // parquet-mr omits the optional exactness flags. Modern min_value
+            // and max_value remain conservative bounds without those flags.
+            if statistics.is_min_max_deprecated() {
+                return (None, None);
+            }
+            let bound =
+                |bytes: &[u8]| bytes_to_literal(bytes, ty).map(|v| Datum::new(ty.clone(), v));
+            (
+                statistics.min_bytes_opt().and_then(bound),
+                statistics.max_bytes_opt().and_then(bound),
+            )
+        }
+        _ => parquet_statistics_bounds(statistics, ty),
+    };
+    // Parquet writers may compare both signed zeros as equal. Enclose both
+    // when translating their extrema to Iceberg's total ordering.
+    for (bound, zero) in [(&mut lower, -0.0), (&mut upper, 0.0)] {
+        match bound.as_mut().map(|d| &mut d.literal) {
+            Some(PrimitiveLiteral::Float(v)) if v.0 == 0.0 => v.0 = zero as f32,
+            Some(PrimitiveLiteral::Double(v)) if v.0 == 0.0 => v.0 = zero,
+            _ => {}
+        }
+    }
+    (lower, upper)
+}
+
+fn aggregate_columns(
+    metadata: &ParquetMetaData,
+    metrics: &MetricsConfig,
+    metric_fields: &[Option<MetricColumnInfo<'_>>],
+    imported: bool,
+) -> Result<AggregatedMetadata, String> {
     let mut col_sizes: HashMap<i32, u64> = HashMap::new();
     let mut val_counts: HashMap<i32, u64> = HashMap::new();
     let mut null_counts: HashMap<i32, u64> = HashMap::new();
@@ -333,8 +565,8 @@ fn aggregate_from_parquet_metadata(
     let mut upper_bounds_unknown: HashSet<i32> = HashSet::new();
     let mut split_offsets: Vec<i64> = Vec::new();
 
-    for rg in row_groups {
-        if let Some(off) = rg.file_offset() {
+    for rg in metadata.row_groups() {
+        if !imported && let Some(off) = rg.file_offset() {
             split_offsets.push(off);
         }
         for (column_index, column) in rg.columns().iter().enumerate() {
@@ -346,11 +578,18 @@ fn aggregate_from_parquet_metadata(
             if mode == MetricsMode::None {
                 continue;
             }
-            *col_sizes.entry(field_id).or_insert(0) += column.compressed_size() as u64;
+            // The Variant metadata leaf alone does not represent the size of the column.
+            let variant_metadata =
+                imported && matches!(info.primitive_type, Some(PrimitiveType::Variant));
+            if !variant_metadata {
+                *col_sizes.entry(field_id).or_insert(0) += u64::try_from(column.compressed_size())
+                    .map_err(|_| format!("Negative Parquet column size for field {field_id}"))?;
+            }
             if !info.count_values {
                 continue;
             }
-            let num_values = column.num_values() as u64;
+            let num_values = u64::try_from(column.num_values())
+                .map_err(|_| format!("Negative Parquet value count for field {field_id}"))?;
             *val_counts.entry(field_id).or_insert(0) += num_values;
 
             let statistics = column.statistics();
@@ -374,7 +613,8 @@ fn aggregate_from_parquet_metadata(
             } else {
                 None
             };
-            if is_floating && !info.repeated && !nan_counts_unknown.contains(&field_id) {
+            if !imported && is_floating && !info.repeated && !nan_counts_unknown.contains(&field_id)
+            {
                 if let Some(nan_count) = row_group_nan_count {
                     *nan_counts.entry(field_id).or_insert(0) += nan_count;
                 } else {
@@ -384,7 +624,7 @@ fn aggregate_from_parquet_metadata(
                 }
             }
 
-            if !mode.has_bounds() {
+            if variant_metadata || !mode.has_bounds() {
                 continue;
             }
             let Some(primitive_type) = info.primitive_type else {
@@ -401,7 +641,17 @@ fn aggregate_from_parquet_metadata(
                 continue;
             }
             let (lower, upper) = statistics
-                .map(|statistics| parquet_statistics_bounds(statistics, primitive_type))
+                .map(|statistics| {
+                    if imported {
+                        imported_statistics_bounds(
+                            statistics,
+                            column.column_descr(),
+                            primitive_type,
+                        )
+                    } else {
+                        parquet_statistics_bounds(statistics, primitive_type)
+                    }
+                })
                 .unwrap_or((None, None));
             update_bound(
                 &mut lower_bounds,
@@ -658,6 +908,62 @@ mod tests {
 
         assert_eq!(lower, None);
         assert_eq!(upper, None);
+    }
+
+    #[test]
+    fn imported_bounds_enclose_signed_zeros() -> Result<(), Box<dyn std::error::Error>> {
+        use parquet::schema::parser::parse_message_type;
+        use parquet::schema::types::SchemaDescriptor;
+
+        let schema = SchemaDescriptor::new(
+            parse_message_type("message row { optional double value; }")?.into(),
+        );
+        let stats = Statistics::double(Some(0.0), Some(-0.0), None, Some(0), false);
+        let (lower, upper) =
+            imported_statistics_bounds(&stats, &schema.column(0), &PrimitiveType::Double);
+        let bits = |bound: Option<Datum>| match bound?.literal {
+            PrimitiveLiteral::Double(v) => Some(v.0.to_bits()),
+            _ => None,
+        };
+        assert_eq!(bits(lower), Some((-0.0_f64).to_bits()));
+        assert_eq!(bits(upper), Some(0.0_f64.to_bits()));
+        Ok(())
+    }
+
+    #[test]
+    fn imported_byte_bounds_do_not_require_exactness_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use parquet::schema::parser::parse_message_type;
+        use parquet::schema::types::SchemaDescriptor;
+
+        let schema = SchemaDescriptor::new(
+            parse_message_type("message row { optional binary label (UTF8); }")?.into(),
+        );
+        // parquet-rs decodes omitted parquet-mr exactness flags as false.
+        for deprecated in [false, true] {
+            let stats = Statistics::ByteArray(
+                ValueStatistics::new(
+                    Some(ByteArray::from("alpha")),
+                    Some(ByteArray::from("omega")),
+                    None,
+                    Some(0),
+                    deprecated,
+                )
+                .with_min_is_exact(false)
+                .with_max_is_exact(false),
+            );
+            let (lower, upper) =
+                imported_statistics_bounds(&stats, &schema.column(0), &PrimitiveType::String);
+            assert_eq!(
+                lower.map(|v| v.literal),
+                (!deprecated).then(|| PrimitiveLiteral::String("alpha".into()))
+            );
+            assert_eq!(
+                upper.map(|v| v.literal),
+                (!deprecated).then(|| PrimitiveLiteral::String("omega".into()))
+            );
+        }
+        Ok(())
     }
 
     #[test]

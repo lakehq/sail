@@ -252,7 +252,7 @@ impl OverwriteFilter {
         file: &DataFile,
         spec: Option<&PartitionSpec>,
     ) -> bool {
-        self.predicate.file(file, spec).may_match()
+        self.predicate.raw_file_may_match(file, spec, false)
     }
 
     pub(crate) fn may_match_delete_file(
@@ -862,7 +862,9 @@ async fn validate_deleted_data_files_for_filter(
                         .get(&entry.data_file.partition_spec_id)
                         .copied();
                     let matches = match conflict_detection_filter {
-                        Some(predicate) => predicate.file(&entry.data_file, spec).may_match(),
+                        Some(predicate) => {
+                            predicate.raw_file_may_match(&entry.data_file, spec, false)
+                        }
                         None => true,
                     };
                     if matches {
@@ -914,7 +916,9 @@ async fn validate_deleted_data_files_for_filter(
                             .get(&entry.data_file.partition_spec_id)
                             .copied();
                         let matches = match conflict_detection_filter {
-                            Some(predicate) => predicate.file(&entry.data_file, spec).may_match(),
+                            Some(predicate) => {
+                                predicate.raw_file_may_match(&entry.data_file, spec, false)
+                            }
                             None => true,
                         };
                         if matches {
@@ -1277,7 +1281,7 @@ pub(crate) async fn validate_added_data_files(
                         let spec = partition_specs
                             .get(&entry.data_file.partition_spec_id)
                             .copied();
-                        filter.file(&entry.data_file, spec).may_match()
+                        filter.raw_file_may_match(&entry.data_file, spec, false)
                     }
                     None => true,
                 };
@@ -2757,6 +2761,20 @@ mod tests {
     fn id_eq_predicate(value: i64) -> Predicate {
         use datafusion_expr::{col, lit};
         Predicate::new(&test_schema(), &col("id").eq(lit(value)))
+    }
+
+    #[test]
+    fn imported_bounds_cannot_rule_out_conflicts_without_a_verified_mapping() {
+        let url = Url::parse("memory:///table/").expect("table url");
+        let mut file = make_data_file_with_id_bounds(&url, "old.parquet", Some("x"), true, 40, 40);
+        file.column_sizes.insert(1, 64);
+        let spec = partitioned_spec();
+        let id = id_eq_predicate(41);
+        assert!(!id.raw_file_may_match(&file, Some(&spec), true));
+        assert!(OverwriteFilter::new(id).may_match_data_file(&file, Some(&spec)));
+        assert!(
+            !OverwriteFilter::new(part_eq_predicate("y")).may_match_data_file(&file, Some(&spec))
+        );
     }
 
     #[test]

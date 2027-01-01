@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import struct
 import time
 import uuid
@@ -784,6 +785,61 @@ def test_iceberg_unpartitioned_equality_delete_filters_matching_rows_and_records
             _drop_table(spark, name)
     finally:
         catalog.drop_table(identifier)
+
+
+@pytest.mark.parametrize("operation", ["rewrite-all", "remove-dangling-deletes", "changelog"])
+def test_add_files_metrics_do_not_hide_equality_deletes_after_remapping(spark, tmp_path, operation):
+    source = tmp_path / "source.parquet"
+    pq.write_table(pa.table({"old": [40, 40], "next": [99, 88], "b": [1, 2]}), source)
+    path = tmp_path / "target"
+
+    def mapping(name):
+        return json.dumps([{"field-id": 1, "names": ["a", name]}, {"field-id": 2, "names": ["b"]}])
+
+    initial, updated = mapping("old"), mapping("next")
+    spark.sql(
+        f"CREATE TABLE imported_keys (a BIGINT, b BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('format-version'='2', 'schema.name-mapping.default'='{initial}')"
+    )
+    try:
+        spark.sql(f"CALL system.add_files('imported_keys', 'parquet.`{escape_sql_string_literal(str(source))}`')")
+        spark.sql(f"ALTER TABLE imported_keys SET TBLPROPERTIES ('schema.name-mapping.default'='{updated}')")
+        table = StaticTable.from_metadata(
+            _latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties()
+        )
+        bounds = {1: struct.pack("<q", 99)}
+        _append_equality_delete_snapshot(
+            table,
+            pa.table({"a": [99]}),
+            [1],
+            metrics={
+                "lower_bounds": bounds,
+                "upper_bounds": bounds,
+                "null_value_counts": {1: 0},
+                "value_counts": {1: 1},
+            },
+        )
+        # Publish the external delete under the filesystem catalog's versioned name.
+        metadata = _latest_metadata_path(path)
+        version = _metadata_file_version(metadata)
+        metadata.rename(metadata.with_name(f"v{version}.metadata.json"))
+        (metadata.parent / "version-hint.text").write_text(str(version))
+
+        assert spark.sql("SELECT * FROM imported_keys").collect() == [(88, 2)]
+        if operation == "changelog":
+            start = _find_latest_metadata(path)["current-snapshot-id"]
+            spark.sql("DELETE FROM imported_keys WHERE b = 2")
+            spark.sql(
+                f"CALL system.create_changelog_view(table => 'imported_keys', options => map('start-snapshot-id','{start}'))"
+            )
+            assert spark.sql("SELECT a, b, _change_type FROM imported_keys_changes").collect() == [(88, 2, "DELETE")]
+        else:
+            spark.sql(f"CALL system.rewrite_data_files('imported_keys', options => map('{operation}', 'true'))")
+            assert spark.sql("SELECT * FROM imported_keys").collect() == [(88, 2)]
+    finally:
+        if operation == "changelog":
+            spark.catalog.dropTempView("imported_keys_changes")
+        spark.sql("DROP TABLE IF EXISTS imported_keys")
 
 
 def test_iceberg_equality_delete_binds_columns_by_field_id_after_rename(spark, tmp_path):

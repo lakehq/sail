@@ -274,13 +274,9 @@ pub(super) async fn plan_rewrite_data_files(
     )
     .await?;
     let name_mapping = metadata
-        .properties
-        .get(crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING)
-        .map(|mapping| serde_json::from_str(mapping))
-        .transpose()
-        .map_err(|error| {
-            datafusion_common::plan_datafusion_err!("Invalid Iceberg name mapping: {error}")
-        })?;
+        .name_mapping()
+        .map_err(datafusion_common::DataFusionError::Plan)?;
+    let trusted_imports = crate::spec::TrustedImports::new(metadata, name_mapping.as_ref())?;
     let preserve_lineage = metadata.format_version == FormatVersion::V3;
     let mut base_arrow_schema = iceberg_schema_to_arrow(current_schema)?;
     if let Some(mapping) = &name_mapping {
@@ -319,6 +315,7 @@ pub(super) async fn plan_rewrite_data_files(
             let specs_by_id = &specs_by_id;
             let delete_index = &delete_index;
             let name_mapping = &name_mapping;
+            let trusted_imports = &trusted_imports;
             let base_arrow_schema = &base_arrow_schema;
             let rewrite_options = &rewrite_options;
             async move {
@@ -326,10 +323,15 @@ pub(super) async fn plan_rewrite_data_files(
                     .await?
                     .into_iter()
                     .filter(|entry| selection.matches(entry))
-                    .filter_map(|entry| {
+                    .filter_map(|mut entry| {
                         if entry.data_file.content != DataContentType::Data {
                             return None;
                         }
+                        trusted_imports.discard_unverified_metrics(
+                            &mut entry.data_file,
+                            entry.snapshot_id,
+                            Some(current_schema),
+                        );
                         if let Some(pred) = predicate {
                             let spec = specs_by_id.get(&entry.data_file.partition_spec_id).copied();
                             if !pred.file(&entry.data_file, spec).may_match() {

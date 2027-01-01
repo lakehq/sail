@@ -1322,7 +1322,8 @@ const STRUCT_FIELD_ID_METADATA_KEYS: [&str; 3] = [
     "parquet.field.id",
 ];
 
-fn struct_field_id(field: &Field) -> Option<&str> {
+/// Field identity used by schema evolution in field-ID matching mode.
+pub fn struct_field_id(field: &Field) -> Option<&str> {
     STRUCT_FIELD_ID_METADATA_KEYS
         .iter()
         .find_map(|key| field.metadata().get(key).map(String::as_str))
