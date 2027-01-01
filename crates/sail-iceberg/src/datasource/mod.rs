@@ -9,6 +9,7 @@ pub(crate) mod partition_defaults;
 pub(crate) mod predicate;
 pub mod pruning;
 pub mod scan;
+pub(crate) mod splits;
 pub mod type_converter;
 
 pub use scan::*;

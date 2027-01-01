@@ -88,6 +88,37 @@ WHERE event_time >= TIMESTAMP '2025-01-02 00:00:00'
   AND event_time < TIMESTAMP '2025-01-03 00:00:00';
 ```
 
+## File Layout and Scan Planning
+
+For the `events` table above, distribute new files across hash prefixes, add a Parquet Bloom filter for lookups by `id`, and target 64 MiB per scan task.
+
+```sql
+ALTER TABLE events SET TBLPROPERTIES (
+  'write.object-storage.enabled' = 'true',
+  'write.object-storage.partitioned-paths' = 'false',
+  'write.parquet.bloom-filter-enabled.column.id' = 'true',
+  'write.parquet.bloom-filter-ndv.column.id' = '100000',
+  'write.parquet.bloom-filter-fpp.column.id' = '0.01',
+  'write.parquet.compression-codec.column.message' = 'zstd',
+  'read.split.target-size' = '67108864',
+  'read.split.adaptive-size.enabled' = 'true'
+);
+```
+
+Setting `write.object-storage.partitioned-paths` to `false` omits partition directories. Iceberg still records each partition in its manifests. Existing files keep their paths and encoding.
+
+Use `write.data.path` for a custom storage root. In object storage mode, Sail also accepts the legacy `write.object-storage.path` after `write.data.path` and before `write.folder-storage.path`. Iceberg 1.12.0 on Spark rejects the legacy properties on write, so migrate them before sharing a writable table with Spark.
+
+Size the filter using the expected number of distinct values per row group and the desired false positive probability. `write.parquet.bloom-filter-max-bytes` caps the filter bitset at 1 MiB by default. For nested fields, use the full Iceberg path, for example `write.parquet.stats-enabled.column.payload.id`. Some readers distinguish signed zeros when filtering floating-point values. To preserve SQL equality, Sail skips Bloom filter pruning on these columns and omits their Bloom filters and dictionary encoding on write, even when explicitly enabled.
+
+With split planning configured, Sail groups small files and splits Parquet files at row group boundaries. When manifest offsets match the row groups, Sail charges the open cost for each split before combining adjacent ranges assigned to the same task. Adaptive sizing can lower the target to use available parallelism. Files with applicable deletes stay whole to preserve row positions. Use `read.split.open-file-cost` to set a minimum weight per split, `read.split.planning-lookback` to limit the number of groups considered, and `read.split.metadata-target-size` to size manifest entry scans.
+
+For a single read, set `split-size`, `file-open-cost`, or `lookback` on the DataFrame reader. An explicit `split-size` overrides adaptive sizing.
+
+```python
+df = spark.read.format("iceberg").option("split-size", "33554432").load("file:///tmp/sail/events")
+```
+
 ## Partition Evolution and Write Ordering
 
 Change the partition spec for future writes without rewriting existing files:

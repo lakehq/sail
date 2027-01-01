@@ -31,7 +31,11 @@ pub(crate) fn build_partition_dir(
     }
     let mut segs = Vec::new();
     for (i, field) in spec.fields.iter().enumerate() {
-        if field.transform == crate::spec::Transform::Void {
+        // A historical spec can reference a column that has since been dropped.
+        // Null partition values have a type-independent directory name.
+        if field.transform == crate::spec::Transform::Void
+            || matches!(values.get(i), Some(None | Some(Literal::Null)))
+        {
             segs.push(format!(
                 "{}=null",
                 encode_partition_path_component(&field.name)

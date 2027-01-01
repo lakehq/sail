@@ -35,6 +35,7 @@ use url::Url;
 
 use crate::io::StoreContext;
 use crate::operations::write::config::WriterConfig;
+use crate::operations::write::file_writer::location_generator::DataLocation;
 use crate::operations::write::metrics::MetricsConfig;
 use crate::operations::write::table_writer::IcebergTableWriter;
 use crate::physical_plan::action_schema::{
@@ -66,6 +67,7 @@ pub struct IcebergWriterExec {
     row_level_mode: Option<RowLevelWriteMode>,
     distribution_keys: Option<Vec<Arc<dyn PhysicalExpr>>>,
     sort_order: Option<LexOrdering>,
+    data_location: DataLocation,
     parquet_properties: WriterProperties,
     target_file_size_bytes: u64,
     delete_granularity: Option<PositionDeleteGranularity>,
@@ -99,7 +101,13 @@ impl IcebergWriterExec {
             .as_ref()
             .map(|base| base.properties.clone())
             .unwrap_or_else(|| options.table_properties.iter().cloned().collect());
-        let parquet_properties = options.parquet_properties(&properties)?;
+        let data_location =
+            DataLocation::new(write_context.data_location()?, &table_url, &properties);
+        let parquet_properties = super::writer_options::apply_column_properties(
+            options.parquet_properties(&properties)?,
+            &properties,
+            &write_context.writer_schema,
+        )?;
         let target_file_size_bytes = options.target_file_size(&properties)?;
         options.validate_explicit_delete_options()?;
         let target_delete_file_size_bytes = options
@@ -123,6 +131,7 @@ impl IcebergWriterExec {
             row_level_mode: None,
             distribution_keys: None,
             sort_order,
+            data_location,
             parquet_properties,
             target_file_size_bytes,
             delete_granularity: None,
@@ -559,6 +568,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 .is_ok();
         let options = self.options.clone();
         let write_context = self.write_context.clone();
+        let data_location = self.data_location.clone();
         let parquet_properties = self.parquet_properties.clone();
         let target_file_size_bytes = self.target_file_size_bytes;
         let delete_granularity = self.delete_granularity;
@@ -587,7 +597,6 @@ impl ExecutionPlan for IcebergWriterExec {
                 | PhysicalSinkMode::OverwritePartitions => {}
             }
 
-            let data_location = write_context.data_location()?;
             let preserve_lineage = (row_level_mode.is_some() || write_context.rewrite_lineage)
                 && write_context
                     .base_table
@@ -620,8 +629,8 @@ impl ExecutionPlan for IcebergWriterExec {
                 metrics,
             };
 
-            let data_object_store = get_object_store_from_context(&context, &data_location)?;
-            let writer_root = crate::utils::url_to_object_path(&data_location)
+            let data_object_store = get_object_store_from_context(&context, &data_location.url)?;
+            let writer_root = crate::utils::url_to_object_path(&data_location.url)
                 .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             let (stats_accumulator, write_statistics_min_rows) = if row_level_mode.is_none()
                 && let Some(stats_plan) = write_context.collect_on_write.as_ref()
@@ -647,8 +656,9 @@ impl ExecutionPlan for IcebergWriterExec {
                 writer_root,
                 writer_config,
                 spec_id_val,
-                data_location.clone(),
+                data_location.url.clone(),
             )
+            .with_data_layout(data_location.layout.clone())
             .with_stats_accumulator(stats_accumulator);
 
             let mut position_deletes = if writes_position_deletes {
@@ -791,7 +801,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 .map(PositionDeleteAccumulator::referenced_data_file_paths)
                 .unwrap_or_default();
             let delete_files = if let Some(position_deletes) = position_deletes {
-                let data_store_ctx = StoreContext::new(data_object_store, &data_location)?;
+                let data_store_ctx = StoreContext::new(data_object_store, &data_location.url)?;
                 if base_table_context.is_some_and(|base| base.format_version == FormatVersion::V3) {
                     let table_store = StoreContext::new(
                         get_object_store_from_context(&context, &table_url)?,
@@ -812,7 +822,14 @@ impl ExecutionPlan for IcebergWriterExec {
                         .await?
                 } else {
                     position_deletes
-                        .finish(&data_store_ctx, &data_location)
+                        .finish(
+                            &data_store_ctx,
+                            &data_location,
+                            base_table_context
+                                .map(|base| base.partition_specs.as_slice())
+                                .unwrap_or_default(),
+                            &write_context.writer_schema,
+                        )
                         .await?
                 }
             } else {

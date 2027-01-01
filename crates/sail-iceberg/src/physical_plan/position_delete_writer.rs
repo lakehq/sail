@@ -12,10 +12,12 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
+#[cfg(test)]
 use url::Url;
 
 use crate::io::StoreContext;
 use crate::operations::write::arrow_parquet::ArrowParquetWriter;
+use crate::operations::write::file_writer::location_generator::DataLocation;
 use crate::physical_plan::delete_writer_common;
 use crate::physical_plan::write_context::IcebergBaseWriteContext;
 use crate::physical_plan::writer_options::PositionDeleteGranularity;
@@ -201,7 +203,7 @@ impl PositionDeleteAccumulator {
         self,
         table_store: &StoreContext,
         data_store: &StoreContext,
-        data_url: &Url,
+        data_url: &DataLocation,
         metadata_size_hint: Option<usize>,
     ) -> Result<Vec<DataFile>> {
         if self.rows_by_group.is_empty() {
@@ -261,13 +263,29 @@ impl PositionDeleteAccumulator {
     pub(crate) async fn finish(
         self,
         data_store_ctx: &StoreContext,
-        data_url: &Url,
+        data_url: &DataLocation,
+        specs: &[crate::spec::PartitionSpec],
+        schema: &crate::spec::Schema,
     ) -> Result<Vec<DataFile>> {
         let mut delete_files = Vec::with_capacity(self.rows_by_group.len());
         for rows in self.rows_by_group.into_values() {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.spec_id() == rows.target.partition_spec_id)
+                .ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "Unknown delete partition spec {}",
+                        rows.target.partition_spec_id
+                    ))
+                })?;
+            let partition_dir =
+                data_url
+                    .layout
+                    .delete_partition_dir(spec, schema, &rows.target.partition)?;
             let written = write_rolling_position_delete_files(
                 data_store_ctx,
                 data_url,
+                &partition_dir,
                 &rows.target,
                 rows.positions_by_file,
                 self.granularity,
@@ -327,7 +345,8 @@ const POSITION_DELETE_POS_ID: &str = "2147483545";
 
 async fn write_rolling_position_delete_files(
     data_store_ctx: &StoreContext,
-    data_url: &Url,
+    data_url: &DataLocation,
+    partition_dir: &str,
     target: &PositionDeleteTarget,
     positions_by_file: BTreeMap<String, RoaringTreemap>,
     granularity: PositionDeleteGranularity,
@@ -396,6 +415,7 @@ async fn write_rolling_position_delete_files(
                         finish_position_delete_file(
                             data_store_ctx,
                             data_url,
+                            partition_dir,
                             target,
                             writer,
                             Some(file_path.as_str()),
@@ -506,6 +526,7 @@ async fn write_rolling_position_delete_files(
                     finish_position_delete_file(
                         data_store_ctx,
                         data_url,
+                        partition_dir,
                         target,
                         writer,
                         None,
@@ -522,7 +543,8 @@ async fn write_rolling_position_delete_files(
 
 async fn finish_position_delete_file(
     data_store_ctx: &StoreContext,
-    data_url: &Url,
+    data_url: &DataLocation,
+    partition_dir: &str,
     target: &PositionDeleteTarget,
     writer: ArrowParquetWriter,
     referenced_data_file: Option<&str>,
@@ -531,7 +553,10 @@ async fn finish_position_delete_file(
     let mut delete_file = delete_writer_common::write_delete_parquet_file(
         data_store_ctx,
         data_url,
-        "delete",
+        data_url.layout.relative_path(
+            partition_dir,
+            crate::physical_plan::write_location::parquet_file_name("delete"),
+        ),
         writer,
         target.partition_spec_id,
         target.partition.clone(),
@@ -615,7 +640,7 @@ mod tests {
             let path = "file:///table/data/source.parquet";
             let previous = crate::io::deletion_vector::write_deletion_vectors(
                 &store,
-                &url,
+                &url.clone().into(),
                 vec![crate::io::deletion_vector::DeletionVector {
                     referenced_data_file: path.to_string(),
                     partition_spec_id: 0,
@@ -678,7 +703,7 @@ mod tests {
                 .add_batch(&base, &batch, "file", "pos")
                 .expect("positions");
             let files = accumulator
-                .finish_deletion_vectors(&store, &store, &url, None)
+                .finish_deletion_vectors(&store, &store, &url.clone().into(), None)
                 .await
                 .expect("DV without manifests");
             assert_eq!(files.len(), 1);
@@ -788,7 +813,7 @@ mod tests {
             )?;
             accumulator.add_batch(&base, &batch, "file", "pos")?;
             let files = accumulator
-                .finish_deletion_vectors(&table_store, &data_store, &url, Some(hint))
+                .finish_deletion_vectors(&table_store, &data_store, &url.clone().into(), Some(hint))
                 .await?;
             assert_eq!(files.len(), 1);
             let positions = load_deleted_positions(
@@ -874,7 +899,14 @@ mod tests {
             DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES,
         )?;
         acc.add_batch(&base_partition, &batch, "file", "pos")?;
-        let files = acc.finish(&store, &url).await?;
+        let files = acc
+            .finish(
+                &store,
+                &url.clone().into(),
+                &base_partition.partition_specs,
+                &crate::spec::Schema::builder().build()?,
+            )
+            .await?;
         assert_eq!(files.len(), 2);
 
         let file_a = files
@@ -951,7 +983,14 @@ mod tests {
             DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES,
         )?;
         acc_file.add_batch(&base_partition, &batch, "file", "pos")?;
-        let per_file = acc_file.finish(&store, &url).await?;
+        let per_file = acc_file
+            .finish(
+                &store,
+                &url.clone().into(),
+                &base_partition.partition_specs,
+                &crate::spec::Schema::builder().build()?,
+            )
+            .await?;
         assert_eq!(per_file.len(), 3);
         let referenced: Vec<_> = per_file
             .iter()
@@ -1051,7 +1090,14 @@ mod tests {
         let mut acc_partition =
             PositionDeleteAccumulator::try_new(&base, PositionDeleteGranularity::Partition, 512)?;
         acc_partition.add_batch(&base, &batch, "file", "pos")?;
-        let part_files = acc_partition.finish(&store, &url).await?;
+        let part_files = acc_partition
+            .finish(
+                &store,
+                &url.clone().into(),
+                &base.partition_specs,
+                &crate::spec::Schema::builder().build()?,
+            )
+            .await?;
         assert!(
             part_files.len() > 2,
             "expected multiple rolled partition delete files, got {}",
@@ -1079,7 +1125,14 @@ mod tests {
         let mut acc_file =
             PositionDeleteAccumulator::try_new(&base, PositionDeleteGranularity::File, 512)?;
         acc_file.add_batch(&base, &batch, "file", "pos")?;
-        let file_scoped = acc_file.finish(&store, &url).await?;
+        let file_scoped = acc_file
+            .finish(
+                &store,
+                &url.clone().into(),
+                &base.partition_specs,
+                &crate::spec::Schema::builder().build()?,
+            )
+            .await?;
         let f1_files: Vec<_> = file_scoped
             .iter()
             .filter(|f| f.referenced_data_file.as_deref() == Some(f1))
@@ -1182,7 +1235,7 @@ mod tests {
             PositionDeleteAccumulator::try_new(&base, PositionDeleteGranularity::Partition, 1)?;
         acc.add_batch(&base, &batch, "file", "pos")?;
         let files = acc
-            .finish_deletion_vectors(&store, &store, &url, None)
+            .finish_deletion_vectors(&store, &store, &url.clone().into(), None)
             .await?;
         assert_eq!(files.len(), 2);
         assert_ne!(files[0].file_path, files[1].file_path);

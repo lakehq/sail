@@ -244,7 +244,7 @@ fn year_month_from_days(days: i32) -> (i32, i32) {
 // ==== Helpers for bucket transform (Murmur3) ====
 #[inline]
 #[expect(clippy::unwrap_used)]
-fn hash_bytes(v: &[u8]) -> i32 {
+pub(crate) fn hash_bytes(v: &[u8]) -> i32 {
     let mut rdr = v;
     murmur3::murmur3_32(&mut rdr, 0).unwrap() as i32
 }

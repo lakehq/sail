@@ -293,7 +293,9 @@ impl ScanByDataFilesState {
             )),
         );
         let source = with_parquet_options(ParquetSource::new(table_schema), parquet_options)
-            .with_parquet_file_reader_factory(reader);
+            .with_parquet_file_reader_factory(crate::datasource::parquet::iceberg_reader(
+                &schema, reader,
+            ));
         let config = FileScanConfigBuilder::new(object_store_url, Arc::new(source))
             .with_file_groups(vec![FileGroup::from(vec![partitioned])])
             .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)))
@@ -588,7 +590,10 @@ impl ScanByDataFilesState {
         );
         let mut parquet_source =
             with_parquet_options(ParquetSource::new(Arc::clone(file_schema)), parquet_options)
-                .with_parquet_file_reader_factory(reader_factory);
+                .with_parquet_file_reader_factory(crate::datasource::parquet::iceberg_reader(
+                    file_schema,
+                    reader_factory,
+                ));
         if let Some(predicate) = predicate {
             parquet_source = parquet_source.with_predicate(predicate.clone());
         }

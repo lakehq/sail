@@ -8,6 +8,7 @@ from urllib.request import url2pathname
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pandas.testing import assert_frame_equal
 from pyiceberg.avro.file import AvroFile
@@ -16,7 +17,7 @@ from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import StaticTable
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import BucketTransform, IdentityTransform
 from pyiceberg.types import DoubleType, LongType, NestedField, StringType
 
 from pysail.testing._dev.spark.steps.iceberg import (
@@ -328,7 +329,8 @@ def test_iceberg_io_create_table_materializes_empty_metadata(spark, tmp_path, di
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
-def test_iceberg_merge_honors_external_write_data_path(spark, tmp_path):
+@pytest.mark.parametrize("hashed", [False, True])
+def test_iceberg_merge_honors_external_write_data_path(spark, tmp_path, hashed):
     table_path = tmp_path / "iceberg_external_write_path"
     external_data_path = tmp_path / "external_data"
     table_name = "iceberg_external_write_path_test"
@@ -343,6 +345,7 @@ def test_iceberg_merge_honors_external_write_data_path(spark, tmp_path):
             TBLPROPERTIES (
               'format-version' = '2',
               'write.merge.mode' = 'merge-on-read',
+              'write.object-storage.enabled' = '{str(hashed).lower()}',
               'write.data.path' = '{escape_sql_string_literal(external_data_path.as_uri())}'
             )
             """
@@ -365,6 +368,20 @@ def test_iceberg_merge_honors_external_write_data_path(spark, tmp_path):
         external_files = list(external_data_path.rglob("*.parquet"))
         assert any(path.name.startswith("part-") for path in external_files)
         assert any(path.name.startswith("delete-") for path in external_files)
+        if hashed:
+            bucket = BucketTransform(1 << 20).transform(StringType())
+            for file in external_files:
+                bits = f"{bucket(file.name):020b}"
+                assert file.parent.relative_to(external_data_path).parts == (
+                    bits[:4],
+                    bits[4:8],
+                    bits[8:12],
+                    bits[12:],
+                    tmp_path.name,
+                    table_path.name,
+                )
+        else:
+            assert all(file.parent == external_data_path for file in external_files)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
@@ -728,3 +745,214 @@ def test_iceberg_read_ignores_stale_version_hint(spark, tmp_path):
         assert [(row.id, row.value) for row in rows] == [(1, "first"), (2, "second")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+@pytest.mark.parametrize("partitioned", [True, False])
+def test_iceberg_object_storage_paths_and_column_properties(spark, tmp_path, partitioned):
+    path = tmp_path / "hashed"
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE hashed_files (id BIGINT, payload STRUCT<n: INT>, v DOUBLE, p INT)
+            USING iceberg PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES (
+              'format-version' = '2',
+              'write.object-storage.enabled' = 'true',
+              'write.object-storage.partitioned-paths' = '{str(partitioned).lower()}',
+              'write.parquet.bloom-filter-enabled.column.id' = 'true',
+              'write.parquet.bloom-filter-ndv.column.id' = '32',
+              'write.parquet.bloom-filter-fpp.column.id' = '0.001',
+              'write.parquet.stats-enabled.column.payload.n' = 'false',
+              'write.parquet.compression-codec.column.payload.n' = 'gzip',
+              'write.parquet.compression-level.column.payload.n' = '2',
+              'write.parquet.dict-encoding-enabled.column.payload.n' = 'false'
+            )
+            """
+        )
+        spark.sql(
+            "INSERT INTO hashed_files VALUES (1, named_struct('n', 2), -0.0D, 3), (4, named_struct('n', 5), 1.0D, 6)"
+        )
+        table = StaticTable.from_metadata(path.as_uri(), properties=pyiceberg_file_io_properties())
+        files = {
+            Path(metadata_file_path(task.file.file_path)): task.file.partition[0] for task in table.scan().plan_files()
+        }
+        assert set(files) == set((path / "data").rglob("*.parquet"))
+        assert set(files.values()) == {3, 6}
+        bucket = BucketTransform(1 << 20).transform(StringType())
+        for file, partition in files.items():
+            name = f"p={partition}/{file.name}" if partitioned else file.name.split("-", 1)[1]
+            bits = f"{bucket(name):020b}"
+            prefix = f"{bits[:4]}/{bits[4:8]}/{bits[8:12]}/{bits[12:]}"
+            assert file.relative_to(path / "data").as_posix() == prefix + ("/" if partitioned else "-") + name
+            group = pq.ParquetFile(file).metadata.row_group(0)
+            assert group.column(0).is_stats_set
+            assert not group.column(1).is_stats_set
+            assert group.column(1).compression == "GZIP"
+            assert not group.column(1).has_dictionary_page
+            assert not group.column(2).has_dictionary_page
+        assert [r.id for r in spark.table("hashed_files").where("v = 0.0D").collect()] == [1]
+        assert sorted(table.scan().to_arrow()["id"].to_pylist()) == [1, 4]
+        assert [r.id for r in spark.read.format("iceberg").load(str(path)).where("p = 6 AND id = 4").collect()] == [4]
+        spark.sql("ALTER TABLE hashed_files RENAME COLUMN id TO renamed")
+        properties = latest_iceberg_metadata(path)["properties"]
+        for key, value in [("enabled", "true"), ("ndv", "32"), ("fpp", "0.001")]:
+            prefix = f"write.parquet.bloom-filter-{key}.column."
+            assert properties[prefix + "renamed"] == value
+            assert prefix + "id" not in properties
+    finally:
+        spark.sql("DROP TABLE IF EXISTS hashed_files")
+
+
+def test_iceberg_read_splits_preserve_rows_and_honor_options(spark, sql_catalog, tmp_path):
+    table = sql_catalog.create_table(
+        "default.splits",
+        schema=Schema(NestedField(1, "id", LongType())),
+        properties={"read.split.target-size": "1", "read.split.open-file-cost": "0"},
+    )
+    paths = [tmp_path / f"groups-{i}.parquet" for i in range(2)]
+    for start, path in zip([0, 6], paths, strict=True):
+        pq.write_table(pa.table({"id": range(start, start + 6)}), path, row_group_size=3)
+    table.add_files([path.as_uri() for path in paths])
+
+    def read(**options):
+        frame = spark.read.format("iceberg").options(**options).load(table.location())
+        rows = frame.selectExpr("id", "spark_partition_id() AS pid").collect()
+        assert sorted(r.id for r in rows) == list(range(12))
+        return len({r.pid for r in rows})
+
+    assert read() == 4
+    assert read(splitSize="1048576", fileOpenCost="0") == 1
+    # The two files each advertise two row-group offsets. Open cost applies
+    # before adjacent ranges assigned to the same task are combined.
+    assert read(splitSize="1048576", fileOpenCost="524288") == 2
+    assert read(splitSize="1048576", fileOpenCost="1048576") == 4
+    assert read(**{"split-size": "1", "splitSize": "1048576"}) == 4
+    spark.conf.set("spark.sql.iceberg.read.splitSize", "1048576")
+    try:
+        assert read() == 1
+        spark.conf.set("spark.sql.iceberg.read.split-size", "1")
+        assert read() == 4
+    finally:
+        spark.conf.unset("spark.sql.iceberg.read.split-size")
+        spark.conf.unset("spark.sql.iceberg.read.splitSize")
+    spark.conf.set("spark.sql.iceberg.read.split-size", "1048576")
+    try:
+        assert read() == 1
+        assert read(**{"split-size": "1"}) == 4
+    finally:
+        spark.conf.unset("spark.sql.iceberg.read.split-size")
+    assert read(**{"split-size": "1048576", "file-open-cost": "0", "lookback": "1"}) == 1
+    for key in ["split-size", "lookback"]:
+        with pytest.raises(Exception, match="must be a positive"):
+            read(**{key: "0"})
+
+
+def test_iceberg_object_storage_path_precedes_legacy_folder(spark, tmp_path):
+    table = tmp_path / "table"
+    objects = tmp_path / "objects"
+    folder = tmp_path / "legacy"
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE hashed_ctas USING iceberg LOCATION '{table.as_uri()}'
+            TBLPROPERTIES (
+              'write.object-storage.enabled' = 'true',
+              'write.object-storage.path' = '{objects.as_uri()}',
+              'write.folder-storage.path' = '{folder.as_uri()}'
+            ) AS SELECT 1L AS id
+            """
+        )
+        spark.sql("INSERT INTO hashed_ctas VALUES (2)")
+        assert sorted(r.id for r in spark.table("hashed_ctas").collect()) == [1, 2]
+        assert len(list(objects.rglob("*.parquet"))) == 2
+        assert not list(folder.rglob("*.parquet"))
+    finally:
+        spark.sql("DROP TABLE IF EXISTS hashed_ctas")
+
+
+def test_iceberg_parquet_properties_follow_nested_collection_field_ids(spark, tmp_path):
+    path = tmp_path / "nested"
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE nested_columns (xs ARRAY<STRUCT<f:INT>>, m MAP<STRING,ARRAY<INT>>)
+            USING iceberg LOCATION '{path.as_uri()}'
+            TBLPROPERTIES (
+              'write.parquet.compression-codec.column.xs.element.f' = 'gzip',
+              'write.parquet.stats-enabled.column.xs.element.f' = 'false',
+              'write.parquet.stats-enabled.column.m.value.element' = 'false'
+            )
+            """
+        )
+        spark.sql("INSERT INTO nested_columns VALUES (array(named_struct('f', 3)), map('a', array(2)))")
+        spark.sql("ALTER TABLE nested_columns RENAME COLUMN xs TO items")
+        spark.sql("INSERT INTO nested_columns VALUES (array(named_struct('f', 4)), map('b', array(5)))")
+        files = list((path / "data").rglob("*.parquet"))
+        assert len(files) == 2
+        for file in files:
+            group = pq.ParquetFile(file).metadata.row_group(0)
+            assert group.column(0).compression == "GZIP"
+            assert not group.column(0).is_stats_set
+            assert group.column(1).is_stats_set
+            assert not group.column(2).is_stats_set
+        assert sorted(r.items[0].f for r in spark.table("nested_columns").collect()) == [3, 4]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS nested_columns")
+
+
+@pytest.mark.parametrize("partitioned", [True, False])
+def test_iceberg_hashed_position_deletes_retain_layout_on_rewrite(spark, tmp_path, partitioned):
+    path = tmp_path / "deletes"
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE hashed_deletes (id BIGINT, p STRING)
+            USING iceberg PARTITIONED BY (p) LOCATION '{path.as_uri()}'
+            TBLPROPERTIES (
+              'format-version' = '2',
+              'write.delete.mode' = 'merge-on-read',
+              'write.object-storage.enabled' = 'true',
+              'write.object-storage.partitioned-paths' = '{str(partitioned).lower()}'
+            )
+            """
+        )
+        spark.sql("INSERT INTO hashed_deletes VALUES (1, 'a/b #*'), (2, 'a/b #*')")
+        spark.sql("DELETE FROM hashed_deletes WHERE id = 1")
+        rewritten = spark.sql(
+            "CALL system.rewrite_position_delete_files(table => 'hashed_deletes', options => map('rewrite-all', 'true'))"
+        ).first()
+        assert (rewritten.rewritten_delete_files_count, rewritten.added_delete_files_count) == (1, 1)
+        assert [r.id for r in spark.table("hashed_deletes").collect()] == [2]
+        deletes = list((path / "data").rglob("*delete-*.parquet"))
+        assert len(deletes) == 2
+        bucket = BucketTransform(1 << 20).transform(StringType())
+        for file in deletes:
+            name = f"p=a%2Fb+%23*/{file.name}" if partitioned else file.name.split("-", 1)[1]
+            bits = f"{bucket(name):020b}"
+            prefix = f"{bits[:4]}/{bits[4:8]}/{bits[8:12]}/{bits[12:]}"
+            assert file.relative_to(path / "data").as_posix() == prefix + ("/" if partitioned else "-") + name
+    finally:
+        spark.sql("DROP TABLE IF EXISTS hashed_deletes")
+
+
+def test_iceberg_hashed_delete_after_dropping_null_partition_source(spark, tmp_path):
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE old_spec (id BIGINT, p STRING)
+            USING iceberg PARTITIONED BY (p) LOCATION '{tmp_path.as_uri()}/old_spec'
+            TBLPROPERTIES (
+              'format-version' = '2',
+              'write.delete.mode' = 'merge-on-read',
+              'write.object-storage.enabled' = 'true'
+            )
+            """
+        )
+        spark.sql("INSERT INTO old_spec VALUES (1,NULL), (2,NULL)")
+        spark.sql("ALTER TABLE old_spec DROP PARTITION FIELD p")
+        spark.sql("ALTER TABLE old_spec DROP COLUMN p")
+        spark.sql("DELETE FROM old_spec WHERE id = 1")
+        assert [r.id for r in spark.table("old_spec").collect()] == [2]
+        assert len(list(tmp_path.rglob("p=null/delete-*.parquet"))) == 1
+    finally:
+        spark.sql("DROP TABLE IF EXISTS old_spec")

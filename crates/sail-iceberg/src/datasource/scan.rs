@@ -38,8 +38,11 @@ use url::Url;
 
 use crate::datasource::data_file_last_modified;
 use crate::datasource::expressions::simplify_expr;
-use crate::datasource::partition_defaults::{IdentityPartitionDefaults, create_data_scan};
+use crate::datasource::partition_defaults::{
+    IdentityPartitionDefaults, create_data_scan, create_split_data_scan,
+};
 use crate::datasource::predicate::Predicate;
+use crate::datasource::splits::SplitOptions;
 use crate::datasource::type_converter::{iceberg_field_id, iceberg_schema_to_arrow};
 use crate::io::StoreContext;
 use crate::physical_plan::delete_apply_exec::IcebergDeleteApplyExec;
@@ -150,6 +153,7 @@ impl ReadMetadata {
 /// A fixed Iceberg read snapshot and its scan refinements.
 #[derive(Debug, Clone)]
 pub struct IcebergScan {
+    pub(crate) splits: SplitOptions,
     pub(crate) row_level_options: crate::logical::row_level::IcebergRowLevelOptions,
     /// The table location (URI)
     table_uri: String,
@@ -276,6 +280,7 @@ impl IcebergScan {
         let snapshots = Arc::new(HashMap::from([(snapshot.snapshot_id(), snapshot.clone())]));
 
         Ok(Self {
+            splits: SplitOptions::default(),
             row_level_options: Default::default(),
             table_uri: table_uri_str,
             schema_history: vec![schema.clone()],
@@ -318,6 +323,7 @@ impl IcebergScan {
         let arrow_schema = Arc::new(arrow_schema);
 
         Ok(Self {
+            splits: SplitOptions::default(),
             row_level_options: Default::default(),
             table_uri: table_uri_str,
             schema_history: vec![schema.clone()],
@@ -739,6 +745,11 @@ impl IcebergScan {
                 .extensions
                 .insert(sail_common_datafusion::scan::ImmutableParquetFile);
 
+            if data_file.split_offsets.len() > 1 {
+                partitioned_file
+                    .extensions
+                    .insert(super::splits::SplitOffsets(data_file.split_offsets));
+            }
             partitioned_files.push(partitioned_file);
         }
 
@@ -902,7 +913,10 @@ impl IcebergScan {
         };
         Arc::new(
             with_parquet_options(ParquetSource::new(schema.build()), parquet_options)
-                .with_parquet_file_reader_factory(reader_factory),
+                .with_parquet_file_reader_factory(super::parquet::iceberg_reader(
+                    &self.arrow_schema,
+                    reader_factory,
+                )),
         )
     }
 
@@ -935,7 +949,10 @@ impl IcebergScan {
             .build();
         Arc::new(
             with_parquet_options(ParquetSource::new(table_schema), parquet_options)
-                .with_parquet_file_reader_factory(reader_factory),
+                .with_parquet_file_reader_factory(super::parquet::iceberg_reader(
+                    &self.arrow_schema,
+                    reader_factory,
+                )),
         )
     }
 
@@ -1342,9 +1359,12 @@ impl IcebergScan {
             .await;
         }
 
+        let splits = self.splits.plan(session, false)?;
+        // Global split packing requires the complete pruned file list.
         // The streaming manifest path does not carry partition tuples. Use the
         // manifest-aware scan when missing columns may need identity constants.
         if self.metadata_as_data_read
+            && splits.is_none()
             && !self.partition_specs.iter().any(|spec| {
                 spec.fields()
                     .iter()
@@ -1475,7 +1495,7 @@ impl IcebergScan {
                 })
                 .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
                 .build();
-            let mut plan = create_data_scan(session, file_scan_config).await?;
+            let mut plan = create_split_data_scan(session, file_scan_config, splits).await?;
             if let Some(predicate) = conjunction(parquet_pushdown_filters.clone()) {
                 let schema = plan.schema().to_dfschema()?;
                 let predicate = simplify_expr(session, &schema, predicate)?;
@@ -1650,7 +1670,7 @@ impl IcebergScan {
                 .with_statistics(branch_stats)
                 .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
                 .build();
-            branches.push(create_data_scan(session, config).await?);
+            branches.push(create_split_data_scan(session, config, splits).await?);
         }
 
         // One branch per file with applicable deletes.

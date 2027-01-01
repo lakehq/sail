@@ -108,7 +108,15 @@ impl IdentityPartitionDefaults {
 
 pub(super) async fn create_data_scan(
     session: &dyn Session,
+    config: FileScanConfig,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    create_split_data_scan(session, config, None).await
+}
+
+pub(super) async fn create_split_data_scan(
+    session: &dyn Session,
     mut config: FileScanConfig,
+    splits: Option<super::splits::SplitPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let parquet = config.file_source.downcast_ref::<ParquetSource>();
     // Explicit partitioning or preserved order prevents row-group repartitioning, so leave
@@ -153,6 +161,9 @@ pub(super) async fn create_data_scan(
             collect,
         )
         .await?;
+    }
+    if let Some(splits) = splits {
+        splits.apply(&mut config);
     }
     create_data_scan_with_partition_defaults(config)
 }

@@ -231,6 +231,28 @@ mod tests {
                 .expect("default options"),
         )
         .await?;
+        // The metadata target combines the two manifests even when the data target is tiny.
+        let options = crate::options::r#gen::IcebergReadOptions::resolve_option_layers(vec![
+            sail_common_datafusion::datasource::OptionLayer::TablePropertyList {
+                items: vec![
+                    ("read.split.metadata-target-size".into(), "16777216".into()),
+                    ("read.split.target-size".into(), "1".into()),
+                ],
+            },
+        ])?;
+        let combined = metadata_relation_provider(
+            &driver.state(),
+            url.clone(),
+            Some("memory://bucket/table/metadata/v1.metadata.json".to_string()),
+            IcebergMetadataRelationType::Files,
+            &options,
+        )
+        .await?;
+        let plan = combined
+            .scan(&driver.state(), Some(&[1, 5]), &[], None)
+            .await?;
+        assert_eq!(plan.output_partitioning().partition_count(), 1);
+
         // Manifests do not exist until after planning.
         let plan = provider
             .scan(&driver.state(), Some(&[1, 5]), &[], None)
@@ -1484,7 +1506,7 @@ mod tests {
         let dv_base_url = Url::parse("memory://bucket/partitioned/").expect("dv base URL");
         let dv_files = crate::io::deletion_vector::write_deletion_vectors(
             &storage,
-            &dv_base_url,
+            &dv_base_url.clone().into(),
             vec![crate::io::deletion_vector::DeletionVector {
                 referenced_data_file: "data/p_a_2.parquet".to_string(),
                 positions: bitmap,
