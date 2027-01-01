@@ -5535,3 +5535,246 @@ def test_duplicate_struct_array_ops_and_arrow_large_list_time_coercion(spark, tm
         )
     finally:
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+def test_concat_duplicate_struct_and_time_string_formatting(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            scalar_row = spark.sql(
+                """
+                SELECT typeof(r), CAST(r AS STRING)
+                FROM (
+                    SELECT concat(
+                        array(named_struct('a', CAST(TIME '12:00:00' AS TIME(3)), 'a', CAST(TIME '01:00:00' AS TIME(6)))),
+                        array(named_struct('a', CAST(TIME '02:00:00.123456' AS TIME(6)), 'a', CAST(TIME '03:00:00' AS TIME(3))))
+                    ) AS r
+                )
+                """
+            ).first()
+            assert tuple(scalar_row) == (
+                "array<struct<a:time(6),a:time(6)>>",
+                "[{12:00:00, 01:00:00}, {02:00:00.123456, 03:00:00}]",
+            )
+
+            col_rows = [
+                tuple(r)
+                for r in spark.sql(
+                    """
+                    SELECT id, typeof(r), CAST(r AS STRING)
+                    FROM (
+                        SELECT
+                            id,
+                            concat(
+                                array(named_struct('a', CAST(TIME '12:00:00' AS TIME(3)), 'a', CAST(TIME '01:00:00' AS TIME(6)))),
+                                array(named_struct('a', CAST(TIME '02:00:00.123456' AS TIME(6)), 'a', CAST(TIME '03:00:00' AS TIME(3))))
+                            ) AS r
+                        FROM range(2)
+                    )
+                    ORDER BY id
+                    """
+                ).collect()
+            ]
+            assert col_rows == [
+                (0, "array<struct<a:time(6),a:time(6)>>", "[{12:00:00, 01:00:00}, {02:00:00.123456, 03:00:00}]"),
+                (1, "array<struct<a:time(6),a:time(6)>>", "[{12:00:00, 01:00:00}, {02:00:00.123456, 03:00:00}]"),
+            ]
+
+            time_str_row = spark.sql(
+                """
+                SELECT
+                    concat(CAST('01:02:03.10' AS TIME(2)), '|'),
+                    concat(CAST('01:02:03.100' AS TIME(3))),
+                    concat(CAST('01:02:03.000000' AS TIME(6)), '!'),
+                    concat(CAST('01:02:03.1' AS TIME(1)), '|', CAST('04:05:06.2000' AS TIME(4)))
+                """
+            ).first()
+            assert tuple(time_str_row) == (
+                "01:02:03.1|",
+                "01:02:03.1",
+                "01:02:03!",
+                "01:02:03.1|04:05:06.2",
+            )
+
+            # Concatenating non-nullable lists with NULL-element lists must widen element nullability.
+            null_list_row = spark.sql(
+                """
+                SELECT
+                    CAST(map_concat(map(1, 'a', 2, 'b'), map(3, null)) AS STRING),
+                    CAST(concat(array('a'), array(null)) AS STRING)
+                """
+            ).first()
+            assert tuple(null_list_row) == ("{1 -> a, 2 -> b, 3 -> null}", "[a, null]")
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+def test_nested_timestamp_string_formatting_and_time_container_coercion(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        # Non-ANSI nested TIME + TIMESTAMP -> STRING and map_concat TIMESTAMP + STRING across timezones.
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        for tz in ("SystemV/EST5EDT", "America/Los_Angeles", "+05:30:45", "UTC"):
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            row = spark.sql(
+                """
+                SELECT
+                    CAST(
+                        array(
+                            named_struct('t', CAST('12:00:00.10' AS TIME(2)), 'ts', TIMESTAMP '2024-01-01 00:00:00'),
+                            named_struct('t', '13:00:00', 'ts', 'x')
+                        ) AS STRING
+                    ),
+                    CAST(
+                        map_concat(
+                            map(1, TIMESTAMP '2024-07-15 12:00:00'),
+                            map(2, '2024-07-15 13:00:00')
+                        ) AS STRING
+                    )
+                """
+            ).first()
+            assert tuple(row) == (
+                "[{12:00:00.1, 2024-01-01 00:00:00}, {13:00:00, x}]",
+                "{1 -> 2024-07-15 12:00:00, 2 -> 2024-07-15 13:00:00}",
+            )
+
+        # DATE + TIMESTAMP sibling inside a TIME-bearing struct uses session timezone.
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            dt_row = spark.sql(
+                """
+                SELECT
+                    typeof(a),
+                    unix_seconds(a[0].d),
+                    unix_seconds(a[1].d)
+                FROM (
+                    SELECT array(
+                        named_struct('t', CAST('12:00:00.10' AS TIME(2)), 'd', DATE '2024-03-10'),
+                        named_struct('t', CAST('13:00:00.1234' AS TIME(4)), 'd', TIMESTAMP '2024-03-10 03:30:00')
+                    ) AS a
+                )
+                """
+            ).first()
+            assert tuple(dt_row) == ("array<struct<t:time(4),d:timestamp>>", 1710057600, 1710066600)
+
+        # ANSI BOOLEAN + STRING sibling inside TIME-bearing struct, ANSI nested map key rejection,
+        # and ANSI map_concat non-TIME STRING key rejection.
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        bool_row = spark.sql(
+            """
+            SELECT typeof(m), CAST(m AS STRING)
+            FROM (
+                SELECT map_concat(
+                    map(1, named_struct('t', CAST('12:00:00.10' AS TIME(2)), 'b', true)),
+                    map(2, named_struct('t', '13:00:00', 'b', 'false'))
+                ) AS m
+            )
+            """
+        ).first()
+        assert tuple(bool_row) == (
+            "map<int,struct<t:time(2),b:boolean>>",
+            "{1 -> {12:00:00.1, true}, 2 -> {13:00:00, false}}",
+        )
+
+        # Top-level map(TIME, ..., STRING, ...) remains valid in ANSI mode.
+        top_map = spark.sql("SELECT CAST(map(CAST('12:00:00.10' AS TIME(2)), 1, '13:00:00', 2) AS STRING)").first()[0]
+        assert top_map == "{12:00:00.1 -> 1, 13:00:00 -> 2}"
+
+        with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.DATA_DIFF_TYPES"):
+            spark.sql("SELECT array(map(CAST('12:00:00.10' AS TIME(2)), 1), map('13:00:00.1234', 2))").collect()
+
+        for bad_sql in (
+            "SELECT map_concat(map('2024-01-01', 1), map(DATE '2024-01-02', 2))",
+            "SELECT map_concat(map('2024-01-01 00:00:00', 1), map(TIMESTAMP '2024-01-02 00:00:00', 2))",
+            "SELECT map_concat(map('true', 1), map(false, 2))",
+            "SELECT map_concat(map('1', 1), map(2, 2))",
+        ):
+            with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.DATA_DIFF_TYPES"):
+                spark.sql(bad_sql).collect()
+
+        # Non-TIME ANSI map_concat with STRING + TIMESTAMP must not silently parse strings as UTC.
+        for tz in ("SystemV/EST5EDT", "+05:30:45"):
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.DATA_DIFF_TYPES"):
+                spark.sql(
+                    "SELECT map_concat(map(1, TIMESTAMP '2024-07-15 12:00:00'), map(2, '2024-07-15 13:00:00'))"
+                ).collect()
+
+        # 3-way non-ANSI coalesce / CASE WHEN with DATE, TIME, STRING.
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        three_way = spark.sql(
+            """
+            SELECT
+                coalesce(CAST(NULL AS DATE), CAST('12:00:00.10' AS TIME(2)), 'hello'),
+                coalesce(DATE '2024-01-02', CAST('12:00:00.10' AS TIME(2)), 'hello'),
+                CASE WHEN false THEN DATE '2024-01-02'
+                     WHEN true THEN CAST('12:00:00.10' AS TIME(2))
+                     ELSE 'hello' END
+            """
+        ).first()
+        assert tuple(three_way) == ("12:00:00.1", "2024-01-02", "12:00:00.1")
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Arrow RunEndEncoded and Dictionary TIME NULL preservation across conditionals and concat",
+)
+def test_ree_and_dict_time_null_in_conditionals_and_concat(spark, tmp_path):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        ree_t6 = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 2, 3], type=pa.int32()),
+            pa.array([45_296_100_000, None, 43_200_100_000], type=pa.time64("us")),
+        )
+        dict_t6 = pa.DictionaryArray.from_arrays(
+            pa.array([0, None, 1], type=pa.int32()),
+            pa.array([45_296_100_000, 43_200_100_000], type=pa.time64("us")),
+        )
+        ree_d = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 2, 3], type=pa.int32()),
+            pa.array([19_792, None, 19_793], type=pa.date32()),
+        )
+        tbl = pa.table(
+            {
+                "id": pa.array([0, 1, 2], type=pa.int32()),
+                "ree_t6": ree_t6,
+                "dict_t6": dict_t6,
+                "ree_d": ree_d,
+            }
+        )
+        ipc_path = tmp_path / "ree_dict_time_nulls.arrow"
+        with pa_ipc.new_file(ipc_path, tbl.schema) as writer:
+            writer.write_table(tbl)
+
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        df = spark.read.format("arrow").load(str(ipc_path))
+        rows = [
+            tuple(r)
+            for r in df.selectExpr(
+                "id",
+                "coalesce(ree_t6, 'hello') AS c",
+                "nvl(ree_t6, 'hello') AS n",
+                "if(true, ree_t6, 'hello') AS i",
+                "CASE WHEN true THEN ree_t6 ELSE 'hello' END AS cw",
+                "concat(ree_t6, '|') AS cr",
+                "concat(dict_t6, '|') AS cd",
+                "CAST(ree_d AS STRING) AS rd",
+            )
+            .orderBy("id")
+            .collect()
+        ]
+        assert rows == [
+            (0, "12:34:56.1", "12:34:56.1", "12:34:56.1", "12:34:56.1", "12:34:56.1|", "12:34:56.1|", "2024-03-10"),
+            (1, "hello", "hello", None, None, None, None, None),
+            (2, "12:00:00.1", "12:00:00.1", "12:00:00.1", "12:00:00.1", "12:00:00.1|", "12:00:00.1|", "2024-03-11"),
+        ]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)

@@ -21,7 +21,8 @@ use sail_common_datafusion::metadata::{
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    comparison_coercion, comparison_coercion_with_session_timezone, string_coercion, time_coercion,
+    comparison_coercion_with_session_timezone, set_operation_coercion, string_coercion,
+    time_coercion,
 };
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::datetime::timestamp_cast::{
@@ -1086,6 +1087,7 @@ pub(crate) fn widen_time_types(
     left: &DataType,
     right: &DataType,
     string_mode: TimeStringCoercion,
+    session_timezone: Option<&str>,
 ) -> Option<DataType> {
     let l = unwrap_dictionary_and_ree(left);
     let r = unwrap_dictionary_and_ree(right);
@@ -1123,9 +1125,15 @@ pub(crate) fn widen_time_types(
             {
                 return None;
             }
-            let elem = widen_time_types(lf.data_type(), rf.data_type(), string_mode)?;
-            let force_null =
-                promote_to_time && (lf.data_type().is_string() != rf.data_type().is_string());
+            let elem = widen_time_types(
+                lf.data_type(),
+                rf.data_type(),
+                string_mode,
+                session_timezone,
+            )?;
+            let force_null = promote_to_time
+                && (unwrap_dictionary_and_ree(lf.data_type()).is_string()
+                    != unwrap_dictionary_and_ree(rf.data_type()).is_string());
             let field = Arc::new(Field::new(
                 lf.name(),
                 elem,
@@ -1159,10 +1167,15 @@ pub(crate) fn widen_time_types(
                     } else {
                         rf.iter().find(|r| r.name() == l_child.name())?
                     };
-                    let dt =
-                        widen_time_types(l_child.data_type(), r_child.data_type(), string_mode)?;
+                    let dt = widen_time_types(
+                        l_child.data_type(),
+                        r_child.data_type(),
+                        string_mode,
+                        session_timezone,
+                    )?;
                     let force_null = promote_to_time
-                        && (l_child.data_type().is_string() != r_child.data_type().is_string());
+                        && (unwrap_dictionary_and_ree(l_child.data_type()).is_string()
+                            != unwrap_dictionary_and_ree(r_child.data_type()).is_string());
                     Some(Arc::new(Field::new(
                         l_child.name(),
                         dt,
@@ -1180,23 +1193,37 @@ pub(crate) fn widen_time_types(
             let ([lk, lv], [rk, rv]) = (lkv.as_ref(), rkv.as_ref()) else {
                 return None;
             };
-            let k = widen_time_types(lk.data_type(), rk.data_type(), string_mode)?;
+            let k = widen_time_types(
+                lk.data_type(),
+                rk.data_type(),
+                string_mode,
+                session_timezone,
+            )?;
+            let k_leaf = unwrap_dictionary_and_ree(&k);
             if matches!(
                 string_mode,
                 TimeStringCoercion::PromoteToTime {
                     reject_nullable_map_key: true
                 }
-            ) && matches!(
-                unwrap_dictionary_and_ree(&k),
-                DataType::Time32(_) | DataType::Time64(_)
-            ) && (unwrap_dictionary_and_ree(lk.data_type()).is_string()
-                || unwrap_dictionary_and_ree(rk.data_type()).is_string())
+            ) && !k_leaf.is_string()
+                && !matches!(
+                    k_leaf,
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+                )
+                && (unwrap_dictionary_and_ree(lk.data_type()).is_string()
+                    || unwrap_dictionary_and_ree(rk.data_type()).is_string())
             {
                 return None;
             }
-            let v = widen_time_types(lv.data_type(), rv.data_type(), string_mode)?;
-            let val_force_null =
-                promote_to_time && (lv.data_type().is_string() != rv.data_type().is_string());
+            let v = widen_time_types(
+                lv.data_type(),
+                rv.data_type(),
+                string_mode,
+                session_timezone,
+            )?;
+            let val_force_null = promote_to_time
+                && (unwrap_dictionary_and_ree(lv.data_type()).is_string()
+                    != unwrap_dictionary_and_ree(rv.data_type()).is_string());
             let entries = Field::new(
                 le.name(),
                 DataType::Struct(
@@ -1218,9 +1245,23 @@ pub(crate) fn widen_time_types(
             if let Some(s) = string_coercion(l, r) {
                 return Some(s);
             }
+            if let (DataType::Date32 | DataType::Date64, DataType::Timestamp(u, tz))
+            | (DataType::Timestamp(u, tz), DataType::Date32 | DataType::Date64) = (l, r)
+            {
+                let unit = match u {
+                    TimeUnit::Nanosecond => TimeUnit::Nanosecond,
+                    _ => TimeUnit::Microsecond,
+                };
+                let target_tz = match (tz, session_timezone) {
+                    (Some(_), Some(s)) => Some(Arc::from(s)),
+                    (Some(existing), None) => Some(Arc::clone(existing)),
+                    (None, _) => None,
+                };
+                return Some(DataType::Timestamp(unit, target_tz));
+            }
             match string_mode {
                 TimeStringCoercion::RejectString => (!l.is_string() && !r.is_string())
-                    .then(|| comparison_coercion(l, r))
+                    .then(|| comparison_coercion_with_session_timezone(l, r, session_timezone))
                     .flatten(),
                 TimeStringCoercion::PromoteToString => {
                     if (l.is_string() || r.is_string())
@@ -1232,6 +1273,8 @@ pub(crate) fn widen_time_types(
                                 | DataType::Binary
                                 | DataType::LargeBinary
                                 | DataType::BinaryView
+                                | DataType::Interval(_)
+                                | DataType::Duration(_)
                         )
                         && !matches!(
                             r,
@@ -1239,14 +1282,35 @@ pub(crate) fn widen_time_types(
                                 | DataType::Binary
                                 | DataType::LargeBinary
                                 | DataType::BinaryView
+                                | DataType::Interval(_)
+                                | DataType::Duration(_)
                         )
                     {
                         Some(if l.is_string() { l.clone() } else { r.clone() })
                     } else {
-                        comparison_coercion(l, r)
+                        comparison_coercion_with_session_timezone(l, r, session_timezone)
                     }
                 }
-                TimeStringCoercion::PromoteToTime { .. } => comparison_coercion(l, r),
+                TimeStringCoercion::PromoteToTime { .. } => {
+                    // Avoid emitting unlowered nested STRING -> TIMESTAMP casts.
+                    if matches!(
+                        (l, r),
+                        (DataType::Timestamp(_, _), s) | (s, DataType::Timestamp(_, _))
+                            if s.is_string()
+                    ) {
+                        return None;
+                    }
+                    if let Some(tz) = session_timezone {
+                        set_operation_coercion(l, r, true, tz)
+                    } else if matches!(
+                        (l, r),
+                        (DataType::Boolean, s) | (s, DataType::Boolean) if s.is_string()
+                    ) {
+                        Some(DataType::Boolean)
+                    } else {
+                        comparison_coercion_with_session_timezone(l, r, session_timezone)
+                    }
+                }
             }
         }
         _ => None,
@@ -1286,6 +1350,7 @@ pub(crate) fn coerce_time_values(
     arguments: Vec<expr::Expr>,
     schema: &DFSchema,
     ansi_mode: bool,
+    session_timezone: Option<&str>,
 ) -> PlanResult<Vec<expr::Expr>> {
     let fields = arguments
         .iter()
@@ -1310,15 +1375,17 @@ pub(crate) fn coerce_time_values(
     }
     let string_mode = if ansi_mode {
         TimeStringCoercion::PromoteToTime {
-            reject_nullable_map_key: false,
+            reject_nullable_map_key: true,
         }
     } else {
         TimeStringCoercion::PromoteToString
     };
     let Some(common_dt) = rest.iter().try_fold(first.data_type().clone(), |acc, f| {
-        widen_time_types(&acc, f.data_type(), string_mode)
+        widen_time_types(&acc, f.data_type(), string_mode, session_timezone)
     }) else {
-        return Ok(arguments);
+        return Err(PlanError::analysis(
+            "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input expressions should all be the same type.",
+        ));
     };
     if !non_null
         .iter()

@@ -255,7 +255,7 @@ def test_nested_float_string_correlation_keeps_colliding_computed_keys(spark):
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Tests Sail's Time64 formatting validation")
 def test_nested_time_string_cast_rejects_invalid_time(spark):
-    with pytest.raises(Exception, match=r"Failed to convert 4294967296000000 to temporal for Time64"):
+    with pytest.raises(Exception, match=r"invalid time value: 4294967296000000"):
         spark.sql("SELECT CAST(array(CAST(4294967296000000L AS TIME)) AS ARRAY<STRING>)").collect()
 
 

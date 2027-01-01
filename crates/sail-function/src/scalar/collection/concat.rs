@@ -3,13 +3,14 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{AsArray, StringArray};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::array::{ArrayRef, AsArray, StringArray, new_empty_array, new_null_array};
 use datafusion::arrow::compute::kernels::boolean::{is_null, or};
 use datafusion::arrow::compute::kernels::concat_elements::concat_elements_dyn;
 use datafusion::arrow::compute::kernels::nullif::nullif;
+use datafusion::arrow::compute::{CastOptions, cast};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type, Float64Type};
 use datafusion::functions::string::concat::ConcatFunc;
+use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
 use datafusion_common::utils::list_ndims;
 use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -18,10 +19,17 @@ use datafusion_expr::{
     TypeSignature, Volatility,
 };
 use datafusion_functions_nested::concat::ArrayConcat;
-use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
+use sail_common_datafusion::array::container_walk::{
+    StructMatchMode, WalkConfig, walk_arrow_array,
+};
+use sail_common_datafusion::array::encoding::invoke_lifted_columnar;
+use sail_common_datafusion::data_type::{logical_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::display::{FormatOptions, spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
+
+use crate::scalar::conversion::to_string::format_array_to_string;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Concat {
@@ -70,7 +78,10 @@ impl ScalarUDFImpl for Concat {
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
         let return_type = concat_return_type(&data_types)?;
-        let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|field| field.is_nullable() || logical_values_nullable(field.data_type()));
         Ok(Arc::new(Field::new(self.name(), return_type, nullable)))
     }
 
@@ -217,14 +228,17 @@ impl ScalarUDFImpl for Concat {
                     if s.data_type() == *return_type {
                         Ok(ColumnarValue::Scalar(s))
                     } else {
-                        Ok(ColumnarValue::Scalar(s.cast_to(return_type)?))
+                        Ok(ColumnarValue::Scalar(cast_scalar_to_type_positional(
+                            &s,
+                            return_type,
+                        )?))
                     }
                 }
                 ColumnarValue::Array(arr) => {
                     let casted = if arr.data_type() == return_type {
                         arr
                     } else {
-                        cast(&arr, return_type)?
+                        cast_array_to_type_positional(&arr, return_type)?
                     };
                     if casted.is_empty() {
                         Ok(ColumnarValue::Array(casted))
@@ -242,7 +256,7 @@ impl ScalarUDFImpl for Concat {
         let casted = if concatenated_array.data_type() == return_type {
             concatenated_array
         } else {
-            cast(&concatenated_array, return_type)?
+            cast_array_to_type_positional(&concatenated_array, return_type)?
         };
         Ok(ColumnarValue::Array(nullif(casted.as_ref(), &null_mask)?))
     }
@@ -271,7 +285,17 @@ fn cast_columnar_values(
     values
         .into_iter()
         .map(|value| {
-            let is_timestamp = matches!(value.data_type(), DataType::Timestamp(_, _));
+            let value_type = value.data_type();
+            if matches!(
+                unwrap_dictionary_and_ree(&value_type),
+                DataType::Time32(_) | DataType::Time64(_)
+            ) {
+                let options = FormatOptions::default().with_null("null");
+                return invoke_lifted_columnar(&value, 1, |arr| {
+                    format_array_to_string(arr.as_ref(), target_type, &options, false)
+                });
+            }
+            let is_timestamp = matches!(value_type, DataType::Timestamp(_, _));
             match spark_format_float(value) {
                 ColumnarValue::Scalar(scalar) => {
                     let casted = scalar.cast_to(target_type)?;
@@ -379,9 +403,55 @@ fn spark_format_timestamp_array(
     Ok(Arc::new(result))
 }
 
-/// Cast list arrays to the target list type.
-/// This is needed for concatenating empty arrays and arrays that only differ by
-/// element nullability.
+fn cast_array_to_type_positional(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
+    if array.data_type() == target_type {
+        return Ok(Arc::clone(array));
+    }
+    let src_field = Field::new("item", array.data_type().clone(), true);
+    let dst_field = Field::new("item", target_type.clone(), true);
+    let cast_options = CastOptions {
+        safe: false,
+        format_options: DEFAULT_FORMAT_OPTIONS,
+    };
+    walk_arrow_array(
+        array,
+        &src_field,
+        &dst_field,
+        None,
+        WalkConfig {
+            cast_options: &cast_options,
+            mask_inactive: true,
+            compact_inactive_buffers: false,
+            try_cast_bubble_up: false,
+            struct_matching: StructMatchMode::Positional,
+        },
+        &mut |arr, _, tf, _| {
+            if arr.data_type().is_null() {
+                return Ok(Some(if arr.is_empty() {
+                    new_empty_array(tf.data_type())
+                } else {
+                    new_null_array(tf.data_type(), arr.len())
+                }));
+            }
+            Ok(None)
+        },
+    )
+}
+
+fn cast_scalar_to_type_positional(
+    scalar: &ScalarValue,
+    target_type: &DataType,
+) -> Result<ScalarValue> {
+    if scalar.data_type() == *target_type {
+        return Ok(scalar.clone());
+    }
+    let arr = scalar.to_array_of_size(1)?;
+    let casted = cast_array_to_type_positional(&arr, target_type)?;
+    scalar_from_array(&casted, 0)
+}
+
+/// Cast list arrays to the target list type positionally so duplicate-field structs
+/// never overwrite later fields by name.
 fn cast_list_columnar_values(
     values: Vec<ColumnarValue>,
     target_type: &DataType,
@@ -394,11 +464,11 @@ fn cast_list_columnar_values(
                 && value_type != *target_type;
             if needs_cast {
                 match value {
-                    ColumnarValue::Scalar(scalar) => {
-                        Ok(ColumnarValue::Scalar(scalar.cast_to(target_type)?))
-                    }
+                    ColumnarValue::Scalar(scalar) => Ok(ColumnarValue::Scalar(
+                        cast_scalar_to_type_positional(&scalar, target_type)?,
+                    )),
                     ColumnarValue::Array(array) => {
-                        let cast_array = cast(&array, target_type)?;
+                        let cast_array = cast_array_to_type_positional(&array, target_type)?;
                         Ok(ColumnarValue::Array(cast_array))
                     }
                 }
@@ -468,10 +538,13 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
             .any(|arg_type| matches!(arg_type, DataType::LargeList(_)));
         let mut expr_type: Option<DataType> = None;
         let mut max_dims = 0;
+        let mut null_elem_nullable = false;
         for arg_type in arg_types {
             match arg_type {
                 DataType::List(field) | DataType::LargeList(field) => {
-                    if !field.data_type().equals_datatype(&DataType::Null) {
+                    if field.data_type().equals_datatype(&DataType::Null) {
+                        null_elem_nullable |= field.is_nullable();
+                    } else {
                         let dims = list_ndims(arg_type);
                         expr_type = Some(match max_dims.cmp(&dims) {
                             Ordering::Greater => expr_type.unwrap_or_else(|| arg_type.clone()),
@@ -508,6 +581,11 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
                 None => return Ok(DataType::Utf8),
             },
         };
+        let resolved = if null_elem_nullable {
+            with_nullable_list_element(resolved)
+        } else {
+            resolved
+        };
         if use_large_list && let DataType::List(field) = resolved {
             Ok(DataType::LargeList(field))
         } else {
@@ -538,6 +616,18 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
 }
 // SPDX-SnippetEnd
 
+fn with_nullable_list_element(data_type: DataType) -> DataType {
+    match data_type {
+        DataType::List(field) if !field.is_nullable() => {
+            DataType::List(Arc::new(field.as_ref().clone().with_nullable(true)))
+        }
+        DataType::LargeList(field) if !field.is_nullable() => {
+            DataType::LargeList(Arc::new(field.as_ref().clone().with_nullable(true)))
+        }
+        other => other,
+    }
+}
+
 fn normalize_list_type(data_type: &DataType) -> Result<DataType> {
     let field = Field::new("", data_type.clone(), false);
     Ok(coerced_type_field(&field, &[&field])?.data_type().clone())
@@ -565,6 +655,7 @@ fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType
                 Ok(Some(DataType::List(Arc::new(merged))))
             }
         }
+        (DataType::Null, other) | (other, DataType::Null) => Ok(Some(other.clone())),
         _ if left.equals_datatype(right) => {
             Ok(Some(coerce_nested_type(left.clone(), &[left, right])?))
         }

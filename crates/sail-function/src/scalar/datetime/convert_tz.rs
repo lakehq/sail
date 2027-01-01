@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, LocalResult, Utc};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, GenericStringBuilder, Int32Array, OffsetSizeTrait, PrimitiveArray,
-    StringViewBuilder, new_empty_array, new_null_array,
+    Array, ArrayRef, AsArray, Int32Array, PrimitiveArray, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::CastOptions;
@@ -44,11 +43,12 @@ use sail_common_datafusion::array::timestamp_shift::{
     cast_timestamp_array_tz_and_unit_masked, shift_timestamp_array_ticks_masked,
 };
 use sail_common_datafusion::data_type::{logical_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
+use sail_common_datafusion::display::FormatOptions;
 use sail_common_datafusion::metadata::contains_time_precision_metadata;
 use sail_common_datafusion::time_truncate::truncate_array_time_to_field;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
+use crate::scalar::conversion::to_string::format_array_to_string;
 use crate::scalar::utils::lambda::{evaluate_lambdas_until_null, scatter_active_rows};
 
 /// How [`ConvertTz`] converts values, which differs for Spark's casts between TIMESTAMP_NTZ and
@@ -614,7 +614,10 @@ impl ConvertTz {
         let [from, to, value] = args else {
             return exec_err!("`convert_tz` takes 3 arguments: from, to, timestamp");
         };
-        let (from_zone, to_zone) = (cast_zone_argument(from)?.0, cast_zone_argument(to)?.0);
+        let (from_str, from_cast_zone) = cast_zone_argument_with_str(from)?;
+        let from_zone = from_cast_zone.0;
+        let to_zone = cast_zone_argument_with_str(to)?.1.0;
+        let format_session_tz = self.output_timezone.is_some().then_some(from_str);
         let is_try = self.mode == ConvertTzMode::TryCast;
         let cast_options = CastOptions {
             safe: is_try,
@@ -732,14 +735,21 @@ impl ConvertTz {
                             )?))
                         }
                         (
-                            DataType::Time32(_) | DataType::Time64(_),
+                            DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _),
                             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                        ) => Ok(Some(cast_time_array_to_string_masked(
-                            arr,
-                            tf.data_type(),
-                            is_try,
-                            active_mask,
-                        )?)),
+                        ) => {
+                            let format_tz =
+                                matches!(arr.data_type(), DataType::Timestamp(_, Some(_)))
+                                    .then_some(format_session_tz)
+                                    .flatten();
+                            Ok(Some(cast_temporal_array_to_string_masked(
+                                arr,
+                                tf.data_type(),
+                                format_tz,
+                                is_try,
+                                active_mask,
+                            )?))
+                        }
                         _ => Ok(None),
                     }
                 },
@@ -783,41 +793,10 @@ impl ConvertTz {
     }
 }
 
-fn format_time_values(
-    input: &dyn Array,
-    is_try: bool,
-    mut append: impl FnMut(Option<&str>),
-) -> Result<()> {
-    let options = FormatOptions::default().with_null("null");
-    let formatter = ArrayFormatter::try_new(input, &options)?;
-    let mut buf = String::new();
-    for i in 0..input.len() {
-        if input.is_null(i) {
-            append(None);
-        } else {
-            buf.clear();
-            match formatter.value(i).write(&mut buf) {
-                Ok(()) => append(Some(&buf)),
-                Err(_) if is_try => append(None),
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-    Ok(())
-}
-
-fn format_time_to_generic_string<O: OffsetSizeTrait>(
-    input: &dyn Array,
-    is_try: bool,
-) -> Result<ArrayRef> {
-    let mut builder = GenericStringBuilder::<O>::new();
-    format_time_values(input, is_try, |opt| builder.append_option(opt))?;
-    Ok(Arc::new(builder.finish()))
-}
-
-fn cast_time_array_to_string_masked(
+fn cast_temporal_array_to_string_masked(
     source: &ArrayRef,
     target_type: &DataType,
+    timezone: Option<&str>,
     is_try: bool,
     active_mask: Option<&NullBuffer>,
 ) -> Result<ArrayRef> {
@@ -826,15 +805,10 @@ fn cast_time_array_to_string_masked(
         Some(mask) => mask_inactive_slots(source, mask)?,
         None => Arc::clone(source),
     };
-    let out: ArrayRef = match target_type {
-        DataType::LargeUtf8 => format_time_to_generic_string::<i64>(input.as_ref(), is_try)?,
-        DataType::Utf8View => {
-            let mut builder = StringViewBuilder::with_capacity(input.len());
-            format_time_values(input.as_ref(), is_try, |opt| builder.append_option(opt))?;
-            Arc::new(builder.finish())
-        }
-        _ => format_time_to_generic_string::<i32>(input.as_ref(), is_try)?,
-    };
+    let options = FormatOptions::default()
+        .with_null("null")
+        .with_timezone(timezone);
+    let out = format_array_to_string(input.as_ref(), target_type, &options, is_try)?;
     match active {
         Some(mask) => restore_inactive_nulls_after_mask(source, out, mask),
         None => Ok(out),
@@ -851,11 +825,11 @@ pub(crate) fn parse_cast_zone(timezone: &str) -> Result<CastZone> {
     })
 }
 
-fn cast_zone_argument(value: &ColumnarValue) -> Result<CastZone> {
+fn cast_zone_argument_with_str(value: &ColumnarValue) -> Result<(&str, CastZone)> {
     match value {
         ColumnarValue::Scalar(scalar) => {
             match unpack_encoded_scalar_ref(scalar).try_as_str().flatten() {
-                Some(timezone) => parse_cast_zone(timezone),
+                Some(timezone) => Ok((timezone, parse_cast_zone(timezone)?)),
                 None => exec_err!("`convert_tz` expects a time zone but got {scalar:?}"),
             }
         }

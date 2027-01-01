@@ -104,10 +104,12 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         &function_context.plan_config.session_timezone,
     )?;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
+    let tz_label = function_context.plan_config.session_timezone_label();
     let arguments = coerce_time_values(
         arguments,
         function_context.schema,
         function_context.plan_config.ansi_mode,
+        Some(tz_label.as_ref()),
     )?;
     let arguments = widen_mixed_time_arguments(arguments, function_context.schema);
     Ok(ScalarUDF::from(CoalesceFunc::new()).call(arguments))
@@ -241,11 +243,14 @@ fn coerce_string_temporal_values(
     let temporal_type = common_temporal_type(&data_types, &session_label);
     let arguments = if has_string {
         if !function_context.plan_config.ansi_mode && (temporal_type.is_some() || has_time) {
+            let target_string_type = widest_string_type(&data_types);
             arguments
                 .into_iter()
                 .zip(data_types)
                 .map(|(arg, data_type)| {
-                    if is_temporal_type(&data_type) {
+                    if is_time_type(&data_type) {
+                        cast(arg, target_string_type.clone())
+                    } else if is_temporal_type(&data_type) {
                         ScalarUDF::from(ToUtf8::new().with_timezone(Some(
                             function_context.plan_config.session_timezone.clone(),
                         )))
@@ -334,11 +339,24 @@ fn common_temporal_type(data_types: &[DataType], session_timezone: &Arc<str>) ->
     }
 }
 
+fn widest_string_type(data_types: &[DataType]) -> DataType {
+    if data_types
+        .iter()
+        .any(|dt| matches!(unwrap_dictionary_and_ree(dt), DataType::Utf8View))
+    {
+        DataType::Utf8View
+    } else if data_types
+        .iter()
+        .any(|dt| matches!(unwrap_dictionary_and_ree(dt), DataType::LargeUtf8))
+    {
+        DataType::LargeUtf8
+    } else {
+        DataType::Utf8
+    }
+}
+
 fn is_string_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    )
+    unwrap_dictionary_and_ree(data_type).is_string()
 }
 
 fn is_time_type(data_type: &DataType) -> bool {

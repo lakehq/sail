@@ -174,7 +174,14 @@ fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
-    let (array, element) = widen_time_array_element(array, element, schema, "array_append")?;
+    let tz_label = input.function_context.plan_config.session_timezone_label();
+    let (array, element) = widen_time_array_element(
+        array,
+        element,
+        schema,
+        Some(tz_label.as_ref()),
+        "array_append",
+    )?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &element, schema)?;
     let appended = cast_expr_preserving_structs(
@@ -194,7 +201,14 @@ fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
-    let (array, element) = widen_time_array_element(array, element, schema, "array_prepend")?;
+    let tz_label = input.function_context.plan_config.session_timezone_label();
+    let (array, element) = widen_time_array_element(
+        array,
+        element,
+        schema,
+        Some(tz_label.as_ref()),
+        "array_prepend",
+    )?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &element, schema)?;
     let prepended = cast_expr_preserving_structs(
@@ -229,7 +243,14 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
-    let (array, value) = widen_time_array_element(array, value, schema, "array_insert")?;
+    let tz_label = input.function_context.plan_config.session_timezone_label();
+    let (array, value) = widen_time_array_element(
+        array,
+        value,
+        schema,
+        Some(tz_label.as_ref()),
+        "array_insert",
+    )?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &value, schema)?;
     let array_input =
@@ -518,6 +539,7 @@ pub(super) fn widen_time_array_element(
     array: expr::Expr,
     element: expr::Expr,
     schema: &datafusion_common::DFSchemaRef,
+    session_timezone: Option<&str>,
     fn_name: &str,
 ) -> PlanResult<(expr::Expr, expr::Expr)> {
     let (_, array_field) = array.to_field(schema.as_ref())?;
@@ -541,6 +563,7 @@ pub(super) fn widen_time_array_element(
         array_elem.data_type(),
         element_field.data_type(),
         TimeStringCoercion::RejectString,
+        session_timezone,
     ) else {
         let error_class = if fn_name == "map_contains_key" {
             "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES"
@@ -593,6 +616,7 @@ fn widen_time_array_pair(
     left: expr::Expr,
     right: expr::Expr,
     schema: &datafusion_common::DFSchemaRef,
+    session_timezone: Option<&str>,
     fn_name: &str,
 ) -> PlanResult<(expr::Expr, expr::Expr)> {
     let (_, left_field) = left.to_field(schema.as_ref())?;
@@ -612,6 +636,7 @@ fn widen_time_array_pair(
         left_field.data_type(),
         right_field.data_type(),
         TimeStringCoercion::RejectString,
+        session_timezone,
     ) else {
         return Err(PlanError::analysis(format!(
             "[DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES] Input to function `{fn_name}` should \
@@ -882,10 +907,12 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
                     schema,
                     &input.function_context.plan_config.session_timezone,
                 )?;
+                let tz_label = input.function_context.plan_config.session_timezone_label();
                 let arguments = coerce_time_values(
                     arguments,
                     schema,
                     input.function_context.plan_config.ansi_mode,
+                    Some(tz_label.as_ref()),
                 )?;
                 let arguments = widen_mixed_time_arguments(arguments, schema);
                 Ok(ScalarUDF::from(ArrayFromValues::new()).call(arguments))
@@ -910,7 +937,14 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
                     schema,
                     &input.function_context.plan_config.session_timezone,
                 )?;
-                let (left, right) = widen_time_array_pair(left, right, schema, "array_except")?;
+                let tz_label = input.function_context.plan_config.session_timezone_label();
+                let (left, right) = widen_time_array_pair(
+                    left,
+                    right,
+                    schema,
+                    Some(tz_label.as_ref()),
+                    "array_except",
+                )?;
                 preserve_array_pair_metadata(
                     expr_fn::array_except(left.clone(), right.clone()),
                     &left,
@@ -949,8 +983,14 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
                     schema,
                     &input.function_context.plan_config.session_timezone,
                 )?;
-                let (array, element) =
-                    widen_time_array_element(array, element, schema, "array_remove")?;
+                let tz_label = input.function_context.plan_config.session_timezone_label();
+                let (array, element) = widen_time_array_element(
+                    array,
+                    element,
+                    schema,
+                    Some(tz_label.as_ref()),
+                    "array_remove",
+                )?;
                 preserve_array_element_metadata(
                     expr_fn::array_remove_all(array.clone(), element.clone()),
                     &array,
@@ -975,7 +1015,14 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
                     schema,
                     &input.function_context.plan_config.session_timezone,
                 )?;
-                let (left, right) = widen_time_array_pair(left, right, schema, "array_union")?;
+                let tz_label = input.function_context.plan_config.session_timezone_label();
+                let (left, right) = widen_time_array_pair(
+                    left,
+                    right,
+                    schema,
+                    Some(tz_label.as_ref()),
+                    "array_union",
+                )?;
                 preserve_array_pair_metadata(
                     expr_fn::array_union(left.clone(), right.clone()),
                     &left,

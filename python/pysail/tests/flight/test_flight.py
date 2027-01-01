@@ -209,6 +209,25 @@ def test_flight_multiple_cursors(flight_connection):
     cur2.close()
 
 
+def test_flight_nested_time_and_timestamp_ntz_to_string_before_set_timezone(flight_connection):
+    """Nested TIME and TIMESTAMP_NTZ casts to STRING must use Spark formatting even before SET timezone."""
+    with flight_connection.cursor() as cur:
+        cur.execute("SELECT CAST(named_struct('a', TIME '12:34:56.100000') AS STRUCT<a: STRING>)")
+        assert cur.fetchall() == [({"a": "12:34:56.1"},)]
+
+        cur.execute(
+            "SELECT CAST(TIME '12:34:56.100000' AS STRING), CAST(TIMESTAMP_NTZ '2024-01-01 00:00:00' AS STRING)"
+        )
+        assert cur.fetchall() == [("12:34:56.1", "2024-01-01 00:00:00")]
+
+        cur.execute(
+            "SELECT CAST("
+            "named_struct('t', TIME '12:34:56.100000', 'ts', TIMESTAMP_NTZ '2024-01-01 00:00:00') "
+            "AS STRUCT<t: STRING, ts: STRING>)"
+        )
+        assert cur.fetchall() == [({"t": "12:34:56.1", "ts": "2024-01-01 00:00:00"},)]
+
+
 def test_flight_rejects_invalid_timezone_without_mutating_session(flight_uri):
     """Invalid SET timezone statements must fail before mutating shared Flight SQL session state."""
     with dbapi.connect(flight_uri) as conn1, conn1.cursor() as cur1:

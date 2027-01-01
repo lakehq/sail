@@ -59,10 +59,11 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         (keys, values)
     };
     let timezone = &input.function_context.plan_config.session_timezone;
+    let tz_label = input.function_context.plan_config.session_timezone_label();
     let keys = coerce_timestamp_ntz_values(keys, schema, timezone)?;
     let values = coerce_timestamp_ntz_values(values, schema, timezone)?;
-    let keys = coerce_time_values(keys, schema, ansi_mode)?;
-    let values = coerce_time_values(values, schema, ansi_mode)?;
+    let keys = coerce_time_values(keys, schema, ansi_mode, Some(tz_label.as_ref()))?;
+    let values = coerce_time_values(values, schema, ansi_mode, Some(tz_label.as_ref()))?;
     let keys = widen_mixed_time_arguments(keys, schema);
     let values = widen_mixed_time_arguments(values, schema);
 
@@ -190,6 +191,72 @@ fn map_concat_diff_types_err() -> PlanError {
     )
 }
 
+fn is_nullable_string_key_promotion(src_dt: &DataType, target_dt: &DataType) -> bool {
+    let src = unwrap_dictionary_and_ree(src_dt);
+    let dst = unwrap_dictionary_and_ree(target_dt);
+    src.is_string()
+        && !dst.is_string()
+        && !matches!(
+            dst,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        )
+}
+
+fn contains_nullable_map_key_promotion(src: &DataType, dst: &DataType, is_key: bool) -> bool {
+    if is_key && is_nullable_string_key_promotion(src, dst) {
+        return true;
+    }
+    match (
+        unwrap_dictionary_and_ree(src),
+        unwrap_dictionary_and_ree(dst),
+    ) {
+        (l_list, r_list)
+            if let (Some(lf), Some(rf)) =
+                (list_element_field(l_list), list_element_field(r_list)) =>
+        {
+            contains_nullable_map_key_promotion(lf.data_type(), rf.data_type(), false)
+        }
+        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
+            .iter()
+            .zip(tf.iter())
+            .any(|(s, t)| contains_nullable_map_key_promotion(s.data_type(), t.data_type(), false)),
+        (DataType::Map(se, _), DataType::Map(te, _)) => {
+            if let (DataType::Struct(skv), DataType::Struct(tkv)) = (se.data_type(), te.data_type())
+                && let ([sk, sv], [tk, tv]) = (skv.as_ref(), tkv.as_ref())
+            {
+                contains_nullable_map_key_promotion(sk.data_type(), tk.data_type(), true)
+                    || contains_nullable_map_key_promotion(sv.data_type(), tv.data_type(), false)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn contains_string_to_timestamp_cast(src: &DataType, dst: &DataType) -> bool {
+    match (
+        unwrap_dictionary_and_ree(src),
+        unwrap_dictionary_and_ree(dst),
+    ) {
+        (s, DataType::Timestamp(_, _)) if s.is_string() => true,
+        (l_list, r_list)
+            if let (Some(lf), Some(rf)) =
+                (list_element_field(l_list), list_element_field(r_list)) =>
+        {
+            contains_string_to_timestamp_cast(lf.data_type(), rf.data_type())
+        }
+        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
+            .iter()
+            .zip(tf.iter())
+            .any(|(s, t)| contains_string_to_timestamp_cast(s.data_type(), t.data_type())),
+        (DataType::Map(se, _), DataType::Map(te, _)) => {
+            contains_string_to_timestamp_cast(se.data_type(), te.data_type())
+        }
+        _ => false,
+    }
+}
+
 fn concat_map_lists_preserving_metadata(
     lists: Vec<expr::Expr>,
     schema: &DFSchemaRef,
@@ -235,7 +302,8 @@ fn concat_map_lists_preserving_metadata(
             .try_fold(None::<DataType>, |acc, f| match acc {
                 None => Some(Some(f.data_type().clone())),
                 Some(prev) if any_time => {
-                    widen_time_types(&prev, f.data_type(), string_mode).map(Some)
+                    widen_time_types(&prev, f.data_type(), string_mode, Some(session_timezone))
+                        .map(Some)
                 }
                 Some(prev) => {
                     set_operation_coercion(&prev, f.data_type(), ansi_mode, session_timezone)
@@ -244,16 +312,14 @@ fn concat_map_lists_preserving_metadata(
             })
             .flatten()
             .ok_or_else(map_concat_diff_types_err)?;
-        if any_time
-            && is_key
-            && ansi_mode
-            && matches!(
-                unwrap_dictionary_and_ree(&common_elem_dt),
-                DataType::Time32(_) | DataType::Time64(_)
-            )
-            && elem_fields
-                .iter()
-                .any(|f| unwrap_dictionary_and_ree(f.data_type()).is_string())
+        // Spark's `MapType` widening rejects any key promotion where `Cast.forceNullable` is true
+        // (including all `STRING -> non-STRING/non-BINARY` ANSI map keys), and nested ANSI
+        // `STRING -> TIMESTAMP` lowering is out of scope for Part 1 (do not emit raw UTC Arrow casts).
+        if ansi_mode
+            && elem_fields.iter().any(|f| {
+                contains_nullable_map_key_promotion(f.data_type(), &common_elem_dt, is_key)
+                    || contains_string_to_timestamp_cast(f.data_type(), &common_elem_dt)
+            })
         {
             return Err(map_concat_diff_types_err());
         }
@@ -362,7 +428,14 @@ fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
-    let (keys, key) = widen_time_array_element(keys, key, schema, "map_contains_key")?;
+    let tz_label = input.function_context.plan_config.session_timezone_label();
+    let (keys, key) = widen_time_array_element(
+        keys,
+        key,
+        schema,
+        Some(tz_label.as_ref()),
+        "map_contains_key",
+    )?;
     Ok(expr_fn::array_has(keys, key))
 }
 

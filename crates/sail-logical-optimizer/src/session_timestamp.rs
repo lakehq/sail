@@ -2,6 +2,7 @@
 
 //! Spark's casts between TIMESTAMP_NTZ and TIMESTAMP, which use the session time zone.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ use sail_common_datafusion::session::time_zone::{effective_query_start, session_
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::convert_tz::ConvertTz;
+use sail_function::scalar::datetime::convert_tz::{ConvertTz, has_timestamp_ntz};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_time;
@@ -50,18 +51,22 @@ pub(crate) fn convert_session_timestamp_casts(
     plan: LogicalPlan,
     config: &ConfigOptions,
 ) -> Result<LogicalPlan> {
-    let Some(timezone) = session_time_zone(config) else {
-        return Ok(plan);
+    let session_tz = match session_time_zone(config) {
+        Some(session_timezone) => {
+            let spark_tz = SparkTimeZone::parse(session_timezone)
+                .map_err(|e| datafusion_common::DataFusionError::Configuration(e.to_string()))?;
+            let timezone = arrow_timezone_label(session_timezone);
+            Some(SessionTz {
+                session_timezone,
+                spark_tz,
+                timezone,
+                converts: !spark_tz.is_fixed_zero_offset(),
+            })
+        }
+        None => None,
     };
-    let session_timezone = timezone;
-    let spark_tz = SparkTimeZone::parse(session_timezone)
-        .map_err(|e| datafusion_common::DataFusionError::Configuration(e.to_string()))?;
-    let timezone = &arrow_timezone_label(session_timezone);
     let rewriter = Rewriter {
-        session_timezone,
-        spark_tz,
-        timezone,
-        converts: !spark_tz.is_fixed_zero_offset(),
+        session_tz,
         config,
         simplifier: OnceCell::new(),
     };
@@ -94,13 +99,17 @@ pub(crate) fn convert_session_timestamp_casts(
     .map(|transformed| transformed.data)
 }
 
-struct Rewriter<'a> {
+struct SessionTz<'a> {
     session_timezone: &'a str,
     spark_tz: SparkTimeZone,
-    timezone: &'a str,
+    timezone: Cow<'a, str>,
     /// Whether casts to the session time zone convert, which they need for DST gaps and overlaps,
     /// and for a fixed offset near the ends of Chrono's range, where Arrow's cast panics.
     converts: bool,
+}
+
+struct Rewriter<'a> {
+    session_tz: Option<SessionTz<'a>>,
     config: &'a ConfigOptions,
     /// Built on first use, since most plans have no constant to evaluate.
     simplifier: OnceCell<ExprSimplifier>,
@@ -202,12 +211,18 @@ impl Rewriter<'_> {
         let target_meta = effective_field.metadata();
 
         // Scalar functions may acquire string casts during type coercion, after the Spark
-        // resolver has handled explicit casts. Render their timestamps in the same zone and
-        // format `TIME(0..9)` without Arrow's 3-digit fractional zero padding.
+        // resolver has handled explicit casts. Render timestamps in the session time zone and
+        // format `TIME(0..9)` and `TIMESTAMP_NTZ` with Spark's canonical string representation
+        // even when no session time zone is configured (e.g. Flight SQL prior to `SET timezone`).
         if field.data_type().is_string()
-            && (has_timestamp(value_type) || data_type_contains_time(value_type))
+            && (data_type_contains_time(value_type)
+                || has_timestamp_ntz(value_type)
+                || (self.session_tz.is_some() && has_timestamp(value_type)))
         {
-            let timezone = Some(Arc::from(self.session_timezone));
+            let timezone = self
+                .session_tz
+                .as_ref()
+                .map(|tz| Arc::from(tz.session_timezone));
             let udf = match field.data_type() {
                 DataType::LargeUtf8 => ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone)),
                 DataType::Utf8View => ScalarUDF::from(ToUtf8View::new().with_timezone(timezone)),
@@ -222,86 +237,92 @@ impl Rewriter<'_> {
             return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
         }
 
-        if matches!(field.data_type(), DataType::Date32 | DataType::Date64)
-            && let DataType::Timestamp(_, Some(label)) = value_leaf
-            && (self.converts || label.as_ref() != self.timezone)
-        {
-            let date32 = ScalarUDF::from(Date::new(is_try))
-                .call(vec![unpack_top(value), lit(self.session_timezone)]);
-            let out = if *effective_field.data_type() == DataType::Date32 && target_meta.is_empty()
+        if let Some(tz) = &self.session_tz {
+            if matches!(field.data_type(), DataType::Date32 | DataType::Date64)
+                && let DataType::Timestamp(_, Some(label)) = value_leaf
+                && (tz.converts || label.as_ref() != tz.timezone.as_ref())
             {
-                date32
-            } else {
-                cast_or_try_cast_field(date32, effective_field, is_try)
-            };
-            return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
-        }
-
-        if matches!(field.data_type(), DataType::Time32(_) | DataType::Time64(_))
-            && matches!(value_leaf, DataType::Timestamp(_, Some(_)))
-        {
-            let time_expr = cast_timestamp_ltz_to_time(
-                unpack_top(value),
-                field.data_type().clone(),
-                self.session_timezone,
-                is_try,
-            );
-            let with_meta = if target_meta.is_empty() {
-                time_expr
-            } else {
-                cast_or_try_cast_field(time_expr, Arc::clone(&effective_field), is_try)
-            };
-            let truncated = truncate_time_expr_if_needed(
-                with_meta,
-                Some(source_field.as_ref()),
-                &effective_field,
-            );
-            return Ok(Transformed::new(truncated, true, TreeNodeRecursion::Jump));
-        }
-
-        if let DataType::Timestamp(unit, Some(label)) = field.data_type() {
-            let unit = *unit;
-            let matches_timezone = label.as_ref() == self.timezone;
-            if self.converts
-                && matches_timezone
-                && matches!(
-                    value_leaf,
-                    DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64
-                )
-            {
-                let out = ScalarUDF::from(
-                    ConvertTz::cast(is_try)
-                        .with_output_timezone(Some(Arc::clone(label)))
-                        .with_target_field(Some(effective_field)),
-                )
-                .call(vec![
-                    lit(self.session_timezone),
-                    lit("UTC"),
-                    unpack_top(value),
-                ]);
+                let date32 = ScalarUDF::from(Date::new(is_try))
+                    .call(vec![unpack_top(value), lit(tz.session_timezone)]);
+                let out =
+                    if *effective_field.data_type() == DataType::Date32 && target_meta.is_empty() {
+                        date32
+                    } else {
+                        cast_or_try_cast_field(date32, effective_field, is_try)
+                    };
                 return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
             }
-            if matches!(
-                value_leaf,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            ) {
-                let ansi_mode = self.config.execution.enable_ansi_mode;
-                let udf = ScalarUDF::from(
-                    Timestamp::try_new(Some(Arc::from(self.session_timezone)), ansi_mode, is_try)?
-                        .with_time_unit(unit),
+
+            if matches!(field.data_type(), DataType::Time32(_) | DataType::Time64(_))
+                && matches!(value_leaf, DataType::Timestamp(_, Some(_)))
+            {
+                let time_expr = cast_timestamp_ltz_to_time(
+                    unpack_top(value),
+                    field.data_type().clone(),
+                    tz.session_timezone,
+                    is_try,
                 );
-                let instant = udf.call(vec![unpack_top(value)]);
-                let leaf_target = if !effective_field.is_nullable() {
-                    Arc::new(effective_field.as_ref().clone().with_nullable(true))
+                let with_meta = if target_meta.is_empty() {
+                    time_expr
                 } else {
-                    effective_field
+                    cast_or_try_cast_field(time_expr, Arc::clone(&effective_field), is_try)
                 };
-                let out = if matches_timezone && leaf_target.metadata().is_empty() {
-                    instant
-                } else {
-                    cast_or_try_cast_field(instant, leaf_target, is_try)
-                };
-                return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
+                let truncated = truncate_time_expr_if_needed(
+                    with_meta,
+                    Some(source_field.as_ref()),
+                    &effective_field,
+                );
+                return Ok(Transformed::new(truncated, true, TreeNodeRecursion::Jump));
+            }
+
+            if let DataType::Timestamp(unit, Some(label)) = field.data_type() {
+                let unit = *unit;
+                let matches_timezone = label.as_ref() == tz.timezone.as_ref();
+                if tz.converts
+                    && matches_timezone
+                    && matches!(
+                        value_leaf,
+                        DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64
+                    )
+                {
+                    let out = ScalarUDF::from(
+                        ConvertTz::cast(is_try)
+                            .with_output_timezone(Some(Arc::clone(label)))
+                            .with_target_field(Some(effective_field)),
+                    )
+                    .call(vec![
+                        lit(tz.session_timezone),
+                        lit("UTC"),
+                        unpack_top(value),
+                    ]);
+                    return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
+                }
+                if matches!(
+                    value_leaf,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) {
+                    let ansi_mode = self.config.execution.enable_ansi_mode;
+                    let udf = ScalarUDF::from(
+                        Timestamp::try_new(
+                            Some(Arc::from(tz.session_timezone)),
+                            ansi_mode,
+                            is_try,
+                        )?
+                        .with_time_unit(unit),
+                    );
+                    let instant = udf.call(vec![unpack_top(value)]);
+                    let leaf_target = if !effective_field.is_nullable() {
+                        Arc::new(effective_field.as_ref().clone().with_nullable(true))
+                    } else {
+                        effective_field
+                    };
+                    let out = if matches_timezone && leaf_target.metadata().is_empty() {
+                        instant
+                    } else {
+                        cast_or_try_cast_field(instant, leaf_target, is_try)
+                    };
+                    return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
+                }
             }
         }
 
@@ -314,18 +335,26 @@ impl Rewriter<'_> {
             && check_nested_session_cast(
                 value_type,
                 field.data_type(),
-                self.timezone,
+                self.session_tz.as_ref().map(|tz| tz.timezone.as_ref()),
                 is_try,
-                self.converts,
+                self.session_tz.as_ref().is_some_and(|tz| tz.converts),
                 false,
             ) == Some(true)
         {
+            let from_tz = self
+                .session_tz
+                .as_ref()
+                .map_or("UTC", |tz| tz.session_timezone);
+            let out_tz = self
+                .session_tz
+                .as_ref()
+                .map(|tz| Arc::from(tz.timezone.as_ref()));
             let out = ScalarUDF::from(
                 ConvertTz::cast(is_try)
-                    .with_output_timezone(Some(Arc::from(self.timezone)))
+                    .with_output_timezone(out_tz)
                     .with_target_field(Some(effective_field)),
             )
-            .call(vec![lit(self.session_timezone), lit("UTC"), value]);
+            .call(vec![lit(from_tz), lit("UTC"), value]);
             return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
         }
 
@@ -344,6 +373,7 @@ impl Rewriter<'_> {
         constant: &Expr,
         schema: &DFSchema,
     ) -> Option<(Expr, Expr)> {
+        let tz = self.session_tz.as_ref()?;
         let Expr::Cast(Cast { expr: value, field }) = cast_expr else {
             return None;
         };
@@ -359,8 +389,8 @@ impl Rewriter<'_> {
             return None;
         };
         let utc_ticks = self.timestamp_constant_ticks(constant, *unit, schema)?;
-        let cast_tz = if timezone.as_ref() == self.timezone {
-            self.spark_tz
+        let cast_tz = if timezone.as_ref() == tz.timezone.as_ref() {
+            tz.spark_tz
         } else {
             SparkTimeZone::parse(timezone).ok()?
         };
@@ -573,12 +603,12 @@ fn validate_encoding_layers(dt: &DataType) -> bool {
 
 /// Checks whether `(from -> to)` is structurally compatible for [`ConvertTz`]'s single-pass
 /// container walker and returns `Some(true)` when at least one matched leaf requires timezone
-/// conversion, Spark `TIME -> STRING` formatting, or a `Union` container changes child types
-/// (which `arrow::compute::cast` cannot execute directly).
+/// conversion, Spark `TIME`/`TIMESTAMP -> STRING` formatting, or a `Union` container changes
+/// child types (which `arrow::compute::cast` cannot execute directly).
 fn check_nested_session_cast(
     from: &DataType,
     to: &DataType,
-    session_tz_label: &str,
+    session_tz_label: Option<&str>,
     is_try: bool,
     converts: bool,
     allow_arrow_positional_fallback: bool,
@@ -601,12 +631,18 @@ fn check_nested_session_cast(
         (
             DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64,
             DataType::Timestamp(_, Some(label)),
-        ) if label.as_ref() == session_tz_label => Some(converts),
-        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => Some(converts),
+        ) if session_tz_label.is_some_and(|tz| label.as_ref() == tz) => Some(converts),
+        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
+            Some(session_tz_label.is_some() && converts)
+        }
         (
-            DataType::Time32(_) | DataType::Time64(_),
+            DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, None),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
         ) => Some(true),
+        (
+            DataType::Timestamp(_, Some(_)),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) => Some(session_tz_label.is_some()),
         (DataType::Null, _) => Some(false),
         (DataType::Struct(sf), DataType::Struct(tf)) => {
             let use_positional = StructMatchMode::ArrowCast.uses_positional(sf, tf);
