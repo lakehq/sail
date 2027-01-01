@@ -6540,6 +6540,7 @@ def test_union_dup_struct_time_precision_uint64_and_ree_union_coercion(spark, tm
     import pyarrow.ipc as pa_ipc
 
     orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
     try:
         base_us = 12 * 3_600 * 1_000_000
         base_ns = base_us * 1_000
@@ -6828,5 +6829,175 @@ def test_union_dup_struct_time_precision_uint64_and_ree_union_coercion(spark, tm
             ("unsigned bigint", "9223372036854775808"),
             ("unsigned bigint", "2"),
         }
+
+        # Fix 5: Encoded Union<TIME|TIMESTAMP|TIMESTAMP_NTZ> string casts and multi-TIME-unit Union exact match.
+        ts_us = 1_710_072_000_000_000  # 2024-03-10 12:00:00 UTC
+        du_time_k = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [pa.array([base_us + 120_000, None], type=pa.time64("us")), pa.array([7], type=pa.int32())],
+            field_names=["t", "i"],
+        )
+        su_time_k = pa.UnionArray.from_sparse(
+            pa.array([0, 1, 0], type=pa.int8()),
+            [
+                pa.array([base_us + 120_000, None, base_us + 340_000], type=pa.time64("us")),
+                pa.array([None, 7, None], type=pa.int32()),
+            ],
+            field_names=["t", "i"],
+        )
+        du_ts_k = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([ts_us, ts_us + 3_600_000_000], type=pa.timestamp("us", tz="UTC")),
+                pa.array([9], type=pa.int32()),
+            ],
+            field_names=["ts", "i"],
+        )
+        du_tsntz_k = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [pa.array([ts_us, None], type=pa.timestamp("us")), pa.array([11], type=pa.int32())],
+            field_names=["ts", "i"],
+        )
+        dict_du_time_k = pa.DictionaryArray.from_arrays(pa.array([0, 1, None], type=pa.int32()), du_time_k)
+        dict_du_ts_k = pa.DictionaryArray.from_arrays(pa.array([0, 1, None], type=pa.int32()), du_ts_k)
+        du_us_ns = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_us + 120_000, base_us + 340_000], type=pa.time64("us")),
+                pa.array([base_ns + 560_000_001], type=pa.time64("ns")),
+            ],
+            field_names=["tus", "tns"],
+        )
+        tbl_k = pa.table(
+            {
+                "id": pa.array([0, 1, 2], type=pa.int32()),
+                "ree_du_time": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), du_time_k),
+                "ree_su_time": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), su_time_k),
+                "dict_du_time": dict_du_time_k,
+                "ree_dict_du_time": pa.RunEndEncodedArray.from_arrays(
+                    pa.array([1, 2, 3], type=pa.int32()), dict_du_time_k
+                ),
+                "ree_du_ts": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), du_ts_k),
+                "dict_du_ts": dict_du_ts_k,
+                "ree_du_tsntz": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), du_tsntz_k),
+                "du_us_ns": du_us_ns,
+                "t6_col": pa.array([base_us + 120_000, base_us + 560_000, base_us + 340_000], type=pa.time64("us")),
+                "t9_col": pa.array(
+                    [base_ns + 120_000_000, base_ns + 560_000_001, base_ns + 340_000_000], type=pa.time64("ns")
+                ),
+            }
+        )
+        arrow_path_k = tmp_path / "union_8k.arrow"
+        with pa_ipc.new_file(arrow_path_k, tbl_k.schema) as writer:
+            writer.write_table(tbl_k)
+        spark.read.format("arrow").load(str(arrow_path_k)).createOrReplaceTempView("v_8k")
+
+        for tz, ts0, ts2 in (
+            ("America/Los_Angeles", "2024-03-10 05:00:00", "2024-03-10 06:00:00"),
+            ("SystemV/EST5EDT", "2024-03-10 07:00:00", "2024-03-10 08:00:00"),
+            ("+05:30:45", "2024-03-10 17:30:45", "2024-03-10 18:30:45"),
+        ):
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            str_rows = spark.sql(
+                "SELECT id, "
+                "CAST(ree_du_time AS STRING) AS c_rdt, "
+                "TRY_CAST(ree_du_time AS STRING) AS tc_rdt, "
+                "CAST(ree_du_time AS VARCHAR(30)) AS vc_rdt, "
+                "string(ree_du_time) AS fn_rdt, "
+                "upper(ree_du_time) AS up_rdt, "
+                "CAST(ree_su_time AS STRING) AS c_rst, "
+                "TRY_CAST(ree_su_time AS STRING) AS tc_rst, "
+                "CAST(dict_du_time AS STRING) AS c_ddt, "
+                "TRY_CAST(dict_du_time AS STRING) AS tc_ddt, "
+                "CAST(ree_dict_du_time AS STRING) AS c_rddt, "
+                "TRY_CAST(ree_dict_du_time AS STRING) AS tc_rddt, "
+                "CAST(ree_du_ts AS STRING) AS c_rdts, "
+                "TRY_CAST(ree_du_ts AS STRING) AS tc_rdts, "
+                "CAST(dict_du_ts AS STRING) AS c_ddts, "
+                "TRY_CAST(dict_du_ts AS STRING) AS tc_ddts, "
+                "CAST(ree_du_tsntz AS STRING) AS c_rdntz, "
+                "TRY_CAST(ree_du_tsntz AS STRING) AS tc_rdntz "
+                "FROM v_8k ORDER BY id"
+            ).collect()
+            assert [tuple(r) for r in str_rows] == [
+                (
+                    0,
+                    "{t=12:00:00.12}",
+                    "{t=12:00:00.12}",
+                    "{t=12:00:00.12}",
+                    "{t=12:00:00.12}",
+                    "{T=12:00:00.12}",
+                    "{t=12:00:00.12}",
+                    "{t=12:00:00.12}",
+                    "{t=12:00:00.12}",
+                    "{t=12:00:00.12}",
+                    "{t=12:00:00.12}",
+                    "{t=12:00:00.12}",
+                    f"{{ts={ts0}}}",
+                    f"{{ts={ts0}}}",
+                    f"{{ts={ts0}}}",
+                    f"{{ts={ts0}}}",
+                    "{ts=2024-03-10 12:00:00}",
+                    "{ts=2024-03-10 12:00:00}",
+                ),
+                (
+                    1,
+                    "{i=7}",
+                    "{i=7}",
+                    "{i=7}",
+                    "{i=7}",
+                    "{I=7}",
+                    "{i=7}",
+                    "{i=7}",
+                    "{i=7}",
+                    "{i=7}",
+                    "{i=7}",
+                    "{i=7}",
+                    "{i=9}",
+                    "{i=9}",
+                    "{i=9}",
+                    "{i=9}",
+                    "{i=11}",
+                    "{i=11}",
+                ),
+                (
+                    2,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "{t=12:00:00.34}",
+                    "{t=12:00:00.34}",
+                    None,
+                    None,
+                    None,
+                    None,
+                    f"{{ts={ts2}}}",
+                    f"{{ts={ts2}}}",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            ]
+
+        multi_time_rows = spark.sql(
+            "SELECT id, "
+            "(du_us_ns = t6_col) AS eq_us, "
+            "(du_us_ns = t9_col) AS eq_ns, "
+            "CAST(array(du_us_ns, t6_col) AS STRING) AS arr_us "
+            "FROM v_8k ORDER BY id"
+        ).collect()
+        assert [tuple(r) for r in multi_time_rows] == [
+            (0, True, None, "[12:00:00.12, 12:00:00.12]"),
+            (1, None, True, "[null, 12:00:00.56]"),
+            (2, True, None, "[12:00:00.34, 12:00:00.34]"),
+        ]
     finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)

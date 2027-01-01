@@ -200,7 +200,7 @@ impl Rewriter<'_> {
         let value_type = source_field.data_type();
         let value_leaf = unwrap_dictionary_and_ree(value_type);
         let unpack_top = |value: Expr| {
-            if value_type == value_leaf {
+            if value_type == value_leaf || matches!(value_leaf, DataType::Union(_, _)) {
                 value
             } else {
                 cast(value, value_leaf.clone())
@@ -227,7 +227,7 @@ impl Rewriter<'_> {
                 DataType::Utf8View => ScalarUDF::from(ToUtf8View::new().with_timezone(timezone)),
                 _ => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
             };
-            let str_expr = udf.call(vec![unpack_top(value)]);
+            let str_expr = udf.call(vec![value]);
             let out = if target_meta.is_empty() {
                 str_expr
             } else {
