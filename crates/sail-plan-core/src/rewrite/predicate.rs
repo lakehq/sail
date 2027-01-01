@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
@@ -7,6 +8,7 @@ use crate::graph::{
     BinaryOperator, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind, Field, Origin,
     PlanGraph, SymbolId,
 };
+use crate::rewrite::expression::{ExpressionVisitor, WalkControl, walk_expression_unique};
 
 /// Combines two typed boolean expressions with `BinaryOperator::And`.
 pub fn combine_and(
@@ -57,29 +59,40 @@ pub fn combine_conjuncts(
     Ok(Some(combined))
 }
 
-/// Splits a boolean expression into top-level `AND` conjuncts in left-to-right order.
+/// Splits a boolean expression into top-level `AND` conjuncts in left-to-right order,
+/// preserving duplicate occurrences (for example, volatile conjuncts) while detecting cycles.
 pub fn split_conjuncts(graph: &PlanGraph, root: ExpressionId) -> PlanResult<Vec<ExpressionId>> {
     let mut conjuncts = Vec::new();
-    let mut stack = Vec::new();
-    stack.push(root);
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(expression_id) = stack.pop() {
-        if visits >= max_visits {
-            return Err(PlanError::ResourceLimit {
+    let mut active = vec![false; graph.expressions().len()];
+    let mut stack: Vec<(ExpressionId, bool)> = Vec::new();
+    stack.push((root, false));
+    while let Some((expression_id, exiting)) = stack.pop() {
+        let index = expression_id.0 as usize;
+        if index >= active.len() {
+            return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
             });
         }
-        visits += 1;
+        if exiting {
+            active[index] = false;
+            continue;
+        }
         let expression = graph.require_expression(expression_id, Origin::none())?;
+        if active[index] {
+            return Err(PlanError::InvalidGraph {
+                origin: expression.origin,
+            });
+        }
         if let ExpressionKind::Binary {
             operator: BinaryOperator::And,
             left,
             right,
         } = expression.kind
         {
-            stack.push(right);
-            stack.push(left);
+            active[index] = true;
+            stack.push((expression_id, true));
+            stack.push((right, false));
+            stack.push((left, false));
         } else {
             conjuncts.push(expression_id);
         }
@@ -87,33 +100,39 @@ pub fn split_conjuncts(graph: &PlanGraph, root: ExpressionId) -> PlanResult<Vec<
     Ok(conjuncts)
 }
 
-/// Checks whether an expression tree is pure and total (non-volatile, non-fallible).
+/// Checks whether an expression DAG is pure and total (non-volatile, non-fallible, no surface
+/// syntax).
 pub fn is_pure_total_expression(graph: &PlanGraph, root: ExpressionId) -> bool {
-    let mut stack = Vec::new();
-    stack.push(root);
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(expression_id) = stack.pop() {
-        if visits >= max_visits {
-            return false;
-        }
-        visits += 1;
-        let Some(expression) = graph.expression(expression_id) else {
-            return false;
-        };
-        let Some(properties) = expression.properties.as_ready() else {
-            return false;
-        };
-        if properties.volatile || properties.fallible {
-            return false;
-        }
-        if matches!(
-            expression.kind,
-            ExpressionKind::Alias(_) | ExpressionKind::Between(_)
-        ) {
-            return false;
-        }
-        expression.push_children(&mut stack);
+    let mut visitor = PureTotalVisitor { pure_total: true };
+    match walk_expression_unique(graph, root, &mut visitor) {
+        Ok(_) => visitor.pure_total,
+        Err(_) => false,
     }
-    true
+}
+
+struct PureTotalVisitor {
+    pure_total: bool,
+}
+
+impl ExpressionVisitor for PureTotalVisitor {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expression: &Expression,
+    ) -> PlanResult<WalkControl> {
+        let Some(properties) = expression.properties.as_ready() else {
+            self.pure_total = false;
+            return Ok(WalkControl::Stop);
+        };
+        if properties.volatile
+            || properties.fallible
+            || expression.is_surface_syntax()
+            || expression.kind.is_correlated_or_subquery()
+        {
+            self.pure_total = false;
+            return Ok(WalkControl::Stop);
+        }
+        Ok(WalkControl::Continue)
+    }
 }

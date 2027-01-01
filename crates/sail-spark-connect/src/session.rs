@@ -8,11 +8,13 @@ use std::time::Duration;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::StringifiedPlan;
+use datafusion::prelude::SessionContext;
 use sail_common::runtime::RuntimeHandle;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtension;
 use sail_common_datafusion::session::config::SessionConfigProvider;
-use sail_plan::config::PlanConfig;
+use sail_plan::config::{self as plan_config, DefaultTimestampType, MapKeyDedupPolicy, PlanConfig};
+use sail_plan_service::config::{self as service_config, ServicePlanConfig};
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -132,6 +134,50 @@ impl SparkSession {
         let mut config = PlanConfig::try_from(&state.config)?;
         config.session_user_id = self.user_id().to_string();
         Ok(Arc::new(config))
+    }
+
+    pub(crate) fn service_plan_config(
+        &self,
+        ctx: &SessionContext,
+    ) -> SparkResult<ServicePlanConfig> {
+        let plan_config = self.plan_config()?;
+        let mut service_config = ServicePlanConfig::from_session(ctx);
+        service_config.ansi_mode = plan_config.ansi_mode;
+        service_config.case_sensitive = plan_config.case_sensitive;
+        service_config.session_timezone = plan_config.session_timezone_id.to_string();
+        service_config.default_timestamp_type_ntz = matches!(
+            plan_config.default_timestamp_type,
+            DefaultTimestampType::TimestampNtz
+        );
+        service_config.group_by_aliases = plan_config.group_by_aliases;
+        service_config.group_by_ordinal = plan_config.group_by_ordinal;
+        service_config.default_table_file_format = plan_config.default_table_file_format.clone();
+        service_config.default_warehouse_directory =
+            plan_config.default_warehouse_directory.clone();
+        service_config.session_user_id = plan_config.session_user_id.clone();
+        service_config.dynamic_partition_overwrite = plan_config.dynamic_partition_overwrite;
+        service_config.store_assignment_policy = match plan_config.store_assignment_policy {
+            plan_config::StoreAssignmentPolicy::Ansi => service_config::StoreAssignmentPolicy::Ansi,
+            plan_config::StoreAssignmentPolicy::Strict => {
+                service_config::StoreAssignmentPolicy::Strict
+            }
+            plan_config::StoreAssignmentPolicy::Legacy => {
+                service_config::StoreAssignmentPolicy::Legacy
+            }
+        };
+        service_config.merge_nested_type_coercion = plan_config.merge_nested_type_coercion;
+        service_config.map_key_dedup_policy_last_win =
+            matches!(plan_config.map_key_dedup_policy, MapKeyDedupPolicy::LastWin);
+        service_config.legacy_size_of_null = plan_config.legacy_size_of_null;
+        service_config.json_generator_ignore_null_fields =
+            plan_config.json_generator_ignore_null_fields;
+        service_config.legacy_allow_parameterless_count =
+            plan_config.legacy_allow_parameterless_count;
+        service_config.pivot_max_values = plan_config.pivot_max_values;
+        service_config.lakehouse_options = plan_config.lakehouse_options.clone();
+        service_config.property_redaction = plan_config.property_redaction.clone();
+        service_config.pyspark_udf_config = Arc::clone(&plan_config.pyspark_udf_config);
+        Ok(service_config)
     }
 
     pub(crate) fn get_config(&self, keys: Vec<String>) -> SparkResult<Vec<ConfigKeyValue>> {

@@ -7261,6 +7261,7 @@ dependencies = [
  "datafusion-expr-common",
  "datafusion-functions-aggregate-common",
  "datafusion-physical-expr",
+ "educe",
  "either",
  "fancy-regex",
  "futures",
@@ -7494,6 +7495,7 @@ dependencies = [
  "sail-common-datafusion",
  "sail-execution",
  "sail-plan",
+ "sail-plan-service",
  "sail-session",
  "sail-sql-analyzer",
  "sail-sql-parser",
@@ -7824,6 +7826,7 @@ dependencies = [
 name = "sail-plan-analyzer"
 version = "0.8.0"
 dependencies = [
+ "sail-build-scripts",
  "sail-plan-core",
  "sail-plan-macro",
 ]
@@ -7839,18 +7842,33 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
+ "educe",
+ "futures",
+ "half",
+ "sail-common",
+ "sail-common-datafusion",
+ "sail-function",
+ "sail-logical-plan",
+ "sail-physical-plan",
  "sail-plan-core",
+ "sail-plan-engine",
+ "sail-python-udf",
  "thiserror",
 ]
 
 [[package]]
 name = "sail-plan-core"
 version = "0.8.0"
+dependencies = [
+ "sail-build-scripts",
+]
 
 [[package]]
 name = "sail-plan-engine"
 version = "0.8.0"
 dependencies = [
+ "sail-build-scripts",
  "sail-plan-analyzer",
  "sail-plan-core",
  "sail-plan-optimizer",
@@ -7860,12 +7878,38 @@ dependencies = [
 name = "sail-plan-function"
 version = "0.8.0"
 dependencies = [
+ "arrow",
  "arrow-schema",
+ "chrono",
+ "chumsky 0.14.2",
  "datafusion",
+ "datafusion-common",
  "datafusion-expr",
+ "datafusion-expr-common",
+ "datafusion-functions",
+ "datafusion-functions-nested",
  "datafusion-physical-expr",
+ "datafusion-spark",
+ "educe",
+ "either",
+ "half",
+ "lazy_static",
+ "parquet-variant-compute",
+ "regex",
+ "regex-syntax 0.8.12",
+ "sail-catalog",
+ "sail-common",
+ "sail-common-datafusion",
+ "sail-function",
+ "sail-physical-plan",
  "sail-plan-backend",
  "sail-plan-core",
+ "sail-python-udf",
+ "sail-sql-analyzer",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "url",
 ]
 
 [[package]]
@@ -7881,6 +7925,7 @@ dependencies = [
 name = "sail-plan-optimizer"
 version = "0.8.0"
 dependencies = [
+ "sail-build-scripts",
  "sail-plan-core",
  "sail-plan-macro",
 ]
@@ -7892,26 +7937,36 @@ dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
+ "chrono",
  "datafusion",
  "datafusion-common",
  "datafusion-expr",
+ "educe",
  "futures",
  "parquet",
+ "sail-cache",
  "sail-catalog",
  "sail-catalog-memory",
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",
+ "sail-function",
+ "sail-logical-plan",
+ "sail-physical-optimizer",
+ "sail-physical-plan",
  "sail-plan-analyzer",
  "sail-plan-backend",
  "sail-plan-core",
  "sail-plan-engine",
  "sail-plan-function",
  "sail-plan-optimizer",
+ "sail-python-udf",
  "sail-sql-analyzer",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -8000,6 +8055,7 @@ dependencies = [
  "sail-physical-plan",
  "sail-plan",
  "sail-plan-backend",
+ "sail-plan-core",
  "sail-plan-function",
  "sail-plan-service",
  "sail-python-udf",
@@ -8038,12 +8094,15 @@ dependencies = [
  "quote",
  "regex",
  "sail-cache",
+ "sail-catalog",
  "sail-common",
  "sail-common-datafusion",
  "sail-common-spark",
  "sail-data-source",
  "sail-execution",
  "sail-plan",
+ "sail-plan-backend",
+ "sail-plan-service",
  "sail-python-udf",
  "sail-session",
  "sail-sql-analyzer",

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::Array;
+use datafusion::arrow::array::{Array, new_null_array};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
@@ -66,7 +66,12 @@ impl ScalarUDFImpl for RaiseError {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
+        let ScalarFunctionArgs {
+            args, number_rows, ..
+        } = args;
+        if number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_null_array(&DataType::Null, 0)));
+        }
         let Ok(arg) = args.one() else {
             return internal_err!("raise_error should only be called with one argument");
         };

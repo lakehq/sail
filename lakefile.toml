@@ -5,8 +5,14 @@ defaultTargets = [
   "RustStd",
   "CommonUtils",
   "PlanCore",
-  "PlanAnalyzer",
-  "PlanOptimizer",
+  "PlanAnalyzerImports",
+  "PlanAnalyzerScopes",
+  "PlanAnalyzerDesugar",
+  "PlanAnalyzerColumns",
+  "PlanAnalyzerTypes",
+  "PlanOptimizerLogical",
+  "PlanOptimizerSubqueries",
+  "PlanOptimizerPhysical",
   "PlanEngine",
 ]
 
@@ -23,12 +29,36 @@ name = "PlanCore"
 srcDir = "scenarios/plan-core"
 
 [[lean_lib]]
-name = "PlanAnalyzer"
-srcDir = "scenarios/plan-analyzer"
+name = "PlanAnalyzerImports"
+srcDir = "scenarios/plan-analyzer-imports"
 
 [[lean_lib]]
-name = "PlanOptimizer"
-srcDir = "scenarios/plan-optimizer"
+name = "PlanAnalyzerScopes"
+srcDir = "scenarios/plan-analyzer-scopes"
+
+[[lean_lib]]
+name = "PlanAnalyzerDesugar"
+srcDir = "scenarios/plan-analyzer-desugar"
+
+[[lean_lib]]
+name = "PlanAnalyzerColumns"
+srcDir = "scenarios/plan-analyzer-columns"
+
+[[lean_lib]]
+name = "PlanAnalyzerTypes"
+srcDir = "scenarios/plan-analyzer-types"
+
+[[lean_lib]]
+name = "PlanOptimizerLogical"
+srcDir = "scenarios/plan-optimizer-logical"
+
+[[lean_lib]]
+name = "PlanOptimizerSubqueries"
+srcDir = "scenarios/plan-optimizer-subqueries"
+
+[[lean_lib]]
+name = "PlanOptimizerPhysical"
+srcDir = "scenarios/plan-optimizer-physical"
 
 [[lean_lib]]
 name = "PlanEngine"

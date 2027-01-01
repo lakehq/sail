@@ -417,6 +417,36 @@ pub fn evolved_new_field(field: &Field) -> Field {
     strip_source_owned_metadata(&nullable_query_field(field))
 }
 
+/// Rebuilds a struct expression by replacing the fields specified by `assignments`
+/// while preserving all other fields from `target`.
+pub fn rebuild_row_level_struct(
+    target: Expr,
+    data_type: &DataType,
+    assignments: &[(Vec<String>, Expr)],
+) -> Result<Expr> {
+    let DataType::Struct(fields) = data_type else {
+        return plan_err!("Nested row-level assignment requires a struct");
+    };
+    let mut names = Vec::with_capacity(fields.len());
+    let mut values = Vec::with_capacity(fields.len());
+    for field in fields {
+        let original = target.clone().field(field.name().clone());
+        let children = assignments
+            .iter()
+            .filter(|(path, _)| path.first() == Some(field.name()))
+            .map(|(path, value)| (path[1..].to_vec(), value.clone()))
+            .collect::<Vec<_>>();
+        let child = match children.as_slice() {
+            [] => original,
+            [(path, value)] if path.is_empty() => value.clone(),
+            _ => rebuild_row_level_struct(original, field.data_type(), &children)?,
+        };
+        names.push(field.name().clone());
+        values.push(child);
+    }
+    Ok(ScalarUDF::from(StructFromFields::new(names)).call(values))
+}
+
 fn strip_source_owned_metadata(field: &Field) -> Field {
     let data_type = strip_source_owned_data_type_metadata(field.data_type());
     let mut metadata = field.metadata().clone();

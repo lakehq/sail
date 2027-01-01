@@ -102,6 +102,7 @@ message ExtendedPhysicalPlanNode {
     AvroSinkExecNode avro_sink = 85;
     IcebergStatisticsExecNode iceberg_statistics = 86;
     IcebergTableStatsExecNode iceberg_table_stats = 87;
+    StreamSourceUnwrapExecNode stream_source_unwrap = 88;
   }
 }
 
@@ -1297,6 +1298,10 @@ message StreamFilterExecNode {
 }
 
 message StreamSourceAdapterExecNode {
+  bytes input = 1;
+}
+
+message StreamSourceUnwrapExecNode {
   bytes input = 1;
 }
 

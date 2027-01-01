@@ -6,16 +6,19 @@ use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use sail_plan_core::graph::{Deferred, PlanGraph, Scan};
 
-use crate::admission::build_binding_key;
+use crate::arrow::{schema_to_arrow, validate_arrow_schema_match};
 use crate::error::{PlanBackendError, PlanBackendResult};
-use crate::kernel::expression::build_datafusion_filter_expression;
-use crate::registry::ExecutionLease;
+use crate::kernel::expression::{
+    build_datafusion_expression_for_schema, build_datafusion_filter_expression,
+};
+use crate::registry::{ExecutionLease, FunctionKernels, build_binding_key};
 
 /// Builds the physical `ExecutionPlan` for a `Scan` using its pinned `TableProvider` from `lease`.
 pub async fn build_scan_execution_plan(
     graph: &PlanGraph,
     scan: &Scan,
     lease: &ExecutionLease,
+    kernels: &dyn FunctionKernels,
     state: &SessionState,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let Deferred::Ready(source_id) = scan.source else {
@@ -40,6 +43,12 @@ pub async fn build_scan_execution_plan(
             key.format, key.identifier
         ))
     })?;
+    let source = graph
+        .resources()
+        .source(source_id)
+        .ok_or_else(|| PlanBackendError::Admission(format!("invalid source id {}", source_id.0)))?;
+    let declared_schema = schema_to_arrow(graph.symbols(), graph.data_types(), &source.schema)?;
+    validate_arrow_schema_match(pinned.arrow_schema.as_ref(), &declared_schema)?;
 
     let projection: Option<Vec<usize>> = read
         .projection
@@ -50,13 +59,23 @@ pub async fn build_scan_execution_plan(
         .pushed_filters
         .iter()
         .filter_map(|filter| {
-            build_datafusion_filter_expression(
+            match build_datafusion_expression_for_schema(
                 graph,
                 filter.expression,
-                pinned.arrow_schema.as_ref(),
+                &pinned.arrow_schema,
                 None,
-            )
-            .transpose()
+                kernels,
+                lease,
+            ) {
+                Ok(Some(expr)) => Some(Ok(expr)),
+                _ => build_datafusion_filter_expression(
+                    graph,
+                    filter.expression,
+                    pinned.arrow_schema.as_ref(),
+                    None,
+                )
+                .transpose(),
+            }
         })
         .collect::<PlanBackendResult<Vec<_>>>()?;
 

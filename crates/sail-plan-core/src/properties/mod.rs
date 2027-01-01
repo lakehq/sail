@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
+
 use crate::graph::{
     Deferred, ExchangeDistribution, ExchangeInputMode, PlanGraph, RelationId, RelationKind,
 };
 
 /// Execution domain distinguishing batch plans from streaming flows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum Domain {
     Batch,
     Flow,
 }
 
 /// Physical partitioning distribution property.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum Distribution {
     Unspecified,
     Single,
@@ -22,13 +26,15 @@ pub enum Distribution {
 }
 
 /// Physical ordering requirement or guarantee.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum Ordering {
     Unspecified,
 }
 
 /// Provided physical properties of a relation operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PhysicalProperties {
     pub domain: Domain,
     pub distribution: Distribution,
@@ -37,7 +43,8 @@ pub struct PhysicalProperties {
 }
 
 /// Required physical properties for a child input of an operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PhysicalRequirement {
     pub domain: Option<Domain>,
     pub distribution: Distribution,
@@ -65,8 +72,13 @@ impl PhysicalRequirement {
 /// Computes the physical properties provided by `id` bottom up.
 pub fn provided_properties(graph: &PlanGraph, id: RelationId) -> Option<PhysicalProperties> {
     let mut current = id;
-    let max_steps = graph.relations().len() + 1;
-    for _ in 0..max_steps {
+    let mut visited = vec![false; graph.relations().len()];
+    loop {
+        let idx = current.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return None;
+        }
+        visited[idx] = true;
         match step_provided_properties(graph, current) {
             StepProperties::Done(properties) => return Some(properties),
             StepProperties::Follow(next) => {
@@ -75,7 +87,6 @@ pub fn provided_properties(graph: &PlanGraph, id: RelationId) -> Option<Physical
             StepProperties::Invalid => return None,
         }
     }
-    None
 }
 
 /// Computes the physical properties required for input `input_index` of `id`.
@@ -88,14 +99,13 @@ pub fn required_properties(
         return PhysicalRequirement::any();
     };
     match &relation.kind {
-        RelationKind::Project(_)
-        | RelationKind::Filter(_)
-        | RelationKind::SubqueryAlias(_)
-        | RelationKind::ExchangeWrite(_)
-        | RelationKind::ExchangeRead(_) => PhysicalRequirement::any_batch(),
-        RelationKind::Scan(_) | RelationKind::Empty(_) | RelationKind::FragmentInput(_) => {
-            PhysicalRequirement::any()
-        }
+        RelationKind::Scan(_)
+        | RelationKind::Empty(_)
+        | RelationKind::Values(_)
+        | RelationKind::Range(_)
+        | RelationKind::LocalRelation(_)
+        | RelationKind::FragmentInput(_) => PhysicalRequirement::any(),
+        _ => PhysicalRequirement::any_batch(),
     }
 }
 
@@ -158,21 +168,41 @@ fn step_provided_properties(graph: &PlanGraph, id: RelationId) -> StepProperties
                 ordering: Ordering::Unspecified,
             })
         }
-        RelationKind::Empty(_) => StepProperties::Done(PhysicalProperties {
+        RelationKind::Empty(_) | RelationKind::Values(_) | RelationKind::LocalRelation(_) => {
+            StepProperties::Done(PhysicalProperties {
+                domain: Domain::Batch,
+                distribution: Distribution::Single,
+                partition_count: Some(1),
+                ordering: Ordering::Unspecified,
+            })
+        }
+        RelationKind::Range(range) => StepProperties::Done(PhysicalProperties {
             domain: Domain::Batch,
-            distribution: Distribution::Single,
-            partition_count: Some(1),
+            distribution: match range.num_partitions {
+                Some(1) => Distribution::Single,
+                _ => Distribution::Unknown,
+            },
+            partition_count: range.num_partitions,
             ordering: Ordering::Unspecified,
         }),
-        RelationKind::FragmentInput(_) => StepProperties::Done(PhysicalProperties {
+        RelationKind::FragmentInput(_)
+        | RelationKind::Join(_)
+        | RelationKind::LateralJoin(_)
+        | RelationKind::SetOperation(_)
+        | RelationKind::Aggregate(_)
+        | RelationKind::Window(_)
+        | RelationKind::Sort(_)
+        | RelationKind::Limit(_)
+        | RelationKind::Distinct(_)
+        | RelationKind::Repartition(_)
+        | RelationKind::Tail(_)
+        | RelationKind::SchemaPivot(_)
+        | RelationKind::Extension(_) => StepProperties::Done(PhysicalProperties {
             domain: Domain::Batch,
             distribution: Distribution::Unknown,
             partition_count: None,
             ordering: Ordering::Unspecified,
         }),
-        RelationKind::Project(project) => StepProperties::Follow(project.input),
-        RelationKind::Filter(filter) => StepProperties::Follow(filter.input),
-        RelationKind::SubqueryAlias(alias) => StepProperties::Follow(alias.input),
         RelationKind::ExchangeWrite(write) => {
             let (distribution, partition_count) = match &write.distribution {
                 ExchangeDistribution::Single => (Distribution::Single, Some(1)),
@@ -202,5 +232,14 @@ fn step_provided_properties(graph: &PlanGraph, id: RelationId) -> StepProperties
                 ordering: Ordering::Unspecified,
             })
         }
+        _ => match relation.kind.single_input() {
+            Some(input) => StepProperties::Follow(input),
+            None => StepProperties::Done(PhysicalProperties {
+                domain: Domain::Batch,
+                distribution: Distribution::Unknown,
+                partition_count: None,
+                ordering: Ordering::Unspecified,
+            }),
+        },
     }
 }

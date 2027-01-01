@@ -2,33 +2,41 @@
 
 use alloc::vec::Vec;
 
+#[cfg(not(lean))]
 use crate::error::{PlanError, PlanResult};
+use crate::graph::PlanGraph;
+#[cfg(not(lean))]
+use crate::graph::PlanRoot;
 use crate::graph::data_type::RelationSchema;
+#[cfg(not(lean))]
 use crate::graph::deferred::Deferred;
 use crate::graph::id::{FragmentInputId, RelationId};
+#[cfg(not(lean))]
 use crate::graph::origin::Origin;
 use crate::graph::relation::{
-    ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, Relation, RelationKind,
-    TaskPlacement,
+    ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, TaskPlacement,
 };
-use crate::graph::{PlanGraph, PlanRoot};
+#[cfg(not(lean))]
+use crate::graph::relation::{Relation, RelationKind};
 
 /// Root selection for `PlanGraph::extract_fragment`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum FragmentRoot {
     Result,
     Producer(RelationId),
 }
 
 /// Dependency linking one fragment input leaf to an upstream exchange producer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExchangeDependency {
     pub producer: RelationId,
     pub mode: ExchangeInputMode,
 }
 
 /// Typed input leaf contract for a `PlanFragment`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct FragmentInput {
     pub id: FragmentInputId,
     pub schema: RelationSchema,
@@ -36,7 +44,7 @@ pub struct FragmentInput {
 }
 
 /// Output contract for a `PlanFragment`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum FragmentOutputContract {
     Result,
     Exchange {
@@ -48,13 +56,14 @@ pub enum FragmentOutputContract {
 }
 
 /// Self-contained execution or format fragment extracted from a `PlanGraph`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct PlanFragment {
     pub inputs: Vec<FragmentInput>,
     pub output: FragmentOutputContract,
     pub graph: PlanGraph,
 }
 
+#[cfg(not(lean))]
 impl PlanGraph {
     /// Extracts an execution fragment rooted at either the final plan result or an `ExchangeWrite`.
     pub fn extract_fragment(&self, root: FragmentRoot) -> PlanResult<PlanFragment> {
@@ -109,6 +118,7 @@ impl PlanGraph {
     }
 }
 
+#[cfg(not(lean))]
 fn replace_exchange_reads(
     working: &mut PlanGraph,
     inputs: &mut Vec<FragmentInput>,
@@ -120,6 +130,7 @@ fn replace_exchange_reads(
     Ok(())
 }
 
+#[cfg(not(lean))]
 fn replace_exchange_read_at(
     working: &mut PlanGraph,
     id: RelationId,

@@ -11,7 +11,7 @@ use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::{DFSchema, DFSchemaRef, Result, internal_err, not_impl_err};
 use datafusion_expr::{Expr, UserDefinedLogicalNodeCore};
 use educe::Educe;
-use sail_common_datafusion::datasource::{DataSource, SinkInfo, SourceInfo};
+use sail_common_datafusion::datasource::{DataSource, PhysicalSinkInfo, SinkInfo, SourceInfo};
 use sail_common_datafusion::utils::items::ItemTaker;
 
 pub use crate::formats::noop::writer::NoopSinkExec;
@@ -54,6 +54,20 @@ impl DataSource for NoopDataSource {
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(NoopWriteNode::new(Arc::new(input))),
         }))
+    }
+
+    async fn create_physical_writer(
+        &self,
+        _ctx: &dyn Session,
+        info: PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if info.bucket_by.is_some() {
+            return not_impl_err!("bucketing for noop write format");
+        }
+        if !info.partition_by.is_empty() {
+            return not_impl_err!("partitioning for noop write format");
+        }
+        Ok(Arc::new(NoopSinkExec::new(info.input)))
     }
 }
 

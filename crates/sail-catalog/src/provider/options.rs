@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion_expr::LogicalPlan;
-pub use sail_common::spec::{ColumnChange, CreateTableMode};
+use sail_common::table::SnapshotReferenceOperation;
+pub use sail_common::table::{ColumnChange, CreateTableMode};
 use sail_common_datafusion::catalog::delta::DeltaProtocolInfo;
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    TemporaryViewSource, ViewResolutionContext,
+    TemporaryViewPlan, TemporaryViewSource, ViewResolutionContext,
 };
 use serde::{Deserialize, Serialize};
 
@@ -295,7 +294,7 @@ pub struct CreateViewColumnOptions {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
-pub struct CreateTemporaryViewOptions<I = Arc<LogicalPlan>> {
+pub struct CreateTemporaryViewOptions<I = TemporaryViewPlan> {
     pub input: I,
     pub columns: Vec<CreateTemporaryViewColumnOptions>,
     pub if_not_exists: bool,
@@ -325,7 +324,7 @@ pub struct DropTemporaryViewOptions {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum AlterTableOptions {
     AlterSnapshotReference {
-        operation: sail_common::spec::SnapshotReferenceOperation,
+        operation: SnapshotReferenceOperation,
     },
     AlterIdentifierFields {
         names: Vec<Vec<String>>,
@@ -353,7 +352,7 @@ pub enum AlterTableOptions {
         case_sensitive: bool,
     },
     AlterColumns {
-        changes: Vec<sail_common::spec::ColumnChange<DataType>>,
+        changes: Vec<ColumnChange<DataType>>,
         #[serde(default)]
         case_sensitive: bool,
     },

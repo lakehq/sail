@@ -8,10 +8,14 @@ use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_data_source::listing::input_files::{input_files, input_files_from_physical_plan};
 use sail_plan::explain::{ExplainOptions, explain_string};
 use sail_plan::resolver::PlanResolver;
 use sail_plan::resolver::plan::NamedPlan;
 use sail_plan::shared_cte::analyze_shared_ctes;
+use sail_plan_service::migration::{
+    self, build_physical_plan_with_placement, explain_plan, resolve_data_type,
+};
 use sail_session::unified_planner::Planner;
 
 use crate::config::get_pyspark_version;
@@ -42,11 +46,16 @@ use crate::spark::connect::{StorageLevel, plan};
 
 async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc::DataType> {
     if let Planner::Unified(unified) = Planner::from_context(ctx).as_ref() {
+        let spark = ctx.extension::<SparkSession>()?;
+        let service_config = spark.service_plan_config(ctx)?;
         let spec_plan = spec::Plan::Query(plan.try_into()?);
-        let schema = unified
-            .analyze_schema(ctx, &spec_plan)
-            .await
-            .map_err(|e| SparkError::AnalysisError(e.to_string()))?;
+        let schema = migration::analyze_schema(
+            ctx,
+            &service_config,
+            unified.kernels_for_config(&service_config),
+            &spec_plan,
+        )
+        .await?;
         return to_spark_schema(schema);
     }
     let spark = ctx.extension::<SparkSession>()?;
@@ -106,11 +115,17 @@ pub(crate) async fn handle_analyze_explain(
     let explain_mode = ExplainMode::try_from(explain_mode)?;
     let spec_mode = explain_mode.try_into()?;
     if let Planner::Unified(unified) = Planner::from_context(ctx).as_ref() {
+        let spark = ctx.extension::<SparkSession>()?;
+        let service_config = spark.service_plan_config(ctx)?;
         let spec_plan = spec::Plan::Query(plan.try_into()?);
-        let output = unified
-            .explain(ctx, &spec_plan, spec_mode)
-            .await
-            .map_err(|e| SparkError::AnalysisError(e.to_string()))?;
+        let output = explain_plan(
+            ctx,
+            &service_config,
+            unified.kernels_for_config(&service_config),
+            &spec_plan,
+            spec_mode,
+        )
+        .await?;
         return Ok(ExplainResponse {
             explain_string: output,
         });
@@ -168,11 +183,27 @@ pub(crate) async fn handle_analyze_input_files(
     let InputFilesRequest { plan } = request;
     let plan = plan.required("plan")?;
     let spark = ctx.extension::<SparkSession>()?;
-    let resolver = PlanResolver::new(ctx, spark.plan_config()?);
-    let NamedPlan { plan, .. } = resolver
-        .resolve_named_plan(spec::Plan::Query(plan.try_into()?))
-        .await?;
-    let files = sail_data_source::listing::input_files::input_files(ctx, plan).await?;
+    let files = match Planner::from_context(ctx).as_ref() {
+        Planner::Legacy => {
+            let resolver = PlanResolver::new(ctx, spark.plan_config()?);
+            let NamedPlan { plan, .. } = resolver
+                .resolve_named_plan(spec::Plan::Query(plan.try_into()?))
+                .await?;
+            input_files(ctx, plan).await?
+        }
+        Planner::Unified(unified) => {
+            let service_config = spark.service_plan_config(ctx)?;
+            let spec_plan = spec::Plan::Query(plan.try_into()?);
+            let built = build_physical_plan_with_placement(
+                ctx,
+                &service_config,
+                unified.kernels_for_config(&service_config),
+                &spec_plan,
+            )
+            .await?;
+            input_files_from_physical_plan(&built.plan)?
+        }
+    };
     Ok(InputFilesResponse { files })
 }
 
@@ -190,8 +221,16 @@ pub(crate) async fn handle_analyze_ddl_parse(
 ) -> SparkResult<DdlParseResponse> {
     let data_type = parse_spark_data_type(request.ddl_string.as_str())?;
     let spark = ctx.extension::<SparkSession>()?;
-    let resolver = PlanResolver::new(ctx, spark.plan_config()?);
-    let data_type = resolver.resolve_data_type_for_plan(&data_type)?;
+    let data_type = match Planner::from_context(ctx).as_ref() {
+        Planner::Legacy => {
+            let resolver = PlanResolver::new(ctx, spark.plan_config()?);
+            resolver.resolve_data_type_for_plan(&data_type)?
+        }
+        Planner::Unified(_) => {
+            let service_config = spark.service_plan_config(ctx)?;
+            resolve_data_type(&service_config, &data_type)?
+        }
+    };
     Ok(DdlParseResponse {
         parsed: Some(data_type.try_into()?),
     })

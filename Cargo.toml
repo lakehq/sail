@@ -14,6 +14,9 @@ readme = "README.md"
 repository = "https://github.com/lakehq/sail"
 rust-version = "1.100.1"
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hax_backend_lean)'] }
+
 [workspace.lints.clippy]
 allow_attributes = "deny"
 unwrap_used = "deny"

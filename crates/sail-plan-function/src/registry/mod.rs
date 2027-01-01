@@ -1,91 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+mod constant;
+mod kernels;
+
 use std::sync::Arc;
 
-use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
-use sail_plan_backend::registry::{
-    FunctionKernels, ScalarFunctionKernel, ScalarFunctionKernelContext,
-};
-use sail_plan_core::error::PlanResult;
-use sail_plan_core::graph::{
-    ArgumentDescriptor, FunctionContext, FunctionDefinition, ScalarFunctionBinding,
-};
+use sail_plan_backend::error::PlanBackendResult;
 
-use crate::scalar::register_builtin_scalars;
+use crate::resolver::FunctionResolver;
 
-/// Planning contract and execution kernel factory for one versioned scalar function primitive.
-pub trait ScalarFunctionPrimitive: Send + Sync {
-    fn bind(
-        &self,
-        definition: &FunctionDefinition,
-        context: &FunctionContext,
-        args: &[ArgumentDescriptor],
-    ) -> PlanResult<ScalarFunctionBinding>;
-
-    fn build(
-        &self,
-        definition: &FunctionDefinition,
-        context: &ScalarFunctionKernelContext,
-    ) -> PlanBackendResult<ScalarFunctionKernel>;
-}
-
-/// Process-wide immutable registry of versioned function primitives.
+/// Process-wide immutable registry of versioned function primitives and authoritative Rust
+/// logical resolver backed by direct physical kernel factories.
 pub struct FunctionPrimitiveRegistry {
-    scalars: HashMap<(String, u32), Arc<dyn ScalarFunctionPrimitive>>,
+    resolver: Arc<FunctionResolver>,
 }
 
 impl FunctionPrimitiveRegistry {
     pub fn empty() -> Self {
         Self {
-            scalars: HashMap::new(),
+            resolver: Arc::new(FunctionResolver::with_builtins()),
         }
     }
 
     pub fn with_builtins() -> Self {
-        let mut registry = Self::empty();
-        register_builtin_scalars(&mut registry);
-        registry
+        Self::empty()
     }
 
-    pub fn register_scalar(
+    pub fn with_resolver(mut self, resolver: FunctionResolver) -> Self {
+        self.resolver = Arc::new(resolver);
+        self
+    }
+
+    pub fn resolver(&self) -> &FunctionResolver {
+        self.resolver.as_ref()
+    }
+
+    /// Registers a new logical alias in the resolver, validating target existence and conflicts.
+    pub fn register_alias(
         &mut self,
-        name: impl Into<String>,
-        version: u32,
-        primitive: Arc<dyn ScalarFunctionPrimitive>,
-    ) {
-        self.scalars.insert((name.into(), version), primitive);
-    }
-
-    pub fn scalar(&self, name: &str, version: u32) -> Option<&Arc<dyn ScalarFunctionPrimitive>> {
-        self.scalars.get(&(name.to_string(), version))
+        alias: &str,
+        target: &str,
+        is_public: bool,
+    ) -> PlanBackendResult<()> {
+        Arc::make_mut(&mut self.resolver).register_alias(alias, target, is_public)
     }
 }
 
 impl Default for FunctionPrimitiveRegistry {
     fn default() -> Self {
         Self::with_builtins()
-    }
-}
-
-impl FunctionKernels for FunctionPrimitiveRegistry {
-    fn supports_primitive(&self, name: &str, version: u32) -> bool {
-        self.scalars.contains_key(&(name.to_string(), version))
-    }
-
-    fn build_scalar_kernel(
-        &self,
-        primitive_name: &str,
-        primitive_version: u32,
-        definition: &FunctionDefinition,
-        context: &ScalarFunctionKernelContext,
-    ) -> PlanBackendResult<ScalarFunctionKernel> {
-        let primitive = self
-            .scalar(primitive_name, primitive_version)
-            .ok_or_else(|| PlanBackendError::MissingKernel {
-                name: primitive_name.to_string(),
-                version: primitive_version,
-            })?;
-        primitive.build(definition, context)
     }
 }

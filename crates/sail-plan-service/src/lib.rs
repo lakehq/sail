@@ -7,4 +7,5 @@ pub mod error;
 pub mod execute;
 pub mod explain;
 pub mod migration;
+pub mod operation;
 pub mod services;

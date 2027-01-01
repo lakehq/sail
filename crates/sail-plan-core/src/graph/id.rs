@@ -3,7 +3,8 @@
 macro_rules! define_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Clone, Copy, PartialEq)]
+        #[cfg_attr(not(lean), derive(Debug, Eq, PartialOrd, Ord, Hash))]
         pub struct $name(pub u32);
     };
 }

@@ -4,6 +4,7 @@ mod access;
 mod builder;
 mod command;
 mod compact;
+mod compare;
 mod context;
 mod data_type;
 mod deferred;
@@ -13,6 +14,7 @@ mod id;
 mod metadata;
 mod origin;
 mod relation;
+pub mod remap;
 mod resources;
 mod symbol;
 mod validate;
@@ -20,17 +22,60 @@ mod value;
 
 use alloc::vec::Vec;
 
-pub use crate::graph::command::{Command, CommandEffect, CommandKind};
-pub use crate::graph::context::{PlanContext, PlanningOptions, SemanticOptions};
+pub use crate::graph::command::{
+    AlterDatabase, AlterDatabaseOperation, AlterTable, AlterTableOperation, AlterView,
+    AlterViewOperation, AnalyzeTable, AnalyzeTables, Assignment, BucketBy, CacheCommand,
+    CacheTable, CallProcedure, CallTableProcedure, CatalogCommand, Checkpoint, CloneTable,
+    ColumnChange, ColumnMapping, ColumnPath, ColumnPosition, Command, CommandEffects, CommandKind,
+    CommandOption, CommandPhysicalRequirements, CommandResultCardinality, CommandResultContract,
+    CommandResultProduction, CommandSortOrder, CommentOnCatalog, CommentOnColumn,
+    CommentOnDatabase, CommentOnTable, ConvertTable, CreateCatalog, CreateDatabase, CreateTable,
+    CreateTableMode, CreateTemporaryView, CreateView, DatabaseExists, Delete, DescribeCatalog,
+    DescribeDatabase, DescribeFunction, DescribeQuery, DescribeTable, DisplayCommand, DropDatabase,
+    DropFunction, DropTable, DropTemporaryView, DropView, DynamicExpression, DynamicExpressionRole,
+    DynamicExpressionStatus, Explain, ExplainMode, ExpressionScope, ExpressionUseContext,
+    FunctionExists, GetDatabase, GetFunction, GetTable, HtmlString, Insert, InsertMode, IsCached,
+    ListCatalogs, ListColumns, ListDatabases, ListFunctions, ListTables, ListViews, Load,
+    MaintenanceCommand, Merge, MergeActionKind, MergeClause, MergeClauseKind, ObjectName,
+    OutputMode, PartitionColumn, PartitionItem, PartitionSpec, PartitionTransform, PathTarget,
+    ProcedureCommand, ProcedureTarget, RecoverPartitions, RefreshByPath, RefreshFunction,
+    RefreshTable, RegisterFunction, RegisterTableFunction, ReplaceOn, ReplaceUsing, ReplaceWhere,
+    ResetVariable, SchemaBinding, ScopeInput, ScopedExpression, SessionCommand, SetCurrentCatalog,
+    SetCurrentDatabase, SetCurrentNamespace, SetVariable, ShowCreateTable, ShowFunctions,
+    ShowPartitions, ShowString, ShowTableExtended, ShowTableProperties, ShowTables, SinkTarget,
+    SnapshotReferenceCreateMode, SnapshotReferenceOperation, SnapshotReferenceType, StartStream,
+    StorageLevel, StreamingCommand, StreamingSink, TableColumnDefinition, TableColumnIdentity,
+    TableConstraint, TableContents, TableDefinition, TableExists, TableFileFormat, TableLike,
+    TableRowFormat, TableTemporal, TargetRelation, Truncate, UncacheTable, Update,
+    ViewColumnDefinition, WriteCommand, WriteDistribution, WriteExistencePolicy, WriteInput,
+    WriteOptions, WritePublication, WriteSaveMode, WriteSortColumn, WriteSortRequirement,
+    WriteTarget,
+};
+pub use crate::graph::compare::{
+    ExpressionComparePolicy, expression_is_deterministic_for_grouping, expression_is_safe_to_share,
+    expressions_equal, expressions_equal_bound, expressions_equal_bound_display_key,
+    expressions_equal_syntax,
+};
+pub use crate::graph::context::{
+    PlanContext, PlanningOptions, SemanticOptions, StoreAssignmentPolicy,
+};
 pub use crate::graph::data_type::{
     Attribute, DataType, Field, IntervalUnit, RelationSchema, Schema, TimeUnit, TimestampZone,
     UnionField, UnionMode,
 };
 pub use crate::graph::deferred::Deferred;
+pub use crate::graph::expression::fragment::{
+    CompactTableBuilder, ExpressionFragment, ImportedFunctionBinding,
+};
 pub use crate::graph::expression::{
-    AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CastExpression,
-    CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties, FunctionCall,
-    FunctionSyntax, InputSlot, SelectItem, UnaryOperator, UnresolvedColumn,
+    AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CaseExpression,
+    CastExpression, CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties,
+    FunctionCall, FunctionInvocationCapabilities, FunctionSyntax, GeneratorOutputShape,
+    GetStructField, GroupingSetExpression, HigherOrderSignature, InListExpression, InputSlot,
+    LambdaExpression, LambdaParameter, LikeExpression, MultiAliasSyntax, SelectItem,
+    SortOrderExpression, SubqueryRefKind, TemporalLiteralKind, UnaryOperator, UnresolvedColumn,
+    UpdateFields, WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame,
+    WindowFrameBoundary, WindowFrameKind, WindowSpec,
 };
 pub use crate::graph::fragment::{
     ExchangeDependency, FragmentInput, FragmentOutputContract, FragmentRoot, PlanFragment,
@@ -43,28 +88,38 @@ pub use crate::graph::id::{
 pub use crate::graph::metadata::{Metadata, MetadataEntry};
 pub use crate::graph::origin::Origin;
 pub use crate::graph::relation::{
-    Empty, ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, ExchangeRead,
-    ExchangeWrite, Filter, Project, PushedFilter, Relation, RelationKind, Scan, ScanRead,
-    SnapshotSelector, SourceOption, SourceSyntax, SubqueryAlias, TaskPlacement,
+    Aggregate, AggregateMode, AggregateOutputSlot, AggregateSlotMapping, Distinct, Empty,
+    ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, ExchangeRead, ExchangeWrite,
+    Filter, Generate, Hint, Join, JoinCondition, JoinCriteriaSyntax, JoinDataType, JoinKeyPair,
+    JoinKind, JoinStrategy, LateralJoin, Limit, LocalRelation, MonotonicId, NamedWindows,
+    PivotSyntax, PivotValueSyntax, PlanIdScope, Project, PushedFilter, Range, Relation,
+    RelationExtension, RelationKind, Repartition, RepartitionKind, ResolvedPivotData,
+    ResolvedPivotValue, Sample, SampleFraction, Scan, ScanRead, SchemaPivot, SeededRandom,
+    SetOpKind, SetOperation, SnapshotSelector, Sort, SourceOption, SourceSyntax, SparkPartitionId,
+    SubqueryAlias, SurfaceRelationOp, TableSampleMethod, Tail, TaskPlacement, UnpivotSyntax,
+    UnpivotValueSyntax, ValueReplacement, Values, WindowItem, WindowRelation, WithCtes,
+    WithParameters, WithRelations,
 };
 pub use crate::graph::resources::{
-    ArgumentCoercion, ArgumentDescriptor, FunctionContext, FunctionDefinition, FunctionKey,
-    FunctionOptions, FunctionPrimitiveKey, FunctionProperties, PlanResources,
-    ScalarFunctionBinding, SnapshotDefinition, SnapshotKey, SnapshotMetadata, SourceCapabilities,
-    SourceDefinition, SourceKey,
+    ArgumentCoercion, ArgumentDescriptor, ExternalFunctionBinding, FunctionContext,
+    FunctionDefinition, FunctionKey, FunctionKind, FunctionOptions, FunctionPrimitiveKey,
+    FunctionProperties, PlanResources, ScalarFunctionBinding, SnapshotDefinition, SnapshotKey,
+    SnapshotMetadata, SourceCapabilities, SourceDefinition, SourceKey,
 };
 pub use crate::graph::symbol::SymbolTable;
 pub use crate::graph::value::{TypedValue, Value, ValueStore};
 
 /// Root entry of a `PlanGraph`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum PlanRoot {
     Relation(RelationId),
     Command(CommandId),
 }
 
 /// Unified arena-backed query plan graph.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PlanGraph {
     root: PlanRoot,
     context: PlanContext,
