@@ -209,8 +209,9 @@ def test_flight_multiple_cursors(flight_connection):
     cur2.close()
 
 
-def _assert_flight_rejects_invalid_timezone_without_mutating_session(uri):
-    with dbapi.connect(uri) as conn1, conn1.cursor() as cur1:
+def test_flight_rejects_invalid_timezone_without_mutating_session(flight_uri):
+    """Invalid SET timezone statements must fail before mutating shared Flight SQL session state."""
+    with dbapi.connect(flight_uri) as conn1, conn1.cursor() as cur1:
         try:
             cur1.execute("SET timezone = 'Asia/Tokyo'")
             cur1.fetchall()
@@ -237,28 +238,9 @@ def _assert_flight_rejects_invalid_timezone_without_mutating_session(uri):
             cur1.execute("SELECT current_timezone()")
             assert cur1.fetchall() == [("Asia/Tokyo",)]
 
-            with dbapi.connect(uri) as conn2, conn2.cursor() as cur2:
+            with dbapi.connect(flight_uri) as conn2, conn2.cursor() as cur2:
                 cur2.execute("SELECT 1 AS x")
                 assert cur2.fetchall() == [(1,)]
         finally:
             cur1.execute("RESET timezone")
             cur1.fetchall()
-
-
-def test_flight_rejects_invalid_timezone_without_mutating_session(flight_uri):
-    """Invalid SET timezone statements must fail before mutating shared Flight SQL session state."""
-    _assert_flight_rejects_invalid_timezone_without_mutating_session(flight_uri)
-
-
-def test_flight_unified_rejects_invalid_timezone_without_mutating_session(monkeypatch):
-    """Invalid SET timezone statements must fail cleanly under SAIL_PLANNER=unified."""
-    if "SAIL_FLIGHT_URI" in os.environ:
-        pytest.skip("the server from `SAIL_FLIGHT_URI` may not use SAIL_PLANNER=unified")
-    monkeypatch.setenv("SAIL_PLANNER", "unified")
-    server = FlightSqlServer(ip="127.0.0.1", port=0)
-    server.start(background=True)
-    host, port = server.listening_address
-    try:
-        _assert_flight_rejects_invalid_timezone_without_mutating_session(f"grpc://{host}:{port}")
-    finally:
-        server.stop()

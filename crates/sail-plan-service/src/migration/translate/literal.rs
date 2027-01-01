@@ -43,58 +43,11 @@ impl SpecTranslator<'_> {
             .map(|m| (true, m)),
             _ => None,
         };
-        let time_precision = match literal {
-            spec::Literal::Time64Microsecond {
-                precision: Some(p), ..
-            } if *p < 6 => Some(*p),
-            spec::Literal::Time64Nanosecond {
-                precision: Some(p), ..
-            } if *p < 9 => Some(*p),
-            _ => None,
-        };
         let typed_value = self.translate_literal_to_typed_value(literal)?;
         let lit_id = self.add_expression(Expression::new(
             ExpressionKind::Literal(typed_value),
             origin,
         ))?;
-        if let Some(precision) = time_precision {
-            let prec_lit = self.translate_literal(
-                &spec::Literal::Int32 {
-                    value: Some(i32::from(precision)),
-                },
-                plan_id,
-            )?;
-            let is_literal =
-                self.translate_literal(&spec::Literal::Boolean { value: Some(true) }, plan_id)?;
-            let fn_name = self.intern("spark_cast_to_time")?;
-            return self
-                .graph
-                .add_named_call(
-                    vec![fn_name],
-                    vec![
-                        CallArgument {
-                            name: None,
-                            expression: lit_id,
-                        },
-                        CallArgument {
-                            name: None,
-                            expression: prec_lit,
-                        },
-                        CallArgument {
-                            name: None,
-                            expression: is_literal,
-                        },
-                    ],
-                    false,
-                    false,
-                    Some(true),
-                    None,
-                    None,
-                    Vec::new(),
-                    origin,
-                )
-                .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins));
-        }
         if let Some((is_day_time, meta)) = interval_meta
             && let Ok(meta_json) = meta.to_json()
         {

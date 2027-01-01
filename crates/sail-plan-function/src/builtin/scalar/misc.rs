@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Operator, ScalarUDF};
@@ -27,7 +25,6 @@ use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::builtin::common::{ScalarFunction, ScalarFunctionInput};
 use crate::error::{PlanFunctionError, PlanFunctionResult};
-use crate::kernel::scalar::BoundExprValue;
 use crate::kernel::{BoundExpr, builtin, call_udf, cast, lit, not, try_cast, when};
 
 fn assert_true(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
@@ -130,23 +127,20 @@ fn type_of(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
         function_context,
     } = input;
     let expr = arguments.one()?;
-    let field = expr.field_ref()?;
+    let data_type = expr.data_type()?;
     if let Some(session) = function_context.session_context
         && let Ok(service) = session.extension::<PlanService>()
     {
         let formatted = service
             .plan_formatter()
-            .field_to_simple_string(field.as_ref())?;
+            .data_type_to_simple_string(&data_type)?;
         return Ok(lit(formatted));
     }
-    Ok(lit(format_arrow_field_simple(field.as_ref())))
+    Ok(lit(format_arrow_type_simple(&data_type)))
 }
 
-fn format_arrow_field_simple(field: &arrow_schema::Field) -> String {
-    if let Some(p) = sail_common_datafusion::metadata::field_time_precision(field) {
-        return format!("time({p})");
-    }
-    match field.data_type() {
+fn format_arrow_type_simple(dt: &DataType) -> String {
+    match dt {
         DataType::Null => "void".to_string(),
         DataType::Boolean => "boolean".to_string(),
         DataType::Int8 => "tinyint".to_string(),
@@ -178,23 +172,23 @@ fn format_arrow_field_simple(field: &arrow_schema::Field) -> String {
         DataType::Time64(arrow_schema::TimeUnit::Nanosecond) => "time(9)".to_string(),
         DataType::Time32(_) | DataType::Time64(_) => "time".to_string(),
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
-            format!("array<{}>", format_arrow_field_simple(f.as_ref()))
+            format!("array<{}>", format_arrow_type_simple(f.data_type()))
         }
         DataType::Struct(fields) => {
             let parts: Vec<String> = fields
                 .iter()
-                .map(|f| format!("{}:{}", f.name(), format_arrow_field_simple(f.as_ref())))
+                .map(|f| format!("{}:{}", f.name(), format_arrow_type_simple(f.data_type())))
                 .collect();
             format!("struct<{}>", parts.join(","))
         }
         DataType::Map(entry, _) => {
             if let DataType::Struct(fields) = entry.data_type()
-                && let [key, val] = fields.as_ref()
+                && fields.len() == 2
             {
                 return format!(
                     "map<{},{}>",
-                    format_arrow_field_simple(key.as_ref()),
-                    format_arrow_field_simple(val.as_ref())
+                    format_arrow_type_simple(fields[0].data_type()),
+                    format_arrow_type_simple(fields[1].data_type())
                 );
             }
             "map<string,string>".to_string()
@@ -356,76 +350,6 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
     })
 }
 
-fn spark_cast_to_time(is_try: bool) -> ScalarFunction {
-    crate::builtin::common::ScalarFunctionBuilder::custom(move |input| {
-        let (value_expression, precision_expr) = match input.arguments.len() {
-            2 => input.arguments.two()?,
-            3 => {
-                let (value_expression, precision_expr, _) = input.arguments.three()?;
-                (value_expression, precision_expr)
-            }
-            n => {
-                return Err(PlanFunctionError::invalid(format!(
-                    "spark_cast_to_time requires 2 or 3 arguments, got {n}"
-                )));
-            }
-        };
-        let precision = match precision_expr.as_literal() {
-            Some(ScalarValue::Int32(Some(p))) if (0..=9).contains(p) => {
-                u8::try_from(*p).map_err(|_| {
-                    PlanFunctionError::invalid(
-                        "time cast precision must be an integer literal in 0..=9",
-                    )
-                })?
-            }
-            _ => {
-                return Err(PlanFunctionError::invalid(
-                    "time cast precision must be an integer literal in 0..=9",
-                ));
-            }
-        };
-        let val = value_expression.into_value()?;
-        let ansi_mode = input.function_context.plan_config.ansi_mode;
-        let nullable = if ansi_mode {
-            val.field.is_nullable()
-                || is_try
-                || sail_common_datafusion::variant::is_variant_storage_field(val.field.as_ref())
-        } else {
-            true
-        };
-        let target_dt = sail_common_datafusion::metadata::time_data_type_for_precision(precision);
-        let target_field = sail_common_datafusion::metadata::field_with_time_precision(
-            arrow_schema::Field::new("time", target_dt, nullable),
-            precision,
-        );
-        let empty_schema = arrow_schema::Schema::empty();
-        let schema = val
-            .env
-            .as_ref()
-            .map(|e| e.input_schema.as_ref())
-            .unwrap_or(&empty_schema);
-        let session_tz = input.function_context.plan_config.session_timezone.as_ref();
-        let phys = sail_plan_backend::kernel::build_physical_cast(
-            val.expression,
-            &target_field,
-            is_try,
-            ansi_mode,
-            session_tz,
-            schema,
-        )
-        .map_err(|e| PlanFunctionError::invalid(e.to_string()))?;
-        Ok(BoundExpr::ok(BoundExprValue {
-            expression: phys,
-            field: Arc::new(target_field),
-            constant: None,
-            alias: None,
-            argument_index: None,
-            lambda_parameters: None,
-            env: val.env,
-        }))
-    })
-}
-
 fn spark_cast_to_udt(input: ScalarFunctionInput) -> PlanFunctionResult<BoundExpr> {
     let (value_expression, target_expr) = input.arguments.two()?;
     let target_json = match target_expr.as_literal() {
@@ -513,8 +437,6 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
             "spark_try_cast_to_day_time_interval",
             spark_cast_to_interval(true, true),
         ),
-        ("spark_cast_to_time", spark_cast_to_time(false)),
-        ("spark_try_cast_to_time", spark_cast_to_time(true)),
         ("approx_top_k_estimate", F::unknown("approx_top_k_estimate")),
         (
             "kll_sketch_get_n_bigint",

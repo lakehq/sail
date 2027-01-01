@@ -6,10 +6,7 @@
 use std::collections::HashMap;
 
 use arrow_schema::FieldRef;
-use sail_common::metadata::{
-    SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY,
-    SPARK_TIME_PRECISION_METADATA_KEY,
-};
+use sail_common::metadata::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_plan_backend::arrow::data_type_from_arrow;
 use sail_plan_backend::registry::FunctionBindInput;
 use sail_plan_core::graph::{
@@ -27,7 +24,6 @@ pub(crate) fn is_type_metadata_key(key: &str) -> bool {
         key,
         SAIL_SPARK_INTERVAL_METADATA_KEY
             | SAIL_SPARK_UDT_METADATA_KEY
-            | SPARK_TIME_PRECISION_METADATA_KEY
             | "ARROW:extension:name"
             | "ARROW:extension:metadata"
     )
@@ -74,9 +70,9 @@ pub(crate) fn preserve_aggregate_type_metadata(
     field.clone().with_metadata(meta)
 }
 
-/// Preserves Spark interval, UDT, time precision, and Arrow extension metadata for type-preserving
-/// scalar calls (such as `coalesce`, `nvl`, `ifnull`, `nvl2`, `nullif`, `positive`, `if`, `iff`,
-/// `greatest`, `least`, `case`, `when`) when the logical return type matches the source branches.
+/// Preserves Spark interval, UDT, and Arrow extension metadata for type-preserving scalar calls
+/// (such as `coalesce`, `nvl`, `ifnull`, `nvl2`, `nullif`, `positive`, `if`, `iff`) when the
+/// logical return type matches the source argument type.
 pub(crate) fn preserve_scalar_type_metadata(
     canonical: &str,
     field: &arrow_schema::Field,
@@ -88,56 +84,20 @@ pub(crate) fn preserve_scalar_type_metadata(
         .filter(|(k, _)| is_type_metadata_key(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let branches: Option<Vec<&FieldRef>> = match canonical {
-        "nullif" | "positive" => Some(arg_fields.iter().take(1).collect()),
-        "nvl2" | "if" | "iff" => Some(arg_fields.iter().skip(1).collect()),
-        "coalesce" | "nvl" | "ifnull" | "greatest" | "least" => Some(arg_fields.iter().collect()),
-        "case" | "when" => {
-            let mut value_branches = Vec::new();
-            for (idx, arg) in arg_fields.iter().enumerate() {
-                if idx % 2 == 1 || (arg_fields.len() % 2 == 1 && idx + 1 == arg_fields.len()) {
-                    value_branches.push(arg);
-                }
-            }
-            Some(value_branches)
-        }
+    let source_idx: Option<usize> = match canonical {
+        "nullif" | "positive" => Some(0),
+        "nvl2" | "if" | "iff" => Some(1),
         _ => None,
     };
-    if let Some(branches) = branches {
-        let non_time_source = branches
-            .iter()
-            .copied()
-            .find(|arg| arg.data_type() == field.data_type());
-        if let Some(arg) = non_time_source {
-            for (k, v) in arg.metadata() {
-                if is_type_metadata_key(k) && k != SPARK_TIME_PRECISION_METADATA_KEY {
-                    meta.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            }
-        }
-        meta.remove(SPARK_TIME_PRECISION_METADATA_KEY);
-        let output_leaf =
-            sail_common_datafusion::data_type::unwrap_dictionary_and_ree(field.data_type());
-        if let Some(default_p) =
-            sail_common_datafusion::metadata::time_precision_for_data_type(output_leaf)
-        {
-            let max_p = branches
-                .iter()
-                .filter(|arg| !arg.data_type().is_null())
-                .filter_map(|arg| sail_common_datafusion::metadata::field_time_precision(arg))
-                .max();
-            if let Some(p) = max_p
-                && p < default_p
-            {
-                meta.insert(SPARK_TIME_PRECISION_METADATA_KEY.to_string(), p.to_string());
-            }
-        }
-    } else if sail_common_datafusion::metadata::time_precision_for_data_type(
-        sail_common_datafusion::data_type::unwrap_dictionary_and_ree(field.data_type()),
-    )
-    .is_none()
+    if let Some(idx) = source_idx
+        && let Some(arg) = arg_fields.get(idx)
+        && arg.data_type() == field.data_type()
     {
-        meta.remove(SPARK_TIME_PRECISION_METADATA_KEY);
+        for (k, v) in arg.metadata() {
+            if is_type_metadata_key(k) {
+                meta.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
     }
     field.clone().with_metadata(meta)
 }

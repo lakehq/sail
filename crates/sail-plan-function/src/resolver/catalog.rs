@@ -20,8 +20,6 @@ pub(super) const INTERNAL_HELPER_NAMES: &[&str] = &[
     "spark_try_cast_to_day_time_interval",
     "spark_cast_to_year_month_interval",
     "spark_try_cast_to_year_month_interval",
-    "spark_cast_to_time",
-    "spark_try_cast_to_time",
     "__map_key",
     "__map_zip_key",
     "__map_zip_left_value",

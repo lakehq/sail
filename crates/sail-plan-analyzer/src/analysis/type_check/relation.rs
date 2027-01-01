@@ -857,15 +857,15 @@ impl TypeCheckRelationRewriter {
     ) -> PlanResult<(Vec<Vec<ExpressionId>>, Vec<Attribute>)> {
         let (column_types, column_nullable) =
             compute_value_row_column_types(graph, rows.as_slice(), existing_attributes)?;
+        let coerced_rows =
+            self.coerce_all_value_rows(graph, rows, column_types.as_slice(), origin)?;
         let attributes = build_value_row_attributes(
             graph,
-            rows.as_slice(),
+            coerced_rows.as_slice(),
             existing_attributes,
             column_types.as_slice(),
             column_nullable.as_slice(),
-        )?;
-        let coerced_rows =
-            self.coerce_all_value_rows(graph, rows, column_types.as_slice(), origin)?;
+        );
         Ok((coerced_rows, attributes))
     }
 

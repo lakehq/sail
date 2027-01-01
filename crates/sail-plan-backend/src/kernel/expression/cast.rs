@@ -12,8 +12,6 @@ use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Literal, TryCa
 use sail_common::metadata::{
     SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata, YearMonthIntervalField,
 };
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::time_truncate::{TimeTruncate, field_needs_time_truncation};
 use sail_common_datafusion::utils::datetime::{arrow_timezone_label, resolve_spark_timezone};
 use sail_common_datafusion::uuid::{UuidCast, contains_uuid};
 use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
@@ -28,7 +26,6 @@ use sail_function::scalar::datetime::interval::{
     CalendarInterval, DayTimeInterval, YearMonthInterval, YearMonthIntervalMonths,
 };
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::TimestampToTime;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
@@ -79,20 +76,7 @@ pub(crate) fn build_physical_cast_with_interval_meta(
         }
         if source_is_variant {
             let tz: Arc<str> = Arc::from(resolve_spark_timezone(session_timezone).as_ref());
-            let mut expr = wrap_variant_cast(child, &target_type, is_try, tz, schema)?;
-            if expr.data_type(schema).ok().as_ref() != Some(&target_type)
-                && matches!(
-                    target_type,
-                    DataType::Time32(_) | DataType::Time64(TimeUnit::Nanosecond)
-                )
-            {
-                expr = if is_try || !ansi_mode {
-                    Arc::new(TryCastExpr::new(expr, target_type))
-                } else {
-                    Arc::new(CastExpr::new(expr, target_type, None))
-                };
-            }
-            return maybe_truncate_time_physical(expr, None, target_field, schema);
+            return wrap_variant_cast(child, &target_type, is_try, tz, schema);
         }
         let target_ref = Arc::new(target_field.clone());
         if contains_uuid(source_field.as_ref()) || contains_uuid(target_ref.as_ref()) {
@@ -123,12 +107,7 @@ pub(crate) fn build_physical_cast_with_interval_meta(
                 expr = wrap_struct_rename(expr, target_type, schema)?;
                 expr = wrap_uuid_cast(expr, target_ref, uuid_safe, schema)?;
             }
-            return maybe_truncate_time_physical(
-                expr,
-                Some(source_field.as_ref()),
-                target_field,
-                schema,
-            );
+            return Ok(expr);
         }
 
         let source_type = source_field.data_type().clone();
@@ -179,37 +158,6 @@ pub(crate) fn build_physical_cast_with_interval_meta(
                     session_timezone,
                     *unit,
                     is_try,
-                    schema,
-                );
-            }
-            (src, DataType::Time32(_) | DataType::Time64(_))
-                if matches!(
-                    unwrap_dictionary_and_ree(src),
-                    DataType::Timestamp(_, Some(_))
-                ) =>
-            {
-                let leaf = unwrap_dictionary_and_ree(src);
-                let unpacked: Arc<dyn PhysicalExpr> = if src == leaf {
-                    child
-                } else {
-                    Arc::new(CastExpr::new(child, leaf.clone(), None))
-                };
-                let expr: Arc<dyn PhysicalExpr> = if let Some(udf) =
-                    TimestampToTime::try_from_target_type(&target_type, is_try)
-                {
-                    let tz_lit: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Utf8(
-                        Some(session_timezone.to_string()),
-                    )));
-                    wrap_scalar_udf_call(ScalarUDF::from(udf), vec![unpacked, tz_lit], schema)?
-                } else if is_try || !ansi_mode {
-                    Arc::new(TryCastExpr::new(unpacked, target_type))
-                } else {
-                    Arc::new(CastExpr::new(unpacked, target_type, None))
-                };
-                return maybe_truncate_time_physical(
-                    expr,
-                    Some(source_field.as_ref()),
-                    target_field,
                     schema,
                 );
             }
@@ -479,37 +427,12 @@ pub(crate) fn build_physical_cast_with_interval_meta(
             _ => {}
         }
 
-        let expr =
-            cast_struct_positionally_physical(child, &target_type, is_try, ansi_mode, schema)?;
-        return maybe_truncate_time_physical(
-            expr,
-            Some(source_field.as_ref()),
-            target_field,
-            schema,
-        );
+        return cast_struct_positionally_physical(child, &target_type, is_try, ansi_mode, schema);
     }
     if is_try || !ansi_mode {
         Ok(Arc::new(TryCastExpr::new(child, target_type)))
     } else {
         Ok(Arc::new(CastExpr::new(child, target_type, None)))
-    }
-}
-
-fn maybe_truncate_time_physical(
-    expr: Arc<dyn PhysicalExpr>,
-    source_field: Option<&Field>,
-    target_field: &Field,
-    schema: &Schema,
-) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
-    if field_needs_time_truncation(source_field, target_field) {
-        let target = Arc::new(target_field.clone());
-        wrap_scalar_udf_call(
-            ScalarUDF::from(TimeTruncate::new(target)),
-            vec![expr],
-            schema,
-        )
-    } else {
-        Ok(expr)
     }
 }
 
