@@ -212,9 +212,9 @@ impl PlanResolver<'_> {
             SetOpType::Except | SetOpType::Intersect => {
                 // Set equality and multiplicity apply to coerced values. In
                 // particular, distinct integers may become the same float.
-                let config = self.ctx.state();
-                let left = TypeCoercion::new().analyze(left, config.config_options())?;
-                let right = TypeCoercion::new().analyze(right, config.config_options())?;
+                let config = self.coercion_options()?;
+                let left = TypeCoercion::new().analyze(left, &config)?;
+                let right = TypeCoercion::new().analyze(right, &config)?;
                 let join_type = if matches!(set_op_type, SetOpType::Intersect) {
                     JoinType::LeftSemi
                 } else {

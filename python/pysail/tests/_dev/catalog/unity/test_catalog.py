@@ -392,6 +392,20 @@ def test_get_table(
     _assert_simple_table(short_namespace_table, unity_database)
 
 
+def test_vended_table_metadata(unity_rest_url: str, unity_database: list[str]) -> None:
+    from pysail import _native
+
+    catalog = _native._catalog._unity.UnityCatalogProvider(  # noqa: SLF001
+        "vended", unity_rest_url, DEFAULT_CATALOG, vended_credentials=True
+    )
+    catalog.create_table(
+        unity_database, "vended", _SIMPLE_COLUMNS, format="delta", location=_location(unity_database, "vended")
+    )
+    _assert_catalog_metadata(catalog.get_table(unity_database, "vended"))
+    [table] = catalog.list_tables(unity_database)
+    _assert_catalog_metadata(table)
+
+
 def test_list_tables(
     unity_catalog: _native._catalog._unity.UnityCatalogProvider,
     unity_database: list[str],
@@ -434,6 +448,60 @@ def test_drop_table(
     unity_catalog.drop_table(unity_database, "t1")
     with pytest.raises(_native._catalog.TableNotFoundError):  # noqa: SLF001
         unity_catalog.get_table(unity_database, "t1")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(_native._catalog.TableNotFoundError):  # noqa: SLF001
         unity_catalog.drop_table(unity_database, "t1")
     unity_catalog.drop_table(unity_database, "t1", if_exists=True)
+
+
+def test_view_lifecycle(unity_catalog, unity_database, unity_server) -> None:
+    from pysail import _native
+
+    if not unity_server.delta_api:
+        pytest.skip("UC 0.4 does not support views")
+    db = unity_database
+    unity_catalog.create_table(db, "items", _ID_COLUMN, format="delta", location=_location(db, "items"))
+    definition = "SELECT id FROM items"
+    view = unity_catalog.create_view(db, "v", _ID_COLUMN, definition, comment="view", properties=[("key", "value")])
+    try:
+        assert view.kind == "view"
+        assert view.location is None
+        assert view.view_definition == definition
+        assert _columns(view)["id"].data_type == "Int32"
+        assert view.comment == "view"
+        assert _properties(view)["key"] == "value"
+        assert [t.name for t in unity_catalog.list_tables(db)] == ["items"]
+        assert [v.name for v in unity_catalog.list_views(db)] == ["v"]
+        with pytest.raises(_native._catalog.TableNotFoundError):  # noqa: SLF001
+            unity_catalog.get_table(db, "v")
+        with pytest.raises(_native._catalog.ViewNotFoundError):  # noqa: SLF001
+            unity_catalog.get_view(db, "items")
+        for location in [_location(db, "v"), None]:
+            with pytest.raises(RuntimeError, match="Table already exists"):
+                unity_catalog.create_table(
+                    db,
+                    "v",
+                    _ID_COLUMN,
+                    format="delta",
+                    location=location,
+                    if_not_exists=True,
+                    is_external=location is not None,
+                )
+        unity_catalog.drop_view(db, "items", if_exists=True)
+        unity_catalog.drop_table(db, "v", if_exists=True)
+        assert unity_catalog.get_table(db, "items").kind == "table"
+        assert unity_catalog.get_view(db, "v").view_definition == definition
+        with pytest.raises(ValueError, match="at least one column"):
+            unity_catalog.create_view(db, "v", [], "SELECT 2 AS other", replace=True)
+        with pytest.raises(ValueError, match="nonempty SQL definition"):
+            unity_catalog.create_view(db, "v", _ID_COLUMN, "   ", replace=True)
+        with pytest.raises(ValueError, match="Duplicate Unity Catalog view column"):
+            unity_catalog.create_view(db, "v", _ID_COLUMN * 2, "SELECT 1 AS a, 2 AS b", replace=True)
+        original = unity_catalog.get_view(db, "v")
+        assert original.view_definition == definition
+        assert list(_columns(original)) == ["id"]
+        existing = unity_catalog.create_view(db, "v", _ID_COLUMN, "SELECT 2 AS id", if_not_exists=True)
+        assert existing.view_definition == definition
+    finally:
+        unity_catalog.drop_view(db, "v")
+    unity_catalog.drop_view(db, "v", if_exists=True)
+    assert unity_catalog.list_views(db) == []

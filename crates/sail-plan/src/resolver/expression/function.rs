@@ -83,7 +83,10 @@ impl PlanResolver<'_> {
 
         let canonical_function_name = function_name.to_ascii_lowercase();
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
-        let registered = catalog_manager.get_function(&canonical_function_name)?;
+        let registered = state.visible_temporary_function(
+            &function_name,
+            catalog_manager.get_function(&canonical_function_name)?,
+        )?;
         if let Some(udf) = &registered
             && udf.inner().is::<PySparkUnresolvedUDF>()
         {

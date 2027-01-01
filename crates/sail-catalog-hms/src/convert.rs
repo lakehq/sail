@@ -3078,6 +3078,8 @@ mod tests {
             CreateViewOptions {
                 resolution_context: None,
                 columns: vec![CreateViewColumnOptions {
+                    type_metadata: vec![],
+                    query_name: None,
                     name: "id".to_string(),
                     data_type: DataType::Int64,
                     nullable: true,

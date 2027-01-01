@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::TableFunctionArgs;
 use datafusion::datasource::{TableProvider, provider_as_source, source_as_provider};
-use datafusion_common::{DFSchema, ScalarValue, TableReference};
+use datafusion::optimizer::AnalyzerRule;
+use datafusion_common::{Column, DFSchema, ScalarValue, TableReference};
+use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{
-    Expr, LogicalPlan, SubqueryAlias, TableScanBuilder, TableSource, UNNAMED_TABLE,
+    Expr, LogicalPlan, Projection, SubqueryAlias, TableScanBuilder, TableSource, UNNAMED_TABLE,
 };
 use rand::{RngExt, rng};
 use sail_catalog::error::CatalogError;
@@ -19,6 +21,7 @@ use sail_catalog::lakehouse::{
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
 use sail_common::spec;
+use sail_common::utils::string::spark_case_insensitive_name_key;
 use sail_common_datafusion::catalog::{
     LakehouseOperation, TableColumnStatus, TableKind, TableStatus,
 };
@@ -35,6 +38,7 @@ use sail_common_datafusion::rename::logical_plan::{
 use sail_common_datafusion::rename::table_provider::RenameTableProvider;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::reuse::is_reusable_source;
+use sail_logical_optimizer::type_coercion::TypeCoercion;
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 use url::Url;
 
@@ -473,6 +477,7 @@ impl PlanResolver<'_> {
             TableKind::View {
                 definition,
                 columns,
+                resolution_context,
                 ..
             } => {
                 if temporal.is_some() {
@@ -481,7 +486,32 @@ impl PlanResolver<'_> {
                     ));
                 }
                 let mut scope = state.enter_view_scope(&lookup)?;
-                self.resolve_table_view(
+                // Keep metadata operations available for views with a schema
+                // policy we cannot execute. Scope saved defaults to this view.
+                let mut config = Arc::clone(&self.config);
+                if let Some(context) = resolution_context {
+                    if let Some(mode) = &context.schema_mode
+                        && !mode.eq_ignore_ascii_case("COMPENSATION")
+                    {
+                        return Err(PlanError::unsupported(format!("View schema mode {mode}")));
+                    }
+                    if !context.sql_configs.is_empty() {
+                        config = Arc::new(
+                            self.config
+                                .as_ref()
+                                .clone()
+                                .with_view_sql_configs(&context.sql_configs)?,
+                        );
+                    }
+                }
+                PlanResolver {
+                    ctx: self.ctx,
+                    view_timezone: self.view_timezone
+                        || config.session_timezone != self.config.session_timezone,
+                    config,
+                    share_ctes: self.share_ctes,
+                }
+                .resolve_table_view(
                     definition.clone(),
                     columns.clone(),
                     table_reference.clone(),
@@ -693,6 +723,100 @@ impl PlanResolver<'_> {
         .await
     }
 
+    // SELECT * may now produce different columns. Match the original query
+    // outputs by name and occurrence before applying the declared aliases.
+    fn project_view_columns(
+        &self,
+        plan: LogicalPlan,
+        state: &PlanResolverState,
+        view: &TableReference,
+        columns: &[TableColumnStatus],
+    ) -> PlanResult<LogicalPlan> {
+        let Some(context) = state.view_context() else {
+            return Ok(plan);
+        };
+        let expected = &context.query_column_names;
+        if expected.is_empty() {
+            return Ok(plan);
+        }
+        let actual = Self::get_field_names(plan.schema(), state)?;
+        if expected.len() != columns.len() {
+            return Err(PlanError::analysis(format!(
+                "Invalid query column count for view {view}"
+            )));
+        }
+        // Arrow represents all day-time qualifiers as the same duration type.
+        let same_type = |field: &Field, target: &TableColumnStatus| {
+            field.data_type() == &target.data_type
+                && field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    == target.metadata.get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+        };
+        if actual == *expected
+            && plan
+                .schema()
+                .fields()
+                .iter()
+                .zip(columns)
+                .all(|(f, c)| same_type(f, c))
+        {
+            return Ok(plan);
+        }
+        let normalize = |name: &str| {
+            if self.config.case_sensitive {
+                name.to_string()
+            } else {
+                spark_case_insensitive_name_key(name)
+            }
+        };
+        let mut available = HashMap::<_, VecDeque<_>>::new();
+        for (name, field) in actual.iter().zip(plan.schema().iter()) {
+            available
+                .entry(normalize(name))
+                .or_default()
+                .push_back(field);
+        }
+        let incompatible = |name: &str| {
+            PlanError::analysis(format!(
+                "View {view} has an incompatible schema change for query column {name}"
+            ))
+        };
+        let mut expressions = Vec::with_capacity(expected.len());
+        for (name, target) in expected.iter().zip(columns) {
+            let (qualifier, field) = available
+                .get_mut(&normalize(name))
+                .and_then(VecDeque::pop_front)
+                .ok_or_else(|| incompatible(name))?;
+            let mut expr = Expr::Column(Column::from((qualifier, field)));
+            if !same_type(field, target) {
+                let metadata = target
+                    .metadata
+                    .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    .map(|value| {
+                        FieldMetadata::from(std::collections::BTreeMap::from([(
+                            spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                            value.clone(),
+                        )]))
+                    });
+                expr = self
+                    .cast_view_column(expr, target, plan.schema())?
+                    .alias_qualified_with_metadata(qualifier.cloned(), field.name(), metadata);
+            }
+            expressions.push(expr);
+        }
+        for name in expected {
+            if available
+                .get(&normalize(name))
+                .is_some_and(|remaining| !remaining.is_empty())
+            {
+                return Err(incompatible(name));
+            }
+        }
+        Ok(LogicalPlan::Projection(Projection::try_new(
+            expressions,
+            Arc::new(plan),
+        )?))
+    }
+
     /// Resolves a persistent view by re-parsing its SQL definition into a logical plan.
     async fn resolve_table_view(
         &self,
@@ -709,6 +833,14 @@ impl PlanResolver<'_> {
                 return Err(PlanError::invalid("view definition must be a query"));
             }
         };
+        let mut plan = self.project_view_columns(plan, state, &table_reference, &columns)?;
+        if self.view_timezone {
+            // Resolve implicit timestamp conversions (e.g. LTZ = NTZ) before the
+            // outer query's analyzer can apply the reader's time zone.
+            let options = self.coercion_options()?;
+            plan = TypeCoercion::new().analyze(plan, &options)?;
+            plan = sail_logical_optimizer::bind_view_dates(plan, &self.config.session_timezone)?;
+        }
         let plan =
             LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(Arc::new(plan), table_reference)?);
         if columns.is_empty() {
@@ -834,7 +966,10 @@ impl PlanResolver<'_> {
                 .await
         } else {
             let catalog_manager = self.ctx.extension::<CatalogManager>()?;
-            let udf = catalog_manager.get_function(&canonical_function_name)?;
+            let udf = state.visible_temporary_function(
+                &function_name,
+                catalog_manager.get_function(&canonical_function_name)?,
+            )?;
             if let Some(f) = udf
                 .as_ref()
                 .and_then(|x| x.inner().downcast_ref::<PySparkUnresolvedUDF>())

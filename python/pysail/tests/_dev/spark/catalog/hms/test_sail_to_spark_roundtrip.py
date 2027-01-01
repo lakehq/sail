@@ -9,6 +9,7 @@ permission issues on CI.
 
 from __future__ import annotations
 
+import pytest
 from pyspark.sql import SparkSession
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
@@ -294,7 +295,9 @@ def test_sail_creates_external_table_via_catalog_api(
     assert ref_properties.get("Provider", "").lower() == "parquet"
 
 
+@pytest.mark.parametrize("mode", [None, "append", "ignore"])
 def test_sail_dataframe_writer_creates_spark_readable_external_table(
+    mode: str | None,
     spark: SparkSession,
     jvm_spark: SparkSession,
     hms_s3_database: str,
@@ -307,6 +310,7 @@ def test_sail_dataframe_writer_creates_spark_readable_external_table(
     spark.createDataFrame([(1, "alice"), (2, "bob")], schema="id INT, name STRING").write.saveAsTable(
         table_fqn,
         path=location,
+        mode=mode,
     )
 
     _assert_reference_spark_table(

@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Vended storage credential retrieval and selection for Unity Catalog Delta tables.
+//! Vended storage credential retrieval and selection for Unity Catalog tables.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
-use sail_catalog::lakehouse::TableStorageCredentialsRequest;
+use sail_catalog::lakehouse::{
+    CREDENTIAL_RESOLUTION_KEY, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+};
 use sail_catalog::provider::Namespace;
+use sail_catalog::storage_credentials::storage_route_matches_prefix;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::{
     S3Endpoint, S3EnvironmentEndpoint, StorageAccess, StorageCredential, StorageLocationPrefix,
-    TableStorageCredentials,
+    TableKind, TableStatus, TableStorageCredentials,
 };
 
 use super::delta_api::ResolvedDeltaCommitApi;
 use super::{UnityCatalogProvider, request_error};
-use crate::delta_gen;
+use crate::{delta_gen, r#gen};
 
 /// The keys of a storage credential for an S3-compatible storage: the endpoint of the
 /// storage, the region that the requests are signed with, and whether path-style addressing
@@ -28,7 +33,43 @@ const S3_ENDPOINT_STORAGE_CREDENTIAL_KEY: &str = "s3.endpoint";
 const S3_REGION_STORAGE_CREDENTIAL_KEY: &str = "client.region";
 const S3_PATH_STYLE_ACCESS_STORAGE_CREDENTIAL_KEY: &str = "s3.path-style-access";
 
+pub(super) fn record_resolution(status: &mut TableStatus, resolution: Option<u64>) {
+    if let Some(resolution) = resolution
+        && matches!(&status.kind, TableKind::Table { is_external, format, .. }
+            if *is_external || !format.eq_ignore_ascii_case("delta"))
+    {
+        status
+            .catalog_metadata
+            .push((CREDENTIAL_RESOLUTION_KEY.into(), resolution.to_string()));
+    }
+}
+
+pub(super) fn credentials_by_id(status: &TableStatus) -> TableStorageCredentialsUpdate {
+    let Some(resolution) = status
+        .catalog_metadata_value(CREDENTIAL_RESOLUTION_KEY)
+        .and_then(|v| v.parse().ok())
+    else {
+        return TableStorageCredentialsUpdate::NotLoaded;
+    };
+    TableStorageCredentialsUpdate::ResolvedById {
+        table_id: status
+            .catalog_metadata_value("table_id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        resolution,
+    }
+}
+
 impl UnityCatalogProvider {
+    // Order lookups before sending them. A delayed response or cached status must
+    // never supersede a more recent binding for a different UC table.
+    pub(super) fn next_credential_resolution(&self) -> Option<u64> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        (self.options.vended_credentials && !self.use_legacy_delta_api)
+            .then(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub(super) async fn get_table_storage_credentials_impl(
         &self,
         database: &Namespace,
@@ -36,6 +77,50 @@ impl UnityCatalogProvider {
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
+        // Only ID-bound lookups use the tables API. Delta REST credentials are
+        // requested by name for managed tables, or by staging ID before registration.
+        if request.staging_table_id.is_none()
+            && let Some(table_id) = &request.table_id
+        {
+            let Ok(target) = StorageLocationPrefix::parse_location(&request.location) else {
+                return Ok(None);
+            };
+            if !matches!(
+                target.scheme(),
+                "s3" | "abfs" | "wasb" | "az" | "adl" | "gs"
+            ) {
+                return Ok(None);
+            }
+            if !storage_route_matches_prefix(&request.location, &request.format, &target) {
+                return Err(CatalogError::NotSupported(
+                    "Unity Catalog storage location does not match its object store route".into(),
+                ));
+            }
+            let body = r#gen::GenerateTemporaryTableCredential {
+                table_id: table_id.clone(),
+                operation: Box::new(match request.access {
+                    StorageAccess::Read => r#gen::TableOperation::Read,
+                    StorageAccess::ReadWrite => r#gen::TableOperation::ReadWrite,
+                }),
+            };
+            let result = self
+                .send_legacy_with_resends(|client| {
+                    let body = body.clone();
+                    async move { client.generate_temporary_table_credentials(body).await }
+                })
+                .await?;
+            let response = result.map_err(|error| {
+                let name = quote_names_if_needed(&[&catalog_name, &schema_name, table]);
+                let status = error.status();
+                // Do not include a potentially credential-bearing response body.
+                let detail = status.map(|s| s.to_string()).unwrap_or_else(|| "request failed".into());
+                let message = format!(
+                    "Failed to get temporary storage credentials for table {name} from Unity Catalog: {detail}"
+                );
+                credential_error(status, super::legacy_error_code(&error).as_deref(), message)
+            })?;
+            return temporary_credentials(response.inner, &request, &target);
+        }
         let probe_table = request
             .staging_table_id
             .is_none()
@@ -111,21 +196,98 @@ impl UnityCatalogProvider {
         let message = format!(
             "Failed to get storage credentials for table {name} from Unity Catalog: {error_detail}"
         );
-        match status {
-            // The server answers that it issues no credentials for the table. This is
-            // how a server without credentials for the storage answers, in which case
-            // the storage is accessed with the credentials of the environment, but
-            // also how a server refuses the client or the table. The answer does not
-            // tell which, so the caller always gets the answer of the server.
-            Some(reqwest::StatusCode::BAD_REQUEST) => Err(CatalogError::CredentialUnavailable(
-                crate::config::bad_request_message(error_type.as_deref(), message),
-            )),
-            Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NOT_IMPLEMENTED) => {
-                Err(CatalogError::CredentialUnavailable(message))
+        Err(credential_error(status, error_type.as_deref(), message))
+    }
+}
+
+fn credential_error(
+    status: Option<reqwest::StatusCode>,
+    error_type: Option<&str>,
+    message: String,
+) -> CatalogError {
+    match status {
+        // The server answers that it issues no credentials for the table. This is
+        // how a server without credentials for the storage answers, in which case
+        // the storage is accessed with the credentials of the environment, but
+        // also how a server refuses the client or the table. The answer does not
+        // tell which, so the caller always gets the answer of the server.
+        Some(reqwest::StatusCode::BAD_REQUEST) => CatalogError::CredentialUnavailable(
+            crate::config::bad_request_message(error_type, message),
+        ),
+        Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NOT_IMPLEMENTED) => {
+            CatalogError::CredentialUnavailable(message)
+        }
+        status => request_error(status, error_type, message),
+    }
+}
+
+// Normalize the single table credential so both APIs apply the same cloud-specific
+// key, endpoint, expiration and access checks.
+fn temporary_credentials(
+    response: r#gen::TemporaryCredentials,
+    request: &TableStorageCredentialsRequest,
+    target: &StorageLocationPrefix,
+) -> CatalogResult<Option<TableStorageCredentials>> {
+    if let Some(url) = response.url
+        && !StorageLocationPrefix::parse_credential_prefix(&url)
+            .is_ok_and(|prefix| prefix.covers(target))
+    {
+        return Err(CatalogError::CredentialUnavailable(
+            "Unity Catalog returned credentials for a different storage location".into(),
+        ));
+    }
+    let mut config = HashMap::new();
+    if let Some(aws) = response.aws_temp_credentials {
+        for (key, value) in [
+            ("s3.access-key-id", aws.access_key_id),
+            ("s3.secret-access-key", aws.secret_access_key),
+            ("s3.session-token", aws.session_token),
+        ] {
+            if let Some(value) = value {
+                config.insert(key.to_string(), value.into());
             }
-            status => Err(request_error(status, error_type.as_deref(), message)),
         }
     }
+    if let Some(settings) = response.external_location_settings {
+        let s3 = settings
+            .s3_compatible
+            .filter(|s| s.endpoint.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .ok_or_else(|| {
+                CatalogError::NotSupported(
+                    "Missing S3-compatible endpoint in Unity Catalog storage settings".into(),
+                )
+            })?;
+        if let Some(endpoint) = s3.endpoint {
+            config.insert(S3_ENDPOINT_STORAGE_CREDENTIAL_KEY.into(), endpoint.into());
+        }
+        if let Some(region) = s3.region {
+            config.insert(S3_REGION_STORAGE_CREDENTIAL_KEY.into(), region.into());
+        }
+        if let Some(path_style) = s3.path_style_access {
+            config.insert(
+                S3_PATH_STYLE_ACCESS_STORAGE_CREDENTIAL_KEY.into(),
+                path_style.into(),
+            );
+        }
+    }
+    if let Some(token) = response.azure_user_delegation_sas.and_then(|s| s.sas_token) {
+        config.insert("azure.sas-token".into(), token.into());
+    }
+    if let Some(token) = response.gcp_oauth_token.and_then(|s| s.oauth_token) {
+        config.insert("gcs.oauth-token".into(), token.into());
+    }
+    select_storage_credentials(
+        delta_gen::DeltaCredentialsResponse {
+            storage_credentials: Some(vec![delta_gen::DeltaStorageCredential {
+                prefix: Some(request.location.clone()),
+                operation: None,
+                config: Some(config),
+                expiration_time_ms: response.expiration_time,
+            }]),
+        },
+        &request.location,
+        request.access,
+    )
 }
 
 type StorageCredentialRank = (usize, bool, Reverse<usize>);

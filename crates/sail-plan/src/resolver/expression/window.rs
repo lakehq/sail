@@ -122,7 +122,9 @@ impl PlanResolver<'_> {
                             )
                         })
                 });
-                if let Some(udaf) = registered_udaf {
+                if let Some(udaf) =
+                    state.visible_temporary_function(&function_name, registered_udaf)?
+                {
                     let (udaf, arguments, argument_display_names) = self
                         .resolve_registered_pyspark_udaf(
                             udaf,

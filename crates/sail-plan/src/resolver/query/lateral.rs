@@ -41,7 +41,11 @@ impl PlanResolver<'_> {
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
         let mut scope = state.enter_config_scope();
         let state = scope.state();
-        if let Some(f) = catalog_manager.get_function(&canonical_function_name)?
+        let registered = state.visible_temporary_function(
+            &function_name,
+            catalog_manager.get_function(&canonical_function_name)?,
+        )?;
+        if let Some(f) = &registered
             && f.inner().is::<PySparkUnresolvedUDF>()
         {
             state.config_mut().arrow_allow_large_var_types = true;
@@ -55,7 +59,7 @@ impl PlanResolver<'_> {
         };
         let schema = input.schema().clone();
 
-        if let Some(f) = catalog_manager.get_function(&canonical_function_name)?
+        if let Some(f) = registered
             && let Some(f) = f.inner().downcast_ref::<PySparkUnresolvedUDF>()
         {
             if !f.eval_type().is_table_function() {

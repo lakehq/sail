@@ -1179,7 +1179,17 @@ impl PlanResolver<'_> {
                             .is_some_and(|source| source.supports_registered_partitions())
                         && manager.tracks_file_partitions(&catalog_table)?;
                     // A name conflict takes precedence over any managed-location checks.
-                    if registered_file_create {
+                    // IF NOT EXISTS must skip the writer itself when the name is
+                    // a view. Append can also create a missing table.
+                    let check_missing_target = resolved_info.is_none()
+                        && matches!(
+                            mode,
+                            WriteMode::IgnoreIfExists
+                                | WriteMode::Append {
+                                    error_if_absent: false
+                                }
+                        );
+                    if registered_file_create || check_missing_target {
                         if let Some(existing) = &resolved_info {
                             if !is_replace {
                                 return Err(CatalogError::AlreadyExists(
@@ -1209,7 +1219,12 @@ impl PlanResolver<'_> {
                                     )
                                     .into());
                                 }
-                                Err(CatalogError::NotFound(CatalogObject::View, _)) => {}
+                                // HMS looks up tables and views through the same table API.
+                                Err(CatalogError::NotFound(
+                                    CatalogObject::View | CatalogObject::Table,
+                                    _,
+                                )) => {}
+                                Err(CatalogError::NotSupported(_)) if !registered_file_create => {}
                                 Err(e) => return Err(e.into()),
                             }
                         }

@@ -207,7 +207,11 @@ impl From<TableStatus> for PyTableStatus {
             bucket_by,
             properties,
             is_external,
-            catalog_metadata: status.catalog_metadata,
+            catalog_metadata: status
+                .catalog_metadata
+                .into_iter()
+                .filter(|(key, _)| key != sail_catalog::lakehouse::CREDENTIAL_RESOLUTION_KEY)
+                .collect(),
         }
     }
 }

@@ -21,6 +21,10 @@ use crate::provider::{
     StagedTableCreate,
 };
 
+/// Internal ordering for ID-bound storage credentials, carried with cached table
+/// metadata and excluded from public catalog metadata and display properties.
+pub const CREDENTIAL_RESOLUTION_KEY: &str = "sail.internal.credential_resolution";
+
 // TODO: Complete the remaining lakehouse catalog capability work:
 // staged create/register/abort state machines; typed Delta, Iceberg REST,
 // metadata-location CAS, and provider-native commit recovery; operation-scoped
@@ -472,6 +476,9 @@ pub fn resolve_lakehouse_table_status(
     );
     let mut display_properties = properties;
     for (key, value) in &status.catalog_metadata {
+        if key == CREDENTIAL_RESOLUTION_KEY {
+            continue;
+        }
         if !display_properties
             .iter()
             .any(|(existing, _)| existing.eq_ignore_ascii_case(key))

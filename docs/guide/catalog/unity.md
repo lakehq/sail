@@ -16,16 +16,30 @@ Unity Catalog can be configured using the following options.
 - `name` (required): The catalog name.
 - `uri` (optional): The base URI of the Unity Catalog API. The default is `http://localhost:8080/api/2.1/unity-catalog`.
 - `default_catalog` (optional): The default catalog name. The default is `unity`.
-- `token` (optional): The authentication token for the Unity Catalog API. The default is an empty value, which disables authentication. See [Unity Catalog Authentication and Authorization](https://docs.unitycatalog.io/server/auth/) for more information.
 - `user_agent` (optional): The value of the `User-Agent` header that Sail sends with every request to the Unity Catalog API, and with the requests for an access token. The value is a list of products separated by spaces, each written as `<name>` or `<name>/<version>`, such as `MyPlatform/1.2 MyConnector/0.4`. The default is `Sail/<version> Delta Spark`.
 
 See [Common Options](./index.md#common-options) for caching and other common options.
 
-## Environment Variables
+## Authentication
 
-::: warning
-The environment variables only allow configuring one Unity Catalog provider instance per session. We may stop supporting these environment variables in future versions of Sail when we support the options in the catalog provider list.
-:::
+Each entry in the catalog list can use a different identity. Set the following options directly on that entry.
+When more than one method is configured, Sail uses the first matching row.
+
+| Method                            | Catalog options                                                                                               |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Bearer token                      | `token`                                                                                                       |
+| Microsoft Entra service principal | `client_id`, `client_secret`, `authority_id` (tenant ID), optional `authority_host`                           |
+| Workspace OAuth                   | `client_id`, `client_secret`                                                                                  |
+| Workload identity                 | `client_id`, `federated_token_file`, `authority_id`, optional `authority_host`                                |
+| Azure CLI                         | `use_azure_cli = true`                                                                                        |
+| Managed identity                  | `msi_endpoint` or `msi_resource_id`. Use `client_id`, `object_id` or `msi_resource_id` to select an identity. |
+
+When a catalog sets any authentication option, Sail uses only the identity settings in that entry.
+For example, an environment token cannot override a catalog's explicit OAuth credentials.
+If the entry has no authentication options, Sail checks the environment. Without credentials, Sail sends unauthenticated requests.
+See [Unity Catalog Authentication and Authorization](https://docs.unitycatalog.io/server/auth/).
+
+## Environment Variables
 
 Sail automatically loads Unity Catalog configuration from environment variables with the following prefixes:
 
@@ -89,7 +103,16 @@ The following list shows the supported environment variables and what they confi
 
 ## Storage Credentials
 
-By default (`vended_credentials = false`; see [Common Options](./index.md#common-options)), Sail does not request vended storage credentials and accesses storage using Sail's configured or ambient storage credentials. When `vended_credentials` is enabled (`true`), for a managed Delta table Sail asks Unity Catalog for temporary storage credentials for the location of the table, and reads and writes the table with these credentials. This applies whether or not the commits of the table are managed by the catalog. Sail does not request storage credentials for external tables, or from a server without the Unity Catalog Delta API. The credentials are only used in the session that requested them, and Sail requests new credentials before they expire. If the catalog does not issue credentials for a table, Sail accesses the location with the storage credentials of the environment.
+By default, `vended_credentials = false` and Sail uses its configured storage credentials.
+When [credential vending](./index.md#common-options) is enabled, Sail requests temporary storage credentials for reads and writes.
+
+- Managed Delta tables use the Unity Catalog Delta REST API, including its staging endpoint.
+- Registered external tables (including Delta) and non-Delta tables use `POST /temporary-table-credentials` with the Unity Catalog table ID and `READ` or `READ_WRITE`.
+  Creating an external table can require storage access before registration, when no table ID is available.
+
+Sail supports S3 credentials, Azure SAS tokens and GCS OAuth tokens.
+Credentials are scoped to the session and refreshed before expiry.
+If the catalog does not issue credentials, Sail tries the storage credentials of the environment.
 
 ### Cluster Mode
 
@@ -98,6 +121,18 @@ When Sail runs in the `local-cluster` or `kubernetes-cluster` mode, the driver r
 - The driver sends each worker the locations of the tables that the session uses, and a random token of the session, together with the tasks. No storage credentials are sent with the tasks.
 - A worker sends the token to the driver to get the storage credentials for a location when it first reads or writes the location, and again before the credentials expire.
 - With the token, a worker can get the storage credentials for reading or writing every table that the session has used, as far as the catalog issues them to the user of the session.
+
+## SQL Views
+
+On servers that support Unity Catalog SQL views, Sail can create, query, list and drop persistent views.
+`SHOW VIEWS` lists views and `SHOW TABLES` includes both tables and views.
+Sail stores the UC catalog and schema used at creation so that unqualified references continue to resolve after the default catalog or database changes.
+Sail records the original query column names, case sensitivity, ANSI mode and session time zone using Spark's view properties.
+When a source changes, Sail matches the recorded columns by name and casts them to the view's declared types.
+Sail supports the default UC schema mode (`COMPENSATION`). Views with other explicit schema modes can be listed but cannot be queried.
+Metric views and materialized views appear in view listings. Sail does not support querying or modifying them.
+Replacing a view or renaming it within the same schema requires a server that supports the corresponding `PATCH /tables/{full_name}` operation.
+Sail leaves the original view in place if the server rejects the update.
 
 ## Delta Lake DDL and Maintenance
 

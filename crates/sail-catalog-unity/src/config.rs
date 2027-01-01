@@ -13,6 +13,7 @@ use std::str::FromStr;
 use reqwest::header::HeaderValue;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::openapi::{REDACTED, sanitize_url};
+use sail_common::config::UnityCatalogAuth;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::credential::{
@@ -148,6 +149,12 @@ enum ConfigSlot {
     UseAzureCli,
     AllowHttpUrl,
     UserAgent,
+}
+
+impl ConfigSlot {
+    fn is_auth(self) -> bool {
+        !matches!(self, Self::Uri | Self::AllowHttpUrl | Self::UserAgent)
+    }
 }
 
 impl UnityCatalogConfigKey {
@@ -421,6 +428,40 @@ fn workspace_api_uri(workspace_url: &str) -> String {
 }
 
 impl UnityCatalogConfig {
+    pub fn from_catalog(
+        uri: Option<String>,
+        auth: &UnityCatalogAuth,
+        user_agent: Option<String>,
+    ) -> CatalogResult<Self> {
+        let mut options = HashMap::new();
+        if let Some(value) = user_agent {
+            options.insert("user_agent".to_string(), value);
+        }
+        for (key, value) in [
+            ("client_id", &auth.client_id),
+            ("authority_id", &auth.authority_id),
+            ("authority_host", &auth.authority_host),
+            ("federated_token_file", &auth.federated_token_file),
+            ("msi_endpoint", &auth.msi_endpoint),
+            ("msi_resource_id", &auth.msi_resource_id),
+            ("object_id", &auth.object_id),
+        ] {
+            if let Some(value) = value {
+                options.insert(key.to_string(), value.clone());
+            }
+        }
+        if let Some(secret) = &auth.client_secret {
+            options.insert(
+                "client_secret".to_string(),
+                secret.expose_secret().to_string(),
+            );
+        }
+        if let Some(value) = auth.use_azure_cli {
+            options.insert("use_azure_cli".to_string(), value.to_string());
+        }
+        Self::new(uri, &auth.token, Some(options))
+    }
+
     pub fn new(
         uri: Option<String>,
         token: &Option<SecretString>,
@@ -492,6 +533,8 @@ impl UnityCatalogConfig {
         env: impl IntoIterator<Item = (OsString, OsString)>,
         explicit_slots: &HashSet<ConfigSlot>,
     ) -> CatalogResult<()> {
+        // An explicit identity must not pick up another catalog's token, secret or tenant.
+        let explicit_auth = explicit_slots.iter().any(|slot| slot.is_auth());
         let mut selected: HashMap<ConfigSlot, ((u8, u8), String, UnityCatalogConfigKey, String)> =
             HashMap::new();
         for (os_key, os_value) in env {
@@ -509,7 +552,7 @@ impl UnityCatalogConfig {
                 continue;
             };
             let slot = config_key.slot();
-            if explicit_slots.contains(&slot) {
+            if explicit_slots.contains(&slot) || (explicit_auth && slot.is_auth()) {
                 continue;
             }
             let rank = key_precedence(&lower);
@@ -686,4 +729,79 @@ fn resolve_option_entries(
         .into_iter()
         .map(|(slot, (_, _, config_key, value))| (slot, (config_key, value)))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use sail_common::config::CatalogType;
+
+    use super::*;
+
+    #[test]
+    fn explicit_catalog_identity_excludes_environment_credentials() -> CatalogResult<()> {
+        let env = [
+            ("DATABRICKS_TOKEN".into(), "other-token".into()),
+            ("UC_AUTHORITY_ID".into(), "other-tenant".into()),
+            ("UNITY_CLIENT_SECRET".into(), "other-secret".into()),
+            ("UNITY_HOST".into(), "https://workspace.example".into()),
+        ];
+        let config = UnityCatalogConfig::new_with_env(
+            None,
+            &None,
+            Some(HashMap::from([
+                ("client_id".into(), "app".into()),
+                ("client_secret".into(), "catalog-secret".into()),
+            ])),
+            env.clone(),
+        )?;
+        assert!(config.bearer_token.is_none());
+        assert!(config.authority_id.is_none());
+        assert_eq!(
+            config.client_secret.as_ref().map(|s| s.expose_secret()),
+            Some("catalog-secret")
+        );
+        assert_eq!(
+            config.uri,
+            "https://workspace.example/api/2.1/unity-catalog"
+        );
+        let inherited = UnityCatalogConfig::new_with_env(None, &None, None, env)?;
+        assert_eq!(
+            inherited.bearer_token.as_ref().map(|s| s.expose_secret()),
+            Some("other-token")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_authentication_methods() -> Result<(), Box<dyn std::error::Error>> {
+        for fields in [
+            serde_json::json!({"client_id":"app", "client_secret":"private-value"}),
+            serde_json::json!({"client_id":"app", "client_secret":"private-value", "authority_id":"tenant"}),
+            serde_json::json!({"client_id":"app", "authority_id":"tenant", "federated_token_file":"token-file"}),
+            serde_json::json!({"msi_endpoint":"http://localhost", "msi_resource_id":"resource", "object_id":"object"}),
+            serde_json::json!({"use_azure_cli":true}),
+        ] {
+            let mut entry = fields;
+            entry["type"] = "unity".into();
+            entry["name"] = "catalog".into();
+            let CatalogType::Unity { auth, .. } = serde_json::from_value(entry)? else {
+                unreachable!()
+            };
+            let config = UnityCatalogConfig::from_catalog(None, &auth, None)?;
+            assert_eq!(config.client_id, auth.client_id);
+            assert_eq!(config.authority_id, auth.authority_id);
+            assert_eq!(config.federated_token_file, auth.federated_token_file);
+            assert_eq!(config.object_id, auth.object_id);
+            assert_eq!(config.msi_resource_id, auth.msi_resource_id);
+            assert_eq!(config.msi_endpoint, auth.msi_endpoint);
+            assert_eq!(config.use_azure_cli, auth.use_azure_cli.unwrap_or_default());
+            let credentials = config.get_credential_provider();
+            assert!(matches!(
+                credentials,
+                Some(CredentialProvider::TokenCredential(..))
+            ));
+            assert!(!format!("{credentials:?}").contains("private-value"));
+        }
+        Ok(())
+    }
 }
