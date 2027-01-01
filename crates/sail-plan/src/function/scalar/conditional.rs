@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::functions::expr_fn;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
@@ -20,6 +19,7 @@ use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 
+use super::lambda::lambda_body_uses_param;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
@@ -133,23 +133,6 @@ fn preserve_left_type_metadata(expr: expr::Expr, left_return_field: &Field) -> e
     }
 }
 
-fn expr_uses_lambda_variable(expr: &expr::Expr, name: &str) -> PlanResult<bool> {
-    let mut found = false;
-    expr.apply(|e| {
-        Ok(match e {
-            expr::Expr::Lambda(inner) if inner.params.iter().any(|p| p == name) => {
-                TreeNodeRecursion::Jump
-            }
-            expr::Expr::LambdaVariable(variable) if variable.name == name => {
-                found = true;
-                TreeNodeRecursion::Stop
-            }
-            _ => TreeNodeRecursion::Continue,
-        })
-    })?;
-    Ok(found)
-}
-
 fn build_nullif_condition(
     left_value: expr::Expr,
     right_value: expr::Expr,
@@ -205,7 +188,7 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }
     if left.is_volatile() {
         let mut param_name = "__nullif_left".to_string();
-        while expr_uses_lambda_variable(&right, &param_name)? {
+        while lambda_body_uses_param(&right, &param_name)? {
             param_name.push('_');
         }
         let left_var = expr::Expr::LambdaVariable(expr::LambdaVariable::new(

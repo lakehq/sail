@@ -9,7 +9,6 @@ use datafusion::arrow::datatypes::{
 use datafusion_common::{DFSchema, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::array::container_walk::StructMatchMode;
 use sail_common_datafusion::data_type::{
     has_unique_field_names, struct_fields_by_name, struct_names_same_unique_set,
     unwrap_dictionary_and_ree, unwrap_encoded_field,
@@ -20,7 +19,6 @@ use sail_common_datafusion::metadata::{
     overlay_type_metadata, sync_top_level_type_metadata,
 };
 use sail_common_datafusion::session::plan::PlanFormatter;
-use sail_common_datafusion::string_to_time::string_to_time_expr_and_field;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion_with_session_timezone;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
@@ -924,20 +922,8 @@ pub(crate) fn coerce_time_comparison_operands_with_schemas(
         }
         if !ansi_mode && unwrap_dictionary_and_ree(src_field.data_type()).is_string() {
             let field = Arc::new(field_with_type_metadata("cast", &coerced_target, true));
-            let (converted, stt_field) = string_to_time_expr_and_field(
-                operand,
-                src_field,
-                field.as_ref(),
-                true,
-                StructMatchMode::Coercion,
-            );
-            if let Some(f) = stt_field
-                && fields_have_same_logical_type(&f, field.as_ref())
-            {
-                return Ok((converted, true));
-            }
             let casted =
-                expr::Expr::TryCast(expr::TryCast::new_from_field(Box::new(converted), field));
+                expr::Expr::TryCast(expr::TryCast::new_from_field(Box::new(operand), field));
             return Ok((
                 truncate_time_expr_for_coercion_if_needed(casted, Some(src_field), &coerced_target),
                 true,
@@ -1062,19 +1048,7 @@ pub(crate) fn coerce_map_lookup_key(
     }
     if !config.ansi_mode && unwrap_dictionary_and_ree(lookup_field.data_type()).is_string() {
         let field = Arc::new(field_with_type_metadata("cast", &target_key_field, true));
-        let (converted, stt_field) = string_to_time_expr_and_field(
-            key_expr,
-            lookup_field.as_ref(),
-            field.as_ref(),
-            true,
-            StructMatchMode::Coercion,
-        );
-        if let Some(f) = stt_field
-            && fields_have_same_logical_type(&f, field.as_ref())
-        {
-            return Ok(converted);
-        }
-        let casted = expr::Expr::TryCast(expr::TryCast::new_from_field(Box::new(converted), field));
+        let casted = expr::Expr::TryCast(expr::TryCast::new_from_field(Box::new(key_expr), field));
         return Ok(truncate_time_expr_for_coercion_if_needed(
             casted,
             Some(lookup_field.as_ref()),

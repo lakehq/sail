@@ -461,6 +461,47 @@ impl ScalarUDFImpl for ConvertTz {
                     )?),
                 })
             }
+            DataType::Date32 if to.0.is_fixed_zero_offset() => {
+                let Some(d0) = from.0.utc_ticks_to_days(converted, TimeUnit::Microsecond) else {
+                    return Ok(PreimageResult::None);
+                };
+                let (Some(d_prev), Some(d_next)) = (d0.checked_sub(1), d0.checked_add(1)) else {
+                    return Ok(PreimageResult::None);
+                };
+                let Some(prev_start_utc) = from.0.days_to_utc_ticks(d_prev, TimeUnit::Microsecond)
+                else {
+                    return Ok(PreimageResult::None);
+                };
+                let Some((day_start_utc, next_day_start_utc)) =
+                    from.0.date_utc_bounds_ticks(d0, TimeUnit::Microsecond)
+                else {
+                    return Ok(PreimageResult::None);
+                };
+                // Require strict neighbor monotonicity and 36-hour offset stability across
+                // `d_prev`, `d0`, and `d_next` so anomalous transitions (such as `Pacific/Apia`
+                // 2011-12-30/31 or midnight fall-back crossings) evaluate row-by-row.
+                if !(prev_start_utc < day_start_utc
+                    && day_start_utc <= converted
+                    && converted < next_day_start_utc
+                    && from
+                        .0
+                        .is_offset_stable_36h(prev_start_utc, TimeUnit::Microsecond))
+                {
+                    return Ok(PreimageResult::None);
+                }
+                let lower = if converted == day_start_utc {
+                    d0
+                } else {
+                    d_next
+                };
+                Ok(PreimageResult::Range {
+                    expr: value.clone(),
+                    interval: Box::new(Interval::try_new(
+                        ScalarValue::Date32(Some(lower)),
+                        ScalarValue::Date32(Some(d_next)),
+                    )?),
+                })
+            }
             _ => Ok(PreimageResult::None),
         }
     }

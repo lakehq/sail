@@ -459,7 +459,7 @@ pub fn field_has_type_metadata(field: &Field) -> bool {
 
 /// Effective outer nullability after casting `src_field` to `target_dt`, accounting for inner
 /// nulls exposed when unpacking `Dictionary` or `RunEndEncoded` columns and for top-level
-/// `STRING -> TIMESTAMP` session casts rewritten to `Timestamp`.
+/// `STRING -> TIMESTAMP` / `STRING -> TIME` casts that can fail or produce NULLs.
 pub fn cast_output_nullable(src_field: &Field, target_dt: &DataType) -> bool {
     src_field.is_nullable()
         || (!matches!(
@@ -467,7 +467,10 @@ pub fn cast_output_nullable(src_field: &Field, target_dt: &DataType) -> bool {
             DataType::Dictionary(..) | DataType::RunEndEncoded(..)
         ) && (crate::data_type::unpacked_values_nullable(src_field.data_type())
             || (crate::data_type::unwrap_dictionary_and_ree(src_field.data_type()).is_string()
-                && matches!(target_dt, DataType::Timestamp(_, Some(_))))))
+                && matches!(
+                    target_dt,
+                    DataType::Timestamp(_, Some(_)) | DataType::Time32(_) | DataType::Time64(_)
+                ))))
 }
 
 /// Non-empty target field name used on `Cast::new_from_field` / `TryCast::new_from_field`
@@ -642,23 +645,10 @@ pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -
     {
         return expr;
     }
-    let (expr, current_src_owned) = crate::string_to_time::string_to_time_expr_and_field(
-        expr,
-        src_field,
-        target_field,
-        false,
-        crate::array::container_walk::StructMatchMode::Coercion,
-    );
-    let effective_src = current_src_owned.as_ref().unwrap_or(src_field);
-    if fields_have_same_logical_type(effective_src, target_field)
-        && effective_src.metadata() == &synced_meta
-    {
-        return expr;
-    }
-    let out_nullable = cast_output_nullable(effective_src, target_field.data_type());
-    let casted = if field_has_type_metadata(effective_src)
+    let out_nullable = cast_output_nullable(src_field, target_field.data_type());
+    let casted = if field_has_type_metadata(src_field)
         || field_has_type_metadata(target_field)
-        || (!effective_src.is_nullable() && out_nullable)
+        || (!src_field.is_nullable() && out_nullable)
     {
         let inner_explicit_nullable = matches!(
             &expr,
@@ -678,14 +668,14 @@ pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -
             }
             other => Expr::Cast(Cast::new_from_field(Box::new(other), field)),
         }
-    } else if effective_src.data_type() != target_field.data_type() {
+    } else if src_field.data_type() != target_field.data_type() {
         Expr::Cast(Cast::new(Box::new(expr), target_field.data_type().clone()))
     } else {
         expr
     };
     crate::time_truncate::truncate_time_expr_for_coercion_if_needed(
         casted,
-        Some(effective_src),
+        Some(src_field),
         target_field,
     )
 }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
@@ -3046,5 +3046,160 @@ def test_systemv_and_subminute_timestamp_subtraction_map_zip_with_and_date_trunc
             """
         ).collect()[0]
         assert tuple(submin_row) == ("2024-07-15 12:00:00", "2024-07-15 00:00:00")
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_date32_preimage_parquet_pruning_and_anomalous_transitions(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        # 1. Disjoint Parquet files in America/Los_Angeles prune 1 of 2 row groups via Date32 preimage.
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        prune_dir = tmp_path / "date32_prune"
+        prune_dir.mkdir()
+        pq.write_table(pa.table({"d": pa.array([date(2024, 1, 1)], type=pa.date32())}), prune_dir / "p1.parquet")
+        pq.write_table(pa.table({"d": pa.array([date(2024, 7, 15)], type=pa.date32())}), prune_dir / "p2.parquet")
+        spark.read.parquet(str(prune_dir)).createOrReplaceTempView("v_date32_prune")
+
+        for query, explain_query in (
+            (
+                "SELECT CAST(d AS STRING) FROM v_date32_prune "
+                "WHERE CAST(d AS TIMESTAMP) >= TIMESTAMP '2024-07-15 00:00:00'",
+                "EXPLAIN ANALYZE SELECT d FROM v_date32_prune "
+                "WHERE CAST(d AS TIMESTAMP) >= TIMESTAMP '2024-07-15 00:00:00'",
+            ),
+            (
+                "SELECT CAST(d AS STRING) FROM v_date32_prune "
+                "WHERE CAST(d AS TIMESTAMP) = TIMESTAMP '2024-07-15 00:00:00'",
+                "EXPLAIN ANALYZE SELECT d FROM v_date32_prune "
+                "WHERE CAST(d AS TIMESTAMP) = TIMESTAMP '2024-07-15 00:00:00'",
+            ),
+        ):
+            rows = spark.sql(query).collect()
+            assert [r[0] for r in rows] == ["2024-07-15"]
+            if not is_jvm_spark():
+                plan = spark.sql(explain_query).collect()[0][0]
+                assert (
+                    "row_groups_pruned_statistics=2 total -> 1 matched" in plan
+                    or "row_groups_pruned_statistics=2 total \u2192 1 matched" in plan
+                )
+
+        # 2. Pacific/Apia skipped 2011-12-30; both 2011-12-30 and 2011-12-31 map to 2011-12-31 00:00:00+14:00.
+        spark.conf.set("spark.sql.session.timeZone", "Pacific/Apia")
+        apia_dir = tmp_path / "date32_apia"
+        apia_dir.mkdir()
+        pq.write_table(
+            pa.table({"d": pa.array([date(2011, 12, 29), date(2011, 12, 30), date(2011, 12, 31)], type=pa.date32())}),
+            apia_dir / "apia.parquet",
+        )
+        spark.read.parquet(str(apia_dir)).createOrReplaceTempView("v_date32_apia")
+        apia_rows = [
+            r[0]
+            for r in spark.sql(
+                "SELECT CAST(d AS STRING) FROM v_date32_apia "
+                "WHERE CAST(d AS TIMESTAMP) = CAST(DATE '2011-12-31' AS TIMESTAMP) ORDER BY d"
+            ).collect()
+        ]
+        assert apia_rows == ["2011-12-30", "2011-12-31"]
+
+        # 3. America/Toronto 1919-03-31 midnight gap and America/St_Johns 2011-11-06 midnight fall-back.
+        spark.conf.set("spark.sql.session.timeZone", "America/Toronto")
+        tor_dir = tmp_path / "date32_toronto"
+        tor_dir.mkdir()
+        pq.write_table(
+            pa.table({"d": pa.array([date(1919, 3, 30), date(1919, 3, 31), date(1919, 4, 1)], type=pa.date32())}),
+            tor_dir / "tor.parquet",
+        )
+        spark.read.parquet(str(tor_dir)).createOrReplaceTempView("v_date32_toronto")
+        tor_rows = [
+            r[0]
+            for r in spark.sql(
+                "SELECT CAST(d AS STRING) FROM v_date32_toronto "
+                "WHERE CAST(d AS TIMESTAMP) >= TIMESTAMP '1919-03-31 00:30:00' ORDER BY d"
+            ).collect()
+        ]
+        assert tor_rows == ["1919-03-31", "1919-04-01"]
+
+        spark.conf.set("spark.sql.session.timeZone", "America/St_Johns")
+        stj_dir = tmp_path / "date32_st_johns"
+        stj_dir.mkdir()
+        pq.write_table(
+            pa.table({"d": pa.array([date(2011, 11, 5), date(2011, 11, 6), date(2011, 11, 7)], type=pa.date32())}),
+            stj_dir / "stj.parquet",
+        )
+        spark.read.parquet(str(stj_dir)).createOrReplaceTempView("v_date32_st_johns")
+        stj_rows = [
+            r[0]
+            for r in spark.sql(
+                "SELECT CAST(d AS STRING) FROM v_date32_st_johns "
+                "WHERE CAST(d AS TIMESTAMP) >= TIMESTAMP '2011-11-06 00:00:00' ORDER BY d"
+            ).collect()
+        ]
+        assert stj_rows == ["2011-11-06", "2011-11-07"]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_df_to_schema_struct_evolution_non_utc_and_nbsp_interval(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        inner = StructType(
+            [
+                StructField("x", TimestampType(), True),
+                StructField("z_added", StringType(), True),
+            ]
+        )
+        schema = StructType(
+            [
+                StructField("s", inner, True),
+                StructField("arr", ArrayType(inner, True), True),
+                StructField("mp", MapType(StringType(), inner, True), True),
+                StructField("nested", StructType([StructField("inner", inner, True)]), True),
+            ]
+        )
+        df = spark.sql(
+            """
+            SELECT
+                named_struct('x', TIMESTAMP_NTZ '2024-11-03 01:30:00', 'y', 42) AS s,
+                array(named_struct('x', TIMESTAMP_NTZ '2024-11-03 01:30:00', 'y', 42)) AS arr,
+                map('k', named_struct('x', TIMESTAMP_NTZ '2024-11-03 01:30:00', 'y', 42)) AS mp,
+                named_struct('inner', named_struct('x', TIMESTAMP_NTZ '2024-11-03 01:30:00', 'y', 42)) AS nested
+            """
+        )
+        row = (
+            df.to(schema)
+            .selectExpr(
+                "unix_micros(s.x)",
+                "s.z_added",
+                "unix_micros(arr[0].x)",
+                "arr[0].z_added",
+                "unix_micros(mp['k'].x)",
+                "mp['k'].z_added",
+                "unix_micros(nested.inner.x)",
+                "nested.inner.z_added",
+            )
+            .first()
+        )
+        exp = 1730622600000000
+        assert tuple(row) == (exp, None, exp, None, exp, None, exp, None)
+
+        # SQL positional struct CAST still maps by position when field names differ.
+        pos = spark.sql(
+            """
+            SELECT unix_micros(s.a), s.b
+            FROM (
+                SELECT CAST(
+                    named_struct('x', TIMESTAMP_NTZ '2024-11-03 01:30:00', 'y', 42)
+                    AS STRUCT<a: TIMESTAMP, b: STRING>
+                ) AS s
+            )
+            """
+        ).first()
+        assert tuple(pos) == (exp, "42")
+
+        # Non-breaking space in INTERVAL literal is rejected (ASCII whitespace only).
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql("SELECT INTERVAL '\u00a03' DAY").collect()
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)

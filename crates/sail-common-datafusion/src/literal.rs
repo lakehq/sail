@@ -11,6 +11,7 @@ pub struct LiteralEvaluator {
     schema: DFSchema,
     input: RecordBatch,
     props: ExecutionProps,
+    ansi_mode: bool,
 }
 
 impl Default for LiteralEvaluator {
@@ -33,12 +34,24 @@ impl LiteralEvaluator {
             schema,
             input,
             props: ExecutionProps::new(),
+            ansi_mode: true,
         }
     }
 
+    pub fn with_ansi_mode(mut self, ansi_mode: bool) -> Self {
+        self.ansi_mode = ansi_mode;
+        self
+    }
+
     pub fn evaluate(&self, expr: &Expr) -> Result<ScalarValue> {
+        let expr = crate::string_to_time::rewrite_string_to_time_casts_in_expr(
+            expr.clone(),
+            &self.schema,
+            self.ansi_mode,
+        )?
+        .data;
         let expr = create_physical_expr(
-            expr,
+            &expr,
             &self.schema,
             &self.props,
             &PhysicalPlanningContext::default(),

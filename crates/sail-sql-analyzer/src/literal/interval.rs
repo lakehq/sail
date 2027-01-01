@@ -257,7 +257,7 @@ impl FromStr for TrimmedI128 {
     type Err = std::num::ParseIntError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.trim().parse::<i128>().map(Self)
+        s.trim_ascii().parse::<i128>().map(Self)
     }
 }
 

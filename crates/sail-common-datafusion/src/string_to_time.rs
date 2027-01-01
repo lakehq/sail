@@ -12,10 +12,12 @@ use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::CastOptions;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit, UnionFields};
 use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
-use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{DFSchema, DataFusionError, Result, exec_err, internal_err};
+use datafusion_expr::expr::{Cast, TryCast};
 use datafusion_expr::{
-    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common::datetime::calendar::{
     NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SECOND, truncate_nanos,
@@ -24,12 +26,13 @@ use sail_common::datetime::parse::parse_time_nanoseconds;
 
 use crate::array::container_walk::{StructMatchMode, WalkConfig, walk_arrow_array};
 use crate::data_type::{
-    has_aligned_field_names, has_unique_field_names, list_element_field,
-    normalize_map_entries_nullability, struct_names_same_unique_set, unpacked_values_nullable,
-    unwrap_encoded_field,
+    has_aligned_field_names, list_element_field, normalize_map_entries_nullability,
+    unpacked_values_nullable, unwrap_encoded_field,
 };
 use crate::metadata::{
-    field_time_precision, field_with_type_metadata, sync_top_level_type_metadata,
+    data_type_contains_time, effective_cast_target_field, explicit_cast_target_field,
+    field_time_precision, field_with_type_metadata, is_type_only_cast_field,
+    sync_top_level_type_metadata,
 };
 
 fn invalid_time_cast_error(value: &str, precision: u8) -> DataFusionError {
@@ -260,28 +263,16 @@ fn match_target_struct_field<'a>(
     source_index: usize,
     source_field: &Field,
     struct_matching: StructMatchMode,
+    allow_arrow_positional_fallback: bool,
 ) -> Option<&'a FieldRef> {
-    let use_positional = match struct_matching {
-        StructMatchMode::Positional => true,
-        StructMatchMode::ByNameCaseInsensitive => false,
-        StructMatchMode::ArrowCast => {
-            if has_aligned_field_names(source_fields, target_fields) {
-                true
-            } else {
-                !(has_unique_field_names(source_fields)
-                    && has_unique_field_names(target_fields)
-                    && (target_fields
-                        .iter()
-                        .all(|tf| source_fields.iter().any(|sf| sf.name() == tf.name()))
-                        || (!source_fields.is_empty()
-                            && source_fields
-                                .iter()
-                                .all(|sf| target_fields.iter().any(|tf| tf.name() == sf.name())))))
-            }
-        }
-        StructMatchMode::Coercion => !struct_names_same_unique_set(source_fields, target_fields),
-    };
+    let use_positional = struct_matching.uses_positional(source_fields, target_fields);
     if use_positional {
+        if struct_matching == StructMatchMode::ArrowCast
+            && !allow_arrow_positional_fallback
+            && !has_aligned_field_names(source_fields, target_fields)
+        {
+            return None;
+        }
         (source_fields.len() == target_fields.len())
             .then(|| target_fields.get(source_index))
             .flatten()
@@ -310,11 +301,42 @@ pub fn field_has_string_to_time_leaf(
     target: &Field,
     struct_matching: StructMatchMode,
 ) -> bool {
+    field_has_string_to_time_leaf_inner(source, target, struct_matching, false)
+}
+
+fn is_cross_shell_list_pair(source: &DataType, target: &DataType) -> bool {
+    !matches!(
+        (source, target),
+        (DataType::List(_), DataType::List(_))
+            | (DataType::LargeList(_), DataType::LargeList(_))
+            | (DataType::ListView(_), DataType::ListView(_))
+            | (DataType::LargeListView(_), DataType::LargeListView(_))
+            | (DataType::FixedSizeList(_, _), DataType::FixedSizeList(_, _))
+    )
+}
+
+fn field_has_string_to_time_leaf_inner(
+    source: &Field,
+    target: &Field,
+    struct_matching: StructMatchMode,
+    allow_arrow_positional_fallback: bool,
+) -> bool {
     if crate::schema::is_opaque_storage_field(source)
         || crate::schema::is_opaque_storage_field(target)
     {
         return false;
     }
+    let arrow_fallback = allow_arrow_positional_fallback
+        || matches!(
+            source.data_type(),
+            DataType::RunEndEncoded(_, _) | DataType::Union(_, _)
+        )
+        || matches!(
+            target.data_type(),
+            DataType::RunEndEncoded(_, _) | DataType::Union(_, _)
+        )
+        || (matches!(source.data_type(), DataType::Dictionary(_, _))
+            != matches!(target.data_type(), DataType::Dictionary(_, _)));
     let src_leaf = unwrap_encoded_field(source);
     let tgt_leaf = unwrap_encoded_field(target);
     if src_leaf.data_type().is_string()
@@ -328,30 +350,58 @@ pub fn field_has_string_to_time_leaf(
     match (src_leaf.data_type(), tgt_leaf.data_type()) {
         (DataType::Struct(sf), DataType::Struct(tf)) => {
             sf.iter().enumerate().any(|(idx, s_child)| {
-                match_target_struct_field(sf, tf, idx, s_child.as_ref(), struct_matching)
-                    .is_some_and(|t_child| {
-                        field_has_string_to_time_leaf(
-                            s_child.as_ref(),
-                            t_child.as_ref(),
-                            struct_matching,
-                        )
-                    })
+                match_target_struct_field(
+                    sf,
+                    tf,
+                    idx,
+                    s_child.as_ref(),
+                    struct_matching,
+                    arrow_fallback,
+                )
+                .is_some_and(|t_child| {
+                    field_has_string_to_time_leaf_inner(
+                        s_child.as_ref(),
+                        t_child.as_ref(),
+                        struct_matching,
+                        arrow_fallback,
+                    )
+                })
             })
         }
         (DataType::FixedSizeList(sf, s_sz), DataType::FixedSizeList(tf, t_sz)) => {
-            s_sz == t_sz && field_has_string_to_time_leaf(sf.as_ref(), tf.as_ref(), struct_matching)
+            s_sz == t_sz
+                && field_has_string_to_time_leaf_inner(
+                    sf.as_ref(),
+                    tf.as_ref(),
+                    struct_matching,
+                    arrow_fallback,
+                )
         }
         (s_dt, t_dt)
             if let (Some(sf), Some(tf)) = (list_element_field(s_dt), list_element_field(t_dt)) =>
         {
-            field_has_string_to_time_leaf(sf.as_ref(), tf.as_ref(), struct_matching)
+            field_has_string_to_time_leaf_inner(
+                sf.as_ref(),
+                tf.as_ref(),
+                struct_matching,
+                arrow_fallback || is_cross_shell_list_pair(s_dt, t_dt),
+            )
         }
         (DataType::Map(se, _), DataType::Map(te, _)) => {
             if let (DataType::Struct(skv), DataType::Struct(tkv)) = (se.data_type(), te.data_type())
                 && let ([sk, sv], [tk, tv]) = (skv.as_ref(), tkv.as_ref())
             {
-                field_has_string_to_time_leaf(sk.as_ref(), tk.as_ref(), struct_matching)
-                    || field_has_string_to_time_leaf(sv.as_ref(), tv.as_ref(), struct_matching)
+                field_has_string_to_time_leaf_inner(
+                    sk.as_ref(),
+                    tk.as_ref(),
+                    struct_matching,
+                    arrow_fallback,
+                ) || field_has_string_to_time_leaf_inner(
+                    sv.as_ref(),
+                    tv.as_ref(),
+                    struct_matching,
+                    arrow_fallback,
+                )
             } else {
                 false
             }
@@ -362,7 +412,7 @@ pub fn field_has_string_to_time_leaf(
                 && sf.iter().zip(tf.iter()).all(|((l, _), (r, _))| l == r) =>
         {
             sf.iter().zip(tf.iter()).any(|((_, sc), (_, tc))| {
-                field_has_string_to_time_leaf(sc.as_ref(), tc.as_ref(), struct_matching)
+                field_has_string_to_time_leaf_inner(sc.as_ref(), tc.as_ref(), struct_matching, true)
             })
         }
         _ => false,
@@ -377,7 +427,21 @@ fn align_string_to_time_target(
     target: &Field,
     struct_matching: StructMatchMode,
 ) -> Field {
-    if !field_has_string_to_time_leaf(source, target, struct_matching) {
+    align_string_to_time_target_inner(source, target, struct_matching, false)
+}
+
+fn align_string_to_time_target_inner(
+    source: &Field,
+    target: &Field,
+    struct_matching: StructMatchMode,
+    allow_arrow_positional_fallback: bool,
+) -> Field {
+    if !field_has_string_to_time_leaf_inner(
+        source,
+        target,
+        struct_matching,
+        allow_arrow_positional_fallback,
+    ) {
         return source.clone();
     }
     match (source.data_type(), target.data_type()) {
@@ -386,7 +450,12 @@ fn align_string_to_time_target(
                 .with_metadata(source.metadata().clone());
             let val_tgt = Field::new("value", tv.as_ref().clone(), target.is_nullable())
                 .with_metadata(target.metadata().clone());
-            let aligned_val = align_string_to_time_target(&val_src, &val_tgt, struct_matching);
+            let aligned_val = align_string_to_time_target_inner(
+                &val_src,
+                &val_tgt,
+                struct_matching,
+                allow_arrow_positional_fallback,
+            );
             field_with_type_metadata(source.name(), &aligned_val, target.is_nullable())
                 .with_data_type(DataType::Dictionary(
                     tk.clone(),
@@ -396,7 +465,7 @@ fn align_string_to_time_target(
         (DataType::Dictionary(_, sv), _) => {
             let val_src = Field::new(source.name(), sv.as_ref().clone(), source.is_nullable())
                 .with_metadata(source.metadata().clone());
-            align_string_to_time_target(&val_src, target, struct_matching)
+            align_string_to_time_target_inner(&val_src, target, struct_matching, true)
         }
         (DataType::RunEndEncoded(_, sv), DataType::RunEndEncoded(tr, tv)) => {
             let mut val_src = sv.as_ref().clone();
@@ -421,7 +490,8 @@ fn align_string_to_time_target(
                 );
                 val_tgt = val_tgt.with_metadata(meta);
             }
-            let aligned_val = align_string_to_time_target(&val_src, &val_tgt, struct_matching);
+            let aligned_val =
+                align_string_to_time_target_inner(&val_src, &val_tgt, struct_matching, true);
             field_with_type_metadata(source.name(), &aligned_val, target.is_nullable())
                 .with_data_type(DataType::RunEndEncoded(
                     Arc::clone(tr),
@@ -440,12 +510,13 @@ fn align_string_to_time_target(
                 );
                 val_src = val_src.with_metadata(meta);
             }
-            align_string_to_time_target(&val_src, target, struct_matching)
+            align_string_to_time_target_inner(&val_src, target, struct_matching, true)
         }
         (_, DataType::Dictionary(tk, tv)) => {
             let val_tgt = Field::new("value", tv.as_ref().clone(), target.is_nullable())
                 .with_metadata(target.metadata().clone());
-            let aligned_val = align_string_to_time_target(source, &val_tgt, struct_matching);
+            let aligned_val =
+                align_string_to_time_target_inner(source, &val_tgt, struct_matching, true);
             field_with_type_metadata(source.name(), &aligned_val, target.is_nullable())
                 .with_data_type(DataType::Dictionary(
                     tk.clone(),
@@ -464,7 +535,8 @@ fn align_string_to_time_target(
                 );
                 val_tgt = val_tgt.with_metadata(meta);
             }
-            let aligned_val = align_string_to_time_target(source, &val_tgt, struct_matching);
+            let aligned_val =
+                align_string_to_time_target_inner(source, &val_tgt, struct_matching, true);
             field_with_type_metadata(source.name(), &aligned_val, target.is_nullable())
                 .with_data_type(DataType::RunEndEncoded(
                     Arc::clone(tr),
@@ -479,13 +551,19 @@ fn align_string_to_time_target(
                 .iter()
                 .enumerate()
                 .map(|(idx, s_child)| {
-                    if let Some(t_child) =
-                        match_target_struct_field(sf, tf, idx, s_child.as_ref(), struct_matching)
-                    {
-                        Arc::new(align_string_to_time_target(
+                    if let Some(t_child) = match_target_struct_field(
+                        sf,
+                        tf,
+                        idx,
+                        s_child.as_ref(),
+                        struct_matching,
+                        allow_arrow_positional_fallback,
+                    ) {
+                        Arc::new(align_string_to_time_target_inner(
                             s_child.as_ref(),
                             t_child.as_ref(),
                             struct_matching,
+                            allow_arrow_positional_fallback,
                         ))
                     } else {
                         Arc::clone(s_child)
@@ -500,10 +578,11 @@ fn align_string_to_time_target(
         (s_dt, t_dt)
             if let (Some(sf), Some(tf)) = (list_element_field(s_dt), list_element_field(t_dt)) =>
         {
-            let elem = Arc::new(align_string_to_time_target(
+            let elem = Arc::new(align_string_to_time_target_inner(
                 sf.as_ref(),
                 tf.as_ref(),
                 struct_matching,
+                allow_arrow_positional_fallback || is_cross_shell_list_pair(s_dt, t_dt),
             ));
             let dt = match s_dt {
                 DataType::List(_) => DataType::List(elem),
@@ -523,15 +602,17 @@ fn align_string_to_time_target(
                 (se.data_type(), te.data_type())
                 && let ([sk, sv], [tk, tv]) = (skv.as_ref(), tkv.as_ref())
             {
-                let k = Arc::new(align_string_to_time_target(
+                let k = Arc::new(align_string_to_time_target_inner(
                     sk.as_ref(),
                     tk.as_ref(),
                     struct_matching,
+                    allow_arrow_positional_fallback,
                 ));
-                let v = Arc::new(align_string_to_time_target(
+                let v = Arc::new(align_string_to_time_target_inner(
                     sv.as_ref(),
                     tv.as_ref(),
                     struct_matching,
+                    allow_arrow_positional_fallback,
                 ));
                 normalize_map_entries_nullability(
                     se.as_ref()
@@ -558,10 +639,11 @@ fn align_string_to_time_target(
                 .map(|((tid, sc), (_, tc))| {
                     (
                         tid,
-                        Arc::new(align_string_to_time_target(
+                        Arc::new(align_string_to_time_target_inner(
                             sc.as_ref(),
                             tc.as_ref(),
                             struct_matching,
+                            true,
                         )),
                     )
                 })
@@ -654,9 +736,13 @@ fn string_to_time_output_field_inner(
                 );
                 val_tgt = val_tgt.with_metadata(meta);
             }
-            let (out_val, child_bubble) =
+            let (mut out_val, child_bubble) =
                 string_to_time_output_field_inner(&val_src, &val_tgt, safe, false);
-            let need_null = source.is_nullable() || child_bubble;
+            if child_bubble {
+                // Arrow `RunArray` has no outer validity buffer; nulls live only on `values`.
+                out_val = out_val.with_nullable(true);
+            }
+            let need_null = source.is_nullable() || out_val.is_nullable() || child_bubble;
             let (nullable, bubble) = if is_top_level || target.is_nullable() {
                 (need_null, false)
             } else {
@@ -727,9 +813,12 @@ fn string_to_time_output_field_inner(
                 );
                 val_tgt = val_tgt.with_metadata(meta);
             }
-            let (out_val, child_bubble) =
+            let (mut out_val, child_bubble) =
                 string_to_time_output_field_inner(source, &val_tgt, safe, false);
-            let need_null = source.is_nullable() || child_bubble;
+            if child_bubble {
+                out_val = out_val.with_nullable(true);
+            }
+            let need_null = source.is_nullable() || out_val.is_nullable() || child_bubble;
             let (nullable, bubble) = if is_top_level || target.is_nullable() {
                 (need_null, false)
             } else {
@@ -750,11 +839,13 @@ fn string_to_time_output_field_inner(
         }
         (s_dt, DataType::Time32(_) | DataType::Time64(_)) if s_dt.is_string() => {
             let meta = sync_top_level_type_metadata(source.metadata(), target.metadata());
-            let may_produce_null = source.is_nullable() || safe;
+            // Spark's `Cast.forceNullable(StringType, _) = true` keeps top-level and nullable
+            // string-to-time casts nullable even in ANSI mode so optimizer passes never fold
+            // `CAST('bad' AS TIME) IS NULL` away before runtime validation.
             let (nullable, bubble) = if is_top_level || target.is_nullable() {
-                (may_produce_null, false)
+                (true, false)
             } else {
-                (false, may_produce_null)
+                (false, source.is_nullable() || safe)
             };
             let field = Field::new(source.name(), target.data_type().clone(), nullable);
             let field = if meta.is_empty() {
@@ -856,19 +947,34 @@ fn string_to_time_output_field_inner(
                 && sf.len() == tf.len()
                 && sf.iter().zip(tf.iter()).all(|((l, _), (r, _))| l == r) =>
         {
+            let mut any_bubble = false;
             let (type_ids, fields): (Vec<i8>, Vec<FieldRef>) = sf
                 .iter()
                 .zip(tf.iter())
                 .map(|((tid, sc), (_, tc))| {
-                    let (out_child, _) =
+                    let (mut out_child, child_bubble) =
                         string_to_time_output_field_inner(sc.as_ref(), tc.as_ref(), safe, false);
+                    if child_bubble {
+                        // Arrow `UnionArray` has no outer validity buffer; nulls live on children.
+                        out_child = out_child.with_nullable(true);
+                        any_bubble = true;
+                    }
                     (tid, Arc::new(out_child))
                 })
                 .unzip();
             let dt = UnionFields::try_new(type_ids, fields)
                 .map(|uf| DataType::Union(uf, *sm))
                 .unwrap_or_else(|_| source.data_type().clone());
-            (source.clone().with_data_type(dt), false)
+            let need_null = source.is_nullable() || any_bubble;
+            let (nullable, bubble) = if is_top_level || target.is_nullable() {
+                (need_null, false)
+            } else {
+                (false, need_null)
+            };
+            (
+                source.clone().with_data_type(dt).with_nullable(nullable),
+                bubble,
+            )
         }
         _ => (source.clone(), false),
     }
@@ -982,32 +1088,6 @@ impl ScalarUDFImpl for StringToTimeCast {
 }
 
 /// Wraps `expr` in [`StringToTimeCast`] when converting `src_field` to `target_field` contains
-/// any `STRING -> TIME(p)` leaf (at top level or inside nested containers/encodings), returning
-/// the resulting expression and its exact post-conversion [`Field`].
-pub fn string_to_time_expr_and_field(
-    expr: Expr,
-    src_field: &Field,
-    target_field: &Field,
-    safe: bool,
-    struct_matching: StructMatchMode,
-) -> (Expr, Option<Field>) {
-    if field_has_string_to_time_leaf(src_field, target_field, struct_matching) {
-        let aligned_target = Arc::new(align_string_to_time_target(
-            src_field,
-            target_field,
-            struct_matching,
-        ));
-        let out_field = string_to_time_output_field(src_field, &aligned_target, safe);
-        (
-            ScalarUDF::from(StringToTimeCast::new(aligned_target, safe)).call(vec![expr]),
-            Some(out_field),
-        )
-    } else {
-        (expr, None)
-    }
-}
-
-/// Wraps `expr` in [`StringToTimeCast`] when converting `src_field` to `target_field` contains
 /// any `STRING -> TIME(p)` leaf (at top level or inside nested containers/encodings).
 pub fn string_to_time_expr_if_needed(
     expr: Expr,
@@ -1016,5 +1096,152 @@ pub fn string_to_time_expr_if_needed(
     safe: bool,
     struct_matching: StructMatchMode,
 ) -> Expr {
-    string_to_time_expr_and_field(expr, src_field, target_field, safe, struct_matching).0
+    if field_has_string_to_time_leaf(src_field, target_field, struct_matching) {
+        let aligned_target = Arc::new(align_string_to_time_target(
+            src_field,
+            target_field,
+            struct_matching,
+        ));
+        ScalarUDF::from(StringToTimeCast::new(aligned_target, safe)).call(vec![expr])
+    } else {
+        expr
+    }
+}
+
+fn only_widened_union_or_ree_nullability(expected: &DataType, actual: &DataType) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let field_compat = |e: &Field, a: &Field, allow_widen: bool| {
+        e.name() == a.name()
+            && e.metadata() == a.metadata()
+            && (e.is_nullable() == a.is_nullable() || (allow_widen && a.is_nullable()))
+            && only_widened_union_or_ree_nullability(e.data_type(), a.data_type())
+    };
+    match (expected, actual) {
+        (DataType::Union(ef, em), DataType::Union(af, am)) => {
+            em == am
+                && ef.len() == af.len()
+                && ef
+                    .iter()
+                    .zip(af.iter())
+                    .all(|((eid, ec), (aid, ac))| eid == aid && field_compat(ec, ac, true))
+        }
+        (DataType::RunEndEncoded(er, ev), DataType::RunEndEncoded(ar, av)) => {
+            er == ar && field_compat(ev, av, true)
+        }
+        (DataType::Dictionary(ek, ev), DataType::Dictionary(ak, av)) => {
+            ek == ak && only_widened_union_or_ree_nullability(ev, av)
+        }
+        (DataType::Struct(ef), DataType::Struct(af)) => {
+            ef.len() == af.len()
+                && ef
+                    .iter()
+                    .zip(af.iter())
+                    .all(|(ec, ac)| field_compat(ec, ac, false))
+        }
+        (DataType::List(e), DataType::List(a))
+        | (DataType::LargeList(e), DataType::LargeList(a))
+        | (DataType::ListView(e), DataType::ListView(a))
+        | (DataType::LargeListView(e), DataType::LargeListView(a)) => field_compat(e, a, false),
+        (DataType::FixedSizeList(e, es), DataType::FixedSizeList(a, asz)) => {
+            es == asz && field_compat(e, a, false)
+        }
+        (DataType::Map(e, es), DataType::Map(a, asorted)) => {
+            es == asorted && field_compat(e, a, false)
+        }
+        _ => false,
+    }
+}
+
+/// Lowers every `Expr::Cast` / `Expr::TryCast` in `expr` whose source-to-target conversion
+/// contains any `STRING -> TIME(p)` leaf into [`StringToTimeCast`], leaving any remaining outer
+/// cast intact for non-string-to-time leaves, struct evolution, or session timezone lowering.
+pub fn rewrite_string_to_time_casts_in_expr(
+    expr: Expr,
+    schema: &DFSchema,
+    ansi_mode: bool,
+) -> Result<Transformed<Expr>> {
+    expr.transform_up(|node| {
+        let (value, field, is_try) = match node {
+            Expr::Cast(Cast { expr, field }) => (expr, field, false),
+            Expr::TryCast(TryCast { expr, field }) => (expr, field, true),
+            other => return Ok(Transformed::no(other)),
+        };
+        if !data_type_contains_time(field.data_type()) {
+            return Ok(Transformed::no(if is_try {
+                Expr::TryCast(TryCast::new_from_field(value, field))
+            } else {
+                Expr::Cast(Cast::new_from_field(value, field))
+            }));
+        }
+        let Ok((_, source_field)) = value.to_field(schema) else {
+            return Ok(Transformed::no(if is_try {
+                Expr::TryCast(TryCast::new_from_field(value, field))
+            } else {
+                Expr::Cast(Cast::new_from_field(value, field))
+            }));
+        };
+        let effective_field = effective_cast_target_field(source_field.as_ref(), &field, is_try);
+        if !field_has_string_to_time_leaf(
+            source_field.as_ref(),
+            effective_field.as_ref(),
+            StructMatchMode::ArrowCast,
+        ) {
+            return Ok(Transformed::no(if is_try {
+                Expr::TryCast(TryCast::new_from_field(value, field))
+            } else {
+                Expr::Cast(Cast::new_from_field(value, field))
+            }));
+        }
+        let safe = is_try || !ansi_mode;
+        let aligned_target = Arc::new(align_string_to_time_target(
+            source_field.as_ref(),
+            effective_field.as_ref(),
+            StructMatchMode::ArrowCast,
+        ));
+        let out_field = string_to_time_output_field(source_field.as_ref(), &aligned_target, safe);
+        let stt_expr =
+            ScalarUDF::from(StringToTimeCast::new(aligned_target, safe)).call(vec![*value]);
+        let target_nullable = if is_type_only_cast_field(&field) {
+            source_field.is_nullable() || is_try
+        } else {
+            effective_field.is_nullable()
+        };
+        let data_type_complete = out_field.data_type() == effective_field.data_type()
+            || (safe
+                && only_widened_union_or_ree_nullability(
+                    effective_field.data_type(),
+                    out_field.data_type(),
+                ));
+        let stt_complete = data_type_complete
+            && out_field.metadata() == effective_field.metadata()
+            && (out_field.is_nullable() || !target_nullable);
+        if stt_complete {
+            return Ok(Transformed::yes(stt_expr));
+        }
+        let outer_nullable = target_nullable || out_field.is_nullable();
+        let outer_field = if is_type_only_cast_field(&field)
+            && effective_field.metadata().is_empty()
+            && (!outer_nullable || out_field.is_nullable())
+        {
+            field
+        } else if effective_field.is_nullable() == outer_nullable
+            && !is_type_only_cast_field(&effective_field)
+        {
+            effective_field
+        } else {
+            explicit_cast_target_field(
+                effective_field.data_type().clone(),
+                outer_nullable,
+                effective_field.metadata().clone(),
+            )
+        };
+        let outer = if is_try {
+            Expr::TryCast(TryCast::new_from_field(Box::new(stt_expr), outer_field))
+        } else {
+            Expr::Cast(Cast::new_from_field(Box::new(stt_expr), outer_field))
+        };
+        Ok(Transformed::yes(outer))
+    })
 }

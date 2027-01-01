@@ -14,12 +14,17 @@ use datafusion_expr::{
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
-use sail_common_datafusion::data_type::{list_element_field, unwrap_dictionary_and_ree};
+use sail_common_datafusion::data_type::{
+    has_aligned_field_names, list_element_field, struct_names_same_unique_set,
+    unwrap_dictionary_and_ree,
+};
 use sail_common_datafusion::metadata::{
     cast_expr_to_field, coerced_type_field, data_type_contains_time, field_has_type_metadata,
     field_with_type_metadata, widen_mixed_time_arguments,
 };
-use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    comparison_coercion, time_coercion,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_compact::ArrayCompact;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
@@ -165,7 +170,7 @@ fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
-    let (array, element) = widen_time_array_element(array, element, schema)?;
+    let (array, element) = widen_time_array_element(array, element, schema, "array_append")?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &element, schema)?;
     let appended = cast(expr_fn::array_append(array_input, element), output_type);
@@ -181,7 +186,7 @@ fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
-    let (array, element) = widen_time_array_element(array, element, schema)?;
+    let (array, element) = widen_time_array_element(array, element, schema, "array_prepend")?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &element, schema)?;
     let prepended = cast(expr_fn::array_prepend(element, array_input), output_type);
@@ -212,7 +217,7 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
-    let (array, value) = widen_time_array_element(array, value, schema)?;
+    let (array, value) = widen_time_array_element(array, value, schema, "array_insert")?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &value, schema)?;
     let array_input = cast(array_input, output_type.clone());
@@ -489,10 +494,121 @@ fn sequence(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     ))
 }
 
-fn widen_time_array_element(
+/// Widens two data types strictly across `TIME(0..9)` precisions (and matching container
+/// structures / `Null`), never coercing `STRING` or incompatible types into `TIME`.
+pub(super) fn widen_time_types_strict(left: &DataType, right: &DataType) -> Option<DataType> {
+    let l = unwrap_dictionary_and_ree(left);
+    let r = unwrap_dictionary_and_ree(right);
+    if l == r {
+        return Some(l.clone());
+    }
+    if l.is_null() {
+        return Some(r.clone());
+    }
+    if r.is_null() {
+        return Some(l.clone());
+    }
+    match (l, r) {
+        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
+            time_coercion(l, r)
+        }
+        (l_list, r_list)
+            if let (Some(lf), Some(rf)) =
+                (list_element_field(l_list), list_element_field(r_list)) =>
+        {
+            if let (DataType::FixedSizeList(_, ls), DataType::FixedSizeList(_, rs)) =
+                (l_list, r_list)
+                && ls != rs
+            {
+                return None;
+            }
+            let elem = widen_time_types_strict(lf.data_type(), rf.data_type())?;
+            let field = Arc::new(Field::new(
+                lf.name(),
+                elem,
+                lf.is_nullable() || rf.is_nullable(),
+            ));
+            Some(match (l_list, r_list) {
+                (DataType::LargeList(_), _) | (_, DataType::LargeList(_)) => {
+                    DataType::LargeList(field)
+                }
+                (DataType::LargeListView(_), _) | (_, DataType::LargeListView(_)) => {
+                    DataType::LargeListView(field)
+                }
+                (DataType::ListView(_), DataType::ListView(_)) => DataType::ListView(field),
+                (DataType::FixedSizeList(_, sz), DataType::FixedSizeList(_, _)) => {
+                    DataType::FixedSizeList(field, *sz)
+                }
+                _ => DataType::List(field),
+            })
+        }
+        (DataType::Struct(lf), DataType::Struct(rf))
+            if lf.len() == rf.len()
+                && (has_aligned_field_names(lf, rf) || struct_names_same_unique_set(lf, rf)) =>
+        {
+            let aligned = has_aligned_field_names(lf, rf);
+            let fields = lf
+                .iter()
+                .enumerate()
+                .map(|(i, l_child)| {
+                    let r_child = if aligned {
+                        rf.get(i)?
+                    } else {
+                        rf.iter().find(|r| r.name() == l_child.name())?
+                    };
+                    let dt = widen_time_types_strict(l_child.data_type(), r_child.data_type())?;
+                    Some(Arc::new(Field::new(
+                        l_child.name(),
+                        dt,
+                        l_child.is_nullable() || r_child.is_nullable(),
+                    )))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(DataType::Struct(fields.into()))
+        }
+        (DataType::Map(le, l_sorted), DataType::Map(re, r_sorted)) => {
+            let (DataType::Struct(lkv), DataType::Struct(rkv)) = (le.data_type(), re.data_type())
+            else {
+                return None;
+            };
+            let ([lk, lv], [rk, rv]) = (lkv.as_ref(), rkv.as_ref()) else {
+                return None;
+            };
+            let k = widen_time_types_strict(lk.data_type(), rk.data_type())?;
+            let v = widen_time_types_strict(lv.data_type(), rv.data_type())?;
+            let entries = Field::new(
+                le.name(),
+                DataType::Struct(
+                    vec![
+                        Arc::new(Field::new(lk.name(), k, false)),
+                        Arc::new(Field::new(
+                            lv.name(),
+                            v,
+                            lv.is_nullable() || rv.is_nullable(),
+                        )),
+                    ]
+                    .into(),
+                ),
+                false,
+            );
+            Some(DataType::Map(Arc::new(entries), *l_sorted && *r_sorted))
+        }
+        _ if !data_type_contains_time(l)
+            && !data_type_contains_time(r)
+            && !l.is_string()
+            && !r.is_string() =>
+        {
+            comparison_coercion(l, r)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn widen_time_array_element(
     array: expr::Expr,
     element: expr::Expr,
     schema: &datafusion_common::DFSchemaRef,
+    fn_name: &str,
 ) -> PlanResult<(expr::Expr, expr::Expr)> {
     let (_, array_field) = array.to_field(schema.as_ref())?;
     let (_, element_field) = element.to_field(schema.as_ref())?;
@@ -500,6 +616,11 @@ fn widen_time_array_element(
     let Some(array_elem) = list_element_field(array_dt) else {
         return Ok((array, element));
     };
+    if !data_type_contains_time(array_elem.data_type())
+        && !data_type_contains_time(element_field.data_type())
+    {
+        return Ok((array, element));
+    }
     if array_elem.data_type().is_null()
         || element_field.data_type().is_null()
         || array_elem.data_type() == element_field.data_type()
@@ -507,13 +628,19 @@ fn widen_time_array_element(
         return Ok((array, element));
     }
     let Some(common_elem_dt) =
-        comparison_coercion(array_elem.data_type(), element_field.data_type())
+        widen_time_types_strict(array_elem.data_type(), element_field.data_type())
     else {
-        return Ok((array, element));
+        let error_class = if fn_name == "map_contains_key" {
+            "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES"
+        } else {
+            "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES"
+        };
+        return Err(PlanError::analysis(format!(
+            "[{error_class}] Input to `{fn_name}` has incompatible types: [{}, {}]",
+            array_field.data_type(),
+            element_field.data_type()
+        )));
     };
-    if !data_type_contains_time(&common_elem_dt) {
-        return Ok((array, element));
-    }
     let target_elem = coerced_type_field(
         &Field::new(array_elem.name(), common_elem_dt, true),
         &[array_elem.as_ref(), element_field.as_ref()],
@@ -549,22 +676,30 @@ fn widen_time_array_pair(
     left: expr::Expr,
     right: expr::Expr,
     schema: &datafusion_common::DFSchemaRef,
+    fn_name: &str,
 ) -> PlanResult<(expr::Expr, expr::Expr)> {
     let (_, left_field) = left.to_field(schema.as_ref())?;
     let (_, right_field) = right.to_field(schema.as_ref())?;
+    if !data_type_contains_time(left_field.data_type())
+        && !data_type_contains_time(right_field.data_type())
+    {
+        return Ok((left, right));
+    }
     if left_field.data_type().is_null()
         || right_field.data_type().is_null()
         || left_field.data_type() == right_field.data_type()
     {
         return Ok((left, right));
     }
-    let Some(common_dt) = comparison_coercion(left_field.data_type(), right_field.data_type())
+    let Some(common_dt) = widen_time_types_strict(left_field.data_type(), right_field.data_type())
     else {
-        return Ok((left, right));
+        return Err(PlanError::analysis(format!(
+            "[DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES] Input to function `{fn_name}` should \
+             have been two \"ARRAY\"s with same element type, but it's [{}, {}]",
+            left_field.data_type(),
+            right_field.data_type()
+        )));
     };
-    if !data_type_contains_time(&common_dt) {
-        return Ok((left, right));
-    }
     let target_field = coerced_type_field(
         &Field::new("list", common_dt, true),
         &[left_field.as_ref(), right_field.as_ref()],
@@ -856,7 +991,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
                     schema,
                     &input.function_context.plan_config.session_timezone,
                 )?;
-                let (left, right) = widen_time_array_pair(left, right, schema)?;
+                let (left, right) = widen_time_array_pair(left, right, schema, "array_except")?;
                 preserve_array_pair_metadata(
                     expr_fn::array_except(left.clone(), right.clone()),
                     &left,
@@ -895,7 +1030,8 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
                     schema,
                     &input.function_context.plan_config.session_timezone,
                 )?;
-                let (array, element) = widen_time_array_element(array, element, schema)?;
+                let (array, element) =
+                    widen_time_array_element(array, element, schema, "array_remove")?;
                 preserve_array_element_metadata(
                     expr_fn::array_remove_all(array.clone(), element.clone()),
                     &array,
@@ -920,7 +1056,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
                     schema,
                     &input.function_context.plan_config.session_timezone,
                 )?;
-                let (left, right) = widen_time_array_pair(left, right, schema)?;
+                let (left, right) = widen_time_array_pair(left, right, schema, "array_union")?;
                 preserve_array_pair_metadata(
                     expr_fn::array_union(left.clone(), right.clone()),
                     &left,

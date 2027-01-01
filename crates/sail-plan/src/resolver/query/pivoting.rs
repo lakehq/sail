@@ -110,7 +110,7 @@ impl PlanResolver<'_> {
             // `DATE'...'`, or cast). Resolve it against an empty schema and fold it to a scalar
             // with `LiteralEvaluator`, mirroring how SHOW PARTITIONS resolves partition values.
             let empty_schema = Arc::new(DFSchema::empty());
-            let evaluator = LiteralEvaluator::new();
+            let evaluator = LiteralEvaluator::new().with_ansi_mode(self.config.ansi_mode);
             let mut resolved = Vec::with_capacity(values.len());
             for value in values {
                 let spec::PivotValue {
@@ -185,7 +185,9 @@ impl PlanResolver<'_> {
                         !self.config.ansi_mode,
                         StructMatchMode::Positional,
                     );
-                    LiteralEvaluator::new().evaluate(&converted)?
+                    LiteralEvaluator::new()
+                        .with_ansi_mode(self.config.ansi_mode)
+                        .evaluate(&converted)?
                 } else {
                     scalar
                 };

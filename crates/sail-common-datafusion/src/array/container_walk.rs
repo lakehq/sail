@@ -449,6 +449,30 @@ pub enum StructMatchMode {
     Coercion,
 }
 
+impl StructMatchMode {
+    /// Returns `true` when struct fields should be matched positionally rather than by name.
+    ///
+    /// For [`StructMatchMode::ArrowCast`], aligns with DataFusion's `nested_struct::cast_column`
+    /// (by-name matching whenever unique field names overlap or source is empty), while keeping
+    /// identical aligned field names (including duplicate aligned names) on the positional path.
+    pub fn uses_positional(self, source_fields: &Fields, target_fields: &Fields) -> bool {
+        match self {
+            Self::Positional => true,
+            Self::ByNameCaseInsensitive => false,
+            Self::ArrowCast => {
+                has_aligned_field_names(source_fields, target_fields)
+                    || !(has_unique_field_names(source_fields)
+                        && has_unique_field_names(target_fields)
+                        && (source_fields.is_empty()
+                            || source_fields
+                                .iter()
+                                .any(|sf| target_fields.iter().any(|tf| sf.name() == tf.name()))))
+            }
+            Self::Coercion => !struct_names_same_unique_set(source_fields, target_fields),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct WalkConfig<'a> {
     pub cast_options: &'a CastOptions<'a>,
@@ -1164,26 +1188,9 @@ where
         _ => s.fields(),
     };
 
-    let use_positional = match cfg.struct_matching {
-        StructMatchMode::Positional => true,
-        StructMatchMode::ByNameCaseInsensitive => false,
-        StructMatchMode::ArrowCast => {
-            if has_aligned_field_names(source_fields, target_fields) {
-                true
-            } else {
-                !(has_unique_field_names(source_fields)
-                    && has_unique_field_names(target_fields)
-                    && (target_fields
-                        .iter()
-                        .all(|tf| source_fields.iter().any(|sf| sf.name() == tf.name()))
-                        || (!source_fields.is_empty()
-                            && source_fields
-                                .iter()
-                                .all(|sf| target_fields.iter().any(|tf| tf.name() == sf.name())))))
-            }
-        }
-        StructMatchMode::Coercion => !struct_names_same_unique_set(source_fields, target_fields),
-    };
+    let use_positional = cfg
+        .struct_matching
+        .uses_positional(source_fields, target_fields);
 
     if use_positional && s.num_columns() != target_fields.len() {
         return Err(DataFusionError::Plan(format!(

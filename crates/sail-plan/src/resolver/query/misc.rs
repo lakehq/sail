@@ -64,7 +64,7 @@ impl PlanResolver<'_> {
         named: Vec<(String, spec::Expr)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let evaluator = LiteralEvaluator::new();
+        let evaluator = LiteralEvaluator::new().with_ansi_mode(self.config.ansi_mode);
         let schema = Arc::new(DFSchema::empty());
         // Evaluate named arguments eagerly so that IDENTIFIER(:col) expressions
         // inside the query body can substitute their placeholder values at plan-resolution

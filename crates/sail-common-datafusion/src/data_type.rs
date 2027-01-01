@@ -644,30 +644,41 @@ impl DataTypeResolver {
     }
 }
 
-/// Compare positional types independently of nested field names and nullability.
+/// Returns `true` when `left` and `right` have identical logical-type metadata
+/// ([`crate::metadata::TYPE_METADATA_KEYS`]) and structurally equal data types
+/// independently of field names and nullability.
+pub fn fields_equal_structurally_ignore_nullability(left: &adt::Field, right: &adt::Field) -> bool {
+    crate::metadata::TYPE_METADATA_KEYS
+        .iter()
+        .all(|&key| left.metadata().get(key) == right.metadata().get(key))
+        && equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+}
+
+/// Compare positional types independently of nested field names and nullability,
+/// while validating nested logical-type metadata (such as `SPARK::time::precision`).
 pub fn equals_structurally_ignore_nullability(left: &adt::DataType, right: &adt::DataType) -> bool {
     match (left, right) {
         (adt::DataType::List(left), adt::DataType::List(right))
         | (adt::DataType::LargeList(left), adt::DataType::LargeList(right))
         | (adt::DataType::ListView(left), adt::DataType::ListView(right))
         | (adt::DataType::LargeListView(left), adt::DataType::LargeListView(right)) => {
-            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+            fields_equal_structurally_ignore_nullability(left.as_ref(), right.as_ref())
         }
         (
             adt::DataType::FixedSizeList(left, left_size),
             adt::DataType::FixedSizeList(right, right_size),
         ) => {
             left_size == right_size
-                && equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+                && fields_equal_structurally_ignore_nullability(left.as_ref(), right.as_ref())
         }
         (adt::DataType::Struct(left), adt::DataType::Struct(right)) => {
             left.len() == right.len()
                 && left.iter().zip(right).all(|(left, right)| {
-                    equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+                    fields_equal_structurally_ignore_nullability(left.as_ref(), right.as_ref())
                 })
         }
         (adt::DataType::Map(left, _), adt::DataType::Map(right, _)) => {
-            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+            fields_equal_structurally_ignore_nullability(left.as_ref(), right.as_ref())
         }
         (
             adt::DataType::Dictionary(left_key, left_value),
@@ -680,9 +691,9 @@ pub fn equals_structurally_ignore_nullability(left: &adt::DataType, right: &adt:
             adt::DataType::RunEndEncoded(right_run_ends, right_values),
         ) => {
             left_run_ends.data_type() == right_run_ends.data_type()
-                && equals_structurally_ignore_nullability(
-                    left_values.data_type(),
-                    right_values.data_type(),
+                && fields_equal_structurally_ignore_nullability(
+                    left_values.as_ref(),
+                    right_values.as_ref(),
                 )
         }
         (
@@ -694,9 +705,9 @@ pub fn equals_structurally_ignore_nullability(left: &adt::DataType, right: &adt:
                 && left_fields.iter().zip(right_fields.iter()).all(
                     |((left_id, left_field), (right_id, right_field))| {
                         left_id == right_id
-                            && equals_structurally_ignore_nullability(
-                                left_field.data_type(),
-                                right_field.data_type(),
+                            && fields_equal_structurally_ignore_nullability(
+                                left_field.as_ref(),
+                                right_field.as_ref(),
                             )
                     },
                 )

@@ -76,7 +76,9 @@ use datafusion_expr::{
 };
 use itertools::Itertools as _;
 use sail_common_datafusion::array::container_walk::StructMatchMode;
-use sail_common_datafusion::data_type::{list_element_field, unwrap_dictionary_and_ree};
+use sail_common_datafusion::data_type::{
+    fields_equal_structurally_ignore_nullability, list_element_field, unwrap_dictionary_and_ree,
+};
 use sail_common_datafusion::metadata::{
     SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, cast_expr_to_field,
     cast_output_nullable, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
@@ -86,9 +88,7 @@ use sail_common_datafusion::metadata::{
     unwrap_time_encodings,
 };
 use sail_common_datafusion::session::time_zone::session_time_zone;
-use sail_common_datafusion::string_to_time::{
-    field_has_string_to_time_leaf, string_to_time_expr_and_field,
-};
+use sail_common_datafusion::string_to_time::field_has_string_to_time_leaf;
 use sail_common_datafusion::time_truncate::{
     field_needs_time_truncation, field_needs_time_truncation_for_coercion,
     truncate_time_expr_for_coercion_if_needed, truncate_time_expr_if_needed,
@@ -97,6 +97,7 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::{
     BinaryTypeCoercer, comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
     type_union_coercion,
 };
+use sail_function::scalar::array::array_aggregate::ArrayAggregate;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::r#struct::struct_rename::{
     StructRename, all_nested_structs_coercible_by_name, can_cast_struct_for_coercion,
@@ -104,6 +105,7 @@ use sail_function::scalar::r#struct::struct_rename::{
 };
 
 use crate::session_timestamp::convert_session_timestamp_casts;
+use crate::string_to_time::convert_string_to_time_casts;
 
 /// Performs type coercion by determining the schema
 /// and performing the expression rewrites.
@@ -157,6 +159,7 @@ impl AnalyzerRule for TypeCoercion {
 
         // recurse
         let transformed_plan = coerce_plan_and_subqueries(plan, config)?;
+        let transformed_plan = convert_string_to_time_casts(transformed_plan, config)?;
         let transformed_plan = convert_session_timestamp_casts(transformed_plan, config)?;
 
         // finish
@@ -1291,6 +1294,27 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 let new_fields =
                     value_fields_with_higher_order_udf_and_lambdas(&current_fields, func.as_ref())?;
 
+                if (func.inner().as_ref() as &dyn std::any::Any).is::<ArrayAggregate>()
+                    && let [
+                        _,
+                        ValueOrLambda::Value(zero_field),
+                        ValueOrLambda::Lambda(merge_field),
+                        ..,
+                    ] = current_fields.as_slice()
+                    && !fields_equal_structurally_ignore_nullability(
+                        zero_field.as_ref(),
+                        merge_field.as_ref(),
+                    )
+                {
+                    return plan_err!(
+                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] {} merge lambda result type \
+                         must match zero value type, got {} and {}",
+                        func.name(),
+                        merge_field.data_type(),
+                        zero_field.data_type()
+                    );
+                }
+
                 let new_args = std::iter::zip(args, new_fields)
                     .map(|(arg, new_field)| match (&arg, new_field) {
                         (Expr::Lambda(_lambda), ValueOrLambda::Lambda(_)) => Ok(arg),
@@ -1630,23 +1654,6 @@ fn cast_preserving_time_precision(
     } else {
         data_type
     };
-    let (expr, src_field) = if let Some(sf) = src_field {
-        let target_probe = Field::new("cast", data_type.clone(), out_nullable);
-        let (converted, out_f) = string_to_time_expr_and_field(
-            expr,
-            sf.as_ref(),
-            &target_probe,
-            false,
-            StructMatchMode::Coercion,
-        );
-        match out_f {
-            Some(f) if f.data_type() == data_type => return Ok(converted),
-            Some(f) => (converted, Some(Arc::new(f))),
-            None => (converted, Some(sf)),
-        }
-    } else {
-        (expr, None)
-    };
     let out_nullable = src_field
         .as_ref()
         .is_none_or(|f| cast_output_nullable(f.as_ref(), data_type));
@@ -1736,27 +1743,6 @@ pub fn coerce_expr_to_target_field(
     {
         return Ok(expr);
     }
-    let (expr, stt_field) = string_to_time_expr_and_field(
-        expr,
-        current_field.as_ref(),
-        target_field,
-        false,
-        StructMatchMode::Coercion,
-    );
-    let used_stt = stt_field.is_some();
-    let current_field = match stt_field {
-        Some(f) => {
-            let f = Arc::new(f);
-            if fields_have_same_logical_type(f.as_ref(), target_field)
-                && f.metadata() == &expected_meta
-                && !field_needs_time_truncation_for_coercion(Some(f.as_ref()), target_field)
-            {
-                return Ok(expr);
-            }
-            f
-        }
-        None => current_field,
-    };
     let has_duplicate_names =
         unique_struct_field_names(target_field.data_type()) != *target_field.data_type();
     let casted = if current_field.data_type() != target_field.data_type() {
@@ -1783,13 +1769,8 @@ pub fn coerce_expr_to_target_field(
     } else {
         cast_expr_to_field(casted, casted_field.as_ref(), target_field)
     };
-    let trunc_src = if used_stt {
-        current_field.as_ref()
-    } else {
-        src_field
-    };
     let truncated =
-        truncate_time_expr_for_coercion_if_needed(casted, Some(trunc_src), target_field);
+        truncate_time_expr_for_coercion_if_needed(casted, Some(src_field), target_field);
     let (_, out_field) = truncated.to_field(schema)?;
     if out_field.data_type() != target_field.data_type() || out_field.metadata() != &expected_meta {
         let target = explicit_cast_target_field(
@@ -2350,17 +2331,6 @@ fn coerce_union_branch_expr(expr: Expr, src_schema: &DFSchema, dst_field: &Field
             (expr, Some((None, name)), false)
         }
         other => (other, None, false),
-    };
-    let (inner, stt_field) = string_to_time_expr_and_field(
-        inner,
-        src_field.as_ref(),
-        dst_field,
-        false,
-        StructMatchMode::Coercion,
-    );
-    let src_field = match stt_field {
-        Some(f) => Arc::new(f),
-        None => src_field,
     };
     let out_nullable = cast_output_nullable(src_field.as_ref(), dst_field.data_type());
     let make_cast_field = || {

@@ -13,7 +13,10 @@ use datafusion_expr::{
     lit,
 };
 use datafusion_functions_nested::expr_fn;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{
+    equals_structurally_ignore_nullability, fields_equal_structurally_ignore_nullability,
+    unwrap_dictionary_and_ree,
+};
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_output_nullable, coerced_type_field, lambda_variable_expr,
 };
@@ -153,7 +156,7 @@ pub(crate) fn get_lambda_parameters(
 
 /// Returns whether the lambda body references the given lambda parameter,
 /// ignoring occurrences shadowed by a nested lambda that redeclares it.
-fn lambda_body_uses_param(body: &expr::Expr, param: &str) -> PlanResult<bool> {
+pub(super) fn lambda_body_uses_param(body: &expr::Expr, param: &str) -> PlanResult<bool> {
     let mut found = false;
     body.apply(|e| {
         Ok(match e {
@@ -201,9 +204,9 @@ fn array_lambda_with_index(
             )));
         }
         expr::Expr::Lambda(lambda)
-            if lambda.params.len() == 2
-                && !lambda_body_uses_param(&lambda.body, &lambda.params[0])?
-                && lambda_body_uses_param(&lambda.body, &lambda.params[1])? =>
+            if let [first, second] = lambda.params.as_slice()
+                && !lambda_body_uses_param(&lambda.body, first)?
+                && lambda_body_uses_param(&lambda.body, second)? =>
         {
             let Lambda { params, body } = lambda;
             let (_element, index) = params.two()?;
@@ -428,9 +431,9 @@ fn transform(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             )));
         }
         expr::Expr::Lambda(lambda)
-            if lambda.params.len() == 2
-                && !lambda_body_uses_param(&lambda.body, &lambda.params[0])?
-                && lambda_body_uses_param(&lambda.body, &lambda.params[1])? =>
+            if let [first, second] = lambda.params.as_slice()
+                && !lambda_body_uses_param(&lambda.body, first)?
+                && lambda_body_uses_param(&lambda.body, second)? =>
         {
             let Lambda { params, body } = lambda;
             let (_element, index) = params.two()?;
@@ -567,12 +570,27 @@ fn aggregate(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     };
     expect_lambda_arity("merge", &merge, 2)?;
     expect_lambda_arity("finish", &finish, 1)?;
+    if let Ok((_, zero_field)) = zero.to_field(input.function_context.schema)
+        && let Ok((_, merge_field)) = match &merge {
+            expr::Expr::Lambda(lambda) => lambda.body.to_field(input.function_context.schema),
+            other => other.to_field(input.function_context.schema),
+        }
+        && equals_structurally_ignore_nullability(zero_field.data_type(), merge_field.data_type())
+        && !fields_equal_structurally_ignore_nullability(zero_field.as_ref(), merge_field.as_ref())
+    {
+        return Err(PlanError::AnalysisError(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] aggregate merge lambda result type \
+             must match zero value type, got {} and {}",
+            merge_field.data_type(),
+            zero_field.data_type()
+        )));
+    }
     let return_metadata = lambda_body_type_metadata(&finish, input.function_context.schema);
     let (element_first, merge) = match merge {
         expr::Expr::Lambda(lambda)
-            if lambda.params.len() == 2
-                && !lambda_body_uses_param(&lambda.body, &lambda.params[0])?
-                && lambda_body_uses_param(&lambda.body, &lambda.params[1])? =>
+            if let [first, second] = lambda.params.as_slice()
+                && !lambda_body_uses_param(&lambda.body, first)?
+                && lambda_body_uses_param(&lambda.body, second)? =>
         {
             let Lambda { params, body } = lambda;
             let (_acc, element) = params.two()?;
@@ -655,8 +673,9 @@ fn array_sort(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             )));
         }
         expr::Expr::Lambda(lambda)
-            if !lambda_body_uses_param(&lambda.body, &lambda.params[0])?
-                && lambda_body_uses_param(&lambda.body, &lambda.params[1])? =>
+            if let [first, second] = lambda.params.as_slice()
+                && !lambda_body_uses_param(&lambda.body, first)?
+                && lambda_body_uses_param(&lambda.body, second)? =>
         {
             let Lambda { params, body } = lambda;
             let (_left, right) = params.two()?;

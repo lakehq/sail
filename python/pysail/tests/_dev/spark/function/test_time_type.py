@@ -4847,3 +4847,314 @@ def test_time_precision_preserved_across_hofs_and_collections(spark, tmp_path):
         "array<time(0)>",
         "[01:02:03]",
     )
+
+
+def test_string_to_time_centralized_casts_nullability_and_collection_coercion(spark):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+
+        # 1. Single nested cast combining StringToTimeCast + ConvertTz + TimeTruncate + StructRename
+        #    (aligned, renamed, and rotated fields) across CAST, TRY_CAST, and df.to(schema).
+        for aligned_sql, rotated_sql in (
+            (
+                """
+                SELECT typeof(x), CAST(x.s AS STRING), unix_micros(x.ntz), CAST(x.t AS STRING)
+                FROM (
+                    SELECT CAST(
+                        named_struct(
+                            's', '12:34:56.789',
+                            'ntz', TIMESTAMP_NTZ '2024-11-03 01:30:00',
+                            't', TIME '01:02:03.987654321'
+                        ) AS STRUCT<s: TIME(0), ntz: TIMESTAMP, t: TIME(3)>
+                    ) AS x
+                )
+                """,
+                """
+                SELECT typeof(x), CAST(x.t AS STRING), unix_micros(x.s), CAST(x.ntz AS STRING)
+                FROM (
+                    SELECT CAST(
+                        named_struct(
+                            's', '12:34:56.789',
+                            'ntz', TIMESTAMP_NTZ '2024-11-03 01:30:00',
+                            't', TIME '01:02:03.987654321'
+                        ) AS STRUCT<t: TIME(0), s: TIMESTAMP, ntz: TIME(3)>
+                    ) AS x
+                )
+                """,
+            ),
+            (
+                """
+                SELECT typeof(x), CAST(x.s AS STRING), unix_micros(x.ntz), CAST(x.t AS STRING)
+                FROM (
+                    SELECT TRY_CAST(
+                        named_struct(
+                            's', '12:34:56.789',
+                            'ntz', TIMESTAMP_NTZ '2024-11-03 01:30:00',
+                            't', TIME '01:02:03.987654321'
+                        ) AS STRUCT<s: TIME(0), ntz: TIMESTAMP, t: TIME(3)>
+                    ) AS x
+                )
+                """,
+                """
+                SELECT typeof(x), CAST(x.t AS STRING), unix_micros(x.s), CAST(x.ntz AS STRING)
+                FROM (
+                    SELECT TRY_CAST(
+                        named_struct(
+                            's', '12:34:56.789',
+                            'ntz', TIMESTAMP_NTZ '2024-11-03 01:30:00',
+                            't', TIME '01:02:03.987654321'
+                        ) AS STRUCT<t: TIME(0), s: TIMESTAMP, ntz: TIME(3)>
+                    ) AS x
+                )
+                """,
+            ),
+        ):
+            aligned = spark.sql(aligned_sql).first()
+            assert tuple(aligned) == (
+                "struct<s:time(0),ntz:timestamp,t:time(3)>",
+                "12:34:56",
+                1730622600000000,
+                "01:02:03.987",
+            )
+            rotated = spark.sql(rotated_sql).first()
+            assert tuple(rotated) == (
+                "struct<t:time(0),s:timestamp,ntz:time(3)>",
+                "12:34:56",
+                1730622600000000,
+                "01:02:03.987",
+            )
+
+        to_schema = T.StructType(
+            [
+                T.StructField(
+                    "x",
+                    T.StructType(
+                        [
+                            T.StructField("t", T.TimeType(3), True),
+                            T.StructField("ntz", T.TimestampType(), True),
+                            T.StructField("s", T.TimeType(0), True),
+                            T.StructField("added", T.StringType(), True),
+                        ]
+                    ),
+                    True,
+                )
+            ]
+        )
+        to_row = (
+            spark.sql(
+                """
+                SELECT named_struct(
+                    's', '12:34:56.789',
+                    'ntz', TIMESTAMP_NTZ '2024-11-03 01:30:00',
+                    't', TIME '01:02:03.987654321',
+                    'drop_me', 42
+                ) AS x
+                """
+            )
+            .to(to_schema)
+            .selectExpr(
+                "typeof(x)",
+                "CAST(x.t AS STRING)",
+                "unix_micros(x.ntz)",
+                "CAST(x.s AS STRING)",
+                "x.added",
+            )
+            .first()
+        )
+        assert tuple(to_row) == (
+            "struct<t:time(3),ntz:timestamp,s:time(0),added:string>",
+            "01:02:03.987",
+            1730622600000000,
+            "12:34:56",
+            None,
+        )
+
+        # 2. ANSI CAST('bad' AS TIME) IS NULL / IS NOT NULL / = must fail with [CAST_INVALID_INPUT].
+        for sql in (
+            "SELECT CAST('bad' AS TIME) IS NULL",
+            "SELECT CAST('bad' AS TIME) IS NOT NULL",
+            "SELECT CAST('bad' AS TIME) = CAST('bad' AS TIME)",
+            "SELECT id FROM VALUES (1, 'bad') AS t(id, s) WHERE CAST(s AS TIME) IS NOT NULL",
+        ):
+            with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+                spark.sql(sql).collect()
+
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        non_ansi_nulls = spark.sql(
+            """
+            SELECT
+                CAST('bad' AS TIME) IS NULL,
+                CAST('bad' AS TIME) IS NOT NULL,
+                CAST('bad' AS TIME) = CAST('bad' AS TIME)
+            """
+        ).first()
+        assert tuple(non_ansi_nulls) == (True, False, None)
+        assert (
+            spark.sql("SELECT id FROM VALUES (1, 'bad') AS t(id, s) WHERE CAST(s AS TIME) IS NOT NULL").collect() == []
+        )
+
+        # 3. array_* rejects STRING + TIME in both ANSI and non-ANSI mode.
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            for sql in (
+                "SELECT array_append(array('-1'), CAST(TIME '01:02:03' AS TIME(3)))",
+                "SELECT array_append(array(TIME '01:02:03'), '01:02:03')",
+                "SELECT array_prepend(array('-1'), CAST(TIME '01:02:03' AS TIME(3)))",
+                "SELECT array_insert(array('-1'), 1, CAST(TIME '01:02:03' AS TIME(3)))",
+                "SELECT array_remove(array(TIME '01:02:03'), '01:02:03')",
+                "SELECT array_union(array(CAST(TIME '01:02:03' AS TIME(2))), array('-1'))",
+                "SELECT array_except(array(CAST(TIME '01:02:03' AS TIME(2))), array('-1'))",
+            ):
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    spark.sql(sql).collect()
+
+        # 4. map_concat exact Spark 4.3.0 semantics (ANSI & non-ANSI).
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql("SELECT map_concat(map('-1', 1), map(CAST(TIME '01:02:03' AS TIME(3)), 2))").collect()
+        with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+            spark.sql("SELECT map_concat(map(1, '-1'), map(2, CAST(TIME '01:02:03' AS TIME(6))))").collect()
+
+        mc_ansi_val = spark.sql(
+            "SELECT typeof(m), CAST(m AS STRING) FROM ("
+            "  SELECT map_concat(map(1, '12:34:56.789'), map(2, CAST(TIME '01:02:03.45' AS TIME(2)))) AS m"
+            ")"
+        ).first()
+        assert tuple(mc_ansi_val) == ("map<int,time(2)>", "{1 -> 12:34:56.78, 2 -> 01:02:03.45}")
+
+        mc_ansi_struct = spark.sql(
+            "SELECT typeof(m), CAST(m AS STRING) FROM ("
+            "  SELECT map_concat("
+            "    map(named_struct('t', CAST('01:02:03' AS TIME(0))), 1),"
+            "    map(named_struct('t', '01:02:04.999'), 2)"
+            "  ) AS m"
+            ")"
+        ).first()
+        assert tuple(mc_ansi_struct) == ("map<struct<t:time(0)>,int>", "{{01:02:03} -> 1, {01:02:04} -> 2}")
+
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        mc_non_ansi_key = spark.sql(
+            "SELECT typeof(m), CAST(m AS STRING) FROM ("
+            "  SELECT map_concat(map('-1', 1), map(CAST(TIME '01:02:03' AS TIME(3)), 2)) AS m"
+            ")"
+        ).first()
+        assert tuple(mc_non_ansi_key) == ("map<string,int>", "{-1 -> 1, 01:02:03 -> 2}")
+
+        mc_non_ansi_val = spark.sql(
+            "SELECT typeof(m), CAST(m AS STRING) FROM ("
+            "  SELECT map_concat(map(1, '-1'), map(2, CAST(TIME '01:02:03.45' AS TIME(6)))) AS m"
+            ")"
+        ).first()
+        assert tuple(mc_non_ansi_val) == ("map<int,string>", "{1 -> -1, 2 -> 01:02:03.45}")
+
+        mc_non_ansi_struct = spark.sql(
+            "SELECT typeof(m), CAST(m AS STRING) FROM ("
+            "  SELECT map_concat("
+            "    map(named_struct('t', CAST('01:02:03.45' AS TIME(6))), 1),"
+            "    map(named_struct('t', '01:02:04.999'), 2)"
+            "  ) AS m"
+            ")"
+        ).first()
+        assert tuple(mc_non_ansi_struct) == (
+            "map<struct<t:string>,int>",
+            "{{01:02:03.45} -> 1, {01:02:04.999} -> 2}",
+        )
+
+        # 5. map_contains_key cross-tier TIME(0..6) vs TIME(7..9) widening and STRING rejection.
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            mck = spark.sql(
+                """
+                SELECT
+                    map_contains_key(map(CAST(TIME '01:02:03' AS TIME(0)), 1), CAST(TIME '01:02:03' AS TIME(7))),
+                    map_contains_key(map(CAST(TIME '01:02:03' AS TIME(0)), 1), CAST(TIME '01:02:03.0000001' AS TIME(7))),
+                    map_contains_key(map(CAST(TIME '01:02:03' AS TIME(7)), 1), CAST(TIME '01:02:03' AS TIME(0))),
+                    map_contains_key(map(CAST(TIME '01:02:03.0000001' AS TIME(7)), 1), CAST(TIME '01:02:03' AS TIME(0)))
+                """
+            ).first()
+            assert tuple(mck) == (True, False, True, False)
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql("SELECT map_contains_key(map(CAST(TIME '01:02:03' AS TIME(0)), 1), '01:02:03')").collect()
+
+        # 6. aggregate HOF rejects mismatched TIME(p) top-level and nested, while keeping valid coercions.
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        for sql in (
+            "SELECT aggregate(array(CAST(TIME '01:02:03.12345' AS TIME(5))), CAST(TIME '01:02:03' AS TIME(2)), (acc, x) -> greatest(acc, x))",
+            "SELECT aggregate(array(CAST(TIME '01:02:03' AS TIME(6))), CAST(TIME '01:02:03' AS TIME(0)), (acc, x) -> x)",
+            "SELECT aggregate(array(CAST(TIME '01:02:03.123456789' AS TIME(9))), CAST(TIME '01:02:03.1234567' AS TIME(7)), (acc, x) -> x)",
+            "SELECT aggregate(array(named_struct('t', CAST(TIME '01:02:03' AS TIME(6)))), named_struct('t', CAST(TIME '01:02:03' AS TIME(0))), (acc, x) -> x)",
+            "SELECT aggregate(array(array(CAST(TIME '01:02:03.123' AS TIME(3)))), array(CAST(TIME '01:02:03' AS TIME(0))), (acc, x) -> x)",
+            "SELECT aggregate(array(map(CAST(TIME '01:02:03.123' AS TIME(3)), 1)), map(CAST(TIME '01:02:03' AS TIME(0)), 1), (acc, x) -> x)",
+        ):
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(sql).collect()
+
+        ok_agg = spark.sql(
+            """
+            SELECT
+                CAST(aggregate(array(CAST(TIME '01:02:03.12' AS TIME(2))), CAST(TIME '00:00:00' AS TIME(2)), (acc, x) -> greatest(acc, x)) AS STRING),
+                aggregate(array(1, 2, 3), 0L, (acc, x) -> if(x > 0, 0, acc))
+            """
+        ).first()
+        assert tuple(ok_agg) == ("01:02:03.12", 0)
+
+        # 7. get(array, non-numeric) rejects DATE / TIMESTAMP / BOOLEAN / BINARY index types.
+        for sql in (
+            "SELECT get(array(10, 20, 30), DATE '1970-01-01')",
+            "SELECT get(array(10, 20, 30), TIMESTAMP '1970-01-01 00:00:00')",
+            "SELECT get(array(10, 20, 30), true)",
+            "SELECT get(array(10, 20, 30), X'01')",
+        ):
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(sql).collect()
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Arrow RunEndEncoded safe TRY_CAST and ANSI CAST to TIME(p) and cross-tier nested TIME(0)+TIME(7)",
+)
+def test_ree_string_to_time_safe_cast_and_cross_tier_nested_collections(spark, tmp_path):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        ree_arr = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 2], type=pa.int32()),
+            pa.array(["01:02:03.456", "bad"], type=pa.string()),
+        )
+        ipc_path = tmp_path / "ree_str_to_time.arrow"
+        tbl = pa.table({"id": pa.array([1, 2], type=pa.int32()), "r": ree_arr})
+        with pa_ipc.new_file(ipc_path, tbl.schema) as writer:
+            writer.write_table(tbl)
+
+        df_ree = spark.read.format("arrow").load(str(ipc_path))
+        rows = df_ree.selectExpr("id", "CAST(TRY_CAST(r AS TIME(2)) AS STRING) AS t").orderBy("id").collect()
+        assert [tuple(r) for r in rows] == [(1, "01:02:03.45"), (2, None)]
+
+        with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+            df_ree.selectExpr("CAST(r AS TIME(2))").collect()
+
+        # Cross-tier TIME(0) from CAST(string AS TIME(0)) + TIME(7) inside nested struct collections.
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            ct = spark.sql(
+                """
+                SELECT
+                    typeof(map_concat(
+                        map(named_struct('t', CAST('01:02:03' AS TIME(0))), 1),
+                        map(named_struct('t', CAST(TIME '01:02:04.1234567' AS TIME(7))), 2)
+                    )),
+                    typeof(array_union(
+                        array(named_struct('t', CAST('01:02:03' AS TIME(0)))),
+                        array(named_struct('t', CAST(TIME '01:02:04.1234567' AS TIME(7))))
+                    ))
+                """
+            ).first()
+            assert tuple(ct) == ("map<struct<t:time(7)>,int>", "array<struct<t:time(7)>>")
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)

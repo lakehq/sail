@@ -106,6 +106,11 @@ fn field_needs_time_truncation_inner(
         if target_p >= unit_p {
             return false;
         }
+        // `STRING -> TIME(p)` leaves are lowered to `StringToTimeCast`, which parses and
+        // truncates directly to `target_p`.
+        if src_leaf.as_ref().is_some_and(|s| s.data_type().is_string()) {
+            return false;
+        }
         if let Some(src_p) = src_leaf.as_ref().and_then(field_time_precision)
             && src_p <= target_p
         {

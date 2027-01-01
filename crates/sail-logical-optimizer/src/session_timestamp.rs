@@ -18,8 +18,9 @@ use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, Volatility, cast, lit,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::array::container_walk::StructMatchMode;
 use sail_common_datafusion::data_type::{
-    has_aligned_field_names, has_unique_field_names, list_element_field, unwrap_dictionary_and_ree,
+    has_aligned_field_names, list_element_field, unwrap_dictionary_and_ree,
 };
 use sail_common_datafusion::metadata::effective_cast_target_field;
 use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
@@ -306,6 +307,7 @@ impl Rewriter<'_> {
                 self.timezone,
                 is_try,
                 self.converts,
+                false,
             ) == Some(true)
         {
             let out = ScalarUDF::from(
@@ -539,6 +541,17 @@ fn validate_encoding_layers(dt: &DataType) -> bool {
     }
 }
 
+fn is_cross_shell_list_pair(from: &DataType, to: &DataType) -> bool {
+    !matches!(
+        (from, to),
+        (DataType::List(_), DataType::List(_))
+            | (DataType::LargeList(_), DataType::LargeList(_))
+            | (DataType::ListView(_), DataType::ListView(_))
+            | (DataType::LargeListView(_), DataType::LargeListView(_))
+            | (DataType::FixedSizeList(_, _), DataType::FixedSizeList(_, _))
+    )
+}
+
 /// Checks whether `(from -> to)` is structurally compatible for [`ConvertTz`]'s single-pass
 /// container walker and returns `Some(true)` when at least one matched leaf requires timezone
 /// conversion or a `Union` container changes child types (which `arrow::compute::cast` cannot
@@ -549,6 +562,7 @@ fn check_nested_session_cast(
     session_tz_label: &str,
     is_try: bool,
     converts: bool,
+    allow_arrow_positional_fallback: bool,
 ) -> Option<bool> {
     if !validate_encoding_layers(from) || !validate_encoding_layers(to) {
         return None;
@@ -558,6 +572,10 @@ fn check_nested_session_cast(
     {
         return None;
     }
+    let arrow_fallback = allow_arrow_positional_fallback
+        || matches!(from, DataType::RunEndEncoded(_, _) | DataType::Union(_, _))
+        || matches!(to, DataType::RunEndEncoded(_, _) | DataType::Union(_, _))
+        || (matches!(from, DataType::Dictionary(_, _)) != matches!(to, DataType::Dictionary(_, _)));
 
     match (
         unwrap_dictionary_and_ree(from),
@@ -570,14 +588,9 @@ fn check_nested_session_cast(
         (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => Some(converts),
         (DataType::Null, _) => Some(false),
         (DataType::Struct(sf), DataType::Struct(tf)) => {
-            let by_name = !has_aligned_field_names(sf, tf)
-                && has_unique_field_names(sf)
-                && has_unique_field_names(tf)
-                && (tf.iter().all(|t| sf.iter().any(|s| s.name() == t.name()))
-                    || (!sf.is_empty()
-                        && sf.iter().all(|s| tf.iter().any(|t| t.name() == s.name()))));
+            let use_positional = StructMatchMode::ArrowCast.uses_positional(sf, tf);
             let mut any_conv = false;
-            if by_name {
+            if !use_positional {
                 for t_field in tf {
                     if let Some(s_field) = sf.iter().find(|s| s.name() == t_field.name()) {
                         if !is_try && s_field.data_type().is_null() && !t_field.is_nullable() {
@@ -589,13 +602,17 @@ fn check_nested_session_cast(
                             session_tz_label,
                             is_try,
                             converts,
+                            arrow_fallback,
                         )?;
                     } else if !t_field.is_nullable() {
                         return None;
                     }
                 }
             } else {
-                if sf.len() != tf.len() {
+                // DataFusion's `nested_struct::cast_column` rejects structs with no overlapping
+                // field names rather than falling back to positional casting. Only allow
+                // unaligned positional fallback inside containers routed directly to `arrow-cast`.
+                if sf.len() != tf.len() || (!arrow_fallback && !has_aligned_field_names(sf, tf)) {
                     return None;
                 }
                 for (s_field, t_field) in sf.iter().zip(tf.iter()) {
@@ -608,6 +625,7 @@ fn check_nested_session_cast(
                         session_tz_label,
                         is_try,
                         converts,
+                        arrow_fallback,
                     )?;
                 }
             }
@@ -632,6 +650,7 @@ fn check_nested_session_cast(
                 session_tz_label,
                 is_try,
                 converts,
+                arrow_fallback || is_cross_shell_list_pair(from_list, to_list),
             )
         }
         (DataType::Map(se, s_sorted), DataType::Map(te, t_sorted))
@@ -650,6 +669,7 @@ fn check_nested_session_cast(
                 session_tz_label,
                 is_try,
                 converts,
+                arrow_fallback,
             )?;
             let v_conv = check_nested_session_cast(
                 sv.data_type(),
@@ -657,6 +677,7 @@ fn check_nested_session_cast(
                 session_tz_label,
                 is_try,
                 converts,
+                arrow_fallback,
             )?;
             Some(k_conv || v_conv)
         }
@@ -676,6 +697,7 @@ fn check_nested_session_cast(
                     session_tz_label,
                     is_try,
                     converts,
+                    true,
                 )?;
             }
             Some(any_conv || sf != tf)

@@ -8,10 +8,9 @@ use datafusion_common::DFSchemaRef;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::spec;
 use sail_common::utils::datetime::time_unit_to_multiplier;
-use sail_common_datafusion::array::container_walk::StructMatchMode;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
-use sail_common_datafusion::string_to_time::{StringToTimeCast, string_to_time_expr_and_field};
+use sail_common_datafusion::string_to_time::StringToTimeCast;
 use sail_common_datafusion::time_truncate::{TimeTruncate, truncate_time_expr_if_needed};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
@@ -130,14 +129,6 @@ impl PlanResolver<'_> {
             ));
             let expr = uuid_cast.call(vec![expr]);
             let post_uuid_field = expr.to_field(schema)?.1;
-            let (expr, stt_field) = string_to_time_expr_and_field(
-                expr,
-                post_uuid_field.as_ref(),
-                target.as_ref(),
-                is_try || !self.config.ansi_mode,
-                StructMatchMode::Positional,
-            );
-            let pre_cast_field = stt_field.map(Arc::new).unwrap_or(post_uuid_field);
             let expr = if expr.get_type(schema)? != data_type {
                 let source_type = expr.get_type(schema)?;
                 let expr = cast_struct_positionally(expr, &source_type, &data_type, is_try);
@@ -148,7 +139,7 @@ impl PlanResolver<'_> {
                 expr
             };
             let expr =
-                truncate_time_expr_if_needed(expr, Some(pre_cast_field.as_ref()), target.as_ref());
+                truncate_time_expr_if_needed(expr, Some(post_uuid_field.as_ref()), target.as_ref());
             return Ok(NamedExpr::new(name, expr).with_metadata(metadata));
         }
 
@@ -232,24 +223,6 @@ impl PlanResolver<'_> {
             (unpacked_expr, unpacked_field, unpacked_dt)
         } else {
             (expr, expr_field, expr_type)
-        };
-        let (expr, expr_field, expr_type, used_string_to_time) = if !expr_is_variant {
-            let (converted, stt_field) = string_to_time_expr_and_field(
-                expr,
-                expr_field.as_ref(),
-                &target,
-                is_try || !self.config.ansi_mode,
-                StructMatchMode::Positional,
-            );
-            match stt_field {
-                Some(f) => {
-                    let dt = f.data_type().clone();
-                    (converted, Arc::new(f), dt, true)
-                }
-                None => (converted, expr_field, expr_type, false),
-            }
-        } else {
-            (expr, expr_field, expr_type, false)
         };
         let override_string_cast = matches!(
             expr_type,
@@ -430,6 +403,15 @@ impl PlanResolver<'_> {
                 .with_time_unit(unit),
             ))
             .call(vec![expr]),
+            (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Time32(_) | DataType::Time64(_),
+                is_try,
+            ) => ScalarUDF::from(StringToTimeCast::new(
+                Arc::new(target.clone()),
+                is_try || !self.config.ansi_mode,
+            ))
+            .call(vec![expr]),
             (_, DataType::Utf8, _) if override_string_cast => ScalarUDF::new_from_impl(
                 ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
             )
@@ -468,11 +450,9 @@ impl PlanResolver<'_> {
                 DataType::Decimal128(..) | DataType::Decimal256(..),
                 _,
             ) if !self.config.ansi_mode => try_cast(expr, cast_to_type),
-            (from, to, _) if used_string_to_time && from == to => expr,
             (_, to, true) => try_cast(expr, to),
             (_, to, _) => cast(expr, to),
         };
-        let expr = truncate_time_expr_if_needed(expr, Some(expr_field.as_ref()), &target);
         let mut target_metadata = Vec::new();
         if let Some(metadata) = spark_interval_metadata {
             target_metadata.push((
@@ -496,13 +476,19 @@ impl PlanResolver<'_> {
         let type_metadata_differs = sail_common_datafusion::metadata::TYPE_METADATA_KEYS
             .iter()
             .any(|&key| current_field.metadata().get(key) != target.metadata().get(key));
-        let expr = if (target_metadata_differs || type_metadata_differs)
+        let out_nullable = current_field.is_nullable()
+            || sail_common_datafusion::metadata::cast_output_nullable(
+                expr_field.as_ref(),
+                current_field.data_type(),
+            );
+        let nullability_differs = out_nullable != current_field.is_nullable();
+        let expr = if (target_metadata_differs || type_metadata_differs || nullability_differs)
             && unique_struct_field_names(current_field.data_type()) == *current_field.data_type()
         {
-            // Nested expressions consume the Expr without its NamedExpr metadata.
-            // Synchronize TYPE_METADATA_KEYS (including stripping stale time precision when
-            // widening to TIME(6)/TIME(9) or casting to non-TIME types) and use a non-empty
-            // target field name so DataFusion never treats the cast as `is_type_only`.
+            // Attach target TYPE_METADATA_KEYS and output nullability directly onto the
+            // Cast/TryCast node before TimeTruncate and optimizer lowering (such as
+            // StringToTimeCast), using a non-empty target field name so DataFusion never treats
+            // the cast as `is_type_only`.
             let mut field_metadata = sail_common_datafusion::metadata::sync_top_level_type_metadata(
                 current_field.metadata(),
                 target.metadata(),
@@ -516,12 +502,8 @@ impl PlanResolver<'_> {
                 current_field.name().as_str()
             };
             let field = Arc::new(
-                Field::new(
-                    field_name,
-                    current_field.data_type().clone(),
-                    current_field.is_nullable(),
-                )
-                .with_metadata(field_metadata),
+                Field::new(field_name, current_field.data_type().clone(), out_nullable)
+                    .with_metadata(field_metadata),
             );
             match expr {
                 expr::Expr::Cast(cast) => {
@@ -535,6 +517,7 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
+        let expr = truncate_time_expr_if_needed(expr, Some(expr_field.as_ref()), &target);
         Ok(if !target_metadata.is_empty() {
             NamedExpr::new(name, expr).with_metadata(target_metadata)
         } else {

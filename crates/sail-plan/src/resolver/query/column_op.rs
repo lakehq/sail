@@ -12,12 +12,10 @@ use datafusion_expr::{
 };
 use indexmap::IndexMap;
 use sail_common::spec;
-use sail_common_datafusion::array::container_walk::StructMatchMode;
 use sail_common_datafusion::metadata::{
     cast_output_nullable, explicit_cast_target_field, field_has_type_metadata,
     field_with_type_metadata, fields_have_same_logical_type,
 };
-use sail_common_datafusion::string_to_time::string_to_time_expr_and_field;
 use sail_common_datafusion::time_truncate::{
     field_needs_time_truncation_by_name, truncate_time_expr_by_name_if_needed,
     truncate_time_expr_if_needed,
@@ -116,26 +114,12 @@ impl PlanResolver<'_> {
                     .as_ref()
                     .clone()
                     .with_data_type(unpacked_input_type.clone());
-                let (expr, stt_field) = string_to_time_expr_and_field(
-                    expr,
-                    &unpacked_input_field,
-                    target_field.as_ref(),
-                    !self.config.ansi_mode,
-                    StructMatchMode::ByNameCaseInsensitive,
-                );
-                let (current_input_field, current_input_type) = match stt_field {
-                    Some(f) => {
-                        let dt = f.data_type().clone();
-                        (f, dt)
-                    }
-                    None => (unpacked_input_field, unpacked_input_type),
-                };
-                let casted = if &current_input_type == target_field.data_type()
-                    && current_input_field.metadata() == target_field.metadata()
+                let casted = if &unpacked_input_type == target_field.data_type()
+                    && unpacked_input_field.metadata() == target_field.metadata()
                 {
                     expr
-                } else if &current_input_type != target_field.data_type()
-                    && !can_cast_types(&current_input_type, target_field.data_type())
+                } else if &unpacked_input_type != target_field.data_type()
+                    && !can_cast_types(&unpacked_input_type, target_field.data_type())
                 {
                     expr.cast_to(target_field.data_type(), &input.schema())?
                 } else {
@@ -146,7 +130,7 @@ impl PlanResolver<'_> {
                 };
                 let truncated = truncate_time_expr_by_name_if_needed(
                     casted,
-                    Some(&current_input_field),
+                    Some(&unpacked_input_field),
                     target_field.as_ref(),
                 );
                 let (_, out_field) = truncated.to_field(&input.schema())?;

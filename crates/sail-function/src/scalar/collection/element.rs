@@ -65,9 +65,22 @@ impl ScalarUDFImpl for CollectionElement {
         if self.map {
             MapExtract::new().coerce_types(arg_types)
         } else {
-            let [array_type, _index_type] = arg_types else {
+            let [array_type, index_type] = arg_types else {
                 return exec_err!("{} expects two arguments", self.name());
             };
+            if !matches!(
+                unwrap_dictionary_and_ree(index_type),
+                DataType::Null
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+            ) {
+                return plan_err!("{} does not support index type {index_type}", self.name());
+            }
             let coerced_array = match unwrap_dictionary_and_ree(array_type) {
                 DataType::Null => DataType::Null,
                 DataType::List(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) => {

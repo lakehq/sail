@@ -356,7 +356,9 @@ impl PlanResolver<'_> {
             is_try: false,
         };
         let expr = self.resolve_expression(value, &schema, state).await?;
-        Ok(LiteralEvaluator::new().evaluate(&expr)?)
+        Ok(LiteralEvaluator::new()
+            .with_ansi_mode(self.config.ansi_mode)
+            .evaluate(&expr)?)
     }
 
     pub(super) async fn resolve_static_partition_value(
@@ -369,7 +371,7 @@ impl PlanResolver<'_> {
     ) -> PlanResult<ScalarValue> {
         let value = self.resolve_partition_literal(value, field, state).await?;
         let schema = Arc::new(DFSchema::empty());
-        let evaluator = LiteralEvaluator::new();
+        let evaluator = LiteralEvaluator::new().with_ansi_mode(self.config.ansi_mode);
         if is_listing && value.try_as_str() == Some(Some("")) {
             return Err(PlanError::analysis(format!(
                 "static partition column {} cannot have an empty string value",
