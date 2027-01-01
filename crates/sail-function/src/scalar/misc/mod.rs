@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod aes;
+pub mod approx_top_k;
 pub mod hll_sketch;
 pub mod hmac;
 pub mod monotonically_increasing_id;

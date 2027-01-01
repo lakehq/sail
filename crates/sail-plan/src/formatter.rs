@@ -510,6 +510,27 @@ impl PlanFormatter for SparkPlanFormatter {
                 let args = argv.join(", ");
                 Ok(format!("{name}({args})"))
             }
+            "approx_top_k" => {
+                let mut arguments = arguments.clone();
+                if arguments.len() == 1 {
+                    arguments.push("5");
+                }
+                Ok(format_function_with_default_argument(
+                    name, arguments, 2, "10000",
+                ))
+            }
+            "approx_top_k_accumulate" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "10000",
+            )),
+            "approx_top_k_estimate" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "5",
+            )),
+            // Spark names the one-argument form with `-1` for the omitted `maxItemsTracked`.
+            // The value is only used for the name: omitting it means that the sizes of the
+            // input sketches must agree.
+            "approx_top_k_combine" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "-1",
+            )),
             "hll_sketch_agg" | "theta_sketch_agg" | "theta_union_agg" => Ok(
                 format_function_with_default_argument(name, arguments, 1, "12"),
             ),

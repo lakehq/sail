@@ -19,7 +19,10 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
-use sail_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
+use sail_function::sketch::{
+    APPROX_TOP_K_DEFAULT_K, APPROX_TOP_K_DEFAULT_MAX_ITEMS_TRACKED, DEFAULT_HLL_LG_CONFIG_K,
+    DEFAULT_THETA_LG_NOM_ENTRIES,
+};
 
 use crate::config::PlanConfig;
 use crate::error::{IntoPlanResult, PlanError, PlanResult};
@@ -477,6 +480,74 @@ pub(crate) fn hll_args_with_default_lg(
         }
         count => Err(PlanError::invalid(format!(
             "{function_name} requires 1 or 2 arguments, got {count}"
+        ))),
+    }
+}
+
+/// Arguments of `approx_top_k(expr, k, maxItemsTracked)`. The defaults are made explicit so that
+/// the aggregate always receives three arguments.
+pub(crate) fn approx_top_k_args(arguments: Vec<expr::Expr>) -> PlanResult<Vec<expr::Expr>> {
+    match arguments.len() {
+        1 => {
+            let value = arguments.one()?;
+            Ok(vec![
+                value,
+                lit(APPROX_TOP_K_DEFAULT_K),
+                lit(APPROX_TOP_K_DEFAULT_MAX_ITEMS_TRACKED),
+            ])
+        }
+        2 => {
+            let (value, k) = arguments.two()?;
+            Ok(vec![
+                value,
+                cast(k, DataType::Int32),
+                lit(APPROX_TOP_K_DEFAULT_MAX_ITEMS_TRACKED),
+            ])
+        }
+        3 => {
+            let (value, k, max_items_tracked) = arguments.three()?;
+            Ok(vec![
+                value,
+                cast(k, DataType::Int32),
+                cast(max_items_tracked, DataType::Int32),
+            ])
+        }
+        count => Err(PlanError::invalid(format!(
+            "approx_top_k requires 1 to 3 arguments, got {count}"
+        ))),
+    }
+}
+
+/// Arguments of `approx_top_k_accumulate(expr, maxItemsTracked)`.
+pub(crate) fn approx_top_k_accumulate_args(
+    arguments: Vec<expr::Expr>,
+) -> PlanResult<Vec<expr::Expr>> {
+    match arguments.len() {
+        1 => {
+            let value = arguments.one()?;
+            Ok(vec![value, lit(APPROX_TOP_K_DEFAULT_MAX_ITEMS_TRACKED)])
+        }
+        2 => {
+            let (value, max_items_tracked) = arguments.two()?;
+            Ok(vec![value, cast(max_items_tracked, DataType::Int32)])
+        }
+        count => Err(PlanError::invalid(format!(
+            "approx_top_k_accumulate requires 1 or 2 arguments, got {count}"
+        ))),
+    }
+}
+
+/// Arguments of `approx_top_k_combine(state, maxItemsTracked)`. Unlike the other functions,
+/// `maxItemsTracked` has no default: if it is absent, the input sketches must agree on it.
+pub(crate) fn approx_top_k_combine_args(arguments: Vec<expr::Expr>) -> PlanResult<Vec<expr::Expr>> {
+    match arguments.len() {
+        1 => Ok(vec![arguments.one()?]),
+        2 => {
+            let (state, max_items_tracked) = arguments.two()?;
+            Ok(vec![state, cast(max_items_tracked, DataType::Int32)])
+        }
+        count => Err(PlanError::invalid(format!(
+            "approx_top_k_combine requires 1 or 2 arguments, got {count}"
         ))),
     }
 }
