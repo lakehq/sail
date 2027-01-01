@@ -6,15 +6,15 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, DictionaryArray, FixedSizeListArray,
     GenericListArray, GenericListViewArray, Int32Array, MapArray, NullBufferBuilder,
-    OffsetSizeTrait, PrimitiveArray, RunArray, StructArray, UnionArray, downcast_dictionary_array,
-    make_array, new_empty_array, new_null_array,
+    OffsetSizeTrait, PrimitiveArray, RunArray, StructArray, UInt64Array, UnionArray,
+    downcast_dictionary_array, make_array, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{CastOptions, cast_with_options, concat, interleave, take};
 use datafusion::arrow::datatypes::{
-    ArrowNativeType, ArrowTimestampType, DataType, Date32Type, Date64Type, Field, FieldRef, Fields,
-    Int64Type, RunEndIndexType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType, UnionFields, UnionMode,
+    ArrowDictionaryKeyType, ArrowNativeType, ArrowTimestampType, DataType, Date32Type, Date64Type,
+    Field, FieldRef, Fields, Int64Type, RunEndIndexType, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UnionFields, UnionMode,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::{DataFusionError, Result};
@@ -385,6 +385,7 @@ pub fn cast_with_options_euclid(
             WalkConfig {
                 cast_options,
                 mask_inactive: false,
+                compact_inactive_buffers: false,
                 try_cast_bubble_up: false,
                 struct_matching: StructMatchMode::Positional,
             },
@@ -452,6 +453,7 @@ pub enum StructMatchMode {
 pub struct WalkConfig<'a> {
     pub cast_options: &'a CastOptions<'a>,
     pub mask_inactive: bool,
+    pub compact_inactive_buffers: bool,
     pub try_cast_bubble_up: bool,
     pub struct_matching: StructMatchMode,
 }
@@ -479,11 +481,54 @@ where
         WalkConfig {
             cast_options,
             mask_inactive,
+            compact_inactive_buffers: false,
             try_cast_bubble_up: false,
             struct_matching: StructMatchMode::Positional,
         },
         leaf_fn,
     )
+}
+
+fn compact_dictionary_for_mask<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
+    mask: &NullBuffer,
+    active_mask: Option<&NullBuffer>,
+) -> Result<(PrimitiveArray<K>, ArrayRef)> {
+    let keep_count = mask.len().saturating_sub(mask.null_count());
+    let mut keep_indices = Vec::with_capacity(keep_count);
+    let mut remap = vec![K::Native::default(); mask.len()];
+    for old_idx in 0..mask.len() {
+        if mask.is_valid(old_idx) {
+            let new_idx = keep_indices.len();
+            if let Some(slot) = remap.get_mut(old_idx) {
+                *slot = K::Native::usize_as(new_idx);
+            }
+            keep_indices.push(old_idx as u64);
+        }
+    }
+    let compacted_values = take(
+        array.values().as_ref(),
+        &UInt64Array::from(keep_indices),
+        None,
+    )?;
+    let eff_key_nulls = NullBuffer::union(active_mask, array.keys().nulls());
+    let mapped_keys = array
+        .keys()
+        .values()
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            if eff_key_nulls.as_ref().is_none_or(|n| n.is_valid(i)) {
+                remap.get(k.as_usize()).copied().unwrap_or_default()
+            } else {
+                K::Native::default()
+            }
+        })
+        .collect();
+    Ok((
+        PrimitiveArray::new(mapped_keys, eff_key_nulls),
+        compacted_values,
+    ))
 }
 
 pub fn walk_arrow_array<F>(
@@ -499,6 +544,7 @@ where
 {
     if let Some(mapped) = leaf_fn(array, source_field, target_field, active_mask)? {
         if cfg.mask_inactive
+            && !cfg.compact_inactive_buffers
             && !target_field.is_nullable()
             && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
         {
@@ -616,12 +662,30 @@ where
                     };
                     let val_source = Field::new("value", val_dt.clone(), source_field.is_nullable())
                         .with_metadata(source_field.metadata().clone());
-                    let dict_mask = (cfg.mask_inactive
-                        && !array.values().is_empty()
-                        && (array.values().data_type() != dv.as_ref()
-                            || source_field.metadata() != target_field.metadata()))
-                    .then(|| active_dictionary_mask(array, active_mask))
-                    .flatten();
+                    let dict_mask = (cfg.mask_inactive && !array.values().is_empty())
+                        .then(|| active_dictionary_mask(array, active_mask))
+                        .flatten();
+                    if cfg.compact_inactive_buffers
+                        && let Some(mask) = dict_mask.as_ref()
+                    {
+                        let (new_keys, compacted_values) =
+                            compact_dictionary_for_mask(array, mask, active_mask)?;
+                        let values = walk_arrow_array(
+                            &compacted_values,
+                            &val_source,
+                            &val_target,
+                            None,
+                            cfg,
+                            leaf_fn,
+                        )?;
+                        return rebuild_dictionary_keys(
+                            &new_keys,
+                            sk,
+                            dk,
+                            values,
+                            cfg.cast_options,
+                        );
+                    }
                     let values = walk_arrow_array(
                         array.values(),
                         &val_source,
@@ -648,7 +712,7 @@ where
                     let can_transform_values_first = array.values().len() < array.len()
                         && !matches!(dst, DataType::RunEndEncoded(_, _))
                         && (!has_null_keys || can_take_null_indices(dst))
-                        && (cfg.mask_inactive || cfg.cast_options.safe);
+                        && (cfg.mask_inactive || (cfg.cast_options.safe && !dst.is_nested()));
                     if can_transform_values_first {
                         let dict_mask = cfg
                             .mask_inactive
@@ -670,10 +734,16 @@ where
                             };
                         let unpacked = take(take_src.as_ref(), array.keys(), None)?;
                         if cfg.mask_inactive
-                            && !target_field.is_nullable()
                             && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
                         {
-                            return strip_inactive_only_nulls_for_non_nullable_leaf(unpacked, active);
+                            if cfg.compact_inactive_buffers {
+                                return mask_inactive_slots(&unpacked, active);
+                            }
+                            if !target_field.is_nullable() {
+                                return strip_inactive_only_nulls_for_non_nullable_leaf(
+                                    unpacked, active,
+                                );
+                            }
                         }
                         Ok(unpacked)
                     } else {
@@ -761,7 +831,7 @@ where
                     cfg.cast_options,
                 )?;
                 let restored = restore_inactive_nulls_after_mask(array, out, active)?;
-                if !target_field.is_nullable() {
+                if !cfg.compact_inactive_buffers && !target_field.is_nullable() {
                     strip_inactive_only_nulls_for_non_nullable_leaf(restored, active)
                 } else {
                     Ok(restored)
@@ -792,11 +862,30 @@ where
             DataFusionError::Internal("Failed to downcast FixedSizeListArray".to_string())
         })?;
     if dst_sz == 0 {
+        let src_elem = field_or_fallback(
+            source_list_elem(source_field),
+            "item",
+            fsl.values().data_type(),
+            true,
+        );
+        let empty_values = walk_arrow_array(
+            &new_empty_array(fsl.values().data_type()),
+            &src_elem,
+            tf,
+            None,
+            cfg,
+            leaf_fn,
+        )?;
+        let fsl_nulls = if cfg.compact_inactive_buffers {
+            NullBuffer::union(active_mask, fsl.nulls())
+        } else {
+            fsl.nulls().cloned()
+        };
         return Ok(Arc::new(FixedSizeListArray::try_new_with_length(
             Arc::clone(tf),
             0,
-            new_empty_array(tf.data_type()),
-            fsl.nulls().cloned(),
+            empty_values,
+            fsl_nulls,
             fsl.len(),
         )?));
     }
@@ -816,7 +905,11 @@ where
     );
     let mut values =
         walk_arrow_array(fsl.values(), &src_elem, tf, expanded.as_ref(), cfg, leaf_fn)?;
-    let mut fsl_nulls = fsl.nulls().cloned();
+    let mut fsl_nulls = if cfg.compact_inactive_buffers {
+        eff.clone()
+    } else {
+        fsl.nulls().cloned()
+    };
 
     if cfg.mask_inactive
         && !tf.is_nullable()
@@ -1160,7 +1253,11 @@ where
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut struct_nulls = s.nulls().cloned();
+    let mut struct_nulls = if cfg.compact_inactive_buffers {
+        child_nulls.clone()
+    } else {
+        s.nulls().cloned()
+    };
     if cfg.mask_inactive {
         for (tf, child) in target_fields.iter().zip(children.iter_mut()) {
             if !tf.is_nullable()
@@ -1259,11 +1356,13 @@ where
             DataFusionError::Internal(format!("Failed to downcast {}ListArray", O::PREFIX))
         })?;
     let eff = NullBuffer::union(active_mask, list.nulls());
+    let needs_null_cleanup =
+        cfg.mask_inactive || (!target_elem.is_nullable() && list.values().data_type().is_null());
     let (active_values, mut offsets) = prepare_list_values_and_offsets(
         list.offsets(),
         list.values(),
         eff.as_ref(),
-        cfg.mask_inactive,
+        needs_null_cleanup,
     )?;
     let src_elem = field_or_fallback(source_elem, "item", active_values.data_type(), true);
     let mut converted =
@@ -1393,72 +1492,111 @@ where
             DataFusionError::Internal(format!("Failed to downcast {}ListViewArray", O::PREFIX))
         })?;
     let (offsets, sizes, values) = (lv.offsets(), lv.sizes(), lv.values());
-    let (mut start, mut end) = (usize::MAX, 0usize);
-    for (offset, size) in offsets.iter().zip(sizes.iter()) {
-        let sz = size.as_usize();
-        if sz > 0 {
-            let off = offset.as_usize();
-            let slice_end = off.checked_add(sz).ok_or_else(|| {
-                DataFusionError::Internal("ListView offset + size overflow".to_string())
-            })?;
-            if slice_end > values.len() {
-                return Err(DataFusionError::Internal(format!(
-                    "ListView slice {off}..{slice_end} exceeds values length {}",
-                    values.len()
-                )));
-            }
-            start = start.min(off);
-            end = end.max(slice_end);
-        }
-    }
-    if end == 0 {
-        start = 0;
-    }
-    let (mut adj_offsets, sliced_values) = if start == 0 && end == values.len() {
-        (offsets.clone(), Arc::clone(values))
-    } else {
-        let adjusted = offsets
-            .iter()
-            .zip(sizes.iter())
-            .map(|(offset, size)| {
-                if size.as_usize() > 0 {
-                    let rel = offset.as_usize().checked_sub(start).ok_or_else(|| {
-                        DataFusionError::Internal("ListView rebased offset underflow".to_string())
-                    })?;
-                    O::from_usize(rel).ok_or_else(|| {
-                        DataFusionError::Internal("ListView rebased offset overflow".to_string())
-                    })
-                } else {
-                    Ok(O::zero())
-                }
-            })
-            .collect::<Result<ScalarBuffer<O>>>()?;
-        (adjusted, values.slice(start, end.saturating_sub(start)))
-    };
     let eff = NullBuffer::union(active_mask, lv.nulls());
-    let src_elem = field_or_fallback(source_elem, "item", sliced_values.data_type(), true);
-    let child_mask = if cfg.mask_inactive
-        && !sliced_values.is_empty()
-        && (sliced_values.data_type() != target_elem.data_type()
-            || src_elem.metadata() != target_elem.metadata()
-            || !target_elem.is_nullable())
+    let (mut adj_offsets, mut out_sizes, sliced_values, child_mask) = if cfg
+        .compact_inactive_buffers
     {
-        let mut active = BooleanBufferBuilder::new(sliced_values.len());
-        active.append_n(sliced_values.len(), false);
-        for (i, (offset, size)) in adj_offsets.iter().zip(sizes.iter()).enumerate() {
+        let mut new_offsets = Vec::with_capacity(lv.len());
+        let mut new_sizes = Vec::with_capacity(lv.len());
+        let mut gather_indices = Vec::new();
+        let values_len = values.len();
+        for (i, (&offset, &size)) in offsets.iter().zip(sizes.iter()).enumerate() {
             if eff.as_ref().is_none_or(|n| n.is_valid(i)) {
                 let off = offset.as_usize();
-                let slice_end = off.saturating_add(size.as_usize()).min(sliced_values.len());
-                for j in off..slice_end {
-                    active.set_bit(j, true);
+                let sz = size.as_usize();
+                let cur = O::from_usize(gather_indices.len()).ok_or_else(|| {
+                    DataFusionError::Internal("ListView compacted offset overflow".to_string())
+                })?;
+                let slice_end = off.checked_add(sz).ok_or_else(|| {
+                    DataFusionError::Internal("ListView offset + size overflow".to_string())
+                })?;
+                if slice_end > values_len {
+                    return Err(DataFusionError::Internal(format!(
+                        "ListView slice {off}..{slice_end} exceeds values length {values_len}"
+                    )));
                 }
+                new_offsets.push(cur);
+                new_sizes.push(size);
+                gather_indices.extend((off..slice_end).map(|j| j as u64));
+            } else {
+                new_offsets.push(O::zero());
+                new_sizes.push(O::zero());
             }
         }
-        let mask = NullBuffer::new(active.finish());
-        (mask.null_count() > 0).then_some(mask)
+        let compacted = take(values.as_ref(), &UInt64Array::from(gather_indices), None)?;
+        (
+            ScalarBuffer::from(new_offsets),
+            ScalarBuffer::from(new_sizes),
+            compacted,
+            None,
+        )
     } else {
-        None
+        let (mut start, mut end) = (usize::MAX, 0usize);
+        for (offset, size) in offsets.iter().zip(sizes.iter()) {
+            let sz = size.as_usize();
+            if sz > 0 {
+                let off = offset.as_usize();
+                let slice_end = off.checked_add(sz).ok_or_else(|| {
+                    DataFusionError::Internal("ListView offset + size overflow".to_string())
+                })?;
+                if slice_end > values.len() {
+                    return Err(DataFusionError::Internal(format!(
+                        "ListView slice {off}..{slice_end} exceeds values length {}",
+                        values.len()
+                    )));
+                }
+                start = start.min(off);
+                end = end.max(slice_end);
+            }
+        }
+        if end == 0 {
+            start = 0;
+        }
+        let (adj_offsets, sliced_values) = if start == 0 && end == values.len() {
+            (offsets.clone(), Arc::clone(values))
+        } else {
+            let adjusted = offsets
+                .iter()
+                .zip(sizes.iter())
+                .map(|(offset, size)| {
+                    if size.as_usize() > 0 {
+                        let rel = offset.as_usize().checked_sub(start).ok_or_else(|| {
+                            DataFusionError::Internal(
+                                "ListView rebased offset underflow".to_string(),
+                            )
+                        })?;
+                        O::from_usize(rel).ok_or_else(|| {
+                            DataFusionError::Internal(
+                                "ListView rebased offset overflow".to_string(),
+                            )
+                        })
+                    } else {
+                        Ok(O::zero())
+                    }
+                })
+                .collect::<Result<ScalarBuffer<O>>>()?;
+            (adjusted, values.slice(start, end.saturating_sub(start)))
+        };
+        let child_mask = if cfg.mask_inactive && !sliced_values.is_empty() {
+            let mut active = BooleanBufferBuilder::new(sliced_values.len());
+            active.append_n(sliced_values.len(), false);
+            for (i, (offset, size)) in adj_offsets.iter().zip(sizes.iter()).enumerate() {
+                if eff.as_ref().is_none_or(|n| n.is_valid(i)) {
+                    let off = offset.as_usize();
+                    let slice_end = off.saturating_add(size.as_usize()).min(sliced_values.len());
+                    for j in off..slice_end {
+                        active.set_bit(j, true);
+                    }
+                }
+            }
+            let mask = NullBuffer::new(active.finish());
+            (mask.null_count() > 0).then_some(mask)
+        } else {
+            None
+        };
+        (adj_offsets, sizes.clone(), sliced_values, child_mask)
     };
+    let src_elem = field_or_fallback(source_elem, "item", sliced_values.data_type(), true);
     let mut converted = walk_arrow_array(
         &sliced_values,
         &src_elem,
@@ -1467,7 +1605,6 @@ where
         cfg,
         leaf_fn,
     )?;
-    let mut out_sizes = sizes.clone();
     let mut lv_nulls = lv.nulls().cloned();
 
     if cfg.mask_inactive
@@ -1478,7 +1615,7 @@ where
         let mut new_offsets_vec = Vec::with_capacity(lv.len());
         let mut new_sizes_vec = Vec::with_capacity(lv.len());
         let mut any_bubbled = false;
-        for (i, (&off_o, &sz_o)) in adj_offsets.iter().zip(sizes.iter()).enumerate() {
+        for (i, (&off_o, &sz_o)) in adj_offsets.iter().zip(out_sizes.iter()).enumerate() {
             if lv_nulls.as_ref().is_some_and(|n| n.is_null(i)) {
                 null_builder.append_null();
                 new_offsets_vec.push(O::zero());
@@ -1542,11 +1679,16 @@ where
         .ok_or_else(|| DataFusionError::Internal("Failed to downcast MapArray".to_string()))?;
     let entries_arr: ArrayRef = Arc::new(map.entries().clone());
     let eff = NullBuffer::union(active_mask, map.nulls());
+    let needs_null_cleanup = cfg.mask_inactive
+        || matches!(
+            map.entries().data_type(),
+            DataType::Struct(kv) if kv.first().is_some_and(|k| k.data_type().is_null())
+        );
     let (active_entries, mut offsets) = prepare_list_values_and_offsets(
         map.offsets(),
         &entries_arr,
         eff.as_ref(),
-        cfg.mask_inactive,
+        needs_null_cleanup,
     )?;
     let src_entries =
         field_or_fallback(source_entries, "entries", active_entries.data_type(), false);
@@ -1626,7 +1768,7 @@ where
         Arc::new(StructArray::try_new_with_length(
             dst_kv.clone(),
             vec![k_col, v_col],
-            entries_struct.nulls().cloned(),
+            None,
             entry_len,
         )?) as ArrayRef
     } else {
@@ -1683,10 +1825,7 @@ where
             child.data_type(),
             true,
         );
-        let child_mask = if cfg.mask_inactive
-            && !child.is_empty()
-            && (child.data_type() != tf.data_type() || src_child.metadata() != tf.metadata())
-        {
+        let child_mask = if cfg.mask_inactive && !child.is_empty() {
             match mode {
                 UnionMode::Sparse if !u.is_empty() => {
                     let mask = NullBuffer::from_iter((0..u.len()).map(|i| {
@@ -1714,14 +1853,26 @@ where
         } else {
             None
         };
-        children.push(walk_arrow_array(
-            child,
-            &src_child,
-            tf,
-            child_mask.as_ref(),
-            cfg,
-            leaf_fn,
-        )?);
+        let mut converted =
+            walk_arrow_array(child, &src_child, tf, child_mask.as_ref(), cfg, leaf_fn)?;
+        if cfg.mask_inactive
+            && !tf.is_nullable()
+            && let Some(cn) = converted.logical_nulls().filter(|n| n.null_count() > 0)
+        {
+            let has_active_nulls = match child_mask.as_ref() {
+                None => true,
+                Some(mask) => !mask.contains(&cn),
+            };
+            if has_active_nulls {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Found unmasked nulls for non-nullable UnionArray field {:?}",
+                    tf.name()
+                ))
+                .into());
+            }
+            converted = fill_nulls_with_placeholder(converted)?;
+        }
+        children.push(converted);
     }
     Ok(Arc::new(UnionArray::try_new(
         target_fields.clone(),
@@ -1776,7 +1927,7 @@ where
         Some((_, dst_v)) => owned_target.as_ref().unwrap_or(dst_v.as_ref()),
         None => target_field,
     };
-    let converted = walk_arrow_array(
+    let mut converted = walk_arrow_array(
         &active_values,
         &val_source,
         val_target,
@@ -1786,6 +1937,23 @@ where
     )?;
 
     if let Some((dst_re, dst_v)) = preserve_dst {
+        if cfg.mask_inactive
+            && !dst_v.is_nullable()
+            && let Some(cn) = converted.logical_nulls().filter(|n| n.null_count() > 0)
+        {
+            let has_active_nulls = match active_runs.as_ref() {
+                None => true,
+                Some(mask) => !mask.contains(&cn),
+            };
+            if has_active_nulls {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "Found unmasked nulls for non-nullable RunEndEncoded field {:?}",
+                    dst_v.name()
+                ))
+                .into());
+            }
+            converted = fill_nulls_with_placeholder(converted)?;
+        }
         let sliced_ends: ArrayRef = Arc::new(PrimitiveArray::<K>::from_iter_values(
             run_array.run_ends().sliced_values(),
         ));
@@ -1800,10 +1968,14 @@ where
         let idx_array = Int32Array::from(expand_indices.unwrap_or_default());
         let unpacked = take(converted.as_ref(), &idx_array, None)?;
         if cfg.mask_inactive
-            && !target_field.is_nullable()
             && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
         {
-            return strip_inactive_only_nulls_for_non_nullable_leaf(unpacked, active);
+            if cfg.compact_inactive_buffers {
+                return mask_inactive_slots(&unpacked, active);
+            }
+            if !target_field.is_nullable() {
+                return strip_inactive_only_nulls_for_non_nullable_leaf(unpacked, active);
+            }
         }
         Ok(unpacked)
     }

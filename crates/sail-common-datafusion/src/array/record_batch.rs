@@ -298,6 +298,7 @@ pub fn cast_array_recursively(src: &ArrayRef, target_type: &DataType) -> Result<
         WalkConfig {
             cast_options: &cast_options,
             mask_inactive: false,
+            compact_inactive_buffers: false,
             try_cast_bubble_up: false,
             struct_matching: StructMatchMode::ByNameCaseInsensitive,
         },
@@ -379,6 +380,7 @@ pub fn cast_array_for_coercion(
         WalkConfig {
             cast_options: &DEFAULT_CAST_OPTIONS,
             mask_inactive: true,
+            compact_inactive_buffers: false,
             try_cast_bubble_up: false,
             struct_matching: StructMatchMode::Coercion,
         },

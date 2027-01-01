@@ -3,17 +3,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListViewArray,
-    OffsetSizeTrait, PrimitiveArray, RunArray, StructArray, UInt64Array, downcast_integer,
-    make_array, new_empty_array, new_null_array,
-};
-use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::array::{ArrayRef, new_empty_array, new_null_array};
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
-use datafusion::arrow::datatypes::{
-    ArrowNativeType, DataType, Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type,
-    RunEndIndexType,
-};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::arrow::util::display::FormatOptions;
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::expr::{Cast, TryCast};
@@ -21,12 +13,13 @@ use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     TypeSignature, Volatility, cast, lit, try_cast,
 };
-use sail_common_datafusion::array::encoding::unpack_encoded_array;
+use sail_common_datafusion::array::container_walk::{
+    StructMatchMode, WalkConfig, mask_inactive_slots, walk_arrow_array,
+};
 use sail_common_datafusion::data_type::{
     has_unique_field_names, list_element_field, struct_names_aligned_and_unique,
     struct_names_same_unique_set, unwrap_dictionary_and_ree,
 };
-use sail_common_datafusion::utils::scalar::scalar_from_array;
 
 /// Returns whether two Arrow data types are compatible physical representations of
 /// UTF-8 string or binary data that can be converted without changing logical values.
@@ -149,6 +142,30 @@ impl ScalarUDFImpl for StructRename {
     }
 }
 
+fn is_walkable_rename_pair(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        (DataType::Struct(_), DataType::Struct(_))
+        | (DataType::List(_), DataType::List(_))
+        | (DataType::LargeList(_), DataType::LargeList(_))
+        | (DataType::ListView(_), DataType::ListView(_))
+        | (DataType::LargeListView(_), DataType::LargeListView(_)) => true,
+        (DataType::FixedSizeList(_, s1), DataType::FixedSizeList(_, s2)) => s1 == s2,
+        (DataType::Map(_, s1), DataType::Map(_, s2)) => s1 == s2,
+        (DataType::Union(sf, sm), DataType::Union(tf, tm)) => {
+            sm == tm
+                && sf.len() == tf.len()
+                && sf.iter().zip(tf.iter()).all(|((a, _), (b, _))| a == b)
+        }
+        (DataType::Dictionary(sk, _), DataType::Dictionary(dk, _)) => sk == dk,
+        (DataType::Dictionary(_, _), _) => true,
+        (DataType::RunEndEncoded(sr, _), DataType::RunEndEncoded(tr, _)) => {
+            sr.data_type() == tr.data_type()
+        }
+        (DataType::RunEndEncoded(_, _), _) => true,
+        _ => false,
+    }
+}
+
 /// Recursively rebuild `arr` so that nested container fields match `target_type`
 /// positionally, converting compatible string/binary leaf storage when needed.
 fn rename_positionally(
@@ -156,417 +173,63 @@ fn rename_positionally(
     target_type: &DataType,
     prepare_for_cast: bool,
 ) -> Result<ArrayRef> {
-    // Taking the visible rows removes hidden child values from null and sliced parents.
-    let visible;
-    let arr = if prepare_for_cast && has_hidden_children(arr) {
-        let indices =
-            UInt64Array::from_iter((0..arr.len()).map(|i| arr.is_valid(i).then_some(i as u64)));
-        visible = datafusion::arrow::compute::take(arr.as_ref(), &indices, None)?;
-        &visible
-    } else {
-        arr
+    if !prepare_for_cast && arr.data_type() == target_type {
+        return Ok(Arc::clone(arr));
+    }
+    const STRICT_CAST_OPTIONS: CastOptions<'static> = CastOptions {
+        safe: false,
+        format_options: FormatOptions::new(),
     };
-    match (arr.data_type(), target_type) {
-        (source_type, target_type) if !prepare_for_cast && source_type == target_type => {
-            Ok(Arc::clone(arr))
-        }
-        (DataType::Struct(src_fields), DataType::Struct(tgt_fields)) => {
-            if src_fields.len() != tgt_fields.len() {
-                return exec_err!(
-                    "spark_struct_rename: struct field count mismatch: {} vs {}",
-                    src_fields.len(),
-                    tgt_fields.len()
-                );
+    let source_field = Field::new("item", arr.data_type().clone(), true);
+    let target_field = Field::new("item", target_type.clone(), true);
+    walk_arrow_array(
+        arr,
+        &source_field,
+        &target_field,
+        None,
+        WalkConfig {
+            cast_options: &STRICT_CAST_OPTIONS,
+            mask_inactive: prepare_for_cast,
+            compact_inactive_buffers: prepare_for_cast,
+            try_cast_bubble_up: false,
+            struct_matching: StructMatchMode::Positional,
+        },
+        &mut |child, _, tf, active_mask| {
+            let src = child.data_type();
+            let dst = tf.data_type();
+            if !prepare_for_cast && src == dst {
+                return Ok(Some(Arc::clone(child)));
             }
-            let src = arr.as_struct();
-            let new_columns: Vec<ArrayRef> = src
-                .columns()
-                .iter()
-                .zip(tgt_fields.iter())
-                .map(|(c, tgt)| rename_positionally(c, tgt.data_type(), prepare_for_cast))
-                .collect::<Result<_>>()?;
-            let new_fields: Fields = tgt_fields
-                .iter()
-                .zip(new_columns.iter())
-                .map(|(target_field, column)| {
-                    Arc::new(
-                        target_field
-                            .as_ref()
-                            .clone()
-                            .with_data_type(column.data_type().clone()),
-                    )
-                })
-                .collect();
-            let renamed = StructArray::try_new_with_length(
-                new_fields,
-                new_columns,
-                src.nulls().cloned(),
-                src.len(),
-            )?;
-            Ok(Arc::new(renamed))
-        }
-        (DataType::List(src_field), DataType::List(tgt_field)) => {
-            rename_list::<i32>(arr, src_field, tgt_field, prepare_for_cast)
-        }
-        (DataType::LargeList(src_field), DataType::LargeList(tgt_field)) => {
-            rename_list::<i64>(arr, src_field, tgt_field, prepare_for_cast)
-        }
-        (DataType::FixedSizeList(_, src_size), DataType::FixedSizeList(tgt_field, tgt_size)) => {
-            if src_size != tgt_size {
-                return exec_err!(
-                    "spark_struct_rename: fixed-size list length mismatch: {} vs {}",
-                    src_size,
-                    tgt_size
-                );
+            if is_walkable_rename_pair(src, dst) {
+                return Ok(None);
             }
-            let src = arr
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
-                .ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "spark_struct_rename: expected FixedSizeListArray".to_string(),
-                    )
-                })?;
-            let new_values =
-                rename_positionally(src.values(), tgt_field.data_type(), prepare_for_cast)?;
-            let new_field = Arc::new(
-                tgt_field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(new_values.data_type().clone()),
-            );
-            let renamed = FixedSizeListArray::try_new_with_length(
-                new_field,
-                *tgt_size,
-                new_values,
-                src.nulls().cloned(),
-                src.len(),
-            )?;
-            Ok(Arc::new(renamed))
-        }
-        (DataType::Map(src_entry, src_sorted), DataType::Map(tgt_entry, tgt_sorted)) => {
-            if src_sorted != tgt_sorted {
-                return exec_err!(
-                    "spark_struct_rename: map sortedness mismatch: {} vs {}",
-                    src_sorted,
-                    tgt_sorted
-                );
+            if src.is_null() {
+                return Ok(Some(if child.is_empty() {
+                    new_empty_array(dst)
+                } else {
+                    new_null_array(dst, child.len())
+                }));
             }
-            let compacted;
-            let src = if let DataType::Struct(src_kv) = src_entry.data_type()
-                && let [sk, sv] = src_kv.as_ref()
-                && sk.data_type().is_null()
-                && sv.data_type().is_null()
-                && !arr.as_map().entries().is_empty()
-            {
-                let indices = UInt64Array::from_iter(
-                    (0..arr.len()).map(|i| arr.is_valid(i).then_some(i as u64)),
-                );
-                compacted = datafusion::arrow::compute::take(arr.as_ref(), &indices, None)?;
-                compacted.as_map()
-            } else {
-                arr.as_map()
-            };
-            // Maps are list-of-struct under the hood; recurse into the entries struct.
-            let entries = src.entries();
-            let new_entries_arr = rename_positionally(
-                &(Arc::new(entries.clone()) as ArrayRef),
-                tgt_entry.data_type(),
-                prepare_for_cast,
-            )?;
-            let new_entries_struct = new_entries_arr
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "spark_struct_rename: map entries must be Struct".to_string(),
-                    )
-                })?;
-            let new_entry_field = Arc::new(
-                tgt_entry
-                    .as_ref()
-                    .clone()
-                    .with_data_type(new_entries_struct.data_type().clone()),
-            );
-            let renamed = datafusion::arrow::array::MapArray::try_new(
-                new_entry_field,
-                src.offsets().clone(),
-                new_entries_struct.clone(),
-                src.nulls().cloned(),
-                *tgt_sorted,
-            )?;
-            Ok(Arc::new(renamed))
-        }
-        (DataType::ListView(_), DataType::ListView(tgt_field)) => {
-            rename_list_view::<i32>(arr, tgt_field, prepare_for_cast)
-        }
-        (DataType::LargeListView(_), DataType::LargeListView(tgt_field)) => {
-            rename_list_view::<i64>(arr, tgt_field, prepare_for_cast)
-        }
-        (DataType::Dictionary(src_key, _), DataType::Dictionary(tgt_key, tgt_val)) => {
-            if src_key != tgt_key {
-                return exec_err!(
-                    "spark_struct_rename: dictionary key type mismatch: {src_key} vs {tgt_key}"
-                );
-            }
-            macro_rules! rename_dict {
-                ($k:ty) => {{
-                    let src = arr
-                        .as_any()
-                        .downcast_ref::<DictionaryArray<$k>>()
-                        .ok_or_else(|| {
-                            datafusion_common::DataFusionError::Internal(
-                                "spark_struct_rename: expected DictionaryArray".to_string(),
-                            )
-                        })?;
-                    if prepare_for_cast {
-                        let occ = src.occupancy();
-                        let used = occ.count_set_bits();
-                        if used < src.values().len() {
-                            type KeyNative =
-                                <$k as datafusion::arrow::datatypes::ArrowPrimitiveType>::Native;
-                            let mut keep_indices = Vec::with_capacity(used);
-                            let mut remap = vec![KeyNative::default(); src.values().len()];
-                            for old_idx in occ.set_indices() {
-                                let new_idx = keep_indices.len();
-                                if let Some(slot) = remap.get_mut(old_idx) {
-                                    *slot = KeyNative::usize_as(new_idx);
-                                }
-                                keep_indices.push(old_idx as u64);
-                            }
-                            let compacted_values = datafusion::arrow::compute::take(
-                                src.values().as_ref(),
-                                &UInt64Array::from(keep_indices),
-                                None,
-                            )?;
-                            let new_keys = src
-                                .keys()
-                                .unary(|k| remap.get(k.as_usize()).copied().unwrap_or_default());
-                            let new_values =
-                                rename_positionally(&compacted_values, tgt_val, prepare_for_cast)?;
-                            return Ok(Arc::new(DictionaryArray::<$k>::try_new(
-                                new_keys, new_values,
-                            )?) as ArrayRef);
-                        }
-                    }
-                    let new_values = rename_positionally(src.values(), tgt_val, prepare_for_cast)?;
-                    Ok(Arc::new(DictionaryArray::<$k>::try_new(
-                        src.keys().clone(),
-                        new_values,
-                    )?) as ArrayRef)
-                }};
-            }
-            downcast_integer! {
-                src_key.as_ref() => (rename_dict),
-                other => exec_err!("spark_struct_rename: unsupported dictionary key type: {other}")
-            }
-        }
-        (DataType::Dictionary(_, _), target_type) => {
-            let unpacked = unpack_encoded_array(arr)?;
-            rename_positionally(&unpacked, target_type, prepare_for_cast)
-        }
-        (DataType::RunEndEncoded(src_re, _), DataType::RunEndEncoded(tgt_re, tgt_val)) => {
-            if src_re.data_type() != tgt_re.data_type() {
-                return exec_err!(
-                    "spark_struct_rename: run_ends type mismatch: {} vs {}",
-                    src_re.data_type(),
-                    tgt_re.data_type()
-                );
-            }
-            match src_re.data_type() {
-                DataType::Int16 => {
-                    rename_run_array::<Int16Type>(arr, tgt_re, tgt_val, prepare_for_cast)
+            if src == dst {
+                if prepare_for_cast && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
+                {
+                    return Ok(Some(mask_inactive_slots(child, active)?));
                 }
-                DataType::Int32 => {
-                    rename_run_array::<Int32Type>(arr, tgt_re, tgt_val, prepare_for_cast)
-                }
-                DataType::Int64 => {
-                    rename_run_array::<Int64Type>(arr, tgt_re, tgt_val, prepare_for_cast)
-                }
-                other => exec_err!("spark_struct_rename: unsupported run_ends type: {other}"),
+                return Ok(Some(Arc::clone(child)));
             }
-        }
-        (DataType::RunEndEncoded(_, _), target_type) => {
-            let unpacked = unpack_encoded_array(arr)?;
-            rename_positionally(&unpacked, target_type, prepare_for_cast)
-        }
-        (source_type, target_type) if source_type == target_type => Ok(Arc::clone(arr)),
-        (DataType::Null, target_type) => {
-            if arr.is_empty() {
-                Ok(new_empty_array(target_type))
-            } else {
-                Ok(new_null_array(target_type, arr.len()))
+            if is_compatible_string_or_binary_storage(src, dst) {
+                let input = if prepare_for_cast
+                    && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
+                {
+                    mask_inactive_slots(child, active)?
+                } else {
+                    Arc::clone(child)
+                };
+                return Ok(Some(cast_with_options(&input, dst, &STRICT_CAST_OPTIONS)?));
             }
-        }
-        (source_type, target_type)
-            if is_compatible_string_or_binary_storage(source_type, target_type) =>
-        {
-            const STRICT_CAST_OPTIONS: CastOptions<'static> = CastOptions {
-                safe: false,
-                format_options: FormatOptions::new(),
-            };
-            Ok(cast_with_options(arr, target_type, &STRICT_CAST_OPTIONS)?)
-        }
-        (source_type, target_type) => {
-            exec_err!("spark_struct_rename: leaf type mismatch: {source_type} vs {target_type}")
-        }
-    }
-}
-
-fn rename_run_array<K: RunEndIndexType>(
-    arr: &ArrayRef,
-    tgt_run_ends: &FieldRef,
-    tgt_val: &FieldRef,
-    prepare_for_cast: bool,
-) -> Result<ArrayRef> {
-    let src = arr.as_any().downcast_ref::<RunArray<K>>().ok_or_else(|| {
-        datafusion_common::DataFusionError::Internal(
-            "spark_struct_rename: expected RunArray".to_string(),
-        )
-    })?;
-    let new_values =
-        rename_positionally(&src.values_slice(), tgt_val.data_type(), prepare_for_cast)?;
-    let run_ends = PrimitiveArray::<K>::from_iter_values(src.run_ends().sliced_values());
-    let new_run = RunArray::<K>::try_new(&run_ends, new_values.as_ref())?;
-    let desired_val = Arc::new(
-        tgt_val
-            .as_ref()
-            .clone()
-            .with_data_type(new_values.data_type().clone()),
-    );
-    let desired_dt = DataType::RunEndEncoded(Arc::clone(tgt_run_ends), desired_val);
-    if new_run.data_type() == &desired_dt {
-        Ok(Arc::new(new_run))
-    } else {
-        let data = new_run
-            .into_data()
-            .into_builder()
-            .data_type(desired_dt)
-            .build()?;
-        Ok(make_array(data))
-    }
-}
-
-fn rename_list<O: OffsetSizeTrait>(
-    arr: &ArrayRef,
-    src_field: &FieldRef,
-    tgt_field: &FieldRef,
-    prepare_for_cast: bool,
-) -> Result<ArrayRef> {
-    let compacted;
-    let src = if src_field.data_type().is_null()
-        && !tgt_field.is_nullable()
-        && !arr.as_list::<O>().values().is_empty()
-    {
-        let indices =
-            UInt64Array::from_iter((0..arr.len()).map(|i| arr.is_valid(i).then_some(i as u64)));
-        compacted = datafusion::arrow::compute::take(arr.as_ref(), &indices, None)?;
-        compacted.as_list::<O>()
-    } else {
-        arr.as_list::<O>()
-    };
-    let new_values = rename_positionally(src.values(), tgt_field.data_type(), prepare_for_cast)?;
-    let new_field = Arc::new(
-        tgt_field
-            .as_ref()
-            .clone()
-            .with_data_type(new_values.data_type().clone()),
-    );
-    let renamed = datafusion::arrow::array::GenericListArray::<O>::try_new(
-        new_field,
-        src.offsets().clone(),
-        new_values,
-        src.nulls().cloned(),
-    )?;
-    Ok(Arc::new(renamed))
-}
-
-fn rename_list_view<O: OffsetSizeTrait>(
-    arr: &ArrayRef,
-    tgt_field: &FieldRef,
-    prepare_for_cast: bool,
-) -> Result<ArrayRef> {
-    let src = arr.as_list_view::<O>();
-    let (offsets, sizes, values) = if prepare_for_cast {
-        let mut new_offsets = Vec::with_capacity(src.len());
-        let mut new_sizes = Vec::with_capacity(src.len());
-        let mut gather_indices = Vec::new();
-        let values_len = src.values().len();
-        for i in 0..src.len() {
-            if src.is_valid(i) {
-                let off = src.value_offset(i).as_usize();
-                let sz = src.value_size(i).as_usize();
-                let cur = O::from_usize(gather_indices.len()).ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "spark_struct_rename: ListView compacted offset overflow".to_string(),
-                    )
-                })?;
-                new_offsets.push(cur);
-                new_sizes.push(src.value_size(i));
-                let end = off.saturating_add(sz).min(values_len);
-                gather_indices.extend((off..end).map(|j| j as u64));
-            } else {
-                new_offsets.push(O::zero());
-                new_sizes.push(O::zero());
-            }
-        }
-        let compacted_values = datafusion::arrow::compute::take(
-            src.values().as_ref(),
-            &UInt64Array::from(gather_indices),
-            None,
-        )?;
-        (
-            ScalarBuffer::from(new_offsets),
-            ScalarBuffer::from(new_sizes),
-            compacted_values,
-        )
-    } else {
-        (
-            src.offsets().clone(),
-            src.sizes().clone(),
-            Arc::clone(src.values()),
-        )
-    };
-    let new_values = rename_positionally(&values, tgt_field.data_type(), prepare_for_cast)?;
-    let new_field = Arc::new(
-        tgt_field
-            .as_ref()
-            .clone()
-            .with_data_type(new_values.data_type().clone()),
-    );
-    let renamed = GenericListViewArray::<O>::try_new(
-        new_field,
-        offsets,
-        sizes,
-        new_values,
-        src.nulls().cloned(),
-    )?;
-    Ok(Arc::new(renamed))
-}
-
-fn has_hidden_children(arr: &ArrayRef) -> bool {
-    fn uses_all_values<O: OffsetSizeTrait>(offsets: &OffsetBuffer<O>, len: usize) -> bool {
-        offsets.first().as_usize() == 0 && offsets.last().as_usize() == len
-    }
-
-    if arr.null_count() > 0 && arr.data_type().is_nested() {
-        return true;
-    }
-    match arr.data_type() {
-        DataType::List(_) => {
-            let list = arr.as_list::<i32>();
-            !uses_all_values(list.offsets(), list.values().len())
-        }
-        DataType::LargeList(_) => {
-            let list = arr.as_list::<i64>();
-            !uses_all_values(list.offsets(), list.values().len())
-        }
-        DataType::Map(_, _) => {
-            let map = arr.as_map();
-            !uses_all_values(map.offsets(), map.entries().len())
-        }
-        _ => false,
-    }
+            exec_err!("spark_struct_rename: leaf type mismatch: {src} vs {dst}")
+        },
+    )
 }
 
 fn data_type_contains_struct(dt: &DataType) -> bool {
@@ -625,6 +288,9 @@ fn all_nested_structs_native_castable_inner(
             allow_reorder_by_name,
             inside_nested,
         );
+    }
+    if matches!(from, DataType::RunEndEncoded(..)) {
+        return false;
     }
     match (
         unwrap_dictionary_and_ree(from),
@@ -844,23 +510,8 @@ fn build_rename_target_type_with_mode(
                 true,
             ),
         ),
-        (DataType::RunEndEncoded(_, src_val), orig_tgt, uniq_tgt)
-            if data_type_contains_struct(orig_tgt) =>
-        {
+        (DataType::RunEndEncoded(_, src_val), orig_tgt, uniq_tgt) => {
             build_rename_target_type_with_mode(src_val.data_type(), orig_tgt, uniq_tgt, mode)
-        }
-        (DataType::RunEndEncoded(re, src_val), orig_tgt, uniq_tgt) => {
-            DataType::RunEndEncoded(
-                Arc::clone(re),
-                Arc::new(src_val.as_ref().clone().with_data_type(
-                    build_rename_target_type_with_mode(
-                        src_val.data_type(),
-                        orig_tgt,
-                        uniq_tgt,
-                        mode,
-                    ),
-                )),
-            )
         }
         (src, DataType::Dictionary(_, orig_tgt_val), DataType::Dictionary(_, uniq_tgt_val))
             if mode == StructCastMode::Coercion =>
@@ -1114,17 +765,6 @@ pub fn can_cast_struct_for_coercion(from: &DataType, to: &DataType) -> bool {
     can_cast_types(&renamed_type, &unique_to)
 }
 
-/// Rewrites nested container field metadata and nullability of a [`ScalarValue`] in-place at
-/// compile time when `scalar.data_type()` and `target_type` have compatible physical storage.
-pub fn retype_scalar_nested_fields(
-    scalar: &ScalarValue,
-    target_type: &DataType,
-) -> Result<ScalarValue> {
-    let arr = scalar.to_array_of_size(1)?;
-    let renamed = rename_positionally(&arr, target_type, false)?;
-    scalar_from_array(&renamed, 0)
-}
-
 /// Unpacks any top-level or nested `Dictionary` or `RunEndEncoded` containers in `from` that wrap
 /// a `Struct` (or container of `Struct`) where `to` has an unencoded target type, preserving all
 /// struct field names and counts from `from` so a subsequent name-based `Expr::Cast` (including
@@ -1163,7 +803,10 @@ fn unpacked_source_struct_type_for_target(from: &DataType, to: &DataType) -> (Da
                 .with_nullable(nullable),
         )
     };
-    if is_encoded_to_unencoded_struct_cast(from, to) {
+    if is_encoded_to_unencoded_struct_cast(from, to)
+        || (matches!(from, DataType::RunEndEncoded(..))
+            && !matches!(to, DataType::RunEndEncoded(..)))
+    {
         let leaf = unwrap_dictionary_and_ree(from);
         let (inner, _) = unpacked_source_struct_type_for_target(leaf, to);
         return (inner, true);
@@ -1292,8 +935,12 @@ pub fn cast_struct_for_coercion_to_field(
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::Int32Array;
-    use datafusion::arrow::datatypes::Field;
+    use datafusion::arrow::array::{
+        Array, AsArray, DictionaryArray, FixedSizeListArray, GenericListViewArray, Int32Array,
+        StructArray,
+    };
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::arrow::datatypes::{Field, Fields};
 
     use super::*;
 

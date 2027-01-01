@@ -42,7 +42,7 @@ use sail_common_datafusion::array::timestamp_shift::{
     TimestampShiftDirection, cast_date_to_timestamp_masked,
     cast_timestamp_array_tz_and_unit_masked, shift_timestamp_array_ticks_masked,
 };
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{logical_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::contains_time_precision_metadata;
 use sail_common_datafusion::time_truncate::truncate_array_time_to_field;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
@@ -344,7 +344,10 @@ impl ScalarUDFImpl for ConvertTz {
         // (`Cast.nullable`, since TIMESTAMP and TIMESTAMP_NTZ cast to each other with `canUpCast`),
         // so it folds `IS NULL` of the NULL result to false.
         let nullable = self.mode == ConvertTzMode::TryCast
-            || args.arg_fields.iter().any(|field| field.is_nullable());
+            || args
+                .arg_fields
+                .iter()
+                .any(|field| field.is_nullable() || logical_values_nullable(field.data_type()));
         if let Some(tf) = &self.target_field {
             let [_, _, _] = args.arg_fields else {
                 return plan_err!("`convert_tz` takes 3 arguments: from, to, timestamp");
@@ -656,6 +659,7 @@ impl ConvertTz {
                 WalkConfig {
                     cast_options: &cast_options,
                     mask_inactive: true,
+                    compact_inactive_buffers: false,
                     try_cast_bubble_up: is_try,
                     struct_matching: StructMatchMode::ByNameOrAlignedPositional,
                 },

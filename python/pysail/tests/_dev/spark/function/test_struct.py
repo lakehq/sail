@@ -501,3 +501,267 @@ def test_dictionary_struct_null_key_hidden_children_cast(spark, tmp_path):
         .collect()
     )
     assert [tuple(r) for r in dup_rows] == [(0, "[{42, 7}, null]"), (1, "[]")]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers single-pass nested nullability preservation across map_concat, depth > 6 nesting, and linear aggregate folding",
+)
+def test_nested_nullability_preservation_map_concat_and_deep_nesting(spark):
+    # map_concat combining constant-folded maps and dynamic nullable nested maps.
+    map_rows = (
+        spark.range(2)
+        .selectExpr(
+            "id",
+            "CAST(map_concat(map('a', 1), map('b', CASE WHEN id = 0 THEN 2 END)) AS STRING) AS m1",
+            "CAST(map_concat("
+            "map('a', named_struct('x', CASE WHEN true THEN 1 ELSE NULL END)), "
+            "map('b', named_struct('x', CASE WHEN id = 0 THEN 2 END))"
+            ") AS STRING) AS m2",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [tuple(r) for r in map_rows] == [
+        (0, "{a -> 1, b -> 2}", "{a -> {1}, b -> {2}}"),
+        (1, "{a -> 1, b -> null}", "{a -> {1}, b -> {null}}"),
+    ]
+
+    # 8-level deep constant-folded vs dynamic nested structs (depth > 6).
+    const_leaf = "CASE WHEN true THEN 1 ELSE NULL END"
+    dyn_leaf = "CASE WHEN id = 0 THEN 1 END"
+    const_deep = const_leaf
+    dyn_deep = dyn_leaf
+    for level in range(8):
+        const_deep = f"named_struct('l{level}', {const_deep})"
+        dyn_deep = f"named_struct('l{level}', {dyn_deep})"
+
+    deep_rows = (
+        spark.range(2)
+        .selectExpr(
+            "id",
+            f"CASE WHEN id = 0 THEN {const_deep} ELSE {dyn_deep} END AS c",
+            f"{const_deep} = {dyn_deep} AS eq",
+            f"{dyn_deep} IN ({const_deep}) AS in_match",
+            f"size(array_intersect(array({const_deep}), array({dyn_deep}))) AS inter_sz",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert deep_rows[0].eq is True
+    assert deep_rows[0].in_match is True
+    assert deep_rows[0].inter_sz == 1
+    assert deep_rows[1].eq is False
+    assert deep_rows[1].in_match is False
+    assert deep_rows[1].inter_sz == 0
+
+    # INTERSECT, VALUES, Window, IF, and HigherOrderFunction (lambda) with nested nullability preservation.
+    intersect_rows = spark.sql(f"SELECT {const_deep} AS s INTERSECT SELECT {dyn_deep} AS s FROM RANGE(2)").collect()
+    assert len(intersect_rows) == 1
+
+    extra_rows = (
+        spark.range(2)
+        .selectExpr(
+            "id",
+            "IF(id = 0, named_struct('a', CASE WHEN true THEN 1 ELSE NULL END), named_struct('a', CASE WHEN id = 1 THEN 2 END)).a AS if_a",
+            "first_value(named_struct('a', CASE WHEN true THEN 1 ELSE NULL END)) OVER (ORDER BY id).a AS win_a",
+            "transform(array(0, 1), x -> IF(x = 0, named_struct('a', CASE WHEN true THEN 1 ELSE NULL END), named_struct('a', CASE WHEN x = 9 THEN 2 END)).a) AS lam_a",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [tuple(r) for r in extra_rows] == [(0, 1, 1, [1, None]), (1, 2, 1, [1, None])]
+
+    values_rows = spark.sql(
+        "SELECT s.a FROM VALUES (named_struct('a', CASE WHEN true THEN 1 ELSE NULL END)), (named_struct('a', CAST(NULL AS INT))) AS t(s)"
+    ).collect()
+    assert [tuple(r) for r in values_rows] == [(1,), (None,)]
+
+    # Linear aggregate folding still applies on flat plans and coexists with nested aggregates.
+    explain_linear = "\n".join(
+        r[0] for r in spark.sql("EXPLAIN SELECT SUM(id + 1L), SUM(id + 2L) FROM RANGE(5)").collect()
+    )
+    assert "count(range.id)" in explain_linear.lower() or "count(" in explain_linear.lower(), explain_linear
+    linear_res = spark.sql("SELECT SUM(id + 1L), SUM(id + 2L) FROM RANGE(5)").collect()
+    assert [tuple(r) for r in linear_res] == [(15, 20)]
+
+    mixed_agg = spark.sql(
+        "SELECT SUM(id + 1L), SUM(id + 2L), "
+        "size(collect_list(named_struct('a', CASE WHEN true THEN 1 ELSE NULL END))) "
+        "FROM RANGE(3)"
+    ).collect()
+    assert [tuple(r) for r in mixed_agg] == [(6, 9, 3)]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Struct<Union> (Sparse/Dense), nullable Struct<RunEndEncoded>, MapArray all-valid null buffer compaction, and Dictionary unreferenced nested nulls",
+)
+def test_struct_union_ree_map_null_buffer_and_dict_unreferenced_nested_cast(spark, tmp_path):
+    from pyspark.sql.types import IntegerType
+
+    # 1. Sparse & Dense Struct<Union> positional rename via UNION (different struct field names).
+    sparse_u = pa.UnionArray.from_sparse(
+        pa.array([0, 1], type=pa.int8()),
+        [
+            pa.array([10, None], type=pa.int32()),
+            pa.array([None, "hi"], type=pa.string()),
+        ],
+        field_names=["a", "b"],
+    )
+    dense_u = pa.UnionArray.from_dense(
+        pa.array([0, 1], type=pa.int8()),
+        pa.array([0, 0], type=pa.int32()),
+        [
+            pa.array([20, None], type=pa.int32()),
+            pa.array(["yo"], type=pa.string()),
+        ],
+        field_names=["a", "b"],
+    )
+    s_sparse_l = pa.StructArray.from_arrays(
+        [sparse_u],
+        fields=[pa.field("u", sparse_u.type, nullable=True)],
+        mask=pa.array([False, True], type=pa.bool_()),
+    )
+    s_sparse_r = pa.StructArray.from_arrays(
+        [sparse_u],
+        fields=[pa.field("u_renamed", sparse_u.type, nullable=True)],
+    )
+    s_dense_l = pa.StructArray.from_arrays(
+        [dense_u],
+        fields=[pa.field("u", dense_u.type, nullable=True)],
+        mask=pa.array([False, True], type=pa.bool_()),
+    )
+    s_dense_r = pa.StructArray.from_arrays(
+        [dense_u],
+        fields=[pa.field("u_renamed", dense_u.type, nullable=True)],
+    )
+    u_l_path = tmp_path / "struct_union_l.arrow"
+    u_r_path = tmp_path / "struct_union_r.arrow"
+    for path, sp, dn in ((u_l_path, s_sparse_l, s_dense_l), (u_r_path, s_sparse_r, s_dense_r)):
+        tbl = pa.table({"id": pa.array([0, 1], type=pa.int32()), "sp": sp, "dn": dn})
+        with pa.ipc.new_file(str(path), tbl.schema) as writer:
+            writer.write_table(tbl)
+
+    u_out_dir = tmp_path / "struct_union_out"
+    (
+        spark.read.format("arrow")
+        .load(str(u_l_path))
+        .unionAll(spark.read.format("arrow").load(str(u_r_path)))
+        .orderBy("id")
+        .coalesce(1)
+        .write.format("arrow")
+        .save(str(u_out_dir))
+    )
+    u_files = sorted(u_out_dir.glob("*.arrow"))
+    assert len(u_files) >= 1
+    u_tables = []
+    for f in u_files:
+        with pa.ipc.open_file(str(f)) as reader:
+            u_tables.append(reader.read_all())
+    u_tbl = pa.concat_tables(u_tables)
+    assert u_tbl.num_rows == 4
+    assert u_tbl.column("sp").null_count == 1
+    assert u_tbl.column("dn").null_count == 1
+
+    # 2. Nullable Struct<RunEndEncoded> with hidden NULL run tightened via df.to(...)
+    #    and Dictionary<Int32, Struct<a: nullable>> with unreferenced NULL value (values.len() < len).
+    ree_col = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], type=pa.int32()),
+        pa.array([42, None], type=pa.int32()),
+    )
+    struct_ree = pa.StructArray.from_arrays(
+        [ree_col],
+        fields=[pa.field("r", ree_col.type, nullable=True)],
+        mask=pa.array([False, True], type=pa.bool_()),
+    )
+    dict_struct_vals = pa.StructArray.from_arrays(
+        [pa.array([7, None], type=pa.int32())],
+        fields=[pa.field("a", pa.int32(), nullable=True)],
+    )
+    # 3 rows referencing only index 0 (values.len() == 2 < len == 3); index 1 has NULL a.
+    dict_unreferenced = pa.DictionaryArray.from_arrays(
+        pa.array([0, 0, 0], type=pa.int32()),
+        dict_struct_vals,
+    )
+    sr_path = tmp_path / "struct_ree.arrow"
+    sr_tbl = pa.table({"id": pa.array([0, 1], type=pa.int32()), "sr": struct_ree})
+    with pa.ipc.new_file(str(sr_path), sr_tbl.schema) as writer:
+        writer.write_table(sr_tbl)
+
+    du_path = tmp_path / "dict_unreferenced.arrow"
+    du_tbl = pa.table({"id": pa.array([0, 1, 2], type=pa.int32()), "d": dict_unreferenced})
+    with pa.ipc.new_file(str(du_path), du_tbl.schema) as writer:
+        writer.write_table(du_tbl)
+
+    sr_schema = StructType(
+        [
+            StructField("id", IntegerType(), False),
+            StructField("sr", StructType([StructField("r", IntegerType(), False)]), True),
+        ]
+    )
+    assert spark.read.format("arrow").load(str(sr_path)).to(sr_schema).orderBy("id").collect() == [
+        Row(id=0, sr=Row(r=42)),
+        Row(id=1, sr=None),
+    ]
+    assert (
+        spark.read.format("arrow")
+        .load(str(sr_path))
+        .selectExpr("id", "CAST(sr AS STRUCT<r: INT>).r AS r", "CAST(sr AS STRUCT<x: INT>).x AS x")
+        .orderBy("id")
+        .collect()
+    ) == [Row(id=0, r=42, x=42), Row(id=1, r=None, x=None)]
+
+    du_schema = StructType(
+        [
+            StructField("id", IntegerType(), False),
+            StructField("d", StructType([StructField("a", IntegerType(), False)]), True),
+        ]
+    )
+    assert spark.read.format("arrow").load(str(du_path)).to(du_schema).orderBy("id").collect() == [
+        Row(id=0, d=Row(a=7)),
+        Row(id=1, d=Row(a=7)),
+        Row(id=2, d=Row(a=7)),
+    ]
+
+    # 3. MapArray with explicit all-valid NullBuffer on entries undergoing TRY_CAST overflow compaction.
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    map_ty = pa.map_(
+        pa.field("key", pa.timestamp("us", tz=None), nullable=False),
+        pa.field("value", pa.int32(), nullable=True),
+    )
+    ok_us = 1_700_000_000_000_000
+    overflow_us = -(2**63)  # overflows when subtracting +05:30 offset in local->UTC shift
+    entries_with_valid_nullbuf = pa.StructArray.from_arrays(
+        [
+            pa.array([ok_us, overflow_us, ok_us + 1_000_000], type=pa.timestamp("us", tz=None)),
+            pa.array([10, 20, 30], type=pa.int32()),
+        ],
+        fields=[map_ty.key_field, map_ty.item_field],
+        mask=pa.array([False, False, False], type=pa.bool_()),
+    )
+    assert entries_with_valid_nullbuf.buffers()[0] is not None
+    assert entries_with_valid_nullbuf.null_count == 0
+    m_arr = pa.MapArray.from_buffers(
+        map_ty,
+        3,
+        [None, pa.array([0, 1, 2, 3], type=pa.int32()).buffers()[1]],
+        children=[entries_with_valid_nullbuf],
+    )
+    m_path = tmp_path / "map_entries_nullbuf.arrow"
+    m_tbl = pa.table({"id": pa.array([0, 1, 2], type=pa.int32()), "m": m_arr})
+    with pa.ipc.new_file(str(m_path), m_tbl.schema) as writer:
+        writer.write_table(m_tbl)
+
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "+05:30")
+        m_rows = (
+            spark.read.format("arrow")
+            .load(str(m_path))
+            .selectExpr("id", "TRY_CAST(m AS MAP<TIMESTAMP, INT>) IS NULL AS is_null")
+            .orderBy("id")
+            .collect()
+        )
+        assert [tuple(r) for r in m_rows] == [(0, False), (1, True), (2, False)]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

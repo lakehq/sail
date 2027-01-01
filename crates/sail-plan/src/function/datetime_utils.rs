@@ -49,61 +49,74 @@ pub(crate) fn session_timestamp_interval_arithmetic(
 ) -> Option<expr::Expr> {
     let left_leaf = unwrap_dictionary_and_ree(left_type);
     let right_leaf = unwrap_dictionary_and_ree(right_type);
-    let (timestamp, ts_raw_type, label, interval, iv_raw_type, iv_leaf) =
+    let (timestamp, ts_raw_type, ts_unit, label, interval, iv_raw_type, iv_leaf) =
         match (op, left_leaf, right_leaf) {
-            (Operator::Plus | Operator::Minus, DataType::Timestamp(_, Some(label)), _)
+            (Operator::Plus | Operator::Minus, DataType::Timestamp(unit, Some(label)), _)
                 if is_interval(right_leaf) =>
             {
-                (left, left_type, label, right, right_type, right_leaf)
+                (left, left_type, *unit, label, right, right_type, right_leaf)
             }
-            (Operator::Plus, _, DataType::Timestamp(_, Some(label))) if is_interval(left_leaf) => {
-                (right, right_type, label, left, left_type, left_leaf)
+            (Operator::Plus, _, DataType::Timestamp(unit, Some(label)))
+                if is_interval(left_leaf) =>
+            {
+                (right, right_type, *unit, label, left, left_type, left_leaf)
             }
             _ => return None,
         };
     let has_encoded = left_type != left_leaf || right_type != right_leaf;
     // Without DST changes, days are 24 hours, and months agree in the same time zone.
-    if !has_encoded
-        && matches!(
-            unwrap_dictionary_and_ree(ts_raw_type),
-            DataType::Timestamp(TimeUnit::Microsecond, Some(_))
-        )
-        && has_constant_offset(session_timezone)
+    if has_constant_offset(session_timezone)
         && (matches!(iv_leaf, DataType::Duration(_)) || label == session_timezone)
     {
-        return None;
+        if !has_encoded {
+            return None;
+        }
+        let ts_leaf = DataType::Timestamp(ts_unit, Some(Arc::clone(label)));
+        let ts_expr = if ts_raw_type == &ts_leaf {
+            timestamp.clone()
+        } else {
+            cast(timestamp.clone(), ts_leaf)
+        };
+        let iv_expr = if iv_raw_type == iv_leaf {
+            interval.clone()
+        } else {
+            cast(interval.clone(), iv_leaf.clone())
+        };
+        return Some(if op == Operator::Minus {
+            ts_expr - iv_expr
+        } else {
+            ts_expr + iv_expr
+        });
     }
     let session_label =
         sail_common_datafusion::utils::datetime::arrow_timezone_label(session_timezone);
-    let target_ts = DataType::Timestamp(
-        TimeUnit::Microsecond,
-        Some(Arc::from(session_label.as_ref())),
+    let interval_expr = if iv_raw_type == iv_leaf {
+        interval.clone()
+    } else {
+        cast(interval.clone(), iv_leaf.clone())
+    };
+    let use_arrow_direct = has_constant_offset(session_timezone)
+        && (matches!(iv_leaf, DataType::Duration(_))
+            || session_label.as_ref() == session_timezone.as_ref());
+    // A day-time interval shorter than a day only adds to the instant.
+    let is_short_duration = matches!(
+        &interval_expr,
+        expr::Expr::Literal(ScalarValue::DurationMicrosecond(Some(micros)), _)
+            if micros.unsigned_abs() < 86_400_000_000
     );
+    let target_unit = if use_arrow_direct || is_short_duration {
+        ts_unit
+    } else {
+        TimeUnit::Microsecond
+    };
+    let target_ts = DataType::Timestamp(target_unit, Some(Arc::from(session_label.as_ref())));
     // The result is labelled with the session time zone, which functions such as `hour` read it in.
     let timestamp = if ts_raw_type == &target_ts {
         timestamp.clone()
     } else {
         cast(timestamp.clone(), target_ts)
     };
-    let interval_expr = if iv_raw_type == iv_leaf {
-        interval.clone()
-    } else {
-        cast(interval.clone(), iv_leaf.clone())
-    };
-    if has_constant_offset(session_timezone)
-        && (matches!(iv_leaf, DataType::Duration(_))
-            || session_label.as_ref() == session_timezone.as_ref())
-    {
-        return Some(if op == Operator::Minus {
-            timestamp - interval_expr
-        } else {
-            timestamp + interval_expr
-        });
-    }
-    // A day-time interval shorter than a day only adds to the instant.
-    if let expr::Expr::Literal(ScalarValue::DurationMicrosecond(Some(micros)), _) = &interval_expr
-        && micros.unsigned_abs() < 86_400_000_000
-    {
+    if use_arrow_direct || is_short_duration {
         return Some(if op == Operator::Minus {
             timestamp - interval_expr
         } else {
@@ -148,20 +161,25 @@ pub(crate) fn session_timestamp_subtraction(
     let left_leaf = unwrap_dictionary_and_ree(left_type);
     let right_leaf = unwrap_dictionary_and_ree(right_type);
     match (left_leaf, right_leaf) {
-        (DataType::Timestamp(lu, Some(_)), DataType::Timestamp(ru, Some(_))) => {
+        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, Some(_))) => {
             if !has_constant_offset(session_timezone) {
                 let timestamp_ntz = DataType::Timestamp(TimeUnit::Microsecond, None);
                 Some(
                     session_wall_clock(left.clone(), &timestamp_ntz, session_timezone)
                         - session_wall_clock(right.clone(), &timestamp_ntz, session_timezone),
                 )
-            } else if left_type != left_leaf
-                || right_type != right_leaf
-                || *lu != TimeUnit::Microsecond
-                || *ru != TimeUnit::Microsecond
-            {
-                let utc_micros = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
-                Some(cast(left.clone(), utc_micros.clone()) - cast(right.clone(), utc_micros))
+            } else if left_type != left_leaf || right_type != right_leaf {
+                let lhs = if left_type == left_leaf {
+                    left.clone()
+                } else {
+                    cast(left.clone(), left_leaf.clone())
+                };
+                let rhs = if right_type == right_leaf {
+                    right.clone()
+                } else {
+                    cast(right.clone(), right_leaf.clone())
+                };
+                Some(lhs - rhs)
             } else {
                 None
             }

@@ -1146,8 +1146,10 @@ fn convert_tz(
 //  it to Utf8 (for example, ARRAY). Spark's VariantType remains a supported atomic type.
 fn validate_convert_timezone_zone(expr: &Expr, schema: &DFSchemaRef) -> PlanResult<()> {
     let field = expr.to_field(schema)?.1;
-    if !can_cast_types(field.data_type(), &DataType::Utf8)
-        && !is_variant_storage_field(field.as_ref())
+    if !can_cast_types(
+        unwrap_dictionary_and_ree(field.data_type()),
+        &DataType::Utf8,
+    ) && !is_variant_storage_field(field.as_ref())
     {
         return Err(PlanError::invalid(format!(
             "convert_timezone time zone arguments must be castable to string, got {}",
@@ -1164,12 +1166,13 @@ fn ntz_timestamp_and_unit(
     schema: &DFSchemaRef,
     ansi_mode: bool,
 ) -> PlanResult<(Expr, TimeUnit)> {
-    match ts.get_type(schema)? {
+    let raw_type = ts.get_type(schema)?;
+    match unwrap_dictionary_and_ree(&raw_type) {
         DataType::Timestamp(_, Some(_)) => Ok((
             cast_timestamp_ltz_to_ntz(ts, timezone, false),
             TimeUnit::Microsecond,
         )),
-        DataType::Timestamp(unit, None) => Ok((ts, unit)),
+        DataType::Timestamp(unit, None) => Ok((ts, *unit)),
         DataType::Null => {
             let unit = TimeUnit::Microsecond;
             Ok((cast(ts, DataType::Timestamp(unit, None)), unit))
@@ -1183,8 +1186,8 @@ fn ntz_timestamp_and_unit(
             let ts = ScalarUDF::from(Timestamp::try_new(None, ansi_mode, false)?).call(vec![ts]);
             Ok((ts, unit))
         }
-        x => Err(PlanError::invalid(format!(
-            "invalid NTZ timestamp type: {x:?}"
+        _ => Err(PlanError::invalid(format!(
+            "invalid NTZ timestamp type: {raw_type:?}"
         ))),
     }
 }
@@ -1243,11 +1246,12 @@ fn utc_ntz_timestamp_and_unit(
     session_label: &Arc<str>,
     ansi_mode: bool,
 ) -> PlanResult<(Expr, TimeUnit)> {
-    let (ts, unit) = match ts.get_type(schema)? {
-        DataType::Timestamp(unit, Some(_)) => (ts, unit),
+    let raw_type = ts.get_type(schema)?;
+    let (ts, unit) = match unwrap_dictionary_and_ree(&raw_type) {
+        DataType::Timestamp(unit, Some(_)) => (ts, *unit),
         DataType::Timestamp(unit, None) => {
-            let ts = cast(ts, DataType::Timestamp(unit, Some(session_label.clone())));
-            (ts, unit)
+            let ts = cast(ts, DataType::Timestamp(*unit, Some(session_label.clone())));
+            (ts, *unit)
         }
         DataType::Date32 | DataType::Date64 => {
             let unit = TimeUnit::Microsecond;
@@ -1264,9 +1268,9 @@ fn utc_ntz_timestamp_and_unit(
             .call(vec![ts]);
             (ts, unit)
         }
-        x => {
+        _ => {
             return Err(PlanError::invalid(format!(
-                "invalid UTC NTZ timestamp type: {x:?}"
+                "invalid UTC NTZ timestamp type: {raw_type:?}"
             )));
         }
     };

@@ -2375,3 +2375,129 @@ def test_arrow_list_view_union_and_encoded_timestamp_functions(spark, tmp_path):
         assert u_utc_tbl.column("u_ts").combine_chunks().field(0).cast(pa.int64()).to_pylist() == [utc_us, utc_us]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers ConvertTz on non-nullable outer RunEndEncoded/Dictionary columns containing NULL runs/values",
+)
+def test_convert_tz_non_nullable_encoded_with_inner_nulls(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    utc_us = 1_710_052_200_000_000  # 2024-03-10 06:30:00 UTC
+
+    dict_ts = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1], type=pa.int32()),
+        pa.array([utc_us, None], type=pa.timestamp("us", tz="UTC")),
+    )
+    ree_ts = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], type=pa.int32()),
+        pa.array([utc_us, None], type=pa.timestamp("us", tz="UTC")),
+    )
+    dict_ntz = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1], type=pa.int32()),
+        pa.array([utc_us, None], type=pa.timestamp("us", tz=None)),
+    )
+    ree_ntz = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], type=pa.int32()),
+        pa.array([utc_us, None], type=pa.timestamp("us", tz=None)),
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("dict_ts", dict_ts.type, nullable=False),
+            pa.field("ree_ts", ree_ts.type, nullable=False),
+            pa.field("dict_ntz", dict_ntz.type, nullable=False),
+            pa.field("ree_ntz", ree_ntz.type, nullable=False),
+        ]
+    )
+    path = tmp_path / "non_nullable_encoded_ts.arrow"
+    tbl = pa.table([pa.array([1, 2], type=pa.int32()), dict_ts, ree_ts, dict_ntz, ree_ntz], schema=schema)
+    with pa.ipc.new_file(str(path), tbl.schema) as writer:
+        writer.write_table(tbl)
+
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        df = spark.read.format("arrow").load(str(path))
+        rows = (
+            df.selectExpr(
+                "id",
+                "CAST(CAST(dict_ts AS TIMESTAMP_NTZ) AS STRING) AS d_ntz",
+                "CAST(CAST(ree_ts AS TIMESTAMP_NTZ) AS STRING) AS r_ntz",
+                "CAST(CAST(dict_ntz AS TIMESTAMP) AS STRING) AS d_ltz",
+                "CAST(CAST(ree_ntz AS TIMESTAMP) AS STRING) AS r_ltz",
+                "CAST(convert_timezone('UTC', 'America/New_York', dict_ntz) AS STRING) AS d_ctz",
+                "CAST(convert_timezone('UTC', 'America/New_York', ree_ntz) AS STRING) AS r_ctz",
+                "CAST(convert_timezone('UTC', 'America/New_York', dict_ts) AS STRING) AS d_ts_ctz",
+                "CAST(convert_timezone('UTC', 'America/New_York', ree_ts) AS STRING) AS r_ts_ctz",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [tuple(r) for r in rows] == [
+            (
+                1,
+                "2024-03-10 01:30:00",
+                "2024-03-10 01:30:00",
+                "2024-03-10 06:30:00",
+                "2024-03-10 06:30:00",
+                "2024-03-10 01:30:00",
+                "2024-03-10 01:30:00",
+                "2024-03-09 20:30:00",
+                "2024-03-09 20:30:00",
+            ),
+            (2, None, None, None, None, None, None, None, None),
+        ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Timestamp(Nanosecond) constant-offset + INTERVAL and subtraction preserving nanosecond precision",
+)
+def test_nanosecond_timestamp_constant_offset_arithmetic_preserves_precision(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    t1_ns = 1_700_000_000_123_456_789
+    t2_ns = 1_700_000_001_123_457_578  # t1_ns + 1_000_000_789 ns
+
+    ts_a = pa.array([t1_ns], type=pa.timestamp("ns", tz="UTC"))
+    ts_b = pa.array([t2_ns], type=pa.timestamp("ns", tz="UTC"))
+    dict_ns = pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), ts_a)
+    ree_ns = pa.RunEndEncodedArray.from_arrays(pa.array([1], type=pa.int32()), ts_b)
+
+    path = tmp_path / "ns_ts.arrow"
+    tbl = pa.table({"a": ts_a, "b": ts_b, "d_a": dict_ns, "r_b": ree_ns})
+    with pa.ipc.new_file(str(path), tbl.schema) as writer:
+        writer.write_table(tbl)
+
+    try:
+        for tz in ("UTC", "+05:30"):
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            out_dir = tmp_path / f"ns_out_{tz.replace('+', 'p').replace(':', '_')}"
+            (
+                spark.read.format("arrow")
+                .load(str(path))
+                .selectExpr(
+                    "a + INTERVAL '1' SECOND AS a_plus_1s",
+                    "b - a AS diff_ns",
+                    "d_a + INTERVAL '1' SECOND AS dict_plus_1s",
+                    "r_b - d_a AS enc_diff_ns",
+                )
+                .coalesce(1)
+                .write.format("arrow")
+                .save(str(out_dir))
+            )
+            out_files = sorted(out_dir.glob("*.arrow"))
+            assert len(out_files) == 1
+            with pa.ipc.open_file(str(out_files[0])) as reader:
+                out_tbl = reader.read_all()
+            assert out_tbl.schema.field("a_plus_1s").type == pa.timestamp("ns", tz="UTC")
+            assert out_tbl.schema.field("diff_ns").type == pa.duration("ns")
+            assert out_tbl.schema.field("dict_plus_1s").type == pa.timestamp("ns", tz="UTC")
+            assert out_tbl.schema.field("enc_diff_ns").type == pa.duration("ns")
+            assert out_tbl.column("a_plus_1s").cast(pa.int64()).to_pylist() == [t1_ns + 1_000_000_000]
+            assert out_tbl.column("diff_ns").cast(pa.int64()).to_pylist() == [t2_ns - t1_ns]
+            assert out_tbl.column("dict_plus_1s").cast(pa.int64()).to_pylist() == [t1_ns + 1_000_000_000]
+            assert out_tbl.column("enc_diff_ns").cast(pa.int64()).to_pylist() == [t2_ns - t1_ns]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
