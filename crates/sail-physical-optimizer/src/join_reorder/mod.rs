@@ -153,7 +153,11 @@ impl PhysicalOptimizerRule for JoinReorder {
 
         // Search and optimize reorderable regions. We traverse bottom-up so nested reorderable
         // regions inside "leaf" plans (as seen by a higher-level region) are also visited.
-        self.find_and_optimize_regions(plan)
+        self.optimize_regions(
+            plan,
+            &InlinedWalks::default(),
+            Self::config_prefers_sort_merge_join(config),
+        )
     }
 
     fn name(&self) -> &str {
@@ -166,18 +170,27 @@ impl PhysicalOptimizerRule for JoinReorder {
 }
 
 impl JoinReorder {
+    /// Mirrors DataFusion's physical planner condition for selecting `SortMergeJoinExec`.
+    fn config_prefers_sort_merge_join(config: &ConfigOptions) -> bool {
+        !config.optimizer.prefer_hash_join
+            && config.execution.target_partitions > 1
+            && config.optimizer.repartition_joins
+    }
+
     /// Recursively searches for reorderable join regions bottom-up.
+    #[cfg(test)]
     fn find_and_optimize_regions(
         &self,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.optimize_regions(plan, &InlinedWalks::default())
+        self.optimize_regions(plan, &InlinedWalks::default(), false)
     }
 
     fn optimize_regions(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         inlined_walks: &InlinedWalks,
+        use_sort_merge_join: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         trace!("find_and_optimize_regions: Processing {}", plan.name());
 
@@ -186,7 +199,9 @@ impl JoinReorder {
         let optimized_children = plan
             .children()
             .into_iter()
-            .map(|child| self.optimize_regions(Arc::clone(child), inlined_walks))
+            .map(|child| {
+                self.optimize_regions(Arc::clone(child), inlined_walks, use_sort_merge_join)
+            })
             .collect::<Result<Vec<_>>>()?;
 
         let plan = if optimized_children.is_empty() {
@@ -198,7 +213,7 @@ impl JoinReorder {
         // Attempt to optimize a reorderable region rooted at this node.
         // Soft fallback: if join reordering fails for any reason, log a warning and return
         // the plan with optimized children.
-        match self.try_optimize_region(Arc::clone(&plan), inlined_walks) {
+        match self.try_optimize_region(Arc::clone(&plan), inlined_walks, use_sort_merge_join) {
             Ok(Some(new_plan)) => Ok(new_plan),
             Ok(None) => Ok(plan),
             Err(e) => {
@@ -219,6 +234,7 @@ impl JoinReorder {
         &self,
         plan: Arc<dyn ExecutionPlan>,
         inlined_walks: &InlinedWalks,
+        use_sort_merge_join: bool,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         // Attempt to build a query graph starting from the current node.
         // The GraphBuilder will traverse downwards to find a complete reorderable region.
@@ -289,8 +305,12 @@ impl JoinReorder {
         );
         trace!("JoinReorder: Optimal DPPlan structure:\n{:#?}", best_plan);
 
+        // Note: `EnforceSorting` and `EnforceDistribution` run after `JoinReorder` in the
+        // physical optimizer pipeline to insert required `SortExec` / `RepartitionExec` nodes.
+        let join_kind = graph_builder.region_join_kind(use_sort_merge_join);
         let mut reconstructor =
-            PlanReconstructor::new(&enumerator.dp_table, &enumerator.query_graph);
+            PlanReconstructor::new(&enumerator.dp_table, &enumerator.query_graph)
+                .with_join_kind(join_kind);
         reconstructor.validate_reconstruction_plan(&best_plan)?;
         // Pre-compute required output columns for each join subtree based on the original
         // region-root output columns. This keeps intermediate join outputs narrow before
@@ -1351,6 +1371,170 @@ mod tests {
             reorder.take_recorded_outcomes().is_empty(),
             "two-relation joins must not be enumerated"
         );
+        Ok(())
+    }
+
+    fn equi_join(
+        kind: builder::EquiJoinKind,
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        l_col: &str,
+        r_col: &str,
+        join_type: JoinType,
+        projection: Option<Vec<usize>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+        let l_idx = left.schema().index_of(l_col)?;
+        let r_idx = right.schema().index_of(r_col)?;
+        let on = vec![(
+            Arc::new(Column::new(l_col, l_idx)) as Arc<dyn PhysicalExpr>,
+            Arc::new(Column::new(r_col, r_idx)) as Arc<dyn PhysicalExpr>,
+        )];
+        match kind {
+            builder::EquiJoinKind::Hash => Ok(Arc::new(HashJoinExec::try_new(
+                left,
+                right,
+                on,
+                None,
+                &join_type,
+                projection,
+                PartitionMode::Auto,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?)),
+            builder::EquiJoinKind::SortMerge => {
+                let mut smj = SortMergeJoinExec::try_new(
+                    left,
+                    right,
+                    on,
+                    None,
+                    join_type,
+                    vec![datafusion::arrow::compute::SortOptions::default()],
+                    NullEquality::NullEqualsNothing,
+                )?;
+                if let Some(proj) = projection {
+                    smj = smj.with_projection(Some(proj))?;
+                }
+                Ok(Arc::new(smj))
+            }
+        }
+    }
+
+    fn count_joins(plan: &Arc<dyn ExecutionPlan>) -> (usize, usize) {
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+        let (mut smj, mut hj) = (0, 0);
+        let mut stack = vec![Arc::clone(plan)];
+        while let Some(node) = stack.pop() {
+            if node.is::<SortMergeJoinExec>() {
+                smj += 1;
+            } else if node.is::<HashJoinExec>() {
+                hj += 1;
+            }
+            stack.extend(node.children().into_iter().cloned());
+        }
+        (smj, hj)
+    }
+
+    #[test]
+    fn test_sort_merge_join_reorder_and_reconstruction_matrix() -> Result<()> {
+        use builder::EquiJoinKind::{Hash, SortMerge};
+
+        // (inner, outer, child_proj, root_proj, prefer_hash_join, target_partitions, expected (smj, hj))
+        let cases = [
+            (
+                SortMerge,
+                SortMerge,
+                None,
+                Some(vec![2, 0]),
+                true,
+                4,
+                (2, 0),
+            ),
+            (
+                SortMerge,
+                SortMerge,
+                None,
+                Some(vec![2, 0]),
+                false,
+                4,
+                (2, 0),
+            ),
+            (SortMerge, Hash, None, None, false, 4, (2, 0)),
+            (SortMerge, Hash, None, None, true, 4, (0, 2)),
+            (SortMerge, Hash, Some(vec![2, 0]), None, true, 4, (0, 2)),
+            (SortMerge, Hash, None, None, false, 1, (0, 2)),
+            (Hash, Hash, None, None, false, 4, (0, 2)),
+        ];
+
+        for case in cases {
+            let (inner_k, outer_k, ref child_proj, ref root_proj, prefer_hj, partitions, expected) =
+                case;
+            let big = stats_leaf("big", 1_000_000, 1_000_000);
+            let med = stats_leaf("med", 10_000, 10_000);
+            let small = stats_leaf("small", 10, 10);
+
+            let child = equi_join(
+                inner_k,
+                big,
+                med,
+                "big_id",
+                "med_id",
+                JoinType::Inner,
+                child_proj.clone(),
+            )?;
+            let root = equi_join(
+                outer_k,
+                child,
+                small,
+                "big_id",
+                "small_id",
+                JoinType::Inner,
+                root_proj.clone(),
+            )?;
+            let expected_schema = root.schema();
+
+            let mut config = ConfigOptions::default();
+            config.optimizer.prefer_hash_join = prefer_hj;
+            config.execution.target_partitions = partitions;
+            config.optimizer.repartition_joins = true;
+
+            let reorder = JoinReorder::default();
+            let optimized = reorder.optimize(root, &config)?;
+            assert_eq!(optimized.schema(), expected_schema, "{case:?}");
+            assert_eq!(count_joins(&optimized), expected, "{case:?}");
+            let outcomes = reorder.take_recorded_outcomes();
+            assert!(
+                outcomes
+                    .iter()
+                    .any(|o| o.relation_count == 3 && o.path == RegionOutcomePath::DpCompleted),
+                "expected 3-relation DP completion for {case:?}, got {outcomes:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_non_inner_equi_join_remains_untouched() -> Result<()> {
+        for kind in [
+            builder::EquiJoinKind::Hash,
+            builder::EquiJoinKind::SortMerge,
+        ] {
+            let a = stats_leaf("a", 1_000, 1_000);
+            let b = stats_leaf("b", 100, 100);
+            let c = stats_leaf("c", 10, 10);
+
+            let left_join = equi_join(kind, a, b, "a_id", "b_id", JoinType::Left, None)?;
+            let root = hash_inner_join(left_join, c, "a_id", "c_id")?;
+            let original_shape = shape(&(root.clone() as Arc<dyn ExecutionPlan>));
+
+            let reorder = JoinReorder::default();
+            let optimized = reorder.find_and_optimize_regions(root)?;
+            assert_eq!(shape(&optimized), original_shape, "{kind:?}");
+            assert!(
+                reorder.take_recorded_outcomes().is_empty(),
+                "non-inner {kind:?} boundary must leave only 2 relations and not reorder"
+            );
+        }
         Ok(())
     }
 }
