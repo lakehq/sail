@@ -37,10 +37,10 @@ impl SystemStoreHandleInner {
 }
 
 impl SystemStoreHandle {
-    pub fn memory(system: &mut ActorSystem) -> Self {
+    pub fn memory(system: &mut ActorSystem, max_completed_jobs: usize) -> Self {
         Self {
             inner: SystemStoreHandleInner::Memory(system.spawn_unbounded(DirectStoreEngine {
-                backend: MemoryBackend::default(),
+                backend: MemoryBackend::new(max_completed_jobs),
             })),
         }
     }

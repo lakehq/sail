@@ -152,7 +152,10 @@ fn init_system_store(
     }
     let mut actor_system = ActorSystem::new();
     let handle = match &config.store {
-        SystemCatalogStore::Memory => Ok(SystemStoreHandle::memory(&mut actor_system)),
+        SystemCatalogStore::Memory => Ok(SystemStoreHandle::memory(
+            &mut actor_system,
+            config.max_completed_jobs,
+        )),
         SystemCatalogStore::Disk { path } => SystemStoreHandle::fjall(&mut actor_system, path),
     }
     .map_err(|error| {

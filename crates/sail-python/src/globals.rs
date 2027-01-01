@@ -8,8 +8,8 @@ use log::debug;
 use pyo3::exceptions::{PyRuntimeError, PyRuntimeWarning};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use sail_common::config::{AppConfig, SAIL_ENV_VAR_PREFIX};
-use sail_common::runtime::RuntimeManager;
+use sail_common::config::{AppConfig, SAIL_ENV_VAR_PREFIX, SystemCatalogConfig};
+use sail_common::runtime::{RuntimeHandle, RuntimeManager};
 use sail_telemetry::telemetry::init_telemetry;
 use sail_telemetry::{ResourceKind, ResourceOptions};
 
@@ -23,6 +23,7 @@ pub struct EnvironmentSnapshot {
 impl EnvironmentSnapshot {
     // TODO: implement a systematic way to manage static config
     const SAIL_STATIC_ENV_VAR_PREFIXES: &[&str] = &[
+        "SAIL_CATALOG__SYSTEM",
         "SAIL_RUNTIME__ENABLE_SECONDARY",
         "SAIL_RUNTIME__STACK_SIZE",
         "SAIL_TELEMETRY__",
@@ -39,7 +40,7 @@ impl EnvironmentSnapshot {
             .collect()
     }
 
-    pub fn warn_if_changed(&self, py: Python<'_>) -> PyResult<()> {
+    fn warn_if_changed(&self, py: Python<'_>, history_limit_changed: bool) -> PyResult<()> {
         let current = Self::capture();
 
         let mut changed = Vec::new();
@@ -67,6 +68,16 @@ impl EnvironmentSnapshot {
                 .any(|prefix| key.starts_with(prefix))
         });
 
+        // SAIL_CATALOG can also contain per-server settings. Only flag the
+        // history limit when it actually changed through the grouped option.
+        if history_limit_changed
+            && !changed
+                .iter()
+                .any(|key| key.starts_with("SAIL_CATALOG__SYSTEM"))
+        {
+            changed.push("SAIL_CATALOG (system.max_completed_jobs)".to_string());
+        }
+
         if !changed.is_empty() {
             let message = format!(
                 "changes to the environment variables are ignored: {}",
@@ -85,6 +96,7 @@ impl EnvironmentSnapshot {
 
 pub struct GlobalState {
     pub runtime: RuntimeManager,
+    system_catalog: SystemCatalogConfig,
     /// The environment variables when the global state is initialized.
     ///
     /// This is an approximation and may not be exactly the same as the
@@ -104,9 +116,32 @@ impl GlobalState {
     /// since telemetry can only be initialized once. But this likely won't happen
     /// in practice due to how this function is used in the codebase.
     pub fn instance(py: Python<'_>) -> PyResult<&'static GlobalState> {
+        Self::instance_with_config(py, None)
+    }
+
+    fn instance_with_config(
+        py: Python<'_>,
+        config: Option<&AppConfig>,
+    ) -> PyResult<&'static GlobalState> {
         let globals = GLOBALS.get_or_try_init(py, Self::initialize)?;
-        globals.environment.warn_if_changed(py)?;
+        let history_limit_changed = config.is_some_and(|config| {
+            config.catalog.system.max_completed_jobs != globals.system_catalog.max_completed_jobs
+        });
+        globals
+            .environment
+            .warn_if_changed(py, history_limit_changed)?;
         Ok(globals)
+    }
+
+    pub fn server_config(py: Python<'_>) -> PyResult<(AppConfig, RuntimeHandle)> {
+        let mut config = AppConfig::load().map_err(|e| {
+            PyErr::new::<PyRuntimeError, _>(format!("failed to load the application config: {e}"))
+        })?;
+        let globals = Self::instance_with_config(py, Some(&config))?;
+        // All embedded servers share the store initialized by telemetry. Report its
+        // actual settings in system.session.options even if the environment changed.
+        config.catalog.system = globals.system_catalog.clone();
+        Ok((config, globals.runtime.handle()))
     }
 
     fn initialize() -> PyResult<Self> {
@@ -151,6 +186,7 @@ impl GlobalState {
 
         Ok(GlobalState {
             runtime,
+            system_catalog: config.catalog.system,
             environment,
         })
     }

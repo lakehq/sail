@@ -5,7 +5,7 @@ import os
 import pytest
 
 from pysail.spark import SparkConnectServer
-from pysail.testing.spark.session import spark_session_factory
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -21,6 +21,24 @@ def test_warning_on_static_config_addition(monkeypatch):
     monkeypatch.setenv(key, "http://localhost:4317")
     with pytest.warns(RuntimeWarning, match=f"ignored.*{key}"):
         _ = SparkConnectServer()
+
+
+@pytest.mark.parametrize("key", ["SAIL_CATALOG__SYSTEM__MAX_COMPLETED_JOBS", "SAIL_CATALOG"])
+def test_job_history_limit_is_shared_by_embedded_servers(spark, key):
+    if os.environ.get("SPARK_REMOTE"):
+        pytest.skip("requires two servers in the same process")
+
+    query = "SELECT value FROM system.session.options WHERE key = 'catalog.system.max_completed_jobs'"
+    original = spark.sql(query).first().value
+    value = "1" if original == "0" else "0"
+    if key == "SAIL_CATALOG":
+        value = f"{{ system = {{ max_completed_jobs = {value} }} }}"
+    with (
+        pytest.warns(RuntimeWarning, match=f"ignored.*{key}"),
+        spark_connect_server(envs={key: value}) as other,
+        spark_session_factory(other.remote) as sessions,
+    ):
+        assert sessions.create().sql(query).first().value == original
 
 
 def test_warning_on_static_config_deletion(monkeypatch):

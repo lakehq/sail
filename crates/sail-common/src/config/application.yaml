@@ -1315,6 +1315,15 @@
   description: The system catalog store backend. Valid values are `memory` and `disk`.
   experimental: true
 
+- key: catalog.system.max_completed_jobs
+  type: number
+  default: "1000"
+  description: |
+    Maximum number of completed jobs retained across sessions in the in-memory system catalog.
+    The oldest completed jobs and their stages and tasks are evicted together.
+    Setting the value to `0` disables the limit. The disk-backed store is unaffected.
+  experimental: true
+
 - key: catalog.system.disk.path
   type: string
   default: ""
