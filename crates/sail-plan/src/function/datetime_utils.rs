@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit, UnionFields,
+};
 use datafusion_common::{DFSchema, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
 use sail_common::datetime::timezone::SparkTimeZone;
@@ -45,52 +47,72 @@ pub(crate) fn session_timestamp_interval_arithmetic(
     right_type: &DataType,
     session_timezone: &Arc<str>,
 ) -> Option<expr::Expr> {
-    let (timestamp, label, interval, interval_type) = match (op, left_type, right_type) {
-        (
-            Operator::Plus | Operator::Minus,
-            DataType::Timestamp(TimeUnit::Microsecond, Some(label)),
-            _,
-        ) if is_interval(right_type) => (left, label, right, right_type),
-        (Operator::Plus, _, DataType::Timestamp(TimeUnit::Microsecond, Some(label)))
-            if is_interval(left_type) =>
-        {
-            (right, label, left, left_type)
-        }
-        _ => return None,
-    };
+    let left_leaf = unwrap_dictionary_and_ree(left_type);
+    let right_leaf = unwrap_dictionary_and_ree(right_type);
+    let (timestamp, ts_raw_type, label, interval, iv_raw_type, iv_leaf) =
+        match (op, left_leaf, right_leaf) {
+            (Operator::Plus | Operator::Minus, DataType::Timestamp(_, Some(label)), _)
+                if is_interval(right_leaf) =>
+            {
+                (left, left_type, label, right, right_type, right_leaf)
+            }
+            (Operator::Plus, _, DataType::Timestamp(_, Some(label))) if is_interval(left_leaf) => {
+                (right, right_type, label, left, left_type, left_leaf)
+            }
+            _ => return None,
+        };
+    let has_encoded = left_type != left_leaf || right_type != right_leaf;
     // Without DST changes, days are 24 hours, and months agree in the same time zone.
-    if has_constant_offset(session_timezone)
-        && (matches!(interval_type, DataType::Duration(_)) || label == session_timezone)
+    if !has_encoded
+        && matches!(
+            unwrap_dictionary_and_ree(ts_raw_type),
+            DataType::Timestamp(TimeUnit::Microsecond, Some(_))
+        )
+        && has_constant_offset(session_timezone)
+        && (matches!(iv_leaf, DataType::Duration(_)) || label == session_timezone)
     {
         return None;
     }
     let session_label =
         sail_common_datafusion::utils::datetime::arrow_timezone_label(session_timezone);
+    let target_ts = DataType::Timestamp(
+        TimeUnit::Microsecond,
+        Some(Arc::from(session_label.as_ref())),
+    );
     // The result is labelled with the session time zone, which functions such as `hour` read it in.
-    let timestamp = if label.as_ref() == session_label.as_ref() {
+    let timestamp = if ts_raw_type == &target_ts {
         timestamp.clone()
     } else {
-        cast(
-            timestamp.clone(),
-            DataType::Timestamp(
-                TimeUnit::Microsecond,
-                Some(Arc::from(session_label.as_ref())),
-            ),
-        )
+        cast(timestamp.clone(), target_ts)
     };
+    let interval_expr = if iv_raw_type == iv_leaf {
+        interval.clone()
+    } else {
+        cast(interval.clone(), iv_leaf.clone())
+    };
+    if has_constant_offset(session_timezone)
+        && (matches!(iv_leaf, DataType::Duration(_))
+            || session_label.as_ref() == session_timezone.as_ref())
+    {
+        return Some(if op == Operator::Minus {
+            timestamp - interval_expr
+        } else {
+            timestamp + interval_expr
+        });
+    }
     // A day-time interval shorter than a day only adds to the instant.
-    if let expr::Expr::Literal(ScalarValue::DurationMicrosecond(Some(micros)), _) = interval
+    if let expr::Expr::Literal(ScalarValue::DurationMicrosecond(Some(micros)), _) = &interval_expr
         && micros.unsigned_abs() < 86_400_000_000
     {
         return Some(if op == Operator::Minus {
-            timestamp - interval.clone()
+            timestamp - interval_expr
         } else {
-            timestamp + interval.clone()
+            timestamp + interval_expr
         });
     }
     Some(add_interval_in_session_timezone(
         timestamp,
-        interval.clone(),
+        interval_expr,
         op == Operator::Minus,
         session_timezone,
     ))
@@ -123,16 +145,26 @@ pub(crate) fn session_timestamp_subtraction(
     right_type: &DataType,
     session_timezone: &Arc<str>,
 ) -> Option<expr::Expr> {
-    match (left_type, right_type) {
-        (
-            DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-            DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-        ) if !has_constant_offset(session_timezone) => {
-            let timestamp_ntz = DataType::Timestamp(TimeUnit::Microsecond, None);
-            Some(
-                session_wall_clock(left.clone(), &timestamp_ntz, session_timezone)
-                    - session_wall_clock(right.clone(), &timestamp_ntz, session_timezone),
-            )
+    let left_leaf = unwrap_dictionary_and_ree(left_type);
+    let right_leaf = unwrap_dictionary_and_ree(right_type);
+    match (left_leaf, right_leaf) {
+        (DataType::Timestamp(lu, Some(_)), DataType::Timestamp(ru, Some(_))) => {
+            if !has_constant_offset(session_timezone) {
+                let timestamp_ntz = DataType::Timestamp(TimeUnit::Microsecond, None);
+                Some(
+                    session_wall_clock(left.clone(), &timestamp_ntz, session_timezone)
+                        - session_wall_clock(right.clone(), &timestamp_ntz, session_timezone),
+                )
+            } else if left_type != left_leaf
+                || right_type != right_leaf
+                || *lu != TimeUnit::Microsecond
+                || *ru != TimeUnit::Microsecond
+            {
+                let utc_micros = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+                Some(cast(left.clone(), utc_micros.clone()) - cast(right.clone(), utc_micros))
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -378,8 +410,34 @@ fn common_timestamp_type(
         {
             field(left, right).map(|(field, mixed)| (DataType::FixedSizeList(field, *size), mixed))
         }
+        (DataType::ListView(left), DataType::ListView(right)) => {
+            field(left, right).map(|(field, mixed)| (DataType::ListView(field), mixed))
+        }
+        (DataType::LargeListView(left), DataType::LargeListView(right)) => {
+            field(left, right).map(|(field, mixed)| (DataType::LargeListView(field), mixed))
+        }
         (DataType::Map(left, sorted), DataType::Map(right, _)) => {
             field(left, right).map(|(field, mixed)| (DataType::Map(field, *sorted), mixed))
+        }
+        (DataType::Union(left_fields, left_mode), DataType::Union(right_fields, right_mode))
+            if left_mode == right_mode && left_fields.len() == right_fields.len() =>
+        {
+            let mut ids = Vec::with_capacity(left_fields.len());
+            let mut fields = Vec::with_capacity(left_fields.len());
+            let mut any_mixed = false;
+            for ((left_id, left_field), (right_id, right_field)) in
+                left_fields.iter().zip(right_fields.iter())
+            {
+                if left_id != right_id {
+                    return None;
+                }
+                let (merged_field, mixed) = field(left_field, right_field)?;
+                ids.push(left_id);
+                fields.push(merged_field);
+                any_mixed |= mixed;
+            }
+            let union_fields = UnionFields::try_new(ids, fields).ok()?;
+            Some((DataType::Union(union_fields, *left_mode), any_mixed))
         }
         (DataType::Struct(left), DataType::Struct(right)) if left.len() == right.len() => {
             let fields = if struct_names_same_unique_set(left, right) {
@@ -473,11 +531,31 @@ fn mixes_timestamp_ntz(left: &DataType, right: &DataType) -> bool {
         (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_)))
         | (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => true,
         (
-            DataType::List(left) | DataType::LargeList(left) | DataType::FixedSizeList(left, _),
-            DataType::List(right) | DataType::LargeList(right) | DataType::FixedSizeList(right, _),
+            DataType::List(left)
+            | DataType::LargeList(left)
+            | DataType::FixedSizeList(left, _)
+            | DataType::ListView(left)
+            | DataType::LargeListView(left),
+            DataType::List(right)
+            | DataType::LargeList(right)
+            | DataType::FixedSizeList(right, _)
+            | DataType::ListView(right)
+            | DataType::LargeListView(right),
         )
         | (DataType::Map(left, _), DataType::Map(right, _)) => {
             mixes_timestamp_ntz(left.data_type(), right.data_type())
+        }
+        (DataType::Union(left_fields, left_mode), DataType::Union(right_fields, right_mode))
+            if left_mode == right_mode && left_fields.len() == right_fields.len() =>
+        {
+            left_fields
+                .iter()
+                .zip(right_fields.iter())
+                .all(|((lid, _), (rid, _))| lid == rid)
+                && left_fields
+                    .iter()
+                    .zip(right_fields.iter())
+                    .any(|((_, lf), (_, rf))| mixes_timestamp_ntz(lf.data_type(), rf.data_type()))
         }
         (DataType::Struct(left), DataType::Struct(right)) if left.len() == right.len() => {
             if struct_names_same_unique_set(left, right) {
@@ -526,6 +604,8 @@ fn with_session_timestamps(
                 DataType::List(inner)
                 | DataType::LargeList(inner)
                 | DataType::FixedSizeList(inner, _)
+                | DataType::ListView(inner)
+                | DataType::LargeListView(inner)
                 | DataType::Map(inner, _) => Some(inner.data_type()),
                 _ => None,
             })
@@ -548,7 +628,37 @@ fn with_session_timestamps(
         DataType::FixedSizeList(inner, size) => {
             DataType::FixedSizeList(field(inner, &elements(others)), *size)
         }
+        DataType::ListView(inner) => DataType::ListView(field(inner, &elements(others))),
+        DataType::LargeListView(inner) => DataType::LargeListView(field(inner, &elements(others))),
         DataType::Map(inner, sorted) => DataType::Map(field(inner, &elements(others)), *sorted),
+        DataType::Union(fields, mode) => {
+            let (ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
+                .iter()
+                .enumerate()
+                .map(|(i, (type_id, inner))| {
+                    let others = others
+                        .iter()
+                        .filter_map(|other| match unwrap_dictionary_and_ree(other) {
+                            DataType::Union(other_fields, other_mode)
+                                if other_mode == mode
+                                    && other_fields.len() == fields.len()
+                                    && other_fields
+                                        .iter()
+                                        .zip(fields.iter())
+                                        .all(|((oid, _), (fid, _))| oid == fid) =>
+                            {
+                                other_fields.iter().nth(i).map(|(_, f)| f.data_type())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    (type_id, field(inner, &others))
+                })
+                .unzip();
+            UnionFields::try_new(ids, new_fields)
+                .map(|uf| DataType::Union(uf, *mode))
+                .unwrap_or_else(|_| data_type.clone())
+        }
         DataType::Struct(fields) => DataType::Struct(
             fields
                 .iter()
@@ -665,8 +775,11 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
     session_timezone: &Arc<str>,
 ) -> PlanResult<(expr::Expr, expr::Expr)> {
     let array_type = array.get_type(schema)?;
-    let (DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _)) =
-        unwrap_dictionary_and_ree(&array_type)
+    let (DataType::List(field)
+    | DataType::LargeList(field)
+    | DataType::FixedSizeList(field, _)
+    | DataType::ListView(field)
+    | DataType::LargeListView(field)) = unwrap_dictionary_and_ree(&array_type)
     else {
         return Ok((array, element));
     };
@@ -680,6 +793,8 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
     let array_target = match unwrap_dictionary_and_ree(&array_type) {
         DataType::LargeList(_) => DataType::LargeList(field),
         DataType::FixedSizeList(_, size) => DataType::FixedSizeList(field, *size),
+        DataType::ListView(_) => DataType::ListView(field),
+        DataType::LargeListView(_) => DataType::LargeListView(field),
         _ => DataType::List(field),
     };
     Ok((
@@ -694,11 +809,17 @@ pub(crate) fn with_session_timezone_label(
     schema: &DFSchema,
     session_timezone: &Arc<str>,
 ) -> PlanResult<expr::Expr> {
-    Ok(match value.get_type(schema)? {
-        DataType::Timestamp(unit, Some(timezone)) if timezone != *session_timezone => cast(
-            value,
-            DataType::Timestamp(unit, Some(Arc::clone(session_timezone))),
-        ),
+    let raw_type = value.get_type(schema)?;
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    Ok(match leaf {
+        DataType::Timestamp(unit, Some(timezone))
+            if &raw_type != leaf || timezone != session_timezone =>
+        {
+            cast(
+                value,
+                DataType::Timestamp(*unit, Some(Arc::clone(session_timezone))),
+            )
+        }
         _ => value,
     })
 }

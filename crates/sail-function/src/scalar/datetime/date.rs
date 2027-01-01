@@ -15,6 +15,8 @@ use datafusion_expr::{
 };
 use datafusion_expr_common::interval_arithmetic::Interval;
 use sail_common::datetime::timezone::{MAX_ZONE_OFFSET_SECS, SparkTimeZone};
+use sail_common_datafusion::array::encoding::unpack_encoded_columnar;
+use sail_common_datafusion::data_type::{logical_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_sql_analyzer::parser::parse_date;
 
@@ -126,10 +128,19 @@ impl ScalarUDFImpl for Date {
         let nullable = match args.arg_fields {
             [timestamp, zone]
                 if !self.is_try
-                    && matches!(timestamp.data_type(), DataType::Timestamp(_, Some(_)))
-                    && (zone.data_type() == &DataType::Int32 || zone.data_type().is_string()) =>
+                    && matches!(
+                        unwrap_dictionary_and_ree(timestamp.data_type()),
+                        DataType::Timestamp(_, Some(_))
+                    )
+                    && {
+                        let zone_leaf = unwrap_dictionary_and_ree(zone.data_type());
+                        zone_leaf == &DataType::Int32 || zone_leaf.is_string()
+                    } =>
             {
-                timestamp.is_nullable() || zone.is_nullable()
+                timestamp.is_nullable()
+                    || logical_values_nullable(timestamp.data_type())
+                    || zone.is_nullable()
+                    || logical_values_nullable(zone.data_type())
             }
             _ => true,
         };
@@ -150,6 +161,8 @@ impl ScalarUDFImpl for Date {
             }
             _ => return exec_err!("spark_date requires 1 or 2 arguments"),
         };
+        let arg = unpack_encoded_columnar(arg)?;
+        let format = format.map(unpack_encoded_columnar).transpose()?;
         if let DataType::Timestamp(unit, Some(_)) = arg.data_type() {
             if let Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(offset)))) = &format {
                 return self.spark_tz_date(arg, unit, SparkTimeZone::FixedOffset(*offset));

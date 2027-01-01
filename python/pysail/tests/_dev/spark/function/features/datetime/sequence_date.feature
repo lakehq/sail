@@ -546,3 +546,20 @@ Feature: sequence() over DATE returns expected arrays
       Then query result
         | ancient                                                         | future                                                          |
         | [1000-01-01 00:00:00, 1000-01-02 00:00:00, 1000-01-03 00:00:00] | [2500-01-01 00:00:00, 2500-01-02 00:00:00, 2500-01-03 00:00:00] |
+
+    Scenario Outline: mixed timestamp sequence rejects out-of-range wall-clock TIMESTAMP_NTZ in <timezone>
+      Given config spark.sql.session.timeZone = <timezone>
+      When query
+        """
+        SELECT sequence(
+          to_timestamp_ntz(timestamp_micros(9223372036854775807L), 'yyyy'),
+          TIMESTAMP '2024-01-01 00:00:00',
+          INTERVAL -1 DAY
+        ) AS result
+        """
+      Then query error DATETIME_OVERFLOW
+
+      Examples:
+        | timezone            |
+        | America/Los_Angeles |
+        | -08:00              |

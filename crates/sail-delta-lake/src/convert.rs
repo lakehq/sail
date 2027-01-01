@@ -244,7 +244,11 @@ fn validate_configuration(configuration: &HashMap<String, String>) -> Result<()>
     Ok(())
 }
 
-fn reject_unsupported_data_type(name: &str, data_type: &DataType) -> Result<()> {
+fn reject_unsupported_data_type_inner(
+    name: &str,
+    data_type: &DataType,
+    reject_nanosecond_timestamp: bool,
+) -> Result<()> {
     match data_type {
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
             plan_err!(
@@ -253,7 +257,7 @@ fn reject_unsupported_data_type(name: &str, data_type: &DataType) -> Result<()> 
                 name
             )
         }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+        DataType::Timestamp(TimeUnit::Nanosecond, _) if reject_nanosecond_timestamp => {
             plan_err!(
                 "CONVERT TO DELTA does not support nanosecond timestamp type {:?} in column '{}'",
                 data_type,
@@ -262,9 +266,20 @@ fn reject_unsupported_data_type(name: &str, data_type: &DataType) -> Result<()> 
         }
         DataType::Struct(fields) => {
             for field in fields {
-                reject_unsupported_data_type(
+                reject_unsupported_data_type_inner(
                     &format!("{name}.{}", field.name()),
                     field.data_type(),
+                    reject_nanosecond_timestamp,
+                )?;
+            }
+            Ok(())
+        }
+        DataType::Union(fields, _) => {
+            for (_, field) in fields.iter() {
+                reject_unsupported_data_type_inner(
+                    &format!("{name}.{}", field.name()),
+                    field.data_type(),
+                    reject_nanosecond_timestamp,
                 )?;
             }
             Ok(())
@@ -274,11 +289,21 @@ fn reject_unsupported_data_type(name: &str, data_type: &DataType) -> Result<()> 
         | DataType::LargeList(item)
         | DataType::LargeListView(item)
         | DataType::FixedSizeList(item, _)
-        | DataType::Map(item, _) => reject_unsupported_data_type(name, item.data_type()),
-        DataType::Dictionary(_, value) => reject_unsupported_data_type(name, value),
-        DataType::RunEndEncoded(_, value) => reject_unsupported_data_type(name, value.data_type()),
+        | DataType::Map(item, _) => {
+            reject_unsupported_data_type_inner(name, item.data_type(), reject_nanosecond_timestamp)
+        }
+        DataType::Dictionary(_, value) => {
+            reject_unsupported_data_type_inner(name, value, reject_nanosecond_timestamp)
+        }
+        DataType::RunEndEncoded(_, value) => {
+            reject_unsupported_data_type_inner(name, value.data_type(), reject_nanosecond_timestamp)
+        }
         _ => Ok(()),
     }
+}
+
+fn reject_unsupported_data_type(name: &str, data_type: &DataType) -> Result<()> {
+    reject_unsupported_data_type_inner(name, data_type, true)
 }
 
 fn normalize_timestamp_data_type(data_type: &DataType) -> DataType {
@@ -361,6 +386,13 @@ fn normalize_timestamp_schema(schema: &Schema) -> SchemaRef {
         })
         .collect();
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+fn reject_unsigned_schema(schema: &Schema) -> Result<()> {
+    for field in schema.fields() {
+        reject_unsupported_data_type_inner(field.name(), field.data_type(), false)?;
+    }
+    Ok(())
 }
 
 fn reject_unsupported_schema(schema: &Schema) -> Result<()> {
@@ -745,6 +777,7 @@ pub(crate) async fn prepare(
                                 file.relative_path
                             ))
                         })?;
+                reject_unsigned_schema(arrow_metadata.schema())?;
                 let arrow_schema = infer_parquet_file_schema(&arrow_metadata, &session_tz)?;
                 reject_unsupported_schema(&arrow_schema)?;
                 let arrow_schema = normalize_timestamp_schema(&arrow_schema);

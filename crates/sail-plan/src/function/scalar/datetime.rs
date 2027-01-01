@@ -17,6 +17,7 @@ use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_spark::function::datetime::make_dt_interval::SparkMakeDtInterval;
 use datafusion_spark::function::datetime::make_interval::SparkMakeInterval;
 use sail_common::utils::datetime::{MICROS_PER_DAY, is_fixed_zero_offset_timezone};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
@@ -67,7 +68,14 @@ fn integer_part(expr: Expr, part: &str) -> Expr {
 /// functions such as date_trunc and months_between read them in the session time zone.
 fn session_timestamp(value: Expr, context: &FunctionContextInput) -> PlanResult<Expr> {
     let zone = &context.plan_config.session_timezone;
-    match value.get_type(context.schema)? {
+    let raw_type = value.get_type(context.schema)?;
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    let value = if &raw_type != leaf {
+        cast(value, leaf.clone())
+    } else {
+        value
+    };
+    match leaf {
         DataType::Timestamp(_, Some(_)) => Ok(value),
         DataType::Date32 | DataType::Date64 => Ok(cast_local_to_ltz_bijective(value, zone, false)),
         DataType::Timestamp(_, None) => Ok(cast_timestamp_ntz_to_ltz(value, zone, false)),
@@ -90,7 +98,14 @@ fn session_timestamp(value: Expr, context: &FunctionContextInput) -> PlanResult<
 /// A string implicitly cast to DATE contributes its written calendar date, even when its
 /// optional time and offset would place the instant on a different day.
 fn calendar_date_argument(value: Expr, context: &FunctionContextInput) -> PlanResult<Expr> {
-    if value.get_type(context.schema)?.is_string() {
+    let raw_type = value.get_type(context.schema)?;
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    let value = if &raw_type != leaf {
+        cast(value, leaf.clone())
+    } else {
+        value
+    };
+    if leaf.is_string() {
         Ok(ScalarUDF::from(Date::new(!context.plan_config.ansi_mode)).call(vec![value]))
     } else {
         Ok(value)
@@ -109,11 +124,18 @@ fn date_part_argument(
     part: Option<&str>,
     context: &FunctionContextInput,
 ) -> PlanResult<Expr> {
+    let raw_type = value.get_type(context.schema)?;
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    let value = if &raw_type != leaf {
+        cast(value, leaf.clone())
+    } else {
+        value
+    };
     // Epoch counts elapsed seconds, independent of the session's wall clock.
     if part.is_some_and(|p| p.trim_matches(['\'', '"']).eq_ignore_ascii_case("epoch")) {
         return Ok(value);
     }
-    let value = if value.get_type(context.schema)?.is_string()
+    let value = if leaf.is_string()
         && part.is_some_and(|p| {
             matches!(
                 p.parse::<DatePartUnit>(),
@@ -131,7 +153,7 @@ fn date_part_argument(
     // Arrow cannot label offsets with seconds. Extract their fields from the local wall clock.
     if needs_wall_clock(context)
         && matches!(
-            value.get_type(context.schema)?,
+            unwrap_dictionary_and_ree(&value.get_type(context.schema)?),
             DataType::Timestamp(_, Some(_))
         )
     {

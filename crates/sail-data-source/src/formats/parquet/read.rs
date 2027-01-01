@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Fields, IntervalUnit, Schema, SchemaRef, TimeUnit, UnionFields,
+    UnionMode,
 };
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::PartitionedFile;
@@ -37,8 +38,8 @@ use sail_common::geoarrow::extension::{GeoArrowEdges, GeoArrowWkbType};
 use sail_common::spec::{self, SAIL_SPARK_INTERVAL_METADATA_KEY};
 use sail_common_datafusion::data_type::DataTypeResolver;
 use sail_common_datafusion::metadata::{
-    field_time_precision, field_with_time_precision, time_data_type_for_precision, type_metadata,
-    widest_interval_metadata,
+    SPARK_TIME_PRECISION_METADATA_KEY, field_time_precision, field_with_time_precision,
+    time_data_type_for_precision, type_metadata, widest_interval_metadata,
 };
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use sail_common_datafusion::parquet_schema::{
@@ -490,7 +491,12 @@ pub fn infer_parquet_file_schema(
         .metadata
         .remove("org.apache.spark.sql.parquet.row.metadata")
         .and_then(|raw| spark_footer_fields(&raw, &resolver));
-    let fields = spark_fields.unwrap_or(schema.fields);
+    let fields = spark_fields
+        .as_ref()
+        .unwrap_or(&schema.fields)
+        .iter()
+        .map(|field| normalize_parquet_field(field, None))
+        .collect::<Fields>();
     Ok(Arc::new(Schema::new(fields)))
 }
 
@@ -1044,6 +1050,21 @@ fn spark_parquet_logical_type(field: &Field) -> Result<Option<SparkParquetLogica
     Ok(Some(ty))
 }
 
+fn effective_ree_values_field(outer: &Field, values: &Field) -> Field {
+    if values
+        .metadata()
+        .contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
+    {
+        return values.clone();
+    }
+    if let Some(raw) = outer.metadata().get(SPARK_TIME_PRECISION_METADATA_KEY) {
+        let mut meta = values.metadata().clone();
+        meta.insert(SPARK_TIME_PRECISION_METADATA_KEY.to_owned(), raw.clone());
+        return values.clone().with_metadata(meta);
+    }
+    values.clone()
+}
+
 fn merge_parquet_field(
     left: &Field,
     right: &Field,
@@ -1061,6 +1082,75 @@ fn merge_parquet_field(
     if left_type.is_some() {
         return Ok(Arc::new(left.clone().with_nullable(nullable)));
     }
+    match (left.data_type(), right.data_type()) {
+        (DataType::Dictionary(lk, lv), DataType::Dictionary(rk, rv)) => {
+            let l_inner = left.clone().with_data_type(lv.as_ref().clone());
+            let r_inner = right.clone().with_data_type(rv.as_ref().clone());
+            let merged_inner = merge_parquet_field(&l_inner, &r_inner, matching)?;
+            let ty = if lk == rk {
+                DataType::Dictionary(lk.clone(), Box::new(merged_inner.data_type().clone()))
+            } else {
+                merged_inner.data_type().clone()
+            };
+            return Ok(Arc::new(
+                merged_inner
+                    .as_ref()
+                    .clone()
+                    .with_data_type(ty)
+                    .with_nullable(nullable),
+            ));
+        }
+        (DataType::Dictionary(_, lv), _) => {
+            let l_inner = left.clone().with_data_type(lv.as_ref().clone());
+            return merge_parquet_field(&l_inner, right, matching);
+        }
+        (_, DataType::Dictionary(_, rv)) => {
+            let r_inner = right.clone().with_data_type(rv.as_ref().clone());
+            return merge_parquet_field(left, &r_inner, matching);
+        }
+        (DataType::RunEndEncoded(l_re, l_val), DataType::RunEndEncoded(r_re, r_val)) => {
+            let l_inner = effective_ree_values_field(left, l_val);
+            let r_inner = effective_ree_values_field(right, r_val);
+            let merged_val = merge_parquet_field(&l_inner, &r_inner, matching)?;
+            if l_re.data_type() == r_re.data_type() {
+                let mut out = left
+                    .clone()
+                    .with_data_type(DataType::RunEndEncoded(
+                        Arc::clone(l_re),
+                        Arc::clone(&merged_val),
+                    ))
+                    .with_nullable(nullable);
+                if let Some(p) = field_time_precision(merged_val.as_ref())
+                    && out
+                        .metadata()
+                        .contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
+                {
+                    out = field_with_time_precision(out, p);
+                }
+                return Ok(Arc::new(out));
+            }
+            return Ok(Arc::new(
+                merged_val
+                    .as_ref()
+                    .clone()
+                    .with_name(left.name())
+                    .with_nullable(nullable || merged_val.is_nullable()),
+            ));
+        }
+        (DataType::RunEndEncoded(_, l_val), _) => {
+            let l_inner = effective_ree_values_field(left, l_val)
+                .with_name(left.name())
+                .with_nullable(left.is_nullable() || l_val.is_nullable());
+            return merge_parquet_field(&l_inner, right, matching);
+        }
+        (_, DataType::RunEndEncoded(_, r_val)) => {
+            let r_inner = effective_ree_values_field(right, r_val)
+                .with_name(right.name())
+                .with_nullable(right.is_nullable() || r_val.is_nullable());
+            return merge_parquet_field(left, &r_inner, matching);
+        }
+        _ => {}
+    }
     let ty = match (left.data_type(), right.data_type()) {
         (a, b) if a == b => a.clone(),
         (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
@@ -1077,8 +1167,36 @@ fn merge_parquet_field(
         (DataType::List(a), DataType::List(b)) => {
             DataType::List(merge_parquet_field(a, b, matching)?)
         }
+        (DataType::LargeList(a), DataType::LargeList(b)) => {
+            DataType::LargeList(merge_parquet_field(a, b, matching)?)
+        }
+        (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) if sa == sb => {
+            DataType::FixedSizeList(merge_parquet_field(a, b, matching)?, *sa)
+        }
+        (DataType::ListView(a), DataType::ListView(b)) => {
+            DataType::ListView(merge_parquet_field(a, b, matching)?)
+        }
+        (DataType::LargeListView(a), DataType::LargeListView(b)) => {
+            DataType::LargeListView(merge_parquet_field(a, b, matching)?)
+        }
         (DataType::Map(a, sorted), DataType::Map(b, _)) => {
             DataType::Map(merge_parquet_field(a, b, matching)?, *sorted)
+        }
+        (DataType::Union(lf, lm), DataType::Union(rf, rm))
+            if lm == rm
+                && lf.len() == rf.len()
+                && lf
+                    .iter()
+                    .zip(rf.iter())
+                    .all(|((lid, _), (rid, _))| lid == rid) =>
+        {
+            let mut ids = Vec::with_capacity(lf.len());
+            let mut children = Vec::with_capacity(lf.len());
+            for ((id, l_child), (_, r_child)) in lf.iter().zip(rf.iter()) {
+                ids.push(id);
+                children.push(merge_parquet_field(l_child, r_child, matching)?);
+            }
+            DataType::Union(UnionFields::try_new(ids, children)?, *lm)
         }
         (a, b) => {
             return plan_err!(
@@ -1153,11 +1271,46 @@ fn normalize_widened_timestamp_timezones<K>(schemas: &mut [(K, Schema)], session
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WidenedListKind {
+    List,
+    LargeList,
+    FixedSizeList(i32),
+    ListView,
+    LargeListView,
+}
+
+impl WidenedListKind {
+    fn from_data_type(dt: &DataType) -> Option<(Self, &FieldRef)> {
+        match dt {
+            DataType::List(child) => Some((Self::List, child)),
+            DataType::LargeList(child) => Some((Self::LargeList, child)),
+            DataType::FixedSizeList(child, size) => Some((Self::FixedSizeList(*size), child)),
+            DataType::ListView(child) => Some((Self::ListView, child)),
+            DataType::LargeListView(child) => Some((Self::LargeListView, child)),
+            _ => None,
+        }
+    }
+
+    fn wrap(self, child: FieldRef) -> DataType {
+        match self {
+            Self::List => DataType::List(child),
+            Self::LargeList => DataType::LargeList(child),
+            Self::FixedSizeList(size) => DataType::FixedSizeList(child, size),
+            Self::ListView => DataType::ListView(child),
+            Self::LargeListView => DataType::LargeListView(child),
+        }
+    }
+}
+
 enum WidenedTimeTree {
     Leaf(u8),
-    List(Box<WidenedTimeTree>),
+    List(WidenedListKind, Box<WidenedTimeTree>),
     Map(Box<WidenedTimeTree>, Box<WidenedTimeTree>),
     Struct(HashMap<String, WidenedTimeTree>),
+    Union(UnionMode, Vec<(i8, WidenedTimeTree)>),
+    Dictionary(DataType, Box<WidenedTimeTree>),
+    RunEndEncoded(DataType, Box<WidenedTimeTree>),
     NonTime,
 }
 
@@ -1177,11 +1330,24 @@ impl WidenedTimeTree {
         if sail_common_datafusion::schema::is_opaque_storage_field(field) {
             return Self::NonTime;
         }
+        if let DataType::Dictionary(k, v) = field.data_type() {
+            let inner_field = field.clone().with_data_type(v.as_ref().clone());
+            return Self::Dictionary(k.as_ref().clone(), Box::new(Self::from_field(&inner_field)));
+        }
+        if let DataType::RunEndEncoded(re, val) = field.data_type() {
+            let inner_field = effective_ree_values_field(field, val);
+            return Self::RunEndEncoded(
+                re.data_type().clone(),
+                Box::new(Self::from_field(&inner_field)),
+            );
+        }
         if let Some(p) = field_time_precision(field) {
             return Self::Leaf(p);
         }
+        if let Some((kind, child)) = WidenedListKind::from_data_type(field.data_type()) {
+            return Self::List(kind, Box::new(Self::from_field(child.as_ref())));
+        }
         match field.data_type() {
-            DataType::List(child) => Self::List(Box::new(Self::from_field(child.as_ref()))),
             DataType::Map(entries, _) => {
                 let DataType::Struct(kv) = entries.data_type() else {
                     return Self::NonTime;
@@ -1199,6 +1365,13 @@ impl WidenedTimeTree {
                 Self::observe_fields(&mut map, fields);
                 Self::Struct(map)
             }
+            DataType::Union(union_fields, mode) => Self::Union(
+                *mode,
+                union_fields
+                    .iter()
+                    .map(|(id, f)| (id, Self::from_field(f.as_ref())))
+                    .collect(),
+            ),
             _ => Self::NonTime,
         }
     }
@@ -1208,6 +1381,26 @@ impl WidenedTimeTree {
             *self = Self::NonTime;
             return;
         }
+        if let DataType::Dictionary(k, v) = field.data_type() {
+            match self {
+                Self::Dictionary(prev_k, inner) if prev_k == k.as_ref() => {
+                    let inner_field = field.clone().with_data_type(v.as_ref().clone());
+                    inner.observe(&inner_field);
+                }
+                _ => *self = Self::NonTime,
+            }
+            return;
+        }
+        if let DataType::RunEndEncoded(re, val) = field.data_type() {
+            match self {
+                Self::RunEndEncoded(prev_re, inner) if prev_re == re.data_type() => {
+                    let inner_field = effective_ree_values_field(field, val);
+                    inner.observe(&inner_field);
+                }
+                _ => *self = Self::NonTime,
+            }
+            return;
+        }
         if let Some(p) = field_time_precision(field) {
             match self {
                 Self::Leaf(prev) => *prev = (*prev).max(p),
@@ -1215,8 +1408,16 @@ impl WidenedTimeTree {
             }
             return;
         }
+        if let Some((kind, child)) = WidenedListKind::from_data_type(field.data_type()) {
+            match self {
+                Self::List(prev_kind, inner) if *prev_kind == kind => {
+                    inner.observe(child.as_ref());
+                }
+                _ => *self = Self::NonTime,
+            }
+            return;
+        }
         match (self, field.data_type()) {
-            (Self::List(inner), DataType::List(child)) => inner.observe(child.as_ref()),
             (Self::Map(kt, vt), DataType::Map(entries, _)) => {
                 let DataType::Struct(kv) = entries.data_type() else {
                     kt.set_non_time();
@@ -1234,6 +1435,18 @@ impl WidenedTimeTree {
             (Self::Struct(map), DataType::Struct(fields)) => {
                 Self::observe_fields(map, fields);
             }
+            (Self::Union(prev_mode, children), DataType::Union(union_fields, mode))
+                if *prev_mode == *mode
+                    && children.len() == union_fields.len()
+                    && children
+                        .iter()
+                        .zip(union_fields.iter())
+                        .all(|((id1, _), (id2, _))| *id1 == id2) =>
+            {
+                for ((_, tree), (_, child_field)) in children.iter_mut().zip(union_fields.iter()) {
+                    tree.observe(child_field.as_ref());
+                }
+            }
             (other, _) => *other = Self::NonTime,
         }
     }
@@ -1245,9 +1458,12 @@ impl WidenedTimeTree {
     fn has_time(&self) -> bool {
         match self {
             Self::Leaf(_) => true,
-            Self::List(inner) => inner.has_time(),
+            Self::List(_, inner) | Self::Dictionary(_, inner) | Self::RunEndEncoded(_, inner) => {
+                inner.has_time()
+            }
             Self::Map(kt, vt) => kt.has_time() || vt.has_time(),
             Self::Struct(map) => map.values().any(Self::has_time),
+            Self::Union(_, children) => children.iter().any(|(_, t)| t.has_time()),
             Self::NonTime => false,
         }
     }
@@ -1268,15 +1484,62 @@ impl WidenedTimeTree {
                     Arc::clone(field)
                 }
             }
-            Self::List(inner) => match field.data_type() {
-                DataType::List(child) if inner.has_time() => Arc::new(
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(DataType::List(inner.apply(child))),
-                ),
+            Self::Dictionary(expected_k, inner) => match field.data_type() {
+                DataType::Dictionary(k, v) if k.as_ref() == expected_k && inner.has_time() => {
+                    let inner_field =
+                        Arc::new(field.as_ref().clone().with_data_type((**v).clone()));
+                    let applied = inner.apply(&inner_field);
+                    Arc::new(
+                        applied
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Dictionary(
+                                k.clone(),
+                                Box::new(applied.data_type().clone()),
+                            )),
+                    )
+                }
                 _ => Arc::clone(field),
             },
+            Self::RunEndEncoded(expected_re, inner) => match field.data_type() {
+                DataType::RunEndEncoded(re, val)
+                    if re.data_type() == expected_re && inner.has_time() =>
+                {
+                    let inner_field = Arc::new(effective_ree_values_field(field, val));
+                    let applied = inner.apply(&inner_field);
+                    let mut out = field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::RunEndEncoded(
+                            Arc::clone(re),
+                            Arc::clone(&applied),
+                        ));
+                    if let Some(p) = field_time_precision(applied.as_ref())
+                        && out
+                            .metadata()
+                            .contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
+                    {
+                        out = field_with_time_precision(out, p);
+                    }
+                    Arc::new(out)
+                }
+                _ => Arc::clone(field),
+            },
+            Self::List(expected_kind, inner) => {
+                if let Some((kind, child)) = WidenedListKind::from_data_type(field.data_type())
+                    && kind == *expected_kind
+                    && inner.has_time()
+                {
+                    Arc::new(
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(kind.wrap(inner.apply(child))),
+                    )
+                } else {
+                    Arc::clone(field)
+                }
+            }
             Self::Map(kt, vt) => match field.data_type() {
                 DataType::Map(entries, sorted) if kt.has_time() || vt.has_time() => {
                     let DataType::Struct(kv) = entries.data_type() else {
@@ -1313,6 +1576,33 @@ impl WidenedTimeTree {
                             .clone()
                             .with_data_type(DataType::Struct(new_fields)),
                     )
+                }
+                _ => Arc::clone(field),
+            },
+            Self::Union(expected_mode, children) => match field.data_type() {
+                DataType::Union(union_fields, mode)
+                    if mode == expected_mode
+                        && children.len() == union_fields.len()
+                        && children
+                            .iter()
+                            .zip(union_fields.iter())
+                            .all(|((id1, _), (id2, _))| *id1 == id2)
+                        && self.has_time() =>
+                {
+                    let (ids, new_fields): (Vec<i8>, Vec<FieldRef>) = children
+                        .iter()
+                        .zip(union_fields.iter())
+                        .map(|((id, tree), (_, child_f))| (*id, tree.apply(child_f)))
+                        .unzip();
+                    match UnionFields::try_new(ids, new_fields) {
+                        Ok(uf) => Arc::new(
+                            field
+                                .as_ref()
+                                .clone()
+                                .with_data_type(DataType::Union(uf, *mode)),
+                        ),
+                        Err(_) => Arc::clone(field),
+                    }
                 }
                 _ => Arc::clone(field),
             },

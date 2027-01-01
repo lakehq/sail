@@ -2172,7 +2172,12 @@ def test_nested_try_cast_date_start_of_day_nanosecond_and_overflow_bubble_up(spa
             .orderBy("id")
             .collect()
         )
-        assert (res_ov[0].s_elem_is_null, res_ov[0].s_outer_is_null, res_ov[0].map_is_null, res_ov[0].masked_is_null) == (
+        assert (
+            res_ov[0].s_elem_is_null,
+            res_ov[0].s_outer_is_null,
+            res_ov[0].map_is_null,
+            res_ov[0].masked_is_null,
+        ) == (
             True,
             False,
             True,
@@ -2224,4 +2229,149 @@ def test_nested_try_cast_date_start_of_day_nanosecond_and_overflow_bubble_up(spa
         assert arrow_conv["nested_us"].to_pylist() == expected_us
     finally:
         spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True, reason="Covers Sail Arrow ListView/LargeListView/Union and Dictionary/RunEndEncoded timestamps"
+)
+def test_arrow_list_view_union_and_encoded_timestamp_functions(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    # 2024-03-10 06:30:00 UTC -> 2024-03-09 22:30:00 PST (America/Los_Angeles)
+    utc_us = 1_710_052_200_000_000
+    day_2024_03_09 = 19_791  # 2024-03-09
+
+    lv_left_path = tmp_path / "lv_left.arrow"
+    lv_right_path = tmp_path / "lv_right.arrow"
+    u_left = pa.UnionArray.from_dense(
+        pa.array([0], type=pa.int8()),
+        pa.array([0], type=pa.int32()),
+        [pa.array([utc_us], type=pa.timestamp("us", tz=None))],
+        field_names=["ts"],
+    )
+    u_right = pa.UnionArray.from_dense(
+        pa.array([0], type=pa.int8()),
+        pa.array([0], type=pa.int32()),
+        [pa.array([utc_us], type=pa.timestamp("us", tz="UTC"))],
+        field_names=["ts"],
+    )
+    lv_left = pa.table(
+        {
+            "id": pa.array([1], type=pa.int32()),
+            "lv_d": pa.array([[day_2024_03_09]], type=pa.list_view(pa.date32())),
+            "llv_d": pa.array([[day_2024_03_09]], type=pa.large_list_view(pa.date32())),
+            "lv_ntz": pa.array([[utc_us]], type=pa.list_view(pa.timestamp("us", tz=None))),
+            "u_ts": u_left,
+        }
+    )
+    lv_right = pa.table(
+        {
+            "id": pa.array([2], type=pa.int32()),
+            "lv_d": pa.array([[utc_us]], type=pa.list_view(pa.timestamp("us", tz="UTC"))),
+            "llv_d": pa.array([[utc_us]], type=pa.large_list_view(pa.timestamp("us", tz="UTC"))),
+            "lv_ntz": pa.array([[utc_us]], type=pa.list_view(pa.timestamp("us", tz="UTC"))),
+            "u_ts": u_right,
+        }
+    )
+    for path, tbl in ((lv_left_path, lv_left), (lv_right_path, lv_right)):
+        with pa.ipc.new_file(str(path), tbl.schema) as writer:
+            writer.write_table(tbl)
+
+    enc_path = tmp_path / "encoded_ts.arrow"
+    dict_ts = pa.DictionaryArray.from_arrays(
+        pa.array([0, None], type=pa.int32()),
+        pa.array([utc_us], type=pa.timestamp("us", tz="UTC")),
+    )
+    ree_ts = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], type=pa.int32()),
+        pa.array([utc_us, None], type=pa.timestamp("us", tz="UTC")),
+    )
+    enc_tbl = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int32()),
+            "dict_ts": dict_ts,
+            "ree_ts": ree_ts,
+        }
+    )
+    with pa.ipc.new_file(str(enc_path), enc_tbl.schema) as writer:
+        writer.write_table(enc_tbl)
+
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        df_l = spark.read.format("arrow").load(str(lv_left_path))
+        df_r = spark.read.format("arrow").load(str(lv_right_path))
+        union_rows = (
+            df_l.unionAll(df_r)
+            .selectExpr(
+                "id",
+                "CAST(lv_d AS STRING) AS lvd",
+                "CAST(llv_d AS STRING) AS llvd",
+                "CAST(lv_ntz AS STRING) AS lvntz",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [tuple(r) for r in union_rows] == [
+            (1, "[2024-03-09 00:00:00]", "[2024-03-09 00:00:00]", "[2024-03-10 06:30:00]"),
+            (2, "[2024-03-09 22:30:00]", "[2024-03-09 22:30:00]", "[2024-03-09 22:30:00]"),
+        ]
+        u_out_dir = tmp_path / "u_out"
+        df_l.unionAll(df_r).select("id", "u_ts").coalesce(1).orderBy("id").write.format("arrow").save(str(u_out_dir))
+        u_out_files = sorted(u_out_dir.glob("*.arrow"))
+        assert len(u_out_files) == 1
+        with pa.ipc.open_file(str(u_out_files[0])) as reader:
+            u_out_tbl = reader.read_all()
+        u_col = u_out_tbl.column("u_ts").combine_chunks()
+        assert pa.types.is_union(u_col.type)
+        assert u_col.field(0).cast(pa.int64()).to_pylist() == [utc_us + 7 * 3_600_000_000, utc_us]
+        assert df_l.selectExpr("array_contains(lv_ntz, TIMESTAMP '2024-03-10 06:30:00')").collect()[0][0] is True
+
+        df_enc = spark.read.format("arrow").load(str(enc_path))
+        for col_name in ("dict_ts", "ree_ts"):
+            rows = (
+                df_enc.selectExpr(
+                    "id",
+                    f"CAST(CAST({col_name} AS DATE) AS STRING) AS d",
+                    f"hour({col_name}) AS h",
+                    f"CAST(date_trunc('DAY', {col_name}) AS STRING) AS dt",
+                    f"CAST({col_name} + INTERVAL '1' DAY AS STRING) AS plus_day",
+                    f"CAST(({col_name} + INTERVAL '1' DAY) - {col_name} AS STRING) AS diff_day",
+                )
+                .orderBy("id")
+                .collect()
+            )
+            assert [tuple(r) for r in rows] == [
+                (
+                    1,
+                    "2024-03-09",
+                    22,
+                    "2024-03-09 00:00:00",
+                    "2024-03-10 22:30:00",
+                    "INTERVAL '1 00:00:00' DAY TO SECOND",
+                ),
+                (2, None, None, None, None, None),
+            ]
+
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        utc_rows = (
+            df_enc.selectExpr(
+                "id",
+                "CAST(dict_ts + INTERVAL '1' HOUR AS STRING) AS dp",
+                "CAST((ree_ts + INTERVAL '2' HOUR) - dict_ts AS STRING) AS rd",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [tuple(r) for r in utc_rows] == [
+            (1, "2024-03-10 07:30:00", "INTERVAL '0 02:00:00' DAY TO SECOND"),
+            (2, None, None),
+        ]
+        u_utc_dir = tmp_path / "u_utc_out"
+        df_l.unionAll(df_r).select("id", "u_ts").coalesce(1).orderBy("id").write.format("arrow").save(str(u_utc_dir))
+        u_utc_files = sorted(u_utc_dir.glob("*.arrow"))
+        assert len(u_utc_files) == 1
+        with pa.ipc.open_file(str(u_utc_files[0])) as reader:
+            u_utc_tbl = reader.read_all()
+        assert u_utc_tbl.column("u_ts").combine_chunks().field(0).cast(pa.int64()).to_pylist() == [utc_us, utc_us]
+    finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)

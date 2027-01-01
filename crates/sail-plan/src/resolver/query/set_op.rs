@@ -523,14 +523,19 @@ impl PlanResolver<'_> {
         };
         let source_nullable = source_nullable
             || sail_common_datafusion::data_type::unpacked_values_nullable(source_type);
-        let rewritten = match (source_leaf, target_type) {
+        let target_leaf = unwrap_dictionary_and_ree(target_type);
+        let rewritten = match (source_leaf, target_leaf) {
             (
                 DataType::List(source)
                 | DataType::LargeList(source)
-                | DataType::FixedSizeList(source, _),
+                | DataType::FixedSizeList(source, _)
+                | DataType::ListView(source)
+                | DataType::LargeListView(source),
                 DataType::List(target)
                 | DataType::LargeList(target)
-                | DataType::FixedSizeList(target, _),
+                | DataType::FixedSizeList(target, _)
+                | DataType::ListView(target)
+                | DataType::LargeListView(target),
             ) => {
                 let parameter = format!("__sail_set_operation_element_{list_depth}");
                 let variable = Expr::LambdaVariable(LambdaVariable::new(
@@ -549,10 +554,14 @@ impl PlanResolver<'_> {
                 };
                 // transform accepts variable-size lists; the final cast restores
                 // the common list representation and element field metadata.
-                let value = if matches!(source_leaf, DataType::FixedSizeList(_, _)) {
-                    cast(unpacked(), DataType::List(Arc::clone(source)))
-                } else {
-                    unpacked()
+                let value = match source_leaf {
+                    DataType::FixedSizeList(_, _) | DataType::ListView(_) => {
+                        cast(unpacked(), DataType::List(Arc::clone(source)))
+                    }
+                    DataType::LargeListView(_) => {
+                        cast(unpacked(), DataType::LargeList(Arc::clone(source)))
+                    }
+                    _ => unpacked(),
                 };
                 Expr::HigherOrderFunction(HigherOrderFunction::new(
                     Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
@@ -715,7 +724,7 @@ impl PlanResolver<'_> {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
             ) => {
                 let timezone = Some(Arc::clone(&self.config.session_timezone));
-                let udf = match target_type {
+                let udf = match target_leaf {
                     DataType::LargeUtf8 => {
                         ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone))
                     }

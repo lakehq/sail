@@ -537,7 +537,21 @@ fn harmonize_udf_args<F: datafusion_expr::type_coercion::functions::UDFCoercionE
 
 fn harmonize_expr_node(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let (out, changed) = match expr {
-        Expr::BinaryExpr(mut binary) => {
+        Expr::BinaryExpr(mut binary)
+            if matches!(
+                binary.op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+                    | Operator::AtArrow
+                    | Operator::ArrowAt
+            ) =>
+        {
             let changed = harmonize_expr_slots(&mut [&mut binary.left, &mut binary.right], schema);
             (Expr::BinaryExpr(binary), changed)
         }
@@ -676,6 +690,70 @@ fn simplify_expr_with_strict_udfs(
     ))
 }
 
+fn may_produce_nested_type(expr: &Expr, schema_has_nested: bool) -> Result<bool> {
+    expr.exists(|node| {
+        Ok(match node {
+            #[expect(deprecated)]
+            Expr::Column(_) | Expr::Wildcard { .. } => schema_has_nested,
+            Expr::Literal(sv, _) => sv.data_type().is_nested(),
+            Expr::Cast(c) => c.field.data_type().is_nested(),
+            Expr::TryCast(c) => c.field.data_type().is_nested(),
+            Expr::OuterReferenceColumn(f, _) | Expr::ScalarVariable(f, _) => {
+                f.data_type().is_nested()
+            }
+            Expr::Placeholder(p) => p.field.as_ref().is_some_and(|f| f.data_type().is_nested()),
+            Expr::ScalarSubquery(subq) => subq
+                .subquery
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| f.data_type().is_nested()),
+            Expr::ScalarFunction(_)
+            | Expr::AggregateFunction(_)
+            | Expr::WindowFunction(_)
+            | Expr::HigherOrderFunction(_) => true,
+            _ => false,
+        })
+    })
+}
+
+fn unalias_expr_ref(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = alias.expr.as_ref();
+    }
+    expr
+}
+
+fn is_linear_aggregate_candidate(agg_fn: &datafusion_expr::expr::AggregateFunction) -> bool {
+    let params = &agg_fn.params;
+    !params.distinct
+        && params.filter.is_none()
+        && params.order_by.is_empty()
+        && params.null_treatment.is_none()
+        && matches!(
+            params.args.as_slice(),
+            [Expr::BinaryExpr(b)]
+                if matches!(b.left.as_ref(), Expr::Literal(..))
+                    || matches!(b.right.as_ref(), Expr::Literal(..))
+        )
+}
+
+fn aggregate_needs_df_post_pass(agg: &Aggregate) -> bool {
+    let mut linear_candidates = 0usize;
+    for expr in &agg.aggr_expr {
+        let Expr::AggregateFunction(agg_fn) = unalias_expr_ref(expr) else {
+            return true;
+        };
+        if is_linear_aggregate_candidate(agg_fn) {
+            linear_candidates += 1;
+            if linear_candidates >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Simplifies expressions in `plan` while harmonizing sibling nested container expressions whose
 /// child nullability tightened asymmetrically during `ConstEvaluator` before `plan.map_expressions`
 /// recomputes the node schema.
@@ -685,6 +763,7 @@ fn simplify_and_harmonize_plan(
     config: &dyn OptimizerConfig,
 ) -> Result<Transformed<LogicalPlan>> {
     let schema = plan_schema_for_simplify(&plan)?;
+    let schema_has_nested = schema.fields().iter().any(|f| f.data_type().is_nested());
     let is_join = matches!(plan, LogicalPlan::Join(_));
     let info = SimplifyContext::builder()
         .with_schema(Arc::clone(&schema))
@@ -702,6 +781,9 @@ fn simplify_and_harmonize_plan(
             return Ok(Transformed::no(name.restore(initial.data)));
         }
         let mut data = initial.data;
+        if !may_produce_nested_type(&data, schema_has_nested)? {
+            return Ok(Transformed::yes(name.restore(data)));
+        }
         let mut needs_final_harmonize = false;
 
         for _ in 0..MAX_HARMONIZE_SIMPLIFY_CYCLES {
@@ -750,7 +832,9 @@ fn simplify_and_harmonize_plan(
     let mut transformed = mapped.transformed;
     let mut plan = mapped.data;
 
-    if matches!(plan, LogicalPlan::Aggregate(_)) {
+    if let LogicalPlan::Aggregate(agg) = &plan
+        && aggregate_needs_df_post_pass(agg)
+    {
         let agg_res = df_rule.rewrite(plan, config)?;
         transformed |= agg_res.transformed;
         plan = agg_res.data;

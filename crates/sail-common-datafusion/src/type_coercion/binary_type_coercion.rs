@@ -678,15 +678,12 @@ impl From<&DataType> for TypeCategory {
 ///
 /// Returns Option because we might want to continue on the code even if the data types are not coercible to the common type
 pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
-    if data_types.is_empty() {
-        return None;
-    }
+    let first = data_types.first()?;
 
     // If all the data_types is the same return first one
-    if data_types.iter().all(|t| t == &data_types[0])
-        && !crate::metadata::data_type_contains_ree_time(&data_types[0])
+    if data_types.iter().all(|t| t == first) && !crate::metadata::data_type_contains_ree_time(first)
     {
-        return Some(data_types[0].clone());
+        return Some(first.clone());
     }
 
     // If all the data_types are null, return string

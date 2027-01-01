@@ -305,10 +305,14 @@ impl Rewriter<'_> {
             }
         }
 
-        if self.converts
-            && (value_leaf.is_nested() || unwrap_dictionary_and_ree(field.data_type()).is_nested())
-            && check_nested_session_cast(value_type, field.data_type(), self.timezone, is_try)
-                == Some(true)
+        if (value_leaf.is_nested() || unwrap_dictionary_and_ree(field.data_type()).is_nested())
+            && check_nested_session_cast(
+                value_type,
+                field.data_type(),
+                self.timezone,
+                is_try,
+                self.converts,
+            ) == Some(true)
         {
             let out = ScalarUDF::from(
                 ConvertTz::cast(is_try)
@@ -544,13 +548,15 @@ fn validate_encoding_layers(dt: &DataType) -> bool {
 }
 
 /// Checks whether `(from -> to)` is structurally compatible for [`ConvertTz`]'s single-pass
-/// container walker and returns `Some(true)` iff at least one matched leaf converts between
-/// local wall-clock / date and `TIMESTAMP_LTZ` in `session_tz_label`.
+/// container walker and returns `Some(true)` when at least one matched leaf requires timezone
+/// conversion or a `Union` container changes child types (which `arrow::compute::cast` cannot
+/// execute directly).
 fn check_nested_session_cast(
     from: &DataType,
     to: &DataType,
     session_tz_label: &str,
     is_try: bool,
+    converts: bool,
 ) -> Option<bool> {
     if !validate_encoding_layers(from) || !validate_encoding_layers(to) {
         return None;
@@ -568,8 +574,8 @@ fn check_nested_session_cast(
         (
             DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64,
             DataType::Timestamp(_, Some(label)),
-        ) if label.as_ref() == session_tz_label => Some(true),
-        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => Some(true),
+        ) if label.as_ref() == session_tz_label => Some(converts),
+        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => Some(converts),
         (DataType::Null, _) => Some(false),
         (DataType::Struct(sf), DataType::Struct(tf)) => {
             if has_unique_field_names(sf) && has_unique_field_names(tf) {
@@ -590,6 +596,7 @@ fn check_nested_session_cast(
                             t_field.data_type(),
                             session_tz_label,
                             is_try,
+                            converts,
                         )?;
                     } else if !t_field.is_nullable() {
                         return None;
@@ -607,6 +614,7 @@ fn check_nested_session_cast(
                         t_field.data_type(),
                         session_tz_label,
                         is_try,
+                        converts,
                     )?;
                 }
                 Some(any_conv)
@@ -627,7 +635,13 @@ fn check_nested_session_cast(
             if !is_try && sf.data_type().is_null() && sf.is_nullable() && !tf.is_nullable() {
                 return None;
             }
-            check_nested_session_cast(sf.data_type(), tf.data_type(), session_tz_label, is_try)
+            check_nested_session_cast(
+                sf.data_type(),
+                tf.data_type(),
+                session_tz_label,
+                is_try,
+                converts,
+            )
         }
         (DataType::Map(se, s_sorted), DataType::Map(te, t_sorted))
             if s_sorted == t_sorted || !*t_sorted =>
@@ -644,12 +658,14 @@ fn check_nested_session_cast(
                 tk.data_type(),
                 session_tz_label,
                 is_try,
+                converts,
             )?;
             let v_conv = check_nested_session_cast(
                 sv.data_type(),
                 tv.data_type(),
                 session_tz_label,
                 is_try,
+                converts,
             )?;
             Some(k_conv || v_conv)
         }
@@ -668,9 +684,10 @@ fn check_nested_session_cast(
                     tc.data_type(),
                     session_tz_label,
                     is_try,
+                    converts,
                 )?;
             }
-            Some(any_conv)
+            Some(any_conv || sf != tf)
         }
         (s, t) => can_cast_types(s, t).then_some(false),
     }

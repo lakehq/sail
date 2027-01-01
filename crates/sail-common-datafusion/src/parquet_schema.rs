@@ -35,6 +35,19 @@ pub fn normalize_parquet_field(field: &Arc<Field>, merge_timezone: Option<&str>)
             );
             return normalize_parquet_field(&plain, merge_timezone);
         }
+        DataType::RunEndEncoded(_, values) => {
+            let mut metadata = values.metadata().clone();
+            metadata.extend(field.metadata().iter().map(|(k, v)| (k.clone(), v.clone())));
+            let plain = Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(values.data_type().clone())
+                    .with_nullable(field.is_nullable() || values.is_nullable())
+                    .with_metadata(metadata),
+            );
+            return normalize_parquet_field(&plain, merge_timezone);
+        }
         DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
         DataType::FixedSizeBinary(_) if is_uuid_field(field) => return Arc::clone(field),
         DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => {
@@ -74,7 +87,11 @@ pub fn normalize_parquet_field(field: &Arc<Field>, merge_timezone: Option<&str>)
             });
             DataType::Timestamp(TimeUnit::Microsecond, tz)
         }
-        DataType::List(child) | DataType::LargeList(child) | DataType::FixedSizeList(child, _) => {
+        DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::FixedSizeList(child, _)
+        | DataType::ListView(child)
+        | DataType::LargeListView(child) => {
             DataType::List(normalize_parquet_field(child, merge_timezone))
         }
         DataType::Struct(fields) => DataType::Struct(
@@ -127,6 +144,24 @@ pub fn validate_parquet_field(
             );
             validate_parquet_field(path, requested, &plain, matching)?;
         }
+        (DataType::RunEndEncoded(_, values), _) => {
+            let mut metadata = values.metadata().clone();
+            metadata.extend(
+                physical
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            let plain = Arc::new(
+                physical
+                    .as_ref()
+                    .clone()
+                    .with_data_type(values.data_type().clone())
+                    .with_nullable(physical.is_nullable() || values.is_nullable())
+                    .with_metadata(metadata),
+            );
+            validate_parquet_field(path, requested, &plain, matching)?;
+        }
         (DataType::Struct(actual), DataType::Struct(fields)) => {
             if has_exact_positional_names(actual, fields, matching) {
                 for (source, field) in actual.iter().zip(fields.iter()) {
@@ -154,8 +189,13 @@ pub fn validate_parquet_field(
         (
             DataType::List(actual)
             | DataType::LargeList(actual)
-            | DataType::FixedSizeList(actual, _),
-            DataType::List(field) | DataType::LargeList(field),
+            | DataType::FixedSizeList(actual, _)
+            | DataType::ListView(actual)
+            | DataType::LargeListView(actual),
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field),
         ) => {
             validate_parquet_field(&format!("{path}[]"), field, actual, matching)?;
         }
@@ -309,6 +349,9 @@ pub fn parquet_temporal_storage_cast(source: &DataType, requested: &DataType) ->
     use DataType::*;
     match (source, requested) {
         (Dictionary(_, values), _) => parquet_temporal_storage_cast(values, requested),
+        (RunEndEncoded(_, values), _) => {
+            parquet_temporal_storage_cast(values.data_type(), requested)
+        }
         (Int8 | Int16 | Int32 | UInt8 | UInt16 | UInt32 | Time32(_), Date32)
         | (
             Int8 | Int16 | Int32 | UInt8 | UInt16 | UInt32 | Date32 | Time32(_),
@@ -328,6 +371,9 @@ pub fn parquet_temporal_storage_cast(source: &DataType, requested: &DataType) ->
 pub fn parquet_integer_cast_wraps(physical: &DataType, requested: &DataType) -> bool {
     match (physical, requested) {
         (DataType::Dictionary(_, values), _) => parquet_integer_cast_wraps(values, requested),
+        (DataType::RunEndEncoded(_, values), _) => {
+            parquet_integer_cast_wraps(values.data_type(), requested)
+        }
         (DataType::Int16 | DataType::UInt8, DataType::Int8)
         | (
             DataType::Int32 | DataType::UInt16 | DataType::UInt32,
@@ -423,6 +469,7 @@ fn decimal_integer_digits(precision: u8, scale: i8) -> i16 {
 fn is_parquet_byte_array(data_type: &DataType) -> bool {
     match data_type {
         DataType::Dictionary(_, values) => is_parquet_byte_array(values),
+        DataType::RunEndEncoded(_, values) => is_parquet_byte_array(values.data_type()),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
         _ => data_type.is_string(),
     }

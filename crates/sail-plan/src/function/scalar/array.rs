@@ -24,9 +24,11 @@ use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::array::shuffle::Shuffle;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_function::scalar::datetime::convert_tz::ConvertTz;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::{
+    cast_local_to_ltz_bijective, cast_timestamp_ntz_to_ltz,
+};
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::string::btrim::BTrimFunc;
 use sail_python_udf::udf::expr_contains_python_udf;
@@ -37,7 +39,6 @@ use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, coerce_timestamp_ntz_values,
 };
-use crate::function::is_spark_compatible_arrow_fixed_offset;
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
@@ -341,20 +342,24 @@ fn flatten(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
-fn sequence_timestamp_ltz_cast(argument: expr::Expr, timezone: &Arc<str>) -> expr::Expr {
-    let timestamp_ntz = cast(argument, DataType::Timestamp(TimeUnit::Microsecond, None));
-    let label =
-        Arc::from(sail_common_datafusion::utils::datetime::arrow_timezone_label(timezone).as_ref());
-    let timestamp_ltz = DataType::Timestamp(TimeUnit::Microsecond, Some(label));
-    if is_spark_compatible_arrow_fixed_offset(timezone.as_ref()) {
-        return cast(timestamp_ntz, timestamp_ltz);
+fn sequence_timestamp_ltz_cast(
+    argument: expr::Expr,
+    source_type: &DataType,
+    timezone: &Arc<str>,
+) -> expr::Expr {
+    match source_type {
+        DataType::Date32 | DataType::Date64 => {
+            cast_local_to_ltz_bijective(argument, timezone, false)
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, None) => {
+            cast_timestamp_ntz_to_ltz(argument, timezone, false)
+        }
+        _ => cast_timestamp_ntz_to_ltz(
+            cast(argument, DataType::Timestamp(TimeUnit::Microsecond, None)),
+            timezone,
+            false,
+        ),
     }
-    let instant = ScalarUDF::from(ConvertTz::new(false)).call(vec![
-        lit(timezone.to_string()),
-        lit("UTC"),
-        timestamp_ntz,
-    ]);
-    cast(cast(instant, DataType::Int64), timestamp_ltz)
 }
 
 fn sequence_trim_string(argument: expr::Expr) -> expr::Expr {
@@ -400,7 +405,7 @@ fn sequence_cast(
         (
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
             DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-        ) => sequence_timestamp_ltz_cast(argument, session_timezone),
+        ) => sequence_timestamp_ltz_cast(argument, source_type, session_timezone),
         _ => cast(argument, target_type.clone()),
     })
 }

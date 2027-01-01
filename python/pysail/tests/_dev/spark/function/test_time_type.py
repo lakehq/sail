@@ -3927,10 +3927,15 @@ def test_map_zip_with_nested_and_mixed_precision_time_keys(spark):
             pa.table({"m": dict_map}),
             schema=T.StructType([T.StructField("m", T.MapType(T.TimeType(2), T.IntegerType()), True)]),
         )
-        dict_res = df_dict_mzw.selectExpr(
-            "CAST(map_zip_with(m, map('12:34:56.789', 5), (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)) AS STRING) AS r"
-        ).collect()[0].r
-        assert "12:34:56.78 -> 15" in dict_res and "12:34:57.78 -> 20" in dict_res
+        dict_res = (
+            df_dict_mzw.selectExpr(
+                "CAST(map_zip_with(m, map('12:34:56.789', 5), (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)) AS STRING) AS r"
+            )
+            .collect()[0]
+            .r
+        )
+        assert "12:34:56.78 -> 15" in dict_res
+        assert "12:34:57.78 -> 20" in dict_res
 
         dup_ren = spark.sql(
             """
@@ -3998,3 +4003,128 @@ def test_time_diff_independent_slot_precisions(spark):
             """
         ).collect()[0]
         assert tuple(nano_row) == (987654, -987654)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail Parquet schema merge across LargeList, FixedSizeList, and Dictionary TIME(p) columns",
+)
+def test_parquet_arrow_containers_time_precision_schema_merge(spark, tmp_path):
+    pq_dir = tmp_path / "pq_arrow_time_merge"
+    pq_dir.mkdir()
+    s_ticks = 12 * 3_600 + 34 * 60 + 56
+    t2_us = s_ticks * 1_000_000 + 780_000
+    t6_us = s_ticks * 1_000_000 + 123_456
+    t7_ns = (s_ticks * 1_000_000 + 123_456) * 1_000 + 700
+
+    f_t2 = pa.field("item", pa.time64("us"), metadata={b"SPARK::time::precision": b"2"})
+    f_t6 = pa.field("item", pa.time64("us"))
+    f_t7 = pa.field("item", pa.time64("ns"), metadata={b"SPARK::time::precision": b"7"})
+
+    s1 = pa.schema(
+        [
+            pa.field("id", pa.int32()),
+            pa.field("ll", pa.large_list(f_t2)),
+            pa.field("fsl", pa.list_(f_t2, 1)),
+            pa.field("d", pa.dictionary(pa.int32(), pa.time64("us")), metadata={b"SPARK::time::precision": b"2"}),
+        ]
+    )
+    s2 = pa.schema(
+        [
+            pa.field("id", pa.int32()),
+            pa.field("ll", pa.large_list(f_t7)),
+            pa.field("fsl", pa.list_(f_t6, 1)),
+            pa.field("d", pa.dictionary(pa.int32(), pa.time64("ns")), metadata={b"SPARK::time::precision": b"7"}),
+        ]
+    )
+    t1 = pa.table(
+        [
+            pa.array([1], type=pa.int32()),
+            pa.array([[t2_us]], type=s1.field("ll").type),
+            pa.array([[t2_us]], type=s1.field("fsl").type),
+            pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), pa.array([t2_us], type=pa.time64("us"))),
+        ],
+        schema=s1,
+    )
+    t2 = pa.table(
+        [
+            pa.array([2], type=pa.int32()),
+            pa.array([[t7_ns]], type=s2.field("ll").type),
+            pa.array([[t6_us]], type=s2.field("fsl").type),
+            pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), pa.array([t7_ns], type=pa.time64("ns"))),
+        ],
+        schema=s2,
+    )
+    pq.write_table(t1, pq_dir / "part-0.parquet", version="2.6")
+    pq.write_table(t2, pq_dir / "part-1.parquet", version="2.6")
+
+    for reader in (spark.read, spark.read.option("mergeSchema", "true")):
+        df = reader.parquet(str(pq_dir))
+        rows = (
+            df.selectExpr(
+                "id",
+                "typeof(ll) AS ll_ty",
+                "typeof(fsl) AS fsl_ty",
+                "typeof(d) AS d_ty",
+                "CAST(ll[0] AS STRING) AS ll_s",
+                "CAST(fsl[0] AS STRING) AS fsl_s",
+                "CAST(d AS STRING) AS d_s",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [tuple(r) for r in rows] == [
+            (1, "array<time(7)>", "array<time(6)>", "time(7)", "12:34:56.78", "12:34:56.78", "12:34:56.78"),
+            (
+                2,
+                "array<time(7)>",
+                "array<time(6)>",
+                "time(7)",
+                "12:34:56.1234567",
+                "12:34:56.123456",
+                "12:34:56.1234567",
+            ),
+        ]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail TIME(2) and TIME(7) sub-unit partition value truncation and Hive directory formatting",
+)
+def test_time_partition_value_sub_precision_truncation(spark, tmp_path):
+    import uuid
+
+    from pysail.testing.spark.utils.sql import escape_sql_string_literal
+
+    table_dir = tmp_path / "time_parts"
+    table = f"time_part_trunc_{uuid.uuid4().hex[:8]}"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, t2 TIME(2), t7 TIME(7)) USING parquet "
+        f"PARTITIONED BY (t2, t7) LOCATION '{escape_sql_string_literal(str(table_dir))}'"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {table} PARTITION (t2 = '12:34:56.789123', t7 = '12:34:56.123456789') VALUES (1)"  # noqa: S608
+        )
+        spark.sql(
+            f"INSERT INTO {table} VALUES "  # noqa: S608
+            "(2, CAST('01:02:03.456789' AS TIME(2)), CAST('01:02:03.123456789' AS TIME(7)))"
+        )
+        part_dirs = sorted(f"{p.parent.name}/{p.name}" for p in table_dir.glob("t2=*/t7=*") if p.is_dir())
+        assert part_dirs == [
+            "t2=01%3A02%3A03.45/t7=01%3A02%3A03.1234567",
+            "t2=12%3A34%3A56.78/t7=12%3A34%3A56.1234567",
+        ]
+        rows = [
+            tuple(r)
+            for r in spark.sql(
+                f"SELECT id, typeof(t2), typeof(t7), CAST(t2 AS STRING), CAST(t7 AS STRING) "  # noqa: S608
+                f"FROM {table} ORDER BY id"
+            ).collect()
+        ]
+        assert rows == [
+            (1, "time(2)", "time(7)", "12:34:56.78", "12:34:56.1234567"),
+            (2, "time(2)", "time(7)", "01:02:03.45", "01:02:03.1234567"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

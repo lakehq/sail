@@ -440,3 +440,64 @@ def test_parquet_nested_struct_pruning_pushdown_and_concat_flattening(spark, tmp
     explain_concat = "\n".join(r[0] for r in spark.sql(f"EXPLAIN {concat_query}").collect())
     physical_section = explain_concat.split("physical_plan")[-1]
     assert physical_section.count("spark_concat(") == 1, explain_concat
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail StructRename null-key hidden children compaction on Arrow Dictionary<Int32, Struct>",
+)
+def test_dictionary_struct_null_key_hidden_children_cast(spark, tmp_path):
+    from pyspark.sql.types import IntegerType
+
+    dict_struct_vals = pa.StructArray.from_arrays(
+        [pa.array([42, None], type=pa.int32())],
+        fields=[pa.field("a", pa.int32(), nullable=True)],
+    )
+    dict_tighten = pa.DictionaryArray.from_arrays(
+        pa.array([0, None], type=pa.int32()),
+        dict_struct_vals,
+    )
+
+    dup_vals = pa.StructArray.from_arrays(
+        [
+            pa.array(["42", "bad"], type=pa.string()),
+            pa.array(["7", "bad"], type=pa.string()),
+        ],
+        fields=[
+            pa.field("a", pa.string(), nullable=False),
+            pa.field("b", pa.string(), nullable=False),
+        ],
+    )
+    dup_dict = pa.DictionaryArray.from_arrays(
+        pa.array([0, None], type=pa.int32()),
+        dup_vals,
+    )
+    arr_dup = pa.ListArray.from_arrays([0, 2, 2], dup_dict)
+
+    ipc_path = tmp_path / "dict_struct_hidden.arrow"
+    tbl = pa.table(
+        {
+            "id": pa.array([0, 1], type=pa.int32()),
+            "d": dict_tighten,
+            "arr_dup": arr_dup,
+        }
+    )
+    with pa.ipc.new_file(str(ipc_path), tbl.schema) as writer:
+        writer.write_table(tbl)
+
+    df = spark.read.format("arrow").load(str(ipc_path))
+    tight_schema = StructType(
+        [
+            StructField("id", IntegerType(), False),
+            StructField("d", StructType([StructField("a", IntegerType(), False)]), True),
+        ]
+    )
+    tight_rows = df.select("id", "d").to(tight_schema).orderBy("id").collect()
+    assert tight_rows == [Row(id=0, d=Row(a=42)), Row(id=1, d=None)]
+
+    dup_rows = (
+        df.selectExpr("id", "CAST(CAST(arr_dup AS ARRAY<STRUCT<a: INT, a: INT>>) AS STRING) AS s")
+        .orderBy("id")
+        .collect()
+    )
+    assert [tuple(r) for r in dup_rows] == [(0, "[{42, 7}, null]"), (1, "[]")]
