@@ -168,6 +168,7 @@ message ExtendedPhysicalExprNode {
     ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
     ZOrderKeyExprNode zorder_key = 10;
     IcebergZOrderExprNode iceberg_zorder = 11;
+    IcebergSourcePartitionExprNode iceberg_source_partition = 12;
   }
 }
 
@@ -211,6 +212,10 @@ message SchemaEvolutionDefaultExprNode {
 message IcebergZOrderExprNode {
   uint32 var_length = 1;
   uint32 max_output_size = 2;
+}
+
+message IcebergSourcePartitionExprNode {
+  string fields_json = 1;
 }
 
 message IcebergPartitionTransformExprNode {

@@ -8,6 +8,7 @@ import json
 import math
 import struct
 from datetime import datetime
+from itertools import pairwise
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -38,7 +39,9 @@ from pysail.testing._dev.spark.steps.iceberg import (
     _find_latest_metadata,
     _latest_metadata_path,
     _pyarrow_input_file,
+    _write_metadata_file,
 )
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import (
     WindowsLocalPyArrowFileIO,
@@ -1483,5 +1486,636 @@ def test_iceberg_delete_options_override_invalid_catalog_options(spark, tmp_path
 
         df.writeTo(name).option("delete-granularity", "file").option("target-delete-file-size-bytes", "4096").append()
         assert [r.id for r in spark.table(name).orderBy("id").collect()] == [0, 1]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_worker_fanout_respects_open_file_limit(tmp_path, limit):
+    envs = {
+        "SAIL_MODE": "local-cluster",
+        "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4",
+        "SAIL_PARQUET__MAX_OPEN_FILES_PER_TASK": str(limit),
+    }
+    with spark_connect_server(envs) as server, spark_session_factory(server.remote) as sessions:
+        spark = sessions.create()
+        name = "worker_fanout"
+        path = tmp_path / name
+        try:
+            spark.sql(f"""CREATE TABLE {name} (id BIGINT, part BIGINT) USING iceberg
+                PARTITIONED BY (part) LOCATION '{escape_sql_string_literal(str(path))}'
+                TBLPROPERTIES ('write.distribution-mode'='none', 'write.spark.fanout.enabled'='true')""")
+            # Each of four tasks revisits both partitions across multiple range batches.
+            spark.sql(f"INSERT INTO {name} SELECT id, id % 2 FROM range(0, 16384, 1, 4)").collect()
+            files = [entry.data_file for entry in _current_manifest_entries(path, ManifestContent.DATA)]
+            if limit == 1:
+                assert len(files) > 8
+            else:
+                assert len(files) == 8
+            rows = []
+            for file in files:
+                data = pq.ParquetFile(_local_file_path(file.file_path)).read().to_pydict()
+                assert file.record_count == len(data["id"])
+                assert set(data["part"]) == {file.partition[0]}
+                rows.extend(zip(data["id"], data["part"], strict=True))
+            assert sorted(rows) == [(i, i % 2) for i in range(16384)]
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("fanout", [True, False])
+@pytest.mark.parametrize("mode", ["none", "hash", "range"])
+def test_partitioned_write_distribution_and_ordering(spark, tmp_path, mode, fanout):
+    # Spark 4.1.4 + Iceberg 1.12.0, four shuffle partitions, AQE off.
+    name = "distributed_write"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, part INT, val BIGINT) USING iceberg
+            PARTITIONED BY (part) LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('write.distribution-mode'='{mode}', 'write.spark.fanout.enabled'='{str(fanout).lower()}')""")
+        if mode == "range":
+            spark.sql(f"ALTER TABLE {name} WRITE ORDERED BY val DESC NULLS FIRST")
+        spark.sql(f"""INSERT INTO {name} SELECT id, CAST(id % 2 AS INT), (id * 17) % 400
+            FROM range(0, 400, 1, 4)""").collect()
+        files = [entry.data_file for entry in _current_manifest_entries(path, ManifestContent.DATA)]
+        rows_per_file = {"none": 50, "hash": 200, "range": 100}[mode]
+        assert len(files) == 400 // rows_per_file
+        ranges = []
+        rows = []
+        for file in files:
+            data = pq.ParquetFile(_local_file_path(file.file_path)).read().to_pydict()
+            assert file.record_count == len(data["id"]) == rows_per_file
+            assert set(data["part"]) == {file.partition[0]}
+            if mode == "range":
+                assert data["val"] == sorted(data["val"], reverse=True)
+                ranges.append((file.partition[0], min(data["val"]), max(data["val"])))
+            rows.extend(zip(data["id"], data["part"], data["val"], strict=True))
+        if mode == "range":
+            assert sorted(ranges) == [(0, 0, 198), (0, 200, 398), (1, 1, 199), (1, 201, 399)]
+        expected = [(i, i % 2, (i * 17) % 400) for i in range(400)]
+        assert sorted(rows) == expected
+        assert [tuple(row) for row in spark.table(name).orderBy("id").collect()] == expected
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("mode", ["none", "hash", "range"])
+@pytest.mark.parametrize("dtype", ["FLOAT", "DOUBLE"])
+def test_sorted_write_preserves_signed_zero_partitions(spark, tmp_path, mode, dtype):
+    name = "signed_zero_partitions"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, p {dtype}) USING iceberg
+            PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(path))}'""")
+        spark.sql(f"ALTER TABLE {name} WRITE ORDERED BY id ASC")
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('write.distribution-mode'='{mode}')")
+        spark.sql(f"""INSERT INTO {name}
+            SELECT id, IF(id % 3 = 0, CAST('-0.0' AS {dtype}), CAST('0.0' AS {dtype}))
+            FROM range(0, 12, 1, 4)""").collect()
+
+        rows = []
+        for entry in _current_manifest_entries(path, ManifestContent.DATA):
+            file = entry.data_file
+            data = pq.ParquetFile(_local_file_path(file.file_path)).read().to_pydict()
+            assert file.sort_order_id == 1
+            assert file.record_count == len(data["id"])
+            assert data["id"] == sorted(data["id"])
+            assert file.partition[0] == 0.0
+            sign = math.copysign(1, file.partition[0])
+            assert all(p == 0.0 and math.copysign(1, p) == sign for p in data["p"])
+            rows.extend((i, sign) for i in data["id"])
+        assert sorted(rows) == [(i, -1 if i % 3 == 0 else 1) for i in range(12)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize(
+    ("dtype", "arrow_type", "fmt", "bits"),
+    [("FLOAT", pa.float32(), "<f", 0x7FC00000), ("DOUBLE", pa.float64(), "<d", 0x7FF8000000000000)],
+)
+@pytest.mark.parametrize(
+    ("partition", "mode", "order_by", "rows_per_file"),
+    [
+        ("PARTITIONED BY (p)", "hash", "id ASC", 12),
+        ("", "range", "p ASC", 12),
+        ("", "range", "p ASC, id ASC", 3),
+        ("", "none", "p ASC, id ASC", 12),
+    ],
+)
+def test_sorted_write_groups_nan_payloads(
+    spark, tmp_path, dtype, arrow_type, fmt, bits, partition, mode, order_by, rows_per_file
+):
+    name = "nan_keys"
+    path = tmp_path / name
+    source = tmp_path / "input.parquet"
+    # Alternate two quiet NaN payloads for a single Iceberg key.
+    raw = [(bits + i % 2).to_bytes(struct.calcsize(fmt), "little") for i in range(12)]
+    values = pa.array([struct.unpack(fmt, b)[0] for b in raw], type=arrow_type)
+    pq.write_table(pa.table({"id": range(12), "p": values}), source)
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, p {dtype}) USING iceberg
+            {partition} LOCATION '{escape_sql_string_literal(str(path))}'""")
+        spark.sql(f"ALTER TABLE {name} WRITE ORDERED BY {order_by}")
+        spark.read.parquet(str(source)).writeTo(name).option("distribution-mode", mode).append()
+        groups = []
+        for entry in _current_manifest_entries(path, ManifestContent.DATA):
+            file = entry.data_file
+            assert file.sort_order_id == 1
+            if partition:
+                assert math.isnan(file.partition[0])
+            data = pq.ParquetFile(_local_file_path(file.file_path)).read().to_pydict()
+            ids = data["id"]
+            assert file.record_count == len(ids) == rows_per_file
+            assert [struct.pack(fmt, v) for v in data["p"]] == [raw[i] for i in ids]
+            groups.append(sorted(ids) if order_by == "p ASC" else ids)
+        assert sorted(groups) == [list(range(i, i + rows_per_file)) for i in range(0, 12, rows_per_file)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("mode", ["none", "hash", "range"])
+def test_path_append_with_missing_nested_partition_field(spark, tmp_path, mode):
+    name = "partial_partition"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, s STRUCT<p:INT,v:BIGINT>) USING iceberg
+            PARTITIONED BY (s.p) LOCATION '{escape_sql_string_literal(str(path))}'""")
+        frame = spark.sql("SELECT id, named_struct('v', CAST(id AS INT)) AS s FROM range(0, 40, 1, 4)")
+        frame.write.format("iceberg").mode("append").option("distribution-mode", mode).save(str(path))
+
+        files = [entry.data_file for entry in _current_manifest_entries(path, ManifestContent.DATA)]
+        assert len(files) == (4 if mode == "none" else 1)
+        rows = []
+        for file in files:
+            assert file.partition[0] is None
+            data = pq.ParquetFile(_local_file_path(file.file_path)).read()
+            assert data.schema.field("s").type.field("v").type == pa.int64()
+            rows.extend(data.to_pylist())
+        expected = [{"id": i, "s": {"p": None, "v": i}} for i in range(40)]
+        assert sorted(rows, key=lambda row: row["id"]) == expected
+        assert [row.asDict(recursive=True) for row in spark.table(name).orderBy("id").collect()] == expected
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_path_append_orders_nested_write_defaults_and_null_structs(spark, tmp_path):
+    name = "partial_sort"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, s STRUCT<p:INT,v:INT>) USING iceberg
+            LOCATION '{escape_sql_string_literal(str(path))}' TBLPROPERTIES ('format-version'='3')""")
+        spark.sql(f"ALTER TABLE {name} WRITE ORDERED BY s.p DESC NULLS LAST, id ASC")
+        metadata = _find_latest_metadata(path)
+        metadata["schemas"][-1]["fields"][1]["type"]["fields"][0].update({"initial-default": 5, "write-default": 7})
+        _write_metadata_file(_latest_metadata_path(path), metadata)
+
+        frame = spark.sql("""SELECT id, IF(id % 2 = 0, NULL, named_struct('v', CAST(id AS INT))) AS s
+            FROM range(0, 8, 1, 1)""")
+        frame.write.format("iceberg").mode("append").option("distribution-mode", "none").save(str(path))
+
+        (entry,) = _current_manifest_entries(path, ManifestContent.DATA)
+        data = pq.ParquetFile(_local_file_path(entry.data_file.file_path)).read(columns=["id", "s"])
+        assert data.to_pylist() == [
+            {"id": i, "s": {"p": 7, "v": i} if i % 2 else None} for i in [1, 3, 5, 7, 0, 2, 4, 6]
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_catalog_write_layout_options_and_explicit_overrides(spark, tmp_path):
+    name = "catalog_layout"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, part INT) USING iceberg
+            OPTIONS ('distribution-mode'='none', 'fanout-enabled'='false')
+            PARTITIONED BY (part) LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('write.distribution-mode'='hash', 'write.spark.fanout.enabled'='true')""")
+        frame = spark.range(0, 400, 1, 4).selectExpr("id", "CAST(id % 2 AS INT) AS part")
+        frame.writeTo(name).append()
+        files = _current_manifest_entries(path, ManifestContent.DATA)
+        assert len(files) == 8
+        assert all(entry.data_file.record_count == 50 for entry in files)
+        frame.writeTo(name).option("distribution-mode", "hash").option("fanout-enabled", "true").append()
+        files = _current_manifest_entries(path, ManifestContent.DATA)
+        assert sorted(entry.data_file.record_count for entry in files) == [50] * 8 + [200] * 2
+        assert [row.id for row in spark.table(name).orderBy("id").collect()] == sorted(list(range(400)) * 2)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_sorted_unpartitioned_range_keeps_equal_keys_together(spark, tmp_path):
+    name = "sorted_ranges"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, val BIGINT) USING iceberg
+            LOCATION '{escape_sql_string_literal(str(path))}'""")
+        spark.sql(f"ALTER TABLE {name} WRITE ORDERED BY val DESC NULLS FIRST")
+        spark.sql(f"""INSERT INTO {name} SELECT id, nullif(id % 8, 0) FROM range(0, 400, 1, 4)""").collect()
+        files = _current_manifest_entries(path, ManifestContent.DATA)
+        assert len(files) == 4
+        groups = []
+        for entry in files:
+            data = pq.ParquetFile(_local_file_path(entry.data_file.file_path)).read().to_pydict()
+            assert data["val"] == [i % 8 or None for i in data["id"]]
+            groups.append(data["val"])
+        expected = [[left] * 50 + [right] * 50 for left, right in [(None, 7), (6, 5), (4, 3), (2, 1)]]
+        assert all(group in groups for group in expected)
+        assert [row.id for row in spark.table(name).orderBy("id").collect()] == list(range(400))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_write_distribution_precedence_and_bucket_transform(spark, tmp_path):
+    name = "dist_bucket"
+    path = tmp_path / name
+    key = "spark.sql.iceberg.distribution-mode"
+    previous = spark.conf.get(key, None)
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT) USING iceberg PARTITIONED BY (bucket(8, id))
+            LOCATION '{escape_sql_string_literal(str(path))}'""")
+        frame = spark.range(0, 800, 1, 4)
+        frame.writeTo(name).append()
+        files = _current_manifest_entries(path, ManifestContent.DATA)
+        assert len(files) == 8
+        bucket = BucketTransform(8).transform(LongType())
+        for entry in files:
+            file = entry.data_file
+            ids = pq.ParquetFile(_local_file_path(file.file_path)).read().column("id").to_pylist()
+            assert {bucket(i) for i in ids} == {file.partition[0]}
+
+        spark.conf.set(key, "none")
+        frame.writeTo(name).append()
+        assert len(_current_manifest_entries(path, ManifestContent.DATA)) == 8 + 4 * 8
+        frame.writeTo(name).option("distribution-mode", "HASH").option("fanout-enabled", "false").append()
+        assert len(_current_manifest_entries(path, ManifestContent.DATA)) == 8 + 4 * 8 + 8
+        before = _find_latest_metadata(path)
+        with pytest.raises(Exception, match="Unknown Iceberg write distribution mode: bogus"):
+            frame.writeTo(name).option("distribution-mode", "bogus").append()
+        assert _find_latest_metadata(path) == before
+        assert [row.id for row in spark.table(name).orderBy("id").collect()] == sorted(list(range(800)) * 3)
+    finally:
+        if previous is None:
+            spark.conf.unset(key)
+        else:
+            spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("command", ["update", "delete"])
+def test_cow_range_splits_single_source_file_by_position(spark, tmp_path, command):
+    name = "cow_range_positions"
+    path = tmp_path / name
+    key = "spark.sql.iceberg.distribution-mode"
+    previous = spark.conf.get(key, None)
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, val BIGINT) USING iceberg
+            LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('format-version'='2', 'write.update.distribution-mode'='range',
+                'write.delete.distribution-mode'='hash')""")
+        spark.sql(f"INSERT INTO {name} SELECT (id * 17) % 200, id % 31 FROM range(0, 200, 1, 1)").collect()
+        assert len(_current_manifest_entries(path, ManifestContent.DATA)) == 1
+        if command == "update":
+            spark.sql(f"UPDATE {name} SET val = val + 500 WHERE id % 2 = 0").collect()
+        else:
+            spark.conf.set(key, "range")
+            spark.sql(f"DELETE FROM {name} WHERE id % 2 = 0").collect()
+
+        # Spark 4.1.4 + Iceberg 1.12.0 with four shuffle partitions and AQE off groups rows by source position.
+        expected = [
+            sorted(
+                ((i * 17) % 200, i % 31 + (500 if i % 2 == 0 else 0))
+                for i in range(start, start + 50)
+                if command == "update" or i % 2
+            )
+            for start in range(0, 200, 50)
+        ]
+        groups = []
+        for entry in _current_manifest_entries(path, ManifestContent.DATA):
+            data = pq.ParquetFile(_local_file_path(entry.data_file.file_path)).read().to_pydict()
+            groups.append(sorted(zip(data["id"], data["val"], strict=True)))
+        assert sorted(groups) == sorted(expected)
+        assert [tuple(row) for row in spark.table(name).orderBy("id").collect()] == sorted(
+            row for group in expected for row in group
+        )
+    finally:
+        if previous is None:
+            spark.conf.unset(key)
+        else:
+            spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("mode", ["hash", "range"])
+@pytest.mark.parametrize("fanout", ["true", "false"])
+def test_mor_dvs_share_source_partition(spark, tmp_path, mode, fanout):
+    name = "mor_one_source"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, part INT) USING iceberg PARTITIONED BY (part)
+            LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('format-version'='3', 'write.distribution-mode'='none',
+                'write.spark.fanout.enabled'='{fanout}', 'write.delete.mode'='merge-on-read',
+                'write.delete.distribution-mode'='{mode}', 'write.update.mode'='merge-on-read',
+                'write.update.distribution-mode'='{mode}')""")
+        spark.sql(f"INSERT INTO {name} SELECT id, 21 FROM range(0, 80, 1, 8)").collect()
+        sources = {e.data_file.file_path for e in _current_manifest_entries(path, ManifestContent.DATA)}
+        assert len(sources) == 8
+        spark.sql(f"DELETE FROM {name} WHERE id % 10 = 0").collect()
+        assert _current_deletion_vectors(path) == {source: {0} for source in sources}
+        assert len({e.data_file.file_path for e in _current_manifest_entries(path, ManifestContent.DELETES)}) == 1
+
+        # Each file now carries a distinct prior DV descriptor for the same source partition.
+        spark.sql(f"UPDATE {name} SET part = 22 WHERE id % 10 = 1").collect()
+        assert _current_deletion_vectors(path) == {source: {0, 1} for source in sources}
+        assert len({e.data_file.file_path for e in _current_manifest_entries(path, ManifestContent.DELETES)}) == 1
+        assert [tuple(row) for row in spark.table(name).orderBy("id").collect()] == [
+            (i, 22 if i % 10 == 1 else 21) for i in range(80) if i % 10
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("mode", ["hash", "range"])
+def test_mor_nan_source_partition(spark, tmp_path, version, mode):
+    name = "mor_nan_source"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, p DOUBLE) USING iceberg PARTITIONED BY (p)
+            LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('format-version'='{version}', 'write.distribution-mode'='none',
+                'write.delete.mode'='merge-on-read', 'write.delete.distribution-mode'='{mode}')""")
+        # Different payloads in separate files still identify a single Iceberg partition.
+        for i in range(4):
+            value = struct.unpack("<d", (0x7FF8000000000000 + i).to_bytes(8, "little"))[0]
+            source = tmp_path / f"input-{i}.parquet"
+            pq.write_table(pa.table({"id": [2 * i, 2 * i + 1], "p": [value, value]}), source)
+            spark.read.parquet(str(source)).writeTo(name).append()
+        sources = {e.data_file.file_path for e in _current_manifest_entries(path, ManifestContent.DATA)}
+        assert len(sources) == 4
+        spark.sql(f"DELETE FROM {name} WHERE id % 2 = 0").collect()
+        (delete_path,) = {e.data_file.file_path for e in _current_manifest_entries(path, ManifestContent.DELETES)}
+        if version == 3:
+            assert _current_deletion_vectors(path) == {source: {0} for source in sources}
+        else:
+            deleted = pq.ParquetFile(_local_file_path(delete_path)).read().to_pylist()
+            assert sorted((r["file_path"], r["pos"]) for r in deleted) == sorted((source, 0) for source in sources)
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == [1, 3, 5, 7]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize(("before", "after"), [("INT", "BIGINT"), ("FLOAT", "DOUBLE")])
+@pytest.mark.parametrize("mode", ["hash", "range"])
+def test_mor_groups_promoted_source_partitions(spark, tmp_path, before, after, mode):
+    name = "mor_promoted"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, p {before}) USING iceberg PARTITIONED BY (p)
+            LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read',
+                'write.delete.distribution-mode'='{mode}')""")
+        spark.sql(f"INSERT INTO {name} VALUES (1, 1), (2, 1), (3, 1)")
+        spark.sql(f"ALTER TABLE {name} ALTER COLUMN p TYPE {after}")
+        spark.sql(f"INSERT INTO {name} VALUES (4, 1), (5, 1), (6, 1)")
+        sources = {e.data_file.file_path for e in _current_manifest_entries(path, ManifestContent.DATA)}
+        assert len(sources) == 2
+        spark.sql(f"DELETE FROM {name} WHERE id % 3 = 1").collect()
+        (entry,) = _current_manifest_entries(path, ManifestContent.DELETES)
+        assert entry.data_file.partition[0] == 1
+        deleted = pq.ParquetFile(_local_file_path(entry.data_file.file_path)).read().to_pylist()
+        assert sorted((r["file_path"], r["pos"]) for r in deleted) == sorted((source, 0) for source in sources)
+        assert [tuple(r) for r in spark.table(name).orderBy("id").collect()] == [(2, 1), (3, 1), (5, 1), (6, 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_mor_unpartitioned_hash_groups_replacements(spark, tmp_path):
+    # Spark 4.1 + Iceberg 1.12 with four shuffle partitions writes one file for all replacements.
+    name = "mor_unpartitioned_hash"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, val BIGINT) USING iceberg
+            LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('format-version'='3', 'write.distribution-mode'='none',
+                'write.update.mode'='merge-on-read', 'write.update.distribution-mode'='hash')""")
+        spark.sql(f"INSERT INTO {name} SELECT id, id AS val FROM range(0, 400, 1, 4)").collect()
+        sources = {e.data_file.file_path for e in _current_manifest_entries(path, ManifestContent.DATA)}
+        assert len(sources) == 4
+
+        spark.sql(f"UPDATE {name} SET val = val + 1000 WHERE id % 2 = 0").collect()
+
+        assert _current_deletion_vectors(path) == {source: set(range(0, 100, 2)) for source in sources}
+        (replacement,) = (
+            e.data_file
+            for e in _current_manifest_entries(path, ManifestContent.DATA)
+            if e.data_file.file_path not in sources
+        )
+        assert replacement.record_count == 200
+        data = pq.ParquetFile(_local_file_path(replacement.file_path)).read().to_pydict()
+        assert sorted(zip(data["id"], data["val"], strict=True)) == [(i, i + 1000) for i in range(0, 400, 2)]
+        assert [tuple(row) for row in spark.table(name).orderBy("id").collect()] == [
+            (i, i if i % 2 else i + 1000) for i in range(400)
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize(("command", "mode"), [("update", "hash"), ("update", "range"), ("merge", "hash")])
+def test_mor_replacements_share_destination_partition(spark, tmp_path, version, command, mode):
+    name = "mor_one_destination"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, part INT) USING iceberg PARTITIONED BY (part)
+            LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('format-version'='{version}', 'write.{command}.mode'='merge-on-read',
+                'write.{command}.distribution-mode'='{mode}')""")
+        spark.sql(f"INSERT INTO {name} SELECT id, CAST(id AS INT) AS part FROM range(1, 17, 1, 4)").collect()
+        originals = {e.data_file.file_path: e for e in _current_manifest_entries(path, ManifestContent.DATA)}
+        assert len(originals) == 16
+        if command == "update":
+            spark.sql(f"UPDATE {name} SET part = 0 WHERE id > 0").collect()
+            expected = list(range(1, 17))
+        else:
+            spark.sql(f"""MERGE INTO {name} AS t USING (SELECT id FROM range(1, 19, 1, 4)) AS s ON t.id = s.id
+                WHEN MATCHED THEN UPDATE SET part = 0
+                WHEN NOT MATCHED THEN INSERT (id, part) VALUES (s.id, 0)""").collect()
+            expected = list(range(1, 19))
+
+        assert [tuple(row) for row in spark.table(name).orderBy("id").collect()] == [(i, 0) for i in expected]
+        (destination,) = (
+            e.data_file
+            for e in _current_manifest_entries(path, ManifestContent.DATA)
+            if e.data_file.file_path not in originals
+        )
+        assert destination.partition[0] == 0
+        data = pq.ParquetFile(_local_file_path(destination.file_path)).read().to_pydict()
+        assert sorted(data["id"]) == expected
+        assert set(data["part"]) == {0}
+        if version == 3:
+            assert _current_deletion_vectors(path) == {source: {0} for source in originals}
+        else:
+            _assert_v2_position_delete_files(path, originals, {(source, 0) for source in originals}, "partition")
+        summary = _current_snapshot(_find_latest_metadata(path))["summary"]
+        if command == "update":
+            assert summary["spark.update.num-updated-rows"] == "16"
+        else:
+            assert summary["spark.merge-into.num-target-rows-updated"] == "16"
+            assert summary["spark.merge-into.num-target-rows-deleted"] == "0"
+            assert summary["spark.merge-into.num-target-rows-inserted"] == "2"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("mode", ["copy-on-write", "merge-on-read"])
+@pytest.mark.parametrize("version", [2, 3])
+def test_range_row_level_write_across_partitions(spark, tmp_path, mode, version):
+    name = "dist_row_level"
+    path = tmp_path / name
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, part INT) USING iceberg PARTITIONED BY (part)
+            LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('format-version'='{version}', 'write.update.mode'='{mode}', 'write.delete.mode'='{mode}',
+                'write.update.distribution-mode'='range', 'write.delete.distribution-mode'='range',
+                'write.spark.fanout.enabled'='false')""")
+        spark.sql(f"INSERT INTO {name} SELECT id, CAST(id % 2 AS INT) FROM range(0, 400, 1, 4)").collect()
+        spark.sql(f"ALTER TABLE {name} WRITE ORDERED BY id DESC NULLS FIRST")
+        spark.sql(f"UPDATE {name} SET part = CAST(id % 7 AS INT) WHERE id % 3 = 0").collect()
+        spark.sql(f"DELETE FROM {name} WHERE id % 5 = 0").collect()
+        expected = [(i, i % 7 if i % 3 == 0 else i % 2) for i in range(400) if i % 5]
+        assert [tuple(row) for row in spark.table(name).orderBy("id").collect()] == expected
+        for entry in _current_manifest_entries(path, ManifestContent.DATA):
+            file = entry.data_file
+            data = pq.ParquetFile(_local_file_path(file.file_path)).read().to_pydict()
+            assert set(data["part"]) == {file.partition[0]}
+            if file.sort_order_id:
+                assert data["id"] == sorted(data["id"], reverse=True)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("partitioned", [True, False], ids=["partitioned", "unpartitioned"])
+def test_mor_merge_range_distributes_sorted_inserts(spark, tmp_path, version, partitioned):
+    name = "mor_merge_sorted_inserts"
+    path = tmp_path / name
+    partition_clause = "PARTITIONED BY (part)" if partitioned else ""
+    try:
+        spark.sql(f"""CREATE TABLE {name} (id BIGINT, part INT, val BIGINT) USING iceberg
+            {partition_clause} LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('format-version'='{version}', 'write.merge.mode'='merge-on-read',
+                'write.merge.distribution-mode'='range')""")
+        spark.sql(f"INSERT INTO {name} SELECT id, 0 AS part, id AS val FROM range(0, 24, 1, 1)").collect()
+        (original,) = _current_manifest_entries(path, ManifestContent.DATA)
+        source = original.data_file.file_path
+        spark.sql(f"ALTER TABLE {name} WRITE ORDERED BY val DESC NULLS LAST")
+        spark.sql(f"""MERGE INTO {name} AS t USING (
+            SELECT id, CAST(CASE WHEN id < 24 THEN id % 2 ELSE 0 END AS INT) AS part, nullif(id % 14, 0) AS val
+            FROM range(0, 80, 1, 4)) AS s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET part = s.part, val = s.val
+            WHEN NOT MATCHED THEN INSERT *""").collect()
+
+        expected = [(i, i % 2 if i < 24 else 0, i % 14 or None) for i in range(80)]
+        assert [tuple(row) for row in spark.table(name).orderBy("id").collect()] == expected
+        if version == 3:
+            assert _current_deletion_vectors(path) == {source: set(range(24))}
+        else:
+            _assert_v2_position_delete_files(path, {source: original}, {(source, i) for i in range(24)}, "partition")
+
+        # Spark 4.1.4 + Iceberg 1.12.0, four shuffle partitions, AQE off.
+        # Inserts and replacement rows share destination ranges. The 24 source
+        # positions still belong to one DV in v3.
+        groups = {}
+        written = []
+        for entry in _current_manifest_entries(path, ManifestContent.DATA):
+            file = entry.data_file
+            if file.file_path == source:
+                continue
+            data = pq.ParquetFile(_local_file_path(file.file_path)).read().to_pydict()
+            part = file.partition[0] if partitioned else 0
+            if partitioned:
+                assert set(data["part"]) == {part}
+            values = [val or 0 for val in data["val"]]
+            assert values == sorted(values, reverse=True)
+            groups.setdefault(part, []).append((min(values), max(values)))
+            written.extend(zip(data["id"], data["part"], data["val"], strict=True))
+        assert sorted(written) == expected
+        assert {p: len(ranges) for p, ranges in groups.items()} == ({0: 3, 1: 2} if partitioned else {0: 3})
+        for ranges in groups.values():
+            ranges.sort()
+            assert all(left[1] < right[0] for left, right in pairwise(ranges))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("format_version", [2, 3])
+def test_mor_delete_prunes_non_predicate_columns_and_writes_compact_deletes(spark, tmp_path, format_version):
+    name = f"mor_delete_pruned_v{format_version}"
+    path = tmp_path / name
+    loc = escape_sql_string_literal(str(path))
+    extra_cols = ", ".join(f"c{i} STRING" for i in range(12))
+    extra_exprs = ", ".join(f"concat('col{i}_', cast(id AS STRING)) AS c{i}" for i in range(12))
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {name} (id BIGINT, part INT, {extra_cols})
+            USING iceberg
+            PARTITIONED BY (part)
+            LOCATION '{loc}'
+            TBLPROPERTIES (
+                'format-version' = '{format_version}',
+                'write.delete.mode' = 'merge-on-read'
+            )
+            """
+        )
+        spark.sql(f"ALTER TABLE {name} WRITE DISTRIBUTED BY PARTITION LOCALLY ORDERED BY c0 DESC")
+        spark.sql(
+            f"INSERT INTO {name} SELECT id, CAST(id % 4 AS INT), {extra_exprs} FROM range(0, 1000, 1, 4)"
+        ).collect()
+
+        # Verify physical plan prunes all non-predicate data columns and row lineage from Parquet scan,
+        # and skips table data sort on pure MoR DELETE.
+        explain = spark.sql(f"EXPLAIN DELETE FROM {name} WHERE id % 10 = 0").collect()[0][0]
+        assert "DataSourceExec:" in explain
+        assert (
+            "projection=[id, __sail_file_path, __sail_iceberg_partition_spec_id, "
+            "__sail_iceberg_file_metadata, __sail_iceberg_row_position]"
+        ) in explain
+        assert "_row_id" not in explain
+        assert "_last_updated_sequence_number" not in explain
+        assert "SortExec:" not in explain
+
+        # First delete touches clean files.
+        spark.sql(f"DELETE FROM {name} WHERE id % 10 = 0").collect()
+        expected_after_first = [i for i in range(1000) if i % 10 != 0]
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == expected_after_first
+        summary1 = _current_snapshot(_find_latest_metadata(path))["summary"]
+        assert summary1["spark.delete.num-deleted-rows"] == "100"
+
+        # Second delete touches dirty files (files that already have position deletes or DVs).
+        spark.sql(f"DELETE FROM {name} WHERE id % 7 = 0").collect()
+        expected_after_second = [i for i in expected_after_first if i % 7 != 0]
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == expected_after_second
+
+        # Third delete with subquery join.
+        spark.sql(f"DELETE FROM {name} WHERE id IN (SELECT id * 3 FROM range(1, 20))").collect()
+        subquery_deleted = {i * 3 for i in range(1, 20)}
+        expected_after_third = [i for i in expected_after_second if i not in subquery_deleted]
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == expected_after_third
+
+        if format_version == 3:
+            dvs = _current_deletion_vectors(path)
+            dv_entries = [entry.data_file for entry in _current_manifest_entries(path, ManifestContent.DELETES)]
+            assert len(dvs) == len(dv_entries) == 4
+            assert sum(map(len, dvs.values())) == 1000 - len(expected_after_third)
+            assert all(dv.file_format == FileFormat.PUFFIN for dv in dv_entries)
+        else:
+            delete_entries = _current_manifest_entries(path, ManifestContent.DELETES)
+            assert delete_entries
+            for entry in delete_entries:
+                table = pq.ParquetFile(_local_file_path(entry.data_file.file_path)).read()
+                pairs = list(zip(table.column("file_path").to_pylist(), table.column("pos").to_pylist(), strict=True))
+                assert pairs == sorted(pairs)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")

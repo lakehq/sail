@@ -129,16 +129,24 @@ fn parse_timestamp_as_of(key: &str, value: &str) -> DataSourceResult<Option<i64>
 
 const CATALOG_OPTION_PREFIX: &str = "option.";
 
-fn is_delete_granularity_option_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("delete-granularity")
-        || key.eq_ignore_ascii_case("delete_granularity")
-        || key.eq_ignore_ascii_case("deleteGranularity")
-}
-
-fn is_target_delete_file_size_option_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("target-delete-file-size-bytes")
-        || key.eq_ignore_ascii_case("target_delete_file_size_bytes")
-        || key.eq_ignore_ascii_case("targetDeleteFileSizeBytes")
+// Catalog OPTIONS use a case-sensitive prefix and case-insensitive option aliases.
+// Resolve only missing options so explicit writes can override invalid defaults.
+fn catalog_write_option<'a>(
+    layers: &'a [OptionLayer],
+    aliases: &[&str],
+) -> Option<(&'a str, &'a str)> {
+    layers.iter().rev().find_map(|layer| {
+        let OptionLayer::TablePropertyList { items } = layer else {
+            return None;
+        };
+        items.iter().rev().find_map(|(key, value)| {
+            let name = key.strip_prefix(CATALOG_OPTION_PREFIX)?;
+            aliases
+                .iter()
+                .any(|alias| name.eq_ignore_ascii_case(alias))
+                .then_some((key.as_str(), value.as_str()))
+        })
+    })
 }
 
 pub(crate) fn parse_delete_granularity(key: &str, value: &str) -> DataSourceResult<Option<String>> {
@@ -151,6 +159,22 @@ pub(crate) fn parse_delete_granularity(key: &str, value: &str) -> DataSourceResu
             key: key.to_string(),
             value: value.to_string(),
             cause: Some(format!("Unknown delete granularity: {value}")),
+        })
+    }
+}
+
+pub(crate) fn parse_distribution_mode(key: &str, value: &str) -> DataSourceResult<Option<String>> {
+    if value.eq_ignore_ascii_case("none") {
+        Ok(Some("none".to_string()))
+    } else if value.eq_ignore_ascii_case("hash") {
+        Ok(Some("hash".to_string()))
+    } else if value.eq_ignore_ascii_case("range") {
+        Ok(Some("range".to_string()))
+    } else {
+        Err(DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(format!("Unknown Iceberg write distribution mode: {value}")),
         })
     }
 }
@@ -349,40 +373,65 @@ impl ResolveOptions for r#gen::IcebergWriteOptions {
                 table_property_layers.push(layer);
             }
         }
-        // Collect catalog-encoded `option.*` delete layout fallbacks (strict lowercase `option.`
-        // prefix, case-insensitive suffix) before consuming `table_property_layers`, and parse them
-        // only when no explicit `OptionList` write option overrides them.
-        let mut table_option_delete_granularity: Option<(String, String)> = None;
-        let mut table_option_target_delete_file_size: Option<(String, String)> = None;
         for layer in &table_property_layers {
-            if let OptionLayer::TablePropertyList { items } = layer {
-                for (key, value) in items {
-                    if let Some(option_key) = key.strip_prefix(CATALOG_OPTION_PREFIX) {
-                        if is_delete_granularity_option_key(option_key) {
-                            table_option_delete_granularity = Some((key.clone(), value.clone()));
-                        } else if is_target_delete_file_size_option_key(option_key) {
-                            table_option_target_delete_file_size =
-                                Some((key.clone(), value.clone()));
-                        }
-                    }
+            partial.merge(layer.clone().build_partial_options()?);
+        }
+        for layer in option_layers {
+            partial.merge(layer.build_partial_options()?);
+        }
+        if matches!(partial.distribution_mode, None | Some(None)) {
+            if let Some((key, value)) = catalog_write_option(
+                &table_property_layers,
+                &["distribution-mode", "distribution_mode", "distributionMode"],
+            ) {
+                partial.distribution_mode = Some(parse_distribution_mode(key, value)?);
+            } else if let Some(service) = ctx.config().get_extension::<SessionConfigService>() {
+                let keys = [
+                    "spark.sql.iceberg.distribution-mode",
+                    "spark.sql.iceberg.distributionMode",
+                ];
+                let values = service.get_options(&keys)?;
+                if let Some((key, value)) = keys
+                    .into_iter()
+                    .zip(values)
+                    .find_map(|(k, v)| v.map(|v| (k, v)))
+                {
+                    partial.distribution_mode = Some(parse_distribution_mode(key, &value)?);
                 }
             }
         }
-        // Apply table property layers before operation option layers so explicit write
-        // options always take precedence over table-level properties regardless of order.
-        for layer in table_property_layers.into_iter().chain(option_layers) {
-            partial.merge(layer.build_partial_options()?);
+        if matches!(partial.fanout_enabled, None | Some(None))
+            && let Some((key, value)) = catalog_write_option(
+                &table_property_layers,
+                &["fanout-enabled", "fanout_enabled", "fanoutEnabled"],
+            )
+        {
+            partial.fanout_enabled = Some(parsers::parse_optional_bool(key, value)?);
         }
         if matches!(partial.delete_granularity, None | Some(None))
-            && let Some((key, value)) = table_option_delete_granularity
+            && let Some((key, value)) = catalog_write_option(
+                &table_property_layers,
+                &[
+                    "delete-granularity",
+                    "delete_granularity",
+                    "deleteGranularity",
+                ],
+            )
         {
-            partial.delete_granularity = Some(parse_delete_granularity(&key, &value)?);
+            partial.delete_granularity = Some(parse_delete_granularity(key, value)?);
         }
         if matches!(partial.target_delete_file_size_bytes, None | Some(None))
-            && let Some((key, value)) = table_option_target_delete_file_size
+            && let Some((key, value)) = catalog_write_option(
+                &table_property_layers,
+                &[
+                    "target-delete-file-size-bytes",
+                    "target_delete_file_size_bytes",
+                    "targetDeleteFileSizeBytes",
+                ],
+            )
         {
             partial.target_delete_file_size_bytes =
-                Some(parse_target_delete_file_size_bytes(&key, &value)?);
+                Some(parse_target_delete_file_size_bytes(key, value)?);
         }
         partial.finalize()
     }

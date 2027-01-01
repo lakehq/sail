@@ -6,9 +6,8 @@ use datafusion::catalog::Session;
 use datafusion::common::Result;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
-use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use sail_common_datafusion::catalog::CatalogPartitionField;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
@@ -41,7 +40,6 @@ pub struct IcebergPlanBuilder<'a> {
     dynamic_partition_overwrite: bool,
     overwrite_filter: Option<crate::operations::conflict::OverwriteFilter>,
     preserve_input_partitions: bool,
-    #[expect(unused)]
     session: &'a dyn Session,
 }
 
@@ -118,7 +116,6 @@ impl<'a> IcebergPlanBuilder<'a> {
 
     pub async fn build(self) -> Result<Arc<dyn ExecutionPlan>> {
         self.add_projection_node(self.input.clone())
-            .and_then(|plan| self.add_repartition_node(plan))
             .and_then(|plan| self.add_sort_node(plan))
             .and_then(|plan| self.add_writer_node(plan))
             .and_then(|plan| self.add_commit_node(plan))
@@ -126,7 +123,6 @@ impl<'a> IcebergPlanBuilder<'a> {
 
     pub async fn build_writer(self) -> Result<Arc<dyn ExecutionPlan>> {
         self.add_projection_node(self.input.clone())
-            .and_then(|plan| self.add_repartition_node(plan))
             .and_then(|plan| self.add_sort_node(plan))
             .and_then(|plan| self.add_writer_node(plan))
     }
@@ -179,36 +175,6 @@ impl<'a> IcebergPlanBuilder<'a> {
         ))
     }
 
-    fn add_repartition_node(
-        &self,
-        input: Arc<dyn ExecutionPlan>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        if self.preserve_input_partitions {
-            return Ok(input);
-        }
-        let repartitioning = if self.table_config.partition_columns.is_empty() {
-            Partitioning::RoundRobinBatch(4)
-        } else {
-            let schema = input.schema();
-            let partition_source_columns = self.partition_source_columns()?;
-            let exprs: Vec<Arc<dyn PhysicalExpr>> = partition_source_columns
-                .iter()
-                .map(|name| {
-                    let idx = schema.index_of(name).map_err(|_| {
-                        datafusion::common::DataFusionError::Plan(format!(
-                            "Partition column '{}' not found in schema",
-                            name
-                        ))
-                    })?;
-                    Ok(Arc::new(Column::new(name, idx)) as Arc<dyn PhysicalExpr>)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Partitioning::Hash(exprs, 4)
-        };
-
-        Ok(Arc::new(RepartitionExec::try_new(input, repartitioning)?))
-    }
-
     fn partition_source_columns(&self) -> Result<Vec<String>> {
         let context = &self.table_config.write_context;
         let mut columns = Vec::new();
@@ -255,7 +221,7 @@ impl<'a> IcebergPlanBuilder<'a> {
     }
 
     fn add_writer_node(&self, input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(IcebergWriterExec::new(
+        IcebergWriterExec::new(
             input,
             self.table_config.table_url.clone(),
             self.table_config.partition_columns.clone(),
@@ -263,7 +229,8 @@ impl<'a> IcebergPlanBuilder<'a> {
             self.table_config.table_exists,
             self.table_config.options.clone(),
             self.table_config.write_context.clone(),
-        )?))
+        )?
+        .into_plan(self.session)
     }
 
     fn add_commit_node(&self, input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {

@@ -5,24 +5,28 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::compute::{SortOptions, concat_batches};
-use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::Session;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::context::TaskContext;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit};
 use datafusion::physical_expr::expressions::{
     CaseExpr, Column, IsNullExpr, Literal as PhysicalLiteral,
 };
 use datafusion::physical_expr::{
     Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr,
-    PhysicalSortExpr,
+    PhysicalSortExpr, ScalarFunctionExpr,
 };
+use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     PlanProperties, SendableRecordBatchStream,
 };
+use datafusion::prelude::SessionConfig;
 use datafusion_common::{DataFusionError, Result, ScalarValue, ToDFSchema, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
@@ -31,10 +35,18 @@ use sail_common_datafusion::catalog::{CatalogPartitionField, LakehouseExecutionC
 use sail_common_datafusion::datasource::{
     MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN, PhysicalSinkMode, RowLevelWriteMode,
 };
+use sail_common_datafusion::schema_evolution::{
+    SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
+};
+use sail_common_datafusion::session::config::SessionConfigService;
+use sail_common_datafusion::session::parquet::ParquetWriteConfig;
+use sail_physical_plan::range_repartition::plan_range_exchange;
 use url::Url;
 
+use crate::datasource::type_converter::iceberg_field_to_arrow;
 use crate::io::StoreContext;
-use crate::operations::write::config::WriterConfig;
+use crate::operation_metrics::IcebergOperation;
+use crate::operations::write::config::{DEFAULT_MAX_OPEN_WRITERS, WriterConfig};
 use crate::operations::write::metrics::MetricsConfig;
 use crate::operations::write::table_writer::IcebergTableWriter;
 use crate::physical_plan::action_schema::{
@@ -44,9 +56,11 @@ use crate::physical_plan::action_schema::{
 use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
 use crate::physical_plan::partition_transform_expr::IcebergPartitionTransformExpr;
 use crate::physical_plan::position_delete_writer::PositionDeleteAccumulator;
+use crate::physical_plan::source_partition_expr::IcebergSourcePartitionExpr;
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::writer_options::{
     DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES, IcebergWriterExecOptions, PositionDeleteGranularity,
+    WriteDistributionMode,
 };
 use crate::procedure::RewriteSort;
 use crate::row_level_metadata::{MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN};
@@ -65,6 +79,9 @@ pub struct IcebergWriterExec {
     write_context: IcebergWriteContext,
     row_level_mode: Option<RowLevelWriteMode>,
     distribution_keys: Option<Vec<Arc<dyn PhysicalExpr>>>,
+    range_order: Option<LexOrdering>,
+    clustered_by_partition: bool,
+    pure_position_delete: bool,
     sort_order: Option<LexOrdering>,
     parquet_properties: WriterProperties,
     target_file_size_bytes: u64,
@@ -75,7 +92,7 @@ pub struct IcebergWriterExec {
 }
 
 impl IcebergWriterExec {
-    pub fn new(
+    fn new_base(
         input: Arc<dyn ExecutionPlan>,
         table_url: Url,
         partition_columns: Vec<CatalogPartitionField>,
@@ -83,6 +100,7 @@ impl IcebergWriterExec {
         table_exists: bool,
         options: IcebergWriterExecOptions,
         write_context: IcebergWriteContext,
+        compute_data_sort_order: bool,
     ) -> Result<Self> {
         write_context.validate_table_state(table_exists)?;
         let schema = match iceberg_action_schema() {
@@ -101,11 +119,15 @@ impl IcebergWriterExec {
             .unwrap_or_else(|| options.table_properties.iter().cloned().collect());
         let parquet_properties = options.parquet_properties(&properties)?;
         let target_file_size_bytes = options.target_file_size(&properties)?;
-        options.validate_explicit_delete_options()?;
+        options.validate_explicit_options()?;
         let target_delete_file_size_bytes = options
             .target_delete_file_size_bytes
             .unwrap_or(DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES);
-        let sort_order = Self::data_sort_order(input.schema().as_ref(), &write_context)?;
+        let sort_order = if compute_data_sort_order {
+            Self::data_sort_order(&input.schema(), &write_context)?
+        } else {
+            None
+        };
         let metrics = MetricsConfig::from_properties(
             &write_context.writer_schema,
             &write_context.sort_order,
@@ -122,6 +144,9 @@ impl IcebergWriterExec {
             write_context,
             row_level_mode: None,
             distribution_keys: None,
+            range_order: None,
+            clustered_by_partition: false,
+            pure_position_delete: false,
             sort_order,
             parquet_properties,
             target_file_size_bytes,
@@ -130,6 +155,129 @@ impl IcebergWriterExec {
             metrics,
             cache,
         })
+    }
+
+    pub fn new(
+        input: Arc<dyn ExecutionPlan>,
+        table_url: Url,
+        partition_columns: Vec<CatalogPartitionField>,
+        sink_mode: PhysicalSinkMode,
+        table_exists: bool,
+        options: IcebergWriterExecOptions,
+        write_context: IcebergWriteContext,
+    ) -> Result<Self> {
+        let mut writer = Self::new_base(
+            input,
+            table_url,
+            partition_columns,
+            sink_mode,
+            table_exists,
+            options,
+            write_context,
+            true,
+        )?;
+        if !writer.options.preserve_input_partitions {
+            writer.configure_data_distribution()?;
+        }
+        Ok(writer)
+    }
+
+    fn configure_data_distribution(&mut self) -> Result<()> {
+        let properties = self
+            .write_context
+            .base_table
+            .as_ref()
+            .map(|base| base.properties.clone())
+            .unwrap_or_else(|| self.options.table_properties.iter().cloned().collect());
+        let schema = self.input.schema();
+        let keys = Self::data_partition_keys(&schema, &self.write_context)?;
+        let sorted = self.sort_order.is_some();
+        let fanout = self.options.fanout_enabled(&properties, sorted)?;
+        let by_file = keys.is_empty()
+            && self.row_level_mode == Some(RowLevelWriteMode::CopyOnWrite)
+            && matches!(
+                self.write_context.operation,
+                Some(IcebergOperation::Delete | IcebergOperation::Update)
+            );
+        let mode = self.options.write_distribution_mode(
+            &properties,
+            !keys.is_empty() || by_file,
+            sorted,
+        )?;
+        let ordering = Self::prepend_partition_ordering(&keys, self.sort_order.take());
+        self.clustered_by_partition = !keys.is_empty() && !fanout;
+        if sorted || self.clustered_by_partition {
+            self.sort_order = ordering.clone();
+        }
+        match mode {
+            WriteDistributionMode::None => {}
+            WriteDistributionMode::Hash => {
+                self.distribution_keys = Some(if by_file {
+                    vec![Arc::new(Column::new_with_schema(
+                        MERGE_FILE_COLUMN,
+                        &schema,
+                    )?)]
+                } else {
+                    keys
+                });
+            }
+            WriteDistributionMode::Range => {
+                self.range_order = if by_file && !sorted {
+                    Self::prepend_partition_ordering(
+                        &[
+                            Arc::new(Column::new_with_schema(MERGE_FILE_COLUMN, &schema)?),
+                            Arc::new(Column::new_with_schema(MERGE_ROW_INDEX_COLUMN, &schema)?),
+                        ],
+                        None,
+                    )
+                } else {
+                    ordering
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn max_open_files_per_task(config: &SessionConfig) -> Option<usize> {
+        config
+            .get_extension::<ParquetWriteConfig>()
+            .map(|config| config.max_open_files_per_task().get())
+    }
+
+    /// Insert the exchange once on the driver. Rebuilding the writer during
+    /// optimization or worker decoding must retain the already planned child.
+    pub(crate) fn into_plan(mut self, session: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
+        // Worker sessions may lack the driver's ParquetWriteConfig extension.
+        self.options.max_open_files_per_task = Self::max_open_files_per_task(session.config());
+        if let Some(ordering) = self.range_order.take() {
+            let partitions = session.config().target_partitions();
+            let sample_size = session
+                .config()
+                .get_extension::<SessionConfigService>()
+                .map(|config| {
+                    config.get_option("spark.sql.execution.rangeExchange.sampleSizePerPartition")
+                })
+                .transpose()?
+                .flatten()
+                .map(|value| {
+                    value.trim().parse::<i32>().map_err(|_| {
+                        datafusion_common::plan_datafusion_err!(
+                            "Invalid range exchange sample size: {value}"
+                        )
+                    })
+                })
+                .transpose()?
+                .unwrap_or_else(|| {
+                    i32::try_from(session.config().batch_size()).unwrap_or(i32::MAX)
+                });
+            self.input =
+                plan_range_exchange(&self.input, ordering, partitions, sample_size, session)?;
+            self.cache = Self::compute_properties(
+                self.schema(),
+                self.input.output_partitioning().partition_count(),
+            );
+        }
+        Ok(Arc::new(self))
     }
 
     pub fn new_merge(
@@ -141,41 +289,21 @@ impl IcebergWriterExec {
         options: IcebergWriterExecOptions,
         write_context: IcebergWriteContext,
     ) -> Result<Self> {
-        // All changes to a v3 data file must reach the same DV writer, even
-        // when updates move its rows to different destination partitions.
-        let merge_distribution_keys = if write_context
+        let is_pure_position_delete = write_context.operation == Some(IcebergOperation::Delete)
+            && input.schema().index_of(MERGE_FILE_COLUMN).is_ok()
+            && input.schema().index_of(MERGE_ROW_INDEX_COLUMN).is_ok();
+        let properties = write_context
             .base_table
             .as_ref()
-            .is_some_and(|base| base.format_version == FormatVersion::V3)
-            && input.schema().index_of(MERGE_FILE_COLUMN).is_ok()
-        {
-            let source_file: Arc<dyn PhysicalExpr> = Arc::new(Column::new(
-                MERGE_FILE_COLUMN,
-                input.schema().index_of(MERGE_FILE_COLUMN)?,
-            ));
-            let insert_row: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(source_file.clone()));
-            let mut insert_keys =
-                Self::data_partition_keys(input.schema().as_ref(), &write_context)?;
-            if insert_keys.is_empty() {
-                // Unpartitioned inserts use their data values for distribution.
-                for field in write_context.writer_schema.fields() {
-                    let index = input.schema().index_of(&field.name)?;
-                    insert_keys.push(Arc::new(Column::new(&field.name, index)));
-                }
-            }
-            let mut keys = vec![source_file];
-            for key in insert_keys {
-                keys.push(Arc::new(CaseExpr::try_new(
-                    None,
-                    vec![(insert_row.clone(), key)],
-                    None,
-                )?));
-            }
-            keys
-        } else {
-            Self::merge_distribution_keys(input.schema().as_ref(), &write_context)?
-        };
-        let mut writer = Self::new(
+            .map(|base| base.properties.clone())
+            .unwrap_or_else(|| options.table_properties.iter().cloned().collect());
+        let delete_granularity = options.delete_granularity(&properties)?;
+        let is_v3 = write_context
+            .base_table
+            .as_ref()
+            .is_some_and(|base| base.format_version == FormatVersion::V3);
+
+        let mut writer = Self::new_base(
             input,
             table_url,
             partition_columns,
@@ -183,19 +311,124 @@ impl IcebergWriterExec {
             table_exists,
             options,
             write_context,
+            !is_pure_position_delete,
         )?;
-        let properties = writer
-            .write_context
-            .base_table
-            .as_ref()
-            .map(|base| base.properties.clone())
-            .unwrap_or_else(|| writer.options.table_properties.iter().cloned().collect());
-        writer.delete_granularity = Some(writer.options.delete_granularity(&properties)?);
+        writer.delete_granularity = Some(delete_granularity);
         writer.target_delete_file_size_bytes =
             writer.options.target_delete_file_size(&properties)?;
         writer.row_level_mode = Some(RowLevelWriteMode::MergeOnRead);
-        writer.distribution_keys = Some(merge_distribution_keys);
+        writer.pure_position_delete = is_pure_position_delete;
+        let mode = writer
+            .options
+            .distribution_mode
+            .as_deref()
+            .map(WriteDistributionMode::parse)
+            .transpose()?
+            .unwrap_or(WriteDistributionMode::Hash);
+        let fanout = writer
+            .options
+            .fanout_enabled(&properties, writer.sort_order.is_some())?;
+        let schema = writer.input.schema();
+        let partitioned = writer
+            .write_context
+            .writer_partition_spec
+            .as_ref()
+            .is_some_and(|spec| !spec.is_unpartitioned());
+        let file = schema
+            .index_of(MERGE_FILE_COLUMN)
+            .ok()
+            .map(|index| Arc::new(Column::new(MERGE_FILE_COLUMN, index)) as Arc<dyn PhysicalExpr>);
+        let dv_file = file.as_ref().filter(|_| is_v3);
+        let typed_partition = mode == WriteDistributionMode::Range
+            || (is_v3 && partitioned && mode == WriteDistributionMode::Hash);
+        let mut keys =
+            Self::merge_metadata_keys(&schema, typed_partition.then_some(&writer.write_context))?;
+        let partition_keys = if is_pure_position_delete {
+            vec![]
+        } else {
+            Self::data_partition_keys(&schema, &writer.write_context)?
+        };
+        let sorted = writer.sort_order.is_some();
+        let ordering = Self::prepend_partition_ordering(&partition_keys, writer.sort_order.take());
+        writer.clustered_by_partition = !partition_keys.is_empty() && !fanout;
+        if writer.clustered_by_partition || sorted {
+            writer.sort_order = ordering.clone();
+        }
+        if (!fanout || sorted) && schema.index_of(MERGE_ROW_INDEX_COLUMN).is_ok() {
+            let mut columns = keys.clone();
+            for name in [MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN] {
+                columns.push(Arc::new(Column::new_with_schema(name, &schema)?));
+            }
+            writer.sort_order =
+                Self::prepend_partition_ordering(&columns, writer.sort_order.take());
+        }
+        // Source rows have null destination values after split_position_delta.
+        // An entire source partition (or file on unpartitioned tables) must
+        // reach one task, even when it contains files with different DVs.
+        if !partitioned {
+            keys.push(
+                file.clone()
+                    .unwrap_or_else(|| Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(None)))),
+            );
+        }
+        match mode {
+            WriteDistributionMode::Range => {
+                writer.range_order = Self::prepend_partition_ordering(&keys, ordering);
+            }
+            WriteDistributionMode::None if dv_file.is_none() => {}
+            WriteDistributionMode::None | WriteDistributionMode::Hash => {
+                if let Some(source_file) = dv_file {
+                    if !typed_partition {
+                        keys = vec![source_file.clone()];
+                    }
+                    // With unpartitioned hash distribution, all replacements
+                    // share a null file key. Only "none" spreads them by value.
+                    if !is_pure_position_delete
+                        && (partitioned || mode == WriteDistributionMode::None)
+                    {
+                        writer.append_dv_data_keys(
+                            &mut keys,
+                            source_file.clone(),
+                            partition_keys,
+                        )?;
+                    }
+                } else if is_pure_position_delete
+                    && delete_granularity == PositionDeleteGranularity::File
+                {
+                    keys = vec![Arc::new(Column::new_with_schema(
+                        MERGE_FILE_COLUMN,
+                        &schema,
+                    )?)];
+                } else {
+                    keys.extend(partition_keys);
+                }
+                writer.distribution_keys = Some(keys);
+            }
+        }
         Ok(writer)
+    }
+
+    fn append_dv_data_keys(
+        &self,
+        keys: &mut Vec<Arc<dyn PhysicalExpr>>,
+        source_file: Arc<dyn PhysicalExpr>,
+        mut partition_keys: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<()> {
+        let data_row: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(source_file));
+        if partition_keys.is_empty() {
+            let schema = self.input.schema();
+            for field in self.write_context.writer_schema.fields() {
+                partition_keys.push(Arc::new(Column::new_with_schema(&field.name, &schema)?));
+            }
+        }
+        for key in partition_keys {
+            keys.push(Arc::new(CaseExpr::try_new(
+                None,
+                vec![(data_row.clone(), key)],
+                None,
+            )?));
+        }
+        Ok(())
     }
 
     pub fn new_copy_on_write(
@@ -205,8 +438,7 @@ impl IcebergWriterExec {
         options: IcebergWriterExecOptions,
         write_context: IcebergWriteContext,
     ) -> Result<Self> {
-        let distribution_keys = Self::data_partition_keys(input.schema().as_ref(), &write_context)?;
-        let mut writer = Self::new(
+        let mut writer = Self::new_base(
             input,
             table_url,
             partition_columns,
@@ -214,16 +446,54 @@ impl IcebergWriterExec {
             true,
             options,
             write_context,
+            true,
         )?;
         writer.row_level_mode = Some(RowLevelWriteMode::CopyOnWrite);
-        if writer.options.copy_on_write_partitioning && !distribution_keys.is_empty() {
-            writer.distribution_keys = Some(distribution_keys);
-        }
+        writer.configure_data_distribution()?;
         Ok(writer)
     }
 
+    fn prepend_partition_ordering(
+        partition_keys: &[Arc<dyn PhysicalExpr>],
+        data_sort_order: Option<LexOrdering>,
+    ) -> Option<LexOrdering> {
+        // A matching sort prefix already clusters partitions. Keep its direction
+        // and null placement, including finer time transforms on the same source.
+        let mut prefix = partition_keys.to_vec();
+        for sort in data_sort_order.iter().flatten() {
+            if let Some(pos) = prefix.iter().position(|key| key.eq(&sort.expr)) {
+                prefix.remove(pos);
+                continue;
+            }
+            let (input, transform) = sort
+                .expr
+                .downcast_ref::<IcebergPartitionTransformExpr>()
+                .map_or((&sort.expr, Transform::Identity), |expr| {
+                    (expr.input(), expr.transform())
+                });
+            prefix.retain(|key| {
+                !key.downcast_ref::<IcebergPartitionTransformExpr>()
+                    .is_some_and(|expr| {
+                        input.eq(expr.input()) && transform.satisfies_order_of(&expr.transform())
+                    })
+            });
+            break;
+        }
+        let sort_exprs = prefix
+            .iter()
+            .map(|expr| PhysicalSortExpr {
+                expr: Arc::clone(expr),
+                options: SortOptions {
+                    descending: false,
+                    nulls_first: true,
+                },
+            })
+            .chain(data_sort_order.into_iter().flatten());
+        LexOrdering::new(sort_exprs)
+    }
+
     fn data_partition_keys(
-        schema: &Schema,
+        schema: &SchemaRef,
         context: &IcebergWriteContext,
     ) -> Result<Vec<Arc<dyn PhysicalExpr>>> {
         context
@@ -239,7 +509,7 @@ impl IcebergWriterExec {
     }
 
     fn source_field_expr(
-        schema: &Schema,
+        schema: &SchemaRef,
         context: &IcebergWriteContext,
         source_id: i32,
     ) -> Result<Arc<dyn PhysicalExpr>> {
@@ -259,12 +529,23 @@ impl IcebergWriterExec {
         for field in children {
             expr = datafusion::functions::core::expr_fn::get_field(expr, field.name.as_str());
         }
-        datafusion::physical_expr::create_physical_expr(
+        // Resolve nested access against the written type, then bind it to the input
+        // with the same name matching, defaults and casts as IcebergTableWriter.
+        let target = Arc::new(crate::schema_defaults::write_default_schema(
+            &Schema::new(vec![iceberg_field_to_arrow(root)?]),
+            &context.writer_schema,
+        )?);
+        let expr = datafusion::physical_expr::create_physical_expr(
             &expr,
-            &schema.clone().to_dfschema()?,
+            &Arc::clone(&target).to_dfschema()?,
             &Default::default(),
             &Default::default(),
+        )?;
+        SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new_relaxed_timezone(
+            StructFieldMatching::Name,
         )
+        .create(target, Arc::clone(schema))?
+        .rewrite(expr)
     }
 
     fn transform_key(
@@ -273,7 +554,19 @@ impl IcebergWriterExec {
         schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         if transform == Transform::Identity {
-            return Ok(source);
+            // Iceberg compares all NaNs equally. Normalize only the partition and
+            // sort keys so Arrow keeps ties together without merging signed zeros.
+            let nan = match source.data_type(schema)? {
+                DataType::Float32 => ScalarValue::Float32(Some(f32::NAN)),
+                DataType::Float64 => ScalarValue::Float64(Some(f64::NAN)),
+                _ => return Ok(source),
+            };
+            return Ok(Arc::new(ScalarFunctionExpr::try_new(
+                datafusion::functions::math::nanvl(),
+                vec![source, Arc::new(PhysicalLiteral::new(nan))],
+                schema,
+                Arc::default(),
+            )?));
         }
         let expr: Arc<dyn PhysicalExpr> =
             Arc::new(IcebergPartitionTransformExpr::new(source, transform));
@@ -282,7 +575,7 @@ impl IcebergWriterExec {
     }
 
     fn data_sort_order(
-        schema: &Schema,
+        schema: &SchemaRef,
         context: &IcebergWriteContext,
     ) -> Result<Option<LexOrdering>> {
         let fields = match &context.rewrite_sort {
@@ -334,59 +627,36 @@ impl IcebergWriterExec {
             .map(LexOrdering::new)
     }
 
-    fn merge_distribution_keys(
-        input_schema: &Schema,
-        context: &IcebergWriteContext,
+    fn merge_metadata_keys(
+        schema: &Schema,
+        partition_context: Option<&IcebergWriteContext>,
     ) -> Result<Vec<Arc<dyn PhysicalExpr>>> {
-        fn required_column(input_schema: &Schema, name: &str) -> Result<Arc<dyn PhysicalExpr>> {
-            let index = input_schema.index_of(name).map_err(|_| {
-                DataFusionError::Plan(format!(
-                    "Iceberg MERGE writer requires input column '{name}' for hash distribution"
-                ))
-            })?;
-            Ok(Arc::new(Column::new(name, index)))
-        }
-
-        let spec_id_index = input_schema.index_of(MERGE_PARTITION_SPEC_ID_COLUMN).ok();
-        let partition_index = input_schema.index_of(MERGE_FILE_METADATA_COLUMN).ok();
-        let (mut distribution_keys, has_delete_metadata) = match (spec_id_index, partition_index) {
-            (Some(spec_id_index), Some(partition_index)) => (
-                vec![
-                    Arc::new(Column::new(MERGE_PARTITION_SPEC_ID_COLUMN, spec_id_index))
-                        as Arc<dyn PhysicalExpr>,
-                    Arc::new(Column::new(MERGE_FILE_METADATA_COLUMN, partition_index))
-                        as Arc<dyn PhysicalExpr>,
-                ],
-                true,
-            ),
-            (None, None) => (
-                vec![
-                    Arc::new(PhysicalLiteral::new(ScalarValue::Int32(None)))
-                        as Arc<dyn PhysicalExpr>,
-                    Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(None)))
-                        as Arc<dyn PhysicalExpr>,
-                ],
-                false,
-            ),
-            _ => {
-                return Err(DataFusionError::Plan(format!(
-                    "Iceberg MERGE writer requires both '{MERGE_PARTITION_SPEC_ID_COLUMN}' and \
-                     '{MERGE_FILE_METADATA_COLUMN}' when either delete metadata column is present"
-                )));
+        let spec_id = schema.index_of(MERGE_PARTITION_SPEC_ID_COLUMN).ok();
+        let metadata = schema.index_of(MERGE_FILE_METADATA_COLUMN).ok();
+        match (spec_id, metadata) {
+            (Some(id), Some(index)) => {
+                let spec_id = Arc::new(Column::new(MERGE_PARTITION_SPEC_ID_COLUMN, id));
+                let metadata = Arc::new(Column::new(MERGE_FILE_METADATA_COLUMN, index));
+                let partition: Arc<dyn PhysicalExpr> = if let Some(context) = partition_context {
+                    Arc::new(IcebergSourcePartitionExpr::try_new(
+                        spec_id.clone(),
+                        metadata,
+                        context,
+                    )?)
+                } else {
+                    metadata
+                };
+                Ok(vec![spec_id, partition])
             }
-        };
-        let partition_keys = Self::data_partition_keys(input_schema, context)?;
-        if partition_keys.is_empty() {
-            if has_delete_metadata {
-                distribution_keys.push(required_column(input_schema, MERGE_FILE_COLUMN)?);
-            } else {
-                distribution_keys.push(Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(None))));
-            }
-            return Ok(distribution_keys);
+            (None, None) => Ok(vec![
+                Arc::new(PhysicalLiteral::new(ScalarValue::Int32(None))),
+                Arc::new(PhysicalLiteral::new(ScalarValue::Utf8(None))),
+            ]),
+            _ => Err(DataFusionError::Plan(format!(
+                "Iceberg MERGE writer requires both '{MERGE_PARTITION_SPEC_ID_COLUMN}' and \
+                 '{MERGE_FILE_METADATA_COLUMN}' when either delete metadata column is present"
+            ))),
         }
-
-        distribution_keys.extend(partition_keys);
-        Ok(distribution_keys)
     }
 
     fn compute_properties(
@@ -449,9 +719,6 @@ impl ExecutionPlan for IcebergWriterExec {
     }
 
     fn required_input_distribution(&self) -> Vec<Distribution> {
-        if self.options.copy_on_write_single_partition {
-            return vec![Distribution::SinglePartition];
-        }
         match &self.distribution_keys {
             Some(expressions) => vec![Distribution::KeyPartitioned(expressions.clone())],
             None => vec![Distribution::UnspecifiedDistribution],
@@ -547,8 +814,9 @@ impl ExecutionPlan for IcebergWriterExec {
         let sink_mode = self.sink_mode.clone();
         let table_exists = self.table_exists;
         let row_level_mode = self.row_level_mode;
-        let merge_projection = row_level_mode
-            .is_some()
+        let pure_position_delete = self.pure_position_delete;
+        let clustered_by_partition = self.clustered_by_partition;
+        let merge_projection = (row_level_mode.is_some() && !pure_position_delete)
             .then(|| IcebergMergeRowProjection::try_new(self.input.schema()))
             .transpose()?;
         let writes_position_deletes = row_level_mode == Some(RowLevelWriteMode::MergeOnRead)
@@ -589,67 +857,92 @@ impl ExecutionPlan for IcebergWriterExec {
 
             let data_location = write_context.data_location()?;
             let preserve_lineage = (row_level_mode.is_some() || write_context.rewrite_lineage)
+                && !pure_position_delete
                 && write_context
                     .base_table
                     .as_ref()
                     .is_some_and(|base| base.format_version == FormatVersion::V3);
-            let mut table_schema = write_context.writer_arrow_schema()?;
-            if preserve_lineage {
-                table_schema = Arc::new(crate::row_lineage::append_lineage_fields(&table_schema)?);
-            }
-            let iceberg_schema = write_context.writer_schema.clone();
-            let spec_id_val = write_context.writer_partition_spec_id();
-            let variant_shredding = write_context.variant_shredding.clone();
             let base_table_context = write_context.base_table.as_ref();
-
-            let writer_config = WriterConfig {
-                table_schema: table_schema.clone(),
-                writer_properties: parquet_properties,
-                target_file_size_bytes,
-                sort_order_id: write_context
-                    .rewrite_sort
-                    .as_ref()
-                    .map(RewriteSort::order_id)
-                    .or_else(|| {
-                        (!write_context.sort_order.is_unsorted())
-                            .then_some(write_context.sort_order.order_id as i32)
-                    }),
-                iceberg_schema: Arc::new(iceberg_schema.clone()),
-                partition_spec: write_context.unbound_writer_partition_spec(),
-                variant_shredding,
-                metrics,
-            };
-
             let data_object_store = get_object_store_from_context(&context, &data_location)?;
-            let writer_root = crate::utils::url_to_object_path(&data_location)
-                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-            let (stats_accumulator, write_statistics_min_rows) = if row_level_mode.is_none()
-                && let Some(stats_plan) = write_context.collect_on_write.as_ref()
-            {
-                match crate::procedure::stats::table::WriteTableStatsAccumulator::try_new(
-                    &table_schema,
-                    stats_plan,
-                ) {
-                    Ok(accumulator) => (Some(accumulator), Some(stats_plan.min_rows)),
-                    Err(error) => {
-                        log::warn!(
-                            "Skipping write-time Puffin statistics collection for '{}': {error}",
-                            table_url
-                        );
-                        (None, None)
-                    }
-                }
-            } else {
+
+            let (mut writer, write_statistics_min_rows) = if pure_position_delete {
                 (None, None)
+            } else {
+                let mut table_schema = write_context.writer_arrow_schema()?;
+                if preserve_lineage {
+                    table_schema =
+                        Arc::new(crate::row_lineage::append_lineage_fields(&table_schema)?);
+                }
+                let iceberg_schema = write_context.writer_schema.clone();
+                let spec_id_val = write_context.writer_partition_spec_id();
+                let variant_shredding = write_context.variant_shredding.clone();
+                let max_open_writers = options
+                    .max_open_files_per_task
+                    .or_else(|| Self::max_open_files_per_task(context.session_config()))
+                    .unwrap_or(DEFAULT_MAX_OPEN_WRITERS)
+                    .clamp(1, DEFAULT_MAX_OPEN_WRITERS);
+                let memory_pool = context.memory_pool();
+                let reservation = MemoryConsumer::new(format!("IcebergWriterExec[{partition}]"))
+                    .register(memory_pool);
+                let soft_memory_budget_bytes = match memory_pool.memory_limit() {
+                    MemoryLimit::Finite(_) => None,
+                    MemoryLimit::Infinite | MemoryLimit::Unknown => {
+                        default_soft_writer_memory_budget(input_partitions)
+                    }
+                };
+                let writer_config = WriterConfig {
+                    table_schema: table_schema.clone(),
+                    writer_properties: parquet_properties,
+                    target_file_size_bytes,
+                    sort_order_id: write_context
+                        .rewrite_sort
+                        .as_ref()
+                        .map(RewriteSort::order_id)
+                        .or_else(|| {
+                            (!write_context.sort_order.is_unsorted())
+                                .then_some(write_context.sort_order.order_id as i32)
+                        }),
+                    iceberg_schema: Arc::new(iceberg_schema),
+                    partition_spec: write_context.unbound_writer_partition_spec(),
+                    variant_shredding,
+                    metrics,
+                    max_open_writers,
+                    clustered_by_partition,
+                    soft_memory_budget_bytes,
+                };
+
+                let writer_root = crate::utils::url_to_object_path(&data_location)
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                let (stats_accumulator, write_statistics_min_rows) = if row_level_mode.is_none()
+                    && let Some(stats_plan) = write_context.collect_on_write.as_ref()
+                {
+                    match crate::procedure::stats::table::WriteTableStatsAccumulator::try_new(
+                        &table_schema,
+                        stats_plan,
+                    ) {
+                        Ok(accumulator) => (Some(accumulator), Some(stats_plan.min_rows)),
+                        Err(error) => {
+                            log::warn!(
+                                "Skipping write-time Puffin statistics collection for '{}': {error}",
+                                table_url
+                            );
+                            (None, None)
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
+                let writer = IcebergTableWriter::new(
+                    data_object_store.clone(),
+                    writer_root,
+                    writer_config,
+                    spec_id_val,
+                    data_location.clone(),
+                )
+                .with_memory_reservation(reservation)
+                .with_stats_accumulator(stats_accumulator);
+                (Some(writer), write_statistics_min_rows)
             };
-            let mut writer = IcebergTableWriter::new(
-                data_object_store.clone(),
-                writer_root,
-                writer_config,
-                spec_id_val,
-                data_location.clone(),
-            )
-            .with_stats_accumulator(stats_accumulator);
 
             let mut position_deletes = if writes_position_deletes {
                 let base_table_context = base_table_context.ok_or_else(|| {
@@ -714,8 +1007,9 @@ impl ExecutionPlan for IcebergWriterExec {
                     }
                 }
             }
-            const WRITE_PREFETCH_BATCHES: usize = 4;
-            let mut data = if tokio::runtime::Handle::try_current().is_ok() {
+            const WRITE_PREFETCH_BATCHES: usize = 1;
+            let mut data = if !pure_position_delete && tokio::runtime::Handle::try_current().is_ok()
+            {
                 let (tx, rx) = tokio::sync::mpsc::channel(WRITE_PREFETCH_BATCHES);
                 let producer = SpawnedTask::spawn(async move {
                     let mut stream = stream;
@@ -735,6 +1029,29 @@ impl ExecutionPlan for IcebergWriterExec {
             };
             while let Some(batch_result) = data.next().await {
                 let input_batch = batch_result?;
+                if pure_position_delete {
+                    if input_batch.num_rows() == 0 {
+                        continue;
+                    }
+                    if let Some(summary) = &mut action_summary {
+                        summary.add_deleted_rows(input_batch.num_rows() as u64)?;
+                    }
+                    if let Some(position_deletes) = &mut position_deletes {
+                        let base_table_context = base_table_context.ok_or_else(|| {
+                            DataFusionError::Internal(
+                                "Iceberg MERGE position deletes require base table state"
+                                    .to_string(),
+                            )
+                        })?;
+                        position_deletes.add_batch(
+                            base_table_context,
+                            &input_batch,
+                            MERGE_FILE_COLUMN,
+                            MERGE_ROW_INDEX_COLUMN,
+                        )?;
+                    }
+                    continue;
+                }
                 if let Some(summary) = &mut action_summary {
                     summary.add_batch(&input_batch, row_level_mode)?;
                 }
@@ -746,11 +1063,10 @@ impl ExecutionPlan for IcebergWriterExec {
                                     .to_string(),
                             )
                         })?;
-                        let delete_rows =
-                            merge_projection.project_position_delete_rows(&input_batch)?;
+                        // The accumulator skips rows with null file positions.
                         position_deletes.add_batch(
                             base_table_context,
-                            &delete_rows,
+                            &input_batch,
                             MERGE_FILE_COLUMN,
                             MERGE_ROW_INDEX_COLUMN,
                         )?;
@@ -776,16 +1092,22 @@ impl ExecutionPlan for IcebergWriterExec {
                     .ok_or_else(|| {
                         datafusion_common::exec_datafusion_err!("Iceberg writer row count overflow")
                     })?;
-                writer
-                    .write(&batch)
-                    .await
-                    .map_err(DataFusionError::Execution)?;
+                if let Some(writer) = &mut writer {
+                    writer
+                        .write(&batch)
+                        .await
+                        .map_err(DataFusionError::Execution)?;
+                }
             }
 
-            let (data_files, table_stats) = writer
-                .close_with_stats()
-                .await
-                .map_err(DataFusionError::Execution)?;
+            let (data_files, table_stats) = if let Some(writer) = writer {
+                writer
+                    .close_with_stats()
+                    .await
+                    .map_err(DataFusionError::Execution)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let referenced_data_file_paths = position_deletes
                 .as_ref()
                 .map(PositionDeleteAccumulator::referenced_data_file_paths)
@@ -867,6 +1189,23 @@ impl ExecutionPlan for IcebergWriterExec {
             stream,
         )))
     }
+}
+
+/// Estimate a soft budget per writer task when the memory pool has no known limit.
+/// The per-task minimum and concurrent writes can push total usage above the
+/// process budget used in this estimate.
+fn default_soft_writer_memory_budget(num_partitions: usize) -> Option<usize> {
+    const MIN_PER_TASK_BUDGET: usize = 16 * 1024 * 1024;
+    const MAX_PER_TASK_BUDGET: usize = 64 * 1024 * 1024;
+    const MAX_PROCESS_BUDGET: usize = 256 * 1024 * 1024;
+    const PROCESS_BUDGET_DIVISOR: u64 = 8;
+
+    let available = sail_common::process_memory::available_memory()?;
+    let process_budget = usize::try_from(available / PROCESS_BUDGET_DIVISOR)
+        .unwrap_or(MAX_PROCESS_BUDGET)
+        .min(MAX_PROCESS_BUDGET);
+    let per_task = process_budget / num_partitions.max(1);
+    Some(per_task.clamp(MIN_PER_TASK_BUDGET, MAX_PER_TASK_BUDGET))
 }
 
 impl DisplayAs for IcebergWriterExec {
@@ -1104,21 +1443,277 @@ mod tests {
     }
 
     #[test]
-    fn v3_merge_colocates_source_files_and_distributes_inserts() {
+    fn ordinary_partitioned_writes_respect_distribution_mode_and_clustered_ordering() {
+        let partition_columns = vec![CatalogPartitionField {
+            column: "event_time".to_string(),
+            transform: Some(PartitionTransform::Day),
+        }];
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
+        ]));
+        let table_url = Url::parse("file:///tmp/table/").expect("table URL");
+
+        // Default partitioned write: Hash by transformed partition key with streaming fanout.
+        let default_options = IcebergWriterExecOptions::default();
+        let write_context = crate::physical_plan::prepare_iceberg_write_context(
+            &table_url,
+            None,
+            &default_options,
+            &partition_columns,
+            &PhysicalSinkMode::Append,
+            input_schema.as_ref(),
+        )
+        .expect("write context");
+        let writer = IcebergWriterExec::new(
+            Arc::new(EmptyExec::new(Arc::clone(&input_schema))),
+            table_url.clone(),
+            partition_columns.clone(),
+            PhysicalSinkMode::Append,
+            false,
+            default_options,
+            write_context.clone(),
+        )
+        .expect("default partitioned writer");
+        let distributions = input_distributions(&writer);
+        let expressions = hash_expressions(&distributions);
+        assert_eq!(expressions.len(), 1);
+        let transform = expressions[0]
+            .downcast_ref::<IcebergPartitionTransformExpr>()
+            .expect("Iceberg day transform");
+        assert_eq!(transform.transform(), Transform::Day);
+        assert!(!writer.clustered_by_partition);
+        assert!(writer.required_input_ordering()[0].is_none());
+
+        // Disabling fanout requires local ordering by the partition transform.
+        let clustered_writer = IcebergWriterExec::new(
+            Arc::new(EmptyExec::new(Arc::clone(&input_schema))),
+            table_url.clone(),
+            partition_columns.clone(),
+            PhysicalSinkMode::Append,
+            false,
+            IcebergWriterExecOptions {
+                fanout_enabled: Some(false),
+                ..Default::default()
+            },
+            write_context.clone(),
+        )
+        .expect("clustered writer");
+        assert_eq!(
+            hash_expressions(&input_distributions(&clustered_writer)).len(),
+            1
+        );
+        assert!(clustered_writer.clustered_by_partition);
+        assert!(clustered_writer.required_input_ordering()[0].is_some());
+
+        let range_writer = IcebergWriterExec::new(
+            Arc::new(EmptyExec::new(Arc::clone(&input_schema))),
+            table_url.clone(),
+            partition_columns.clone(),
+            PhysicalSinkMode::Append,
+            false,
+            IcebergWriterExecOptions {
+                distribution_mode: Some("range".to_string()),
+                ..Default::default()
+            },
+            write_context.clone(),
+        )
+        .expect("range writer");
+        assert!(matches!(
+            input_distributions(&range_writer).as_slice(),
+            [Distribution::UnspecifiedDistribution]
+        ));
+        let range = range_writer.range_order.as_ref().expect("range exchange");
+        assert_eq!(range.len(), 1);
+        assert_eq!(
+            range[0]
+                .expr
+                .downcast_ref::<IcebergPartitionTransformExpr>()
+                .expect("day")
+                .transform(),
+            Transform::Day
+        );
+        assert!(!range_writer.clustered_by_partition);
+        assert!(range_writer.required_input_ordering()[0].is_none());
+
+        // distribution_mode = none disables hash shuffle and partition-key ordering.
+        let none_writer = IcebergWriterExec::new(
+            Arc::new(EmptyExec::new(Arc::clone(&input_schema))),
+            table_url.clone(),
+            partition_columns.clone(),
+            PhysicalSinkMode::Append,
+            false,
+            IcebergWriterExecOptions {
+                distribution_mode: Some("none".to_string()),
+                ..Default::default()
+            },
+            write_context.clone(),
+        )
+        .expect("none distribution writer");
+        assert!(matches!(
+            input_distributions(&none_writer).as_slice(),
+            [Distribution::UnspecifiedDistribution]
+        ));
+        assert!(!none_writer.clustered_by_partition);
+        assert!(none_writer.required_input_ordering()[0].is_none());
+
+        // preserve_input_partitions bypasses distribution and partition-key ordering.
+        let preserved = IcebergWriterExec::new(
+            Arc::new(EmptyExec::new(input_schema)),
+            table_url,
+            partition_columns,
+            PhysicalSinkMode::Append,
+            false,
+            IcebergWriterExecOptions {
+                preserve_input_partitions: true,
+                ..Default::default()
+            },
+            write_context,
+        )
+        .expect("preserved partitions writer");
+        assert!(matches!(
+            input_distributions(&preserved).as_slice(),
+            [Distribution::UnspecifiedDistribution]
+        ));
+        assert!(!preserved.clustered_by_partition);
+    }
+
+    #[test]
+    fn pure_mor_delete_uses_pruned_metadata_distribution_and_skips_data_sort() {
+        use crate::physical_plan::write_context::IcebergBaseWriteContext;
+        use crate::spec::{NullOrder, SortDirection, SortField, SortOrder};
+
+        let pruned_delete_schema = Arc::new(Schema::new(vec![
+            Field::new(MERGE_FILE_COLUMN, DataType::Utf8, false),
+            Field::new(MERGE_ROW_INDEX_COLUMN, DataType::Int64, false),
+            Field::new(MERGE_PARTITION_SPEC_ID_COLUMN, DataType::Int32, false),
+            Field::new(MERGE_FILE_METADATA_COLUMN, DataType::Utf8, false),
+            Field::new(OPERATION_COLUMN, DataType::Int32, false),
+        ]));
+        let table_url = Url::parse("file:///tmp/mor_delete/").expect("table URL");
+        let full_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+        let partition_columns = vec![CatalogPartitionField {
+            column: "id".to_string(),
+            transform: None,
+        }];
+        let options = IcebergWriterExecOptions::default();
+        let mut base_context = crate::physical_plan::prepare_iceberg_write_context(
+            &table_url,
+            None,
+            &options,
+            &partition_columns,
+            &PhysicalSinkMode::Append,
+            full_schema.as_ref(),
+        )
+        .expect("write context");
+        base_context.operation = Some(IcebergOperation::Delete);
+        base_context.sort_order = SortOrder {
+            order_id: 1,
+            fields: vec![SortField {
+                source_id: 2,
+                source_ids: vec![],
+                transform: Transform::Identity,
+                direction: SortDirection::Descending,
+                null_order: NullOrder::First,
+            }],
+        };
+
+        // A partitioned V3 DELETE hashes by source spec and partition and skips table data sort.
+        let mut v3_context = base_context.clone();
+        v3_context.base_table = Some(IcebergBaseWriteContext {
+            format_version: FormatVersion::V3,
+            partition_specs: vec![],
+            default_spec_id: 0,
+            properties: Default::default(),
+            last_column_id: 2,
+            current_schema_id: 0,
+            last_partition_id: 1000,
+            current_snapshot_id: Some(1),
+        });
+        let v3_writer = IcebergWriterExec::new_merge(
+            Arc::new(EmptyExec::new(Arc::clone(&pruned_delete_schema))),
+            table_url.clone(),
+            partition_columns.clone(),
+            PhysicalSinkMode::Append,
+            true,
+            options.clone(),
+            v3_context,
+        )
+        .expect("v3 pure delete writer");
+        assert!(v3_writer.pure_position_delete);
+        assert!(v3_writer.required_input_ordering()[0].is_none());
+        let v3_dists = input_distributions(&v3_writer);
+        let v3_exprs = hash_expressions(&v3_dists);
+        assert_eq!(v3_exprs.len(), 2);
+        assert_column(&v3_exprs[0], MERGE_PARTITION_SPEC_ID_COLUMN, 2);
+        assert!(
+            v3_exprs[1]
+                .downcast_ref::<IcebergSourcePartitionExpr>()
+                .is_some()
+        );
+
+        // V2 partitioned pure MoR DELETE (partition granularity) hashes by (spec_id, file_metadata).
+        let mut v2_context = base_context;
+        v2_context.base_table = Some(IcebergBaseWriteContext {
+            format_version: FormatVersion::V2,
+            partition_specs: vec![],
+            default_spec_id: 0,
+            properties: Default::default(),
+            last_column_id: 2,
+            current_schema_id: 0,
+            last_partition_id: 1000,
+            current_snapshot_id: Some(1),
+        });
+        let v2_writer = IcebergWriterExec::new_merge(
+            Arc::new(EmptyExec::new(pruned_delete_schema)),
+            table_url,
+            partition_columns,
+            PhysicalSinkMode::Append,
+            true,
+            options,
+            v2_context,
+        )
+        .expect("v2 pure delete writer");
+        assert!(v2_writer.pure_position_delete);
+        assert!(v2_writer.required_input_ordering()[0].is_none());
+        let v2_dists = input_distributions(&v2_writer);
+        let v2_exprs = hash_expressions(&v2_dists);
+        assert_eq!(v2_exprs.len(), 2);
+        assert_column(&v2_exprs[0], MERGE_PARTITION_SPEC_ID_COLUMN, 2);
+        assert_column(&v2_exprs[1], MERGE_FILE_METADATA_COLUMN, 3);
+    }
+
+    #[test]
+    fn v3_merge_colocates_source_files_and_distributes_inserts_by_mode() {
         use datafusion::arrow::array::{
             ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray, new_null_array,
         };
 
         use crate::physical_plan::write_context::IcebergBaseWriteContext;
 
-        for partition_columns in [
-            vec![],
-            vec![CatalogPartitionField {
-                column: "id".to_string(),
-                transform: None,
-            }],
+        for (partitioned, mode) in [
+            (false, "hash"),
+            (false, "none"),
+            (true, "hash"),
+            (true, "none"),
         ] {
-            let original = iceberg_writer(true, partition_columns);
+            let partition_columns = if partitioned {
+                vec![CatalogPartitionField {
+                    column: "id".to_string(),
+                    transform: None,
+                }]
+            } else {
+                vec![]
+            };
+            let mut original = iceberg_writer(true, partition_columns);
+            original.options.distribution_mode = Some(mode.to_string());
             let mut context = original.write_context.clone();
             context.base_table = Some(IcebergBaseWriteContext {
                 format_version: FormatVersion::V3,
@@ -1178,7 +1773,11 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(keys[0], keys[1]);
-            assert_ne!(keys[2], keys[3]);
+            if !partitioned && mode == "hash" {
+                assert_eq!(keys[2], keys[3]);
+            } else {
+                assert_ne!(keys[2], keys[3]);
+            }
         }
     }
 

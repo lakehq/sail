@@ -10,6 +10,8 @@ use super::metrics::MetricsConfig;
 use crate::spec::Schema as IcebergSchema;
 use crate::spec::partition::UnboundPartitionSpec;
 
+pub const DEFAULT_MAX_OPEN_WRITERS: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct WriterConfig {
     pub table_schema: ArrowSchemaRef,
@@ -20,4 +22,7 @@ pub struct WriterConfig {
     pub partition_spec: UnboundPartitionSpec,
     pub variant_shredding: VariantShreddingConfig,
     pub metrics: MetricsConfig,
+    pub max_open_writers: usize,
+    pub clustered_by_partition: bool,
+    pub soft_memory_budget_bytes: Option<usize>,
 }

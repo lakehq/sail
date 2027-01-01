@@ -89,6 +89,11 @@ impl IcebergActionSummary {
         }
     }
 
+    pub(crate) fn add_deleted_rows(&mut self, count: u64) -> Result<()> {
+        self.deleted = add_count(self.deleted, Some(count))?;
+        Ok(())
+    }
+
     pub(crate) fn add_batch(
         &mut self,
         batch: &RecordBatch,

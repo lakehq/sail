@@ -553,14 +553,20 @@
       parser: crate::options::parsers::parse_bool
 
 - key: fanout_enabled
-  description: Override partitioned fanout behavior.
-  supported: false
-  rust_type: bool
+  description: Override partitioned fanout writer behavior.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_bool
+  supported: true
+  rust_type: "Option<bool>"
   scopes: [write]
   origins:
     - type: option
-      keys: [fanout-enabled]
-      parser: crate::options::parsers::parse_bool
+      keys:
+        - fanout-enabled
+        - fanout_enabled
+        - fanoutEnabled
+      parser: crate::options::parsers::parse_optional_bool
 
 - key: check_ordering
   description: Control field order checks.
@@ -603,14 +609,20 @@
       parser: crate::options::parsers::parse_optional_i64
 
 - key: distribution_mode
-  description: Override write distribution mode.
-  supported: false
+  description: Override write distribution mode (`none`, `hash`, or `range`).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
   rust_type: "Option<String>"
   scopes: [write]
   origins:
     - type: option
-      keys: [distribution-mode]
-      parser: crate::options::parsers::parse_optional_string
+      keys:
+        - distribution-mode
+        - distribution_mode
+        - distributionMode
+      parser: crate::options::parse_distribution_mode
 
 - key: use_table_distribution_and_ordering
   description: Control whether table distribution and ordering are used for writes.
@@ -1302,6 +1314,20 @@
       case_sensitive: true
       parser: crate::options::parsers::parse_optional_string
 
+- key: write_spark_fanout_enabled
+  description: Iceberg table property controlling partitioned fanout writer behavior.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.spark.fanout.enabled]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_string
+
 - key: write_engine_properties
   description: Iceberg table properties controlling engine-specific write behavior.
   supported: false
@@ -1310,7 +1336,6 @@
   origins:
     - type: table_property
       keys:
-        - write.spark.fanout.enabled
         - write.spark.accept-any-schema
         - write.spark.auto-schema-evolution.enabled
         - write.spark.advisory-partition-size-bytes
@@ -1342,15 +1367,18 @@
       parser: crate::options::parsers::parse_string
 
 - key: write_distribution_mode
-  description: Iceberg table property controlling write distribution mode.
-  supported: false
-  rust_type: String
+  description: Iceberg table property controlling write distribution mode (`none`, `hash`, or `range`).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes: [write]
   origins:
     - type: table_property
       keys: [write.distribution-mode]
       case_sensitive: true
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: gc_enabled
   description: Controls garbage collection; expire_snapshots rejects tables with GC disabled.

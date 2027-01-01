@@ -336,8 +336,8 @@ use sail_iceberg::physical_plan::{
     IcebergEqualityDeleteWriterExec, IcebergFileTasksExec, IcebergManifestScanExec,
     IcebergMergeMetadataExec, IcebergMetadataRelationExec, IcebergMetadataScanExec,
     IcebergPartitionTransformExpr, IcebergProcedureExec, IcebergRewriteExec,
-    IcebergScanByDataFilesExec, IcebergStatisticsExec, IcebergTableStatsExec, IcebergWriterExec,
-    IcebergZOrderExpr,
+    IcebergScanByDataFilesExec, IcebergSourcePartitionExpr, IcebergStatisticsExec,
+    IcebergTableStatsExec, IcebergWriterExec, IcebergZOrderExpr,
 };
 use sail_iceberg::spec::Transform as IcebergTransform;
 use sail_iceberg::{IcebergWriteContext, IcebergWriterExecOptions, SnapshotUpdateKind};
@@ -6284,6 +6284,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 node.var_length,
                 node.max_output_size,
             )?)),
+            ExprKind::IcebergSourcePartition(node) => {
+                Ok(Arc::new(IcebergSourcePartitionExpr::from_parts(
+                    inputs,
+                    self.try_decode_json(&node.fields_json, "Iceberg source partition fields")?,
+                )?))
+            }
             ExprKind::IcebergPartitionTransform(node) => {
                 if inputs.len() != 1 {
                     return plan_err!(
@@ -6390,6 +6396,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             ExprKind::IcebergZorder(r#gen::IcebergZOrderExprNode {
                 var_length: expr.var_length(),
                 max_output_size: expr.max_output_size(),
+            })
+        } else if let Some(expr) = node.downcast_ref::<IcebergSourcePartitionExpr>() {
+            ExprKind::IcebergSourcePartition(r#gen::IcebergSourcePartitionExprNode {
+                fields_json: self
+                    .try_encode_json(expr.fields(), "Iceberg source partition fields")?,
             })
         } else if let Some(transform) = node.downcast_ref::<IcebergPartitionTransformExpr>() {
             if transform.transform() == IcebergTransform::Unknown {
@@ -11000,6 +11011,60 @@ mod tests {
             decoded.cast_mode(),
             SchemaEvolutionCastMode::RelaxedTimezone
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_iceberg_source_partition_expr() -> Result<()> {
+        use datafusion::arrow::array::{AsArray, Int32Array, StringArray};
+        use sail_iceberg::spec::PrimitiveType;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("spec_id", DataType::Int32, true),
+            Field::new("metadata", DataType::Utf8, true),
+        ]));
+        // Spec 7 stores an additional field before the original numeric partition.
+        let fields = [
+            (0, vec![(0, PrimitiveType::Long)]),
+            (7, vec![(1, PrimitiveType::Long), (0, PrimitiveType::Int)]),
+        ]
+        .into_iter()
+        .collect();
+        let expression = Arc::new(IcebergSourcePartitionExpr::from_parts(
+            &[
+                Arc::new(Column::new("spec_id", 0)),
+                Arc::new(Column::new("metadata", 1)),
+            ],
+            fields,
+        )?) as Arc<dyn PhysicalExpr>;
+        let decoded = round_trip_expr(&expression, &schema)?;
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![
+                    Some(0),
+                    Some(0),
+                    Some(0),
+                    Some(7),
+                    Some(7),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some(r#"{"partition":[null]}"#),
+                    Some(r#"{"partition":[{"Int":2}]}"#),
+                    Some(r#"{"partition":[{"Long":10}]}"#),
+                    Some(r#"{"partition":[{"Int":9},{"Long":-1}]}"#),
+                    Some(r#"{"partition":[{"Int":1},{"Long":3}]}"#),
+                    None,
+                ])),
+            ],
+        )?;
+        let keys = decoded.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let keys = keys.as_binary::<i32>();
+        assert!(keys.value(0) < keys.value(1));
+        assert!(keys.value(1) < keys.value(2));
+        assert!(keys.value(3) < keys.value(4));
+        assert!(keys.is_null(5));
         Ok(())
     }
 

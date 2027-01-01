@@ -13,7 +13,9 @@ use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::PhysicalPlanner;
 use sail_common_datafusion::catalog::CatalogPartitionField;
-use sail_common_datafusion::datasource::{PhysicalSinkMode, RowLevelCommand, RowLevelWriteMode};
+use sail_common_datafusion::datasource::{
+    MERGE_ROW_INDEX_COLUMN, PhysicalSinkMode, RowLevelCommand, RowLevelWriteMode,
+};
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_data_source::options::ResolveOptions;
 use sail_logical_plan::row_level::{
@@ -30,7 +32,7 @@ use crate::operations::conflict::RowLevelConflictValidation;
 use crate::operations::helpers::format_version_for_schema;
 use crate::options::r#gen::IcebergWriteOptions;
 use crate::physical_plan::action_schema::{CommitMeta, encode_commit_meta};
-use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
+use crate::physical_plan::merge_row_projection::{IcebergMergeRowProjection, split_position_delta};
 use crate::physical_plan::{
     IcebergCommitExec, IcebergWriteContext, IcebergWriterExec, IcebergWriterExecOptions,
     prepare_iceberg_write_context,
@@ -126,15 +128,23 @@ async fn plan_iceberg_merge_on_read(
         &partition_columns,
         &commit_target,
     )?;
-    let writer: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriterExec::new_merge(
-        Arc::clone(write_plan),
+    let write_plan = if node.command() != RowLevelCommand::Delete
+        && write_plan.schema().index_of(MERGE_ROW_INDEX_COLUMN).is_ok()
+    {
+        split_position_delta(session, Arc::clone(write_plan))?
+    } else {
+        Arc::clone(write_plan)
+    };
+    let writer = IcebergWriterExec::new_merge(
+        write_plan,
         table_url.clone(),
         partition_columns,
         PhysicalSinkMode::Append,
         true,
         writer_options.clone(),
         write_context,
-    )?);
+    )?
+    .into_plan(session)?;
     let row_level_conflict = build_row_level_conflict_validation(node, table.metadata())?;
 
     Ok(Arc::new(
@@ -180,30 +190,8 @@ async fn plan_iceberg_copy_on_write(
         return Ok(plan);
     }
     let partition_columns = IcebergLakeSource::partition_columns_from_metadata(&table)?;
-    let (mut writer_options, commit_target) =
+    let (writer_options, commit_target) =
         resolve_row_level_writer_options(session, node, table.metadata())?;
-    let distribution_key = match node.command() {
-        RowLevelCommand::Truncate | RowLevelCommand::Delete => "write.delete.distribution-mode",
-        RowLevelCommand::Update => "write.update.distribution-mode",
-        RowLevelCommand::Merge => "write.merge.distribution-mode",
-    };
-    let mode = table
-        .metadata()
-        .properties
-        .get(distribution_key)
-        .or_else(|| table.metadata().properties.get("write.distribution-mode"))
-        .map(String::as_str)
-        .unwrap_or("hash");
-    writer_options.copy_on_write_partitioning = match mode.to_ascii_lowercase().as_str() {
-        "none" => false,
-        "hash" => true,
-        "range" => {
-            // A single ordered range preserves the contract until range exchanges are available.
-            writer_options.copy_on_write_single_partition = true;
-            false
-        }
-        _ => return plan_err!("Unknown Iceberg write distribution mode: {mode}"),
-    };
     let (write_context, commit_expected_snapshot_id) = prepare_row_level_write_context(
         node,
         input.schema(),
@@ -212,13 +200,14 @@ async fn plan_iceberg_copy_on_write(
         &partition_columns,
         &commit_target,
     )?;
-    let writer = Arc::new(IcebergWriterExec::new_copy_on_write(
+    let writer = IcebergWriterExec::new_copy_on_write(
         Arc::clone(input),
         table_url.clone(),
         partition_columns,
         writer_options.clone(),
         write_context,
-    )?);
+    )?
+    .into_plan(session)?;
     let row_level_conflict = build_row_level_conflict_validation(node, table.metadata())?;
     Ok(Arc::new(
         IcebergCommitExec::new(
@@ -459,6 +448,18 @@ fn row_level_write_schema(
     table: &Table,
     options: &IcebergWriterExecOptions,
 ) -> Result<SchemaRef> {
+    if node.command() == RowLevelCommand::Delete && node.mode() == RowLevelWriteMode::MergeOnRead {
+        // Pure merge-on-read DELETE prunes all data columns from `input` and never writes data
+        // files; use the table's existing schema for write-context initialization.
+        let current = table.metadata().current_schema().ok_or_else(|| {
+            datafusion_common::plan_datafusion_err!(
+                "Iceberg table metadata is missing current schema"
+            )
+        })?;
+        return Ok(Arc::new(
+            crate::datasource::type_converter::iceberg_schema_to_arrow(current)?,
+        ));
+    }
     let data = IcebergMergeRowProjection::try_new(input)?.data_schema();
     if !options.merge_schema {
         return Ok(data);
@@ -682,6 +683,21 @@ fn resolve_row_level_writer_options(
         iceberg_options.branch.as_deref(),
     )?;
     let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
+    if writer_options.distribution_mode.is_none() {
+        let key = crate::logical::row_level::distribution_mode_property(node.command());
+        let mode = table_meta.properties.get(key).cloned();
+        // Only an unpartitioned CoW MERGE inherits the ordinary write default.
+        writer_options.distribution_mode = if node.mode() == RowLevelWriteMode::CopyOnWrite
+            && node.command() == RowLevelCommand::Merge
+            && table_meta
+                .default_partition_spec()
+                .is_none_or(|spec| spec.is_unpartitioned())
+        {
+            mode
+        } else {
+            Some(mode.unwrap_or_else(|| "hash".to_string()))
+        };
+    }
     let auto_evolution_enabled = table_meta
         .properties
         .get("write.spark.auto-schema-evolution.enabled")

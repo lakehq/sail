@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::catalog::Session;
 use datafusion_common::Result;
 use datafusion_expr::{Extension, LogicalPlan, LogicalPlanBuilder, col, lit, when};
 use sail_common_datafusion::command::CommandOutput;
@@ -16,7 +17,7 @@ use sail_logical_plan::row_level::{
 use crate::logical::merge::ensure_merge_metadata_columns;
 use crate::logical::row_level::target_write_state;
 
-pub(crate) fn expand_delete_node(info: DeleteInfo) -> Result<LogicalPlan> {
+pub(crate) fn expand_delete_node(session: &dyn Session, info: DeleteInfo) -> Result<LogicalPlan> {
     let (mode, snapshot_id) = target_write_state(&info.target_plan, RowLevelCommand::Delete)?;
     super::row_level::validate_row_level_columns(
         &info.input_schema,
@@ -29,11 +30,18 @@ pub(crate) fn expand_delete_node(info: DeleteInfo) -> Result<LogicalPlan> {
         info.target_plan.schema(),
         &info.resolved_target_field_names,
     )?;
+    let row_index = super::row_level::update_delete_row_index(
+        session,
+        &info.target_plan,
+        &info.target,
+        RowLevelCommand::Delete,
+        mode,
+    )?;
     let merge_on_read = mode == RowLevelWriteMode::MergeOnRead;
     let target_plan = ensure_merge_metadata_columns(
         info.target_plan.as_ref().clone(),
         MERGE_FILE_COLUMN,
-        merge_on_read.then_some(MERGE_ROW_INDEX_COLUMN),
+        row_index,
     )?;
     // Prune whole files without filtering rows before assigning their positions.
     let target_plan = super::row_level::select_candidate_files(
@@ -59,10 +67,10 @@ pub(crate) fn expand_delete_node(info: DeleteInfo) -> Result<LogicalPlan> {
             .iter()
             .map(|name| col(*name)),
     );
+    projection.extend(row_index.map(col));
     if merge_on_read {
         projection.extend(
             [
-                MERGE_ROW_INDEX_COLUMN,
                 crate::row_level_metadata::MERGE_PARTITION_SPEC_ID_COLUMN,
                 crate::row_level_metadata::MERGE_FILE_METADATA_COLUMN,
             ]
@@ -115,12 +123,31 @@ pub(crate) fn expand_delete_node(info: DeleteInfo) -> Result<LogicalPlan> {
         let rows = LogicalPlanBuilder::from(target_plan.clone())
             .filter(predicate)?
             .build()?;
-        let mut projection = rows
-            .schema()
-            .columns()
-            .into_iter()
-            .map(datafusion_expr::Expr::Column)
-            .collect::<Vec<_>>();
+        // Pure merge-on-read DELETE never writes data files or row lineage; project only the
+        // file/position/partition metadata needed to emit position deletes or deletion vectors so
+        // projection pushdown prunes all non-predicate data columns from the Parquet scan.
+        let delete_columns = [
+            MERGE_FILE_COLUMN,
+            MERGE_ROW_INDEX_COLUMN,
+            crate::row_level_metadata::MERGE_PARTITION_SPEC_ID_COLUMN,
+            crate::row_level_metadata::MERGE_FILE_METADATA_COLUMN,
+        ];
+        let mut projection = delete_columns
+            .iter()
+            .map(|name| {
+                let column = rows
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .find(|column| column.name() == *name)
+                    .ok_or_else(|| {
+                        datafusion_common::internal_datafusion_err!(
+                            "Iceberg merge-on-read DELETE missing metadata column '{name}'"
+                        )
+                    })?;
+                Ok(datafusion_expr::Expr::Column(column))
+            })
+            .collect::<Result<Vec<_>>>()?;
         projection.push(lit(RowLevelOperationType::Delete.as_i32()).alias(OPERATION_COLUMN));
         LogicalPlanBuilder::from(rows)
             .project(projection)?

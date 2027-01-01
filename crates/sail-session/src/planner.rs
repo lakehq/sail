@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::Session;
 use datafusion::common::config::TableParquetOptions;
@@ -20,16 +19,12 @@ use datafusion::physical_expr::{
 };
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::execution_plan::reset_plan_states;
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{
-    DFSchema, DataFusionError, Statistics, internal_datafusion_err, internal_err, not_impl_err,
-};
+use datafusion_common::{DFSchema, Statistics, internal_datafusion_err, internal_err};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
@@ -82,13 +77,13 @@ use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
 use sail_physical_plan::range::RangeExec;
-use sail_physical_plan::range_repartition::{RangeRepartitionExec, RangeSample};
-use sail_physical_plan::range_sample::RangePartitionSampleExec;
+use sail_physical_plan::range_repartition::plan_range_exchange;
 use sail_physical_plan::remote_checkpoint::{
     CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
     checkpoint_storage_schema,
 };
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
+use sail_physical_plan::scalar_subquery::ensure_scalar_subquery_nullability;
 use sail_physical_plan::schema_pivot::SchemaPivotExec;
 use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
 use sail_physical_plan::shared_cte::blocking::{ctes_read_without_holding, holds_output};
@@ -107,9 +102,7 @@ use sail_plan::catalog::CatalogCommandNode;
 use sail_plan::procedure::LakeProcedureNode;
 use sail_plan::shared_cte::SharedCteBody;
 
-use crate::scalar_subquery::{
-    ensure_scalar_subquery_nullability, share_equivalent_scalar_subqueries,
-};
+use crate::scalar_subquery::share_equivalent_scalar_subqueries;
 use crate::shared_cte::{SharedCtePlanner, shared_cte_bodies};
 
 #[derive(Debug)]
@@ -881,9 +874,6 @@ fn checkpoint_schema_expression(
         .data()
 }
 
-/// Spark samples at most this many rows in total for range repartitioning.
-const RANGE_SAMPLE_SIZE_LIMIT: f64 = 1e6;
-
 /// Plans range repartitioning with split points from a sample of the input,
 /// like Spark's `RangePartitioner`.
 ///
@@ -918,97 +908,12 @@ async fn plan_range_repartition(
     let Some(ordering) = LexOrdering::new(ordering) else {
         return internal_err!("range repartitioning requires at least one sort key");
     };
-    // Step 3: the cases that need no sample. One partition needs no split points.
-    // The sample size is checked only when Sail samples, as in Spark.
-    // Sampling an unbounded input would never finish.
-    if num_partitions == 1 {
-        return Ok(Arc::new(ExplicitRepartitionExec::new(
-            Arc::clone(input),
-            Partitioning::UnknownPartitioning(1),
-        )));
-    }
-    if sample_size_per_partition <= 0 {
-        // Spark fails a `require`, which raises `IllegalArgumentException`.
-        // An Arrow invalid argument error reaches the client as that class. It is
-        // external because `CommonErrorCause::build` drops the class of
-        // `DataFusionError::ArrowError` (see the TODO there). Use that variant once it is fixed.
-        return Err(DataFusionError::External(Box::new(
-            ArrowError::InvalidArgumentError(format!(
-                "requirement failed: Sample points per partition must be greater than 0 but found {sample_size_per_partition}"
-            )),
-        )));
-    }
-    if input.boundedness().is_unbounded() {
-        return not_impl_err!("range repartitioning of unbounded input");
-    }
-    // Step 4: the node runs the sample when the query runs and picks the split points
-    // from it. The query then computes the planned input again and shuffles it.
-    let sample = plan_range_sample(
+    plan_range_exchange(
         input,
-        &ordering,
+        ordering,
         num_partitions,
         sample_size_per_partition,
         session,
-    )?;
-    Ok(Arc::new(RangeRepartitionExec::try_new(
-        Arc::clone(input),
-        Arc::new(sample),
-        ordering,
-    )?))
-}
-
-/// Plans the sample of a range repartitioning from its planned input.
-fn plan_range_sample(
-    input: &Arc<dyn ExecutionPlan>,
-    ordering: &LexOrdering,
-    num_partitions: usize,
-    sample_size_per_partition: i32,
-    session: &dyn Session,
-) -> datafusion_common::Result<RangeSample> {
-    // Step 1: the sample projects the range keys from a copy of the input. The main
-    // query runs the input too, and a plan node can run only once, so the copy gets
-    // its own execution state. A range repartitioning in the input keeps its sample
-    // in the copy, so that sample still runs once.
-    let keys = ordering
-        .iter()
-        .enumerate()
-        .map(|(i, sort)| ProjectionExpr::new(Arc::clone(&sort.expr), format!("key_{i}")))
-        .collect::<Vec<_>>();
-    let sample: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-        keys,
-        reset_plan_states(Arc::clone(input))?,
-    )?);
-    // Step 2: the physical optimizer runs on the main query after this node is planned,
-    // and the sample is not part of it, so the sample is optimized here. This pushes
-    // the projection into the scan. The main query path also runs
-    // `ensure_scalar_subquery_nullability` after optimizing, so the sample does too.
-    let Some(state) = session.as_any().downcast_ref::<SessionState>() else {
-        return internal_err!("range repartitioning requires a session state");
-    };
-    let sample = state
-        .physical_optimizers()
-        .iter()
-        .try_fold(sample, |plan, rule| {
-            rule.optimize(plan, state.config_options())
-        })?;
-    let sample = ensure_scalar_subquery_nullability(sample)?;
-    // Step 3: the sample sizes, as in Spark. `sample_size` is the total number of rows
-    // wanted. Each input partition keeps `partition_sample_size` rows. For example,
-    // 200 partitions and 8 input partitions give 20,000 in total and 7,500 per partition.
-    let sample_size =
-        (f64::from(sample_size_per_partition) * num_partitions as f64).min(RANGE_SAMPLE_SIZE_LIMIT);
-    let input_partitions = sample.output_partitioning().partition_count().max(1);
-    // Spark samples three times as many rows as it needs, in case the input is uneven.
-    let partition_sample_size = (3.0 * sample_size / input_partitions as f64).ceil() as usize;
-    let sample = Arc::new(RangePartitionSampleExec::try_new(
-        sample,
-        partition_sample_size.max(1),
-    )?);
-    RangeSample::try_new(
-        sample,
-        sample_size,
-        ordering.iter().map(|x| x.options).collect(),
-        num_partitions,
     )
 }
 
@@ -2592,7 +2497,7 @@ mod tests {
             .unwrap();
         let mut sampled = false;
         plan.apply(|plan| {
-            sampled |= plan.is::<RangeRepartitionExec>();
+            sampled |= plan.is::<sail_physical_plan::range_repartition::RangeRepartitionExec>();
             Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
         })
         .unwrap();

@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_common::Result;
 
 /// Returns whether an expression of the operator reads the result of a scalar subquery.
@@ -22,6 +24,55 @@ pub fn reads_scalar_subquery(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
         })
     })?;
     Ok(found)
+}
+
+#[expect(deprecated)]
+pub fn ensure_scalar_subquery_nullability(
+    plan: Arc<dyn ExecutionPlan>,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|plan| {
+        let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+            return Ok(Transformed::no(plan));
+        };
+
+        let mut changed = false;
+        let expressions = projection
+            .expr()
+            .iter()
+            .map(|projection_expr| {
+                let transformed = Arc::clone(&projection_expr.expr).transform_up(|expression| {
+                    let Some(scalar) = expression.downcast_ref::<ScalarSubqueryExpr>() else {
+                        return Ok(Transformed::no(expression));
+                    };
+                    if scalar.nullable() {
+                        return Ok(Transformed::no(expression));
+                    }
+                    Ok(Transformed::yes(Arc::new(ScalarSubqueryExpr::new(
+                        scalar.data_type().clone(),
+                        true,
+                        scalar.index(),
+                        scalar.results().clone(),
+                    ))
+                        as Arc<dyn PhysicalExpr>))
+                })?;
+                changed |= transformed.transformed;
+                Ok(ProjectionExpr::new(
+                    transformed.data,
+                    projection_expr.alias.clone(),
+                ))
+            })
+            .collect::<datafusion_common::Result<Vec<_>>>()?;
+
+        if changed {
+            Ok(Transformed::yes(Arc::new(ProjectionExec::try_new(
+                expressions,
+                Arc::clone(projection.input()),
+            )?) as Arc<dyn ExecutionPlan>))
+        } else {
+            Ok(Transformed::no(plan))
+        }
+    })
+    .data()
 }
 
 #[cfg(test)]
