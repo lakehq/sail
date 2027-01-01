@@ -123,7 +123,10 @@ impl PlanResolver<'_> {
                 self.resolve_query_filter(*input, condition, state).await?
             }
             QueryNode::Join(join) => self.resolve_query_join(join, state).await?,
-            QueryNode::SetOperation(op) => self.resolve_query_set_operation(op, state).await?,
+            QueryNode::SetOperation(op) => {
+                self.resolve_query_set_operation(op, plan_id.is_some(), state)
+                    .await?
+            }
             QueryNode::Sort {
                 input,
                 order,
