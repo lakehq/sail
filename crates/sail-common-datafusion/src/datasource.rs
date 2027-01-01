@@ -698,6 +698,14 @@ pub trait DataSource: Send + Sync {
         Ok(())
     }
 
+    /// Whether a direct write (not to a table) can be skipped when the target already exists.
+    ///
+    /// Data sources that cannot tell whether the target exists return `false`,
+    /// so that the `ignore` save mode fails instead of writing the data anyway.
+    fn supports_ignore_mode(&self) -> bool {
+        true
+    }
+
     /// Creates a logical plan for write.
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan>;
 }
