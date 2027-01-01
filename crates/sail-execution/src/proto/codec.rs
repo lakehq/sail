@@ -4969,8 +4969,20 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 timezone,
                 is_try,
                 ansi_mode,
+                time_unit,
             }) => {
-                let udf = Timestamp::try_new(timezone.map(Arc::from), ansi_mode, is_try)?;
+                let time_unit: TimeUnit = match time_unit {
+                    Some(unit) => gen_datafusion_common::TimeUnit::from_str_name(unit.as_str())
+                        .ok_or_else(|| plan_datafusion_err!("invalid time unit: {unit}"))?
+                        .into(),
+                    None => TimeUnit::Microsecond,
+                };
+                let udf = Timestamp::try_new(timezone.map(Arc::from), ansi_mode, is_try)?
+                    .with_time_unit(time_unit);
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
+            UdfKind::SparkDateTrunc(r#gen::SparkDateTruncUdf { timezone }) => {
+                let udf = DateTrunc::new().with_timezone(timezone.map(Arc::from));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkDate(r#gen::SparkDateUdf { is_try }) => {
@@ -5051,7 +5063,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 null_short_circuit,
                 mode,
                 output_timezone,
-                bijective_preimage,
                 target_field,
             }) => {
                 let target_field = target_field
@@ -5065,7 +5076,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     r#gen::ConvertTzMode::Cast => ConvertTz::cast(false),
                     r#gen::ConvertTzMode::TryCast => ConvertTz::cast(true),
                 }
-                .with_bijective_preimage(bijective_preimage)
                 .with_output_timezone(output_timezone.map(Arc::from))
                 .with_target_field(target_field);
                 let func = if null_short_circuit {
@@ -5455,7 +5465,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<SparkCrc32>()
             || node_inner.is::<DatePart>()
             || node_inner.is::<IntegerDatePart>()
-            || node_inner.is::<DateTrunc>()
             || node_inner.is::<DayTimeIntervalToCalendarInterval>()
             || node_inner.is::<Decode>()
             || node_inner.is::<SparkElt>()
@@ -5702,10 +5711,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             let timezone = func.timezone().map(|x| x.to_string());
             let is_try = func.is_try();
             let ansi_mode = func.ansi_mode();
+            let time_unit: gen_datafusion_common::TimeUnit = (&func.time_unit()).into();
+            let time_unit = Some(time_unit.as_str_name().to_string());
             UdfKind::SparkTimestamp(r#gen::SparkTimestampUdf {
                 timezone,
                 is_try,
                 ansi_mode,
+                time_unit,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<DateTrunc>() {
+            UdfKind::SparkDateTrunc(r#gen::SparkDateTruncUdf {
+                timezone: func.timezone().map(str::to_owned),
             })
         } else if let Some(func) = node.inner().downcast_ref::<Date>() {
             let is_try = func.is_try();
@@ -5788,7 +5804,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 null_short_circuit,
                 mode,
                 output_timezone: func.output_timezone().map(|timezone| timezone.to_string()),
-                bijective_preimage: func.bijective_preimage(),
                 target_field,
             })
         } else if let Some(func) = node
@@ -14039,14 +14054,12 @@ mod tests {
             .with_metadata([("k".to_string(), "v".to_string())]),
         );
         let udf = ConvertTz::cast(true)
-            .with_bijective_preimage(true)
             .with_output_timezone(Some("America/Los_Angeles".into()))
             .with_target_field(Some(Arc::clone(&target)));
         let decoded = round_trip_udf(ScalarUDF::from(udf))?;
 
         let decoded = downcast_udf::<ConvertTz>(&decoded, "ConvertTz")?;
         assert_eq!(decoded.mode(), ConvertTzMode::TryCast);
-        assert!(decoded.bijective_preimage());
         assert_eq!(
             decoded.output_timezone().map(|timezone| timezone.as_ref()),
             Some("America/Los_Angeles")

@@ -22,6 +22,7 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
 use sail_function::scalar::array::sequence::SequenceLazy;
 use sail_function::scalar::conditional::coalesce_lazy::CoalesceLazy;
+use sail_function::scalar::conditional::nullif::NullIfOnce;
 use sail_function::scalar::datetime::convert_tz::ConvertTzLazy;
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
@@ -202,6 +203,8 @@ pub(super) fn try_encode_higher_order_udf(
             .map(|meta| meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
         HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf { return_metadata })
+    } else if udf_inner.is::<NullIfOnce>() {
+        HigherOrderUdfKind::NullifOnce(r#gen::NullIfOnceUdf {})
     } else if let Some(convert_tz) = udf_inner.downcast_ref::<ConvertTzLazy>() {
         HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
             classic: convert_tz.classic(),

@@ -254,7 +254,6 @@ fn cast_to_ltz_with_unit(
     timezone: &Arc<str>,
     unit: TimeUnit,
     is_try: bool,
-    bijective_preimage: bool,
 ) -> Expr {
     let label =
         Arc::from(sail_common_datafusion::utils::datetime::arrow_timezone_label(timezone).as_ref());
@@ -275,60 +274,27 @@ fn cast_to_ltz_with_unit(
     ));
     ScalarUDF::from(
         ConvertTz::cast(is_try)
-            .with_bijective_preimage(bijective_preimage)
             .with_output_timezone(Some(label))
             .with_target_field(Some(target_field)),
     )
     .call(vec![lit(timezone.to_string()), lit("UTC"), expression])
 }
 
-fn cast_to_ltz(
-    expression: Expr,
-    timezone: &Arc<str>,
-    is_try: bool,
-    bijective_preimage: bool,
-) -> Expr {
-    cast_to_ltz_with_unit(
-        expression,
-        timezone,
-        TimeUnit::Microsecond,
-        is_try,
-        bijective_preimage,
-    )
-}
-
-/// Spark's cast of TIMESTAMP_NTZ to TIMESTAMP, which reads the value as a wall-clock time in
-/// `timezone` and resolves DST gaps and overlaps like Spark.
+/// Spark's cast of TIMESTAMP_NTZ / DATE to TIMESTAMP, which reads the value as a wall-clock time
+/// in `timezone` and resolves DST gaps and overlaps like Spark.
 pub fn cast_timestamp_ntz_to_ltz(expression: Expr, timezone: &Arc<str>, is_try: bool) -> Expr {
-    cast_to_ltz(expression, timezone, is_try, false)
+    cast_to_ltz_with_unit(expression, timezone, TimeUnit::Microsecond, is_try)
 }
 
-/// Spark's cast of TIMESTAMP_NTZ to `Timestamp(unit, Some(label))`, preserving `unit` (including
-/// `Nanosecond`).
+/// Spark's cast of TIMESTAMP_NTZ / DATE to `Timestamp(unit, Some(label))`, preserving `unit`
+/// (including `Nanosecond`).
 pub fn cast_timestamp_ntz_to_ltz_with_unit(
     expression: Expr,
     timezone: &Arc<str>,
     unit: TimeUnit,
     is_try: bool,
 ) -> Expr {
-    cast_to_ltz_with_unit(expression, timezone, unit, is_try, false)
-}
-
-/// Converts a non-`TIMESTAMP_NTZ` local wall-clock or `DATE` expression to `TIMESTAMP` in
-/// `timezone`, unwrapping comparisons only when the `timezone` preimage is 1-to-1.
-pub fn cast_local_to_ltz_bijective(expression: Expr, timezone: &Arc<str>, is_try: bool) -> Expr {
-    cast_to_ltz(expression, timezone, is_try, true)
-}
-
-/// Converts a non-`TIMESTAMP_NTZ` local wall-clock or `DATE` expression to
-/// `Timestamp(unit, Some(label))` in `timezone` with `at_start_of_day = true` for `DATE`.
-pub fn cast_local_to_ltz_bijective_with_unit(
-    expression: Expr,
-    timezone: &Arc<str>,
-    unit: TimeUnit,
-    is_try: bool,
-) -> Expr {
-    cast_to_ltz_with_unit(expression, timezone, unit, is_try, true)
+    cast_to_ltz_with_unit(expression, timezone, unit, is_try)
 }
 
 /// Spark's cast of TIMESTAMP to TIMESTAMP_NTZ, which takes the wall-clock time of the value in

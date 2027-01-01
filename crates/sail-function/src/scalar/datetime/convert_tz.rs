@@ -72,10 +72,6 @@ pub struct ConvertTz {
     classic: bool,
     /// Whether NULL rows short-circuit before parsing their time zones.
     null_short_circuit: bool,
-    /// Whether comparison preimage unwrapping requires a 1-to-1 local preimage in `from`,
-    /// preserving non-`TIMESTAMP_NTZ` preimages (such as `DATE -> TIMESTAMP` and `date_trunc`)
-    /// inside 2-to-1 post-gap windows.
-    bijective_preimage: bool,
     mode: ConvertTzMode,
     /// The time zone that labels the converted values, which makes them TIMESTAMP values.
     output_timezone: Option<Arc<str>>,
@@ -91,7 +87,6 @@ impl ConvertTz {
             signature: Signature::any(3, Volatility::Immutable),
             classic,
             null_short_circuit: false,
-            bijective_preimage: false,
             mode: ConvertTzMode::Function,
             output_timezone: None,
             target_field: None,
@@ -113,11 +108,6 @@ impl ConvertTz {
         }
     }
 
-    pub fn with_bijective_preimage(mut self, bijective_preimage: bool) -> Self {
-        self.bijective_preimage = bijective_preimage;
-        self
-    }
-
     pub fn with_output_timezone(mut self, timezone: Option<Arc<str>>) -> Self {
         self.output_timezone = timezone;
         self
@@ -130,10 +120,6 @@ impl ConvertTz {
 
     pub fn mode(&self) -> ConvertTzMode {
         self.mode
-    }
-
-    pub fn bijective_preimage(&self) -> bool {
-        self.bijective_preimage
     }
 
     pub fn output_timezone(&self) -> Option<&Arc<str>> {
@@ -429,7 +415,7 @@ impl ScalarUDFImpl for ConvertTz {
         lit_expr: &Expr,
         info: &SimplifyContext,
     ) -> Result<PreimageResult> {
-        if self.mode == ConvertTzMode::Function {
+        if self.mode != ConvertTzMode::Cast {
             return Ok(PreimageResult::None);
         }
         let [from, to, value] = args else {
@@ -460,10 +446,7 @@ impl ScalarUDFImpl for ConvertTz {
                 };
                 if convert_cast_micros(start, &from, &to) != Some(converted)
                     || !is_single_local_time(converted, &to)
-                {
-                    return Ok(PreimageResult::None);
-                }
-                if self.bijective_preimage && !has_bijective_preimage(converted, start, &from, &to)
+                    || !has_bijective_preimage(converted, start, &from, &to)
                 {
                     return Ok(PreimageResult::None);
                 }
@@ -475,30 +458,6 @@ impl ScalarUDFImpl for ConvertTz {
                     interval: Box::new(Interval::try_new(
                         ScalarValue::TimestampMicrosecond(Some(start), None),
                         ScalarValue::TimestampMicrosecond(Some(end), None),
-                    )?),
-                })
-            }
-            DataType::Date32 if to.0.is_fixed_zero_offset() => {
-                let Some(d0) = from.0.utc_ticks_to_days(converted, TimeUnit::Microsecond) else {
-                    return Ok(PreimageResult::None);
-                };
-                let Some((day_start_utc, next_day_start_utc)) =
-                    from.0.date_utc_bounds_ticks(d0, TimeUnit::Microsecond)
-                else {
-                    return Ok(PreimageResult::None);
-                };
-                if !(day_start_utc <= converted && converted < next_day_start_utc) {
-                    return Ok(PreimageResult::None);
-                }
-                let Some(d1) = d0.checked_add(1) else {
-                    return Ok(PreimageResult::None);
-                };
-                let lower = if converted == day_start_utc { d0 } else { d1 };
-                Ok(PreimageResult::Range {
-                    expr: value.clone(),
-                    interval: Box::new(Interval::try_new(
-                        ScalarValue::Date32(Some(lower)),
-                        ScalarValue::Date32(Some(d1)),
                     )?),
                 })
             }
@@ -661,7 +620,7 @@ impl ConvertTz {
                     mask_inactive: true,
                     compact_inactive_buffers: false,
                     try_cast_bubble_up: is_try,
-                    struct_matching: StructMatchMode::ByNameOrAlignedPositional,
+                    struct_matching: StructMatchMode::ArrowCast,
                 },
                 &mut |arr, _, tf, active_mask| {
                     if arr.data_type().is_null() {

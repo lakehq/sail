@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::functions::expr_fn;
-use datafusion_common::ScalarValue;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
@@ -14,11 +15,11 @@ use sail_common_datafusion::metadata::{
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_function::scalar::conditional::nullif::NullIfOnce;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
@@ -133,6 +134,56 @@ fn preserve_left_type_metadata(expr: expr::Expr, left_return_field: &Field) -> e
     }
 }
 
+fn expr_uses_lambda_variable(expr: &expr::Expr, name: &str) -> PlanResult<bool> {
+    let mut found = false;
+    expr.apply(|e| {
+        Ok(match e {
+            expr::Expr::Lambda(inner) if inner.params.iter().any(|p| p == name) => {
+                TreeNodeRecursion::Jump
+            }
+            expr::Expr::LambdaVariable(variable) if variable.name == name => {
+                found = true;
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })?;
+    Ok(found)
+}
+
+fn build_nullif_condition(
+    left_value: expr::Expr,
+    right_value: expr::Expr,
+    schema: &DFSchema,
+    function_context: &FunctionContextInput<'_>,
+) -> PlanResult<expr::Expr> {
+    let timezone = &function_context.plan_config.session_timezone;
+    let tz_label = function_context.plan_config.session_timezone_label();
+    // Like Spark's comparison, a DATE compares to a TIMESTAMP at the start of its day in the
+    // session time zone, and a TIMESTAMP_NTZ compares to a TIMESTAMP in the session time zone.
+    // Other values compare as they are, without a time zone.
+    let (left_value, right_value) =
+        coerce_date_timestamp_values(vec![left_value, right_value], schema, timezone)?.two()?;
+    let (left_value, right_value) = coerce_time_comparison_operands(
+        left_value,
+        right_value,
+        schema,
+        function_context.plan_config.ansi_mode,
+        Some(tz_label.as_ref()),
+    )?;
+    let left_value_type = left_value.get_type(schema)?;
+    let right_value_type = right_value.get_type(schema)?;
+    Ok(
+        if is_timestamp_ntz_mix(&[left_value_type.clone(), right_value_type.clone()]) {
+            cast_to_session_timestamp(left_value, &left_value_type, timezone).eq(
+                cast_to_session_timestamp(right_value, &right_value_type, timezone),
+            )
+        } else {
+            left_value.eq(right_value)
+        },
+    )
+}
+
 /// Spark's `nullif` returns its first argument's type, comparing the arguments in their common type.
 fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
@@ -144,57 +195,31 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (_, left_field) = left.to_field(schema)?;
     let left_type = left_field.data_type().clone();
     let left_return_field = left_field.as_ref().clone().with_nullable(true);
-    let tz_label = function_context.plan_config.session_timezone_label();
-    // The first argument is evaluated twice, so a volatile one keeps the native function.
-    // TODO: The native function returns the common type rather than the first argument's type.
-    if left.is_volatile() {
-        let (left, right) = coerce_time_comparison_operands(
-            left,
-            right,
-            schema,
-            function_context.plan_config.ansi_mode,
-            Some(tz_label.as_ref()),
-        )?;
-        let call = expr_fn::nullif(left, right);
-        let (_, call_field) = call.to_field(schema)?;
-        return Ok(coerce_expr_to_target_field(
-            call,
-            call_field.as_ref(),
-            &left_return_field,
-            schema,
-        )?);
-    }
-    let timezone = &function_context.plan_config.session_timezone;
+    let right_type = right.get_type(schema)?;
     // The native function returns the common type of the arguments, which is the type of the
     // first argument here. Unlike a CASE expression, it is always nullable, as in Spark.
-    let right_type = right.get_type(schema)?;
     if right_type == left_type || right_type.is_null() {
         return Ok(preserve_left_type_metadata(
             expr_fn::nullif(left, right),
             &left_return_field,
         ));
     }
-    // Like Spark's comparison, a DATE compares to a TIMESTAMP at the start of its day in the
-    // session time zone, and a TIMESTAMP_NTZ compares to a TIMESTAMP in the session time zone.
-    // Other values compare as they are, without a time zone.
-    let (left_value, right_value) =
-        coerce_date_timestamp_values(vec![left.clone(), right], schema, timezone)?.two()?;
-    let (left_value, right_value) = coerce_time_comparison_operands(
-        left_value,
-        right_value,
-        schema,
-        function_context.plan_config.ansi_mode,
-        Some(tz_label.as_ref()),
-    )?;
-    let left_value_type = left_value.get_type(schema)?;
-    let right_value_type = right_value.get_type(schema)?;
-    let condition = if is_timestamp_ntz_mix(&[left_value_type.clone(), right_value_type.clone()]) {
-        cast_to_session_timestamp(left_value, &left_value_type, timezone).eq(
-            cast_to_session_timestamp(right_value, &right_value_type, timezone),
-        )
-    } else {
-        left_value.eq(right_value)
-    };
+    if left.is_volatile() {
+        let mut param_name = "__nullif_left".to_string();
+        while expr_uses_lambda_variable(&right, &param_name)? {
+            param_name.push('_');
+        }
+        let left_var = expr::Expr::LambdaVariable(expr::LambdaVariable::new(
+            param_name.clone(),
+            Some(Arc::clone(&left_field)),
+        ));
+        let condition = build_nullif_condition(left_var, right, schema, &function_context)?;
+        return Ok(preserve_left_type_metadata(
+            NullIfOnce::call(left, param_name, condition),
+            &left_return_field,
+        ));
+    }
+    let condition = build_nullif_condition(left.clone(), right, schema, &function_context)?;
     let case_expr = when(condition, lit(ScalarValue::Null)).otherwise(left)?;
     Ok(preserve_left_type_metadata(case_expr, &left_return_field))
 }

@@ -1552,8 +1552,11 @@ where
             if crate::data_type::struct_names_same_unique_set(lhs_fields, rhs_fields) {
                 return coerce_struct_by_name(lhs_fields, rhs_fields, coerce_fn);
             }
+            if crate::data_type::has_aligned_field_names(lhs_fields, rhs_fields) {
+                return coerce_struct_by_position(lhs_fields, rhs_fields, coerce_fn);
+            }
 
-            coerce_struct_by_position(lhs_fields, rhs_fields, coerce_fn)
+            None
         }
         _ => None,
     }

@@ -75,7 +75,7 @@ use datafusion_expr::{
     is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
 use itertools::Itertools as _;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{list_element_field, unwrap_dictionary_and_ree};
 use sail_common_datafusion::metadata::{
     SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, cast_expr_to_field,
     cast_output_nullable, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
@@ -83,6 +83,7 @@ use sail_common_datafusion::metadata::{
     field_time_precision, field_with_time_precision, fields_have_same_logical_type,
     overlay_type_metadata, sync_top_level_type_metadata, unwrap_time_encodings,
 };
+use sail_common_datafusion::session::time_zone::session_time_zone;
 use sail_common_datafusion::time_truncate::{
     field_needs_time_truncation, field_needs_time_truncation_for_coercion,
     truncate_time_expr_for_coercion_if_needed, truncate_time_expr_if_needed,
@@ -165,11 +166,12 @@ impl AnalyzerRule for TypeCoercion {
 /// Coerce each node of `plan` and of its subqueries, from the leaves up.
 fn coerce_plan_and_subqueries(plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
     static EMPTY_SCHEMA: LazyLock<DFSchema> = LazyLock::new(DFSchema::empty);
-    let session_time_zone = config
+    let session_time_zone_label = config
         .execution
         .time_zone
         .as_ref()
         .map(|zone| zone.as_str());
+    let spark_session_time_zone = session_time_zone(config);
 
     plan.transform_down_up_with_subqueries(
         |plan| match plan {
@@ -196,7 +198,14 @@ fn coerce_plan_and_subqueries(plan: LogicalPlan, config: &ConfigOptions) -> Resu
             }
             _ => Ok(Transformed::no(plan)),
         },
-        |plan| analyze_internal(&EMPTY_SCHEMA, plan, session_time_zone),
+        |plan| {
+            analyze_internal(
+                &EMPTY_SCHEMA,
+                plan,
+                session_time_zone_label,
+                spark_session_time_zone,
+            )
+        },
     )
     .map(|t| t.data)
 }
@@ -246,6 +255,7 @@ fn analyze_internal(
     external_schema: &DFSchema,
     plan: LogicalPlan,
     session_time_zone: Option<&str>,
+    spark_session_time_zone: Option<&str>,
 ) -> Result<Transformed<LogicalPlan>> {
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
@@ -277,8 +287,9 @@ fn analyze_internal(
         plan
     };
 
-    let mut expr_rewrite =
-        TypeCoercionRewriter::new(&schema).with_session_time_zone(session_time_zone);
+    let mut expr_rewrite = TypeCoercionRewriter::new(&schema)
+        .with_session_time_zone(session_time_zone)
+        .with_spark_session_time_zone(spark_session_time_zone);
 
     let name_preserver = NamePreserver::new(&plan);
     let mut coerce_expr = |expr: Expr| {
@@ -317,6 +328,7 @@ fn analyze_internal(
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
     session_time_zone: Option<&'a str>,
+    spark_session_time_zone: Option<&'a str>,
 }
 
 impl<'a> TypeCoercionRewriter<'a> {
@@ -326,11 +338,20 @@ impl<'a> TypeCoercionRewriter<'a> {
         Self {
             schema,
             session_time_zone: None,
+            spark_session_time_zone: None,
         }
     }
 
     pub(crate) fn with_session_time_zone(mut self, session_time_zone: Option<&'a str>) -> Self {
         self.session_time_zone = session_time_zone;
+        self
+    }
+
+    pub(crate) fn with_spark_session_time_zone(
+        mut self,
+        spark_session_time_zone: Option<&'a str>,
+    ) -> Self {
+        self.spark_session_time_zone = spark_session_time_zone;
         self
     }
 
@@ -602,7 +623,12 @@ impl<'a> TypeCoercionRewriter<'a> {
         target_type: &DataType,
         schema: &DFSchema,
     ) -> Result<Expr> {
-        match (op, data_type, target_type, self.session_time_zone) {
+        match (
+            op,
+            data_type,
+            target_type,
+            self.spark_session_time_zone.or(self.session_time_zone),
+        ) {
             (
                 Operator::Minus,
                 DataType::Timestamp(_, Some(_)),
@@ -766,6 +792,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery),
                     self.session_time_zone,
+                    self.spark_session_time_zone,
                 )?
                 .data;
                 Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
@@ -779,6 +806,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
+                    self.spark_session_time_zone,
                 )?
                 .data;
                 Ok(Transformed::yes(Expr::Exists(Exists {
@@ -799,6 +827,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
+                    self.spark_session_time_zone,
                 )?
                 .data;
                 let new_subquery = Subquery {
@@ -857,6 +886,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     self.schema,
                     Arc::unwrap_or_clone(subquery.subquery),
                     self.session_time_zone,
+                    self.spark_session_time_zone,
                 )?
                 .data;
                 let expr_type = expr.get_type(self.schema)?;
@@ -1712,6 +1742,85 @@ pub fn coerce_expr_to_target_field(
     }
 }
 
+fn contains_timestamp_ltz(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Timestamp(_, Some(_)) => true,
+        DataType::Dictionary(_, inner) => contains_timestamp_ltz(inner),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => contains_timestamp_ltz(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_timestamp_ltz(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_timestamp_ltz(field.data_type())),
+        _ => false,
+    }
+}
+
+/// Returns `true` when casting `from` to `to` depends on the Spark session time zone and must
+/// remain an `Expr::Cast` so `session_timestamp` converts it via `SparkTimeZone` rather than
+/// eagerly folding with Arrow's `ScalarValue::cast_to`.
+fn cast_needs_session_timezone(from: &DataType, to: &DataType) -> bool {
+    let from = unwrap_dictionary_and_ree(from);
+    let to = unwrap_dictionary_and_ree(to);
+    match (from, to) {
+        (
+            DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64,
+            DataType::Timestamp(_, Some(_)),
+        )
+        | (
+            DataType::Timestamp(_, Some(_)),
+            DataType::Timestamp(_, None)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_),
+        )
+        | (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Timestamp(_, Some(_)),
+        ) => true,
+        (_, dst) if dst.is_string() => contains_timestamp_ltz(from),
+        (DataType::Struct(sf), DataType::Struct(tf)) => {
+            if sf.len() == tf.len() && sf.iter().zip(tf.iter()).all(|(l, r)| l.name() == r.name()) {
+                sf.iter()
+                    .zip(tf.iter())
+                    .any(|(l, r)| cast_needs_session_timezone(l.data_type(), r.data_type()))
+            } else {
+                tf.iter().any(|t| {
+                    sf.iter()
+                        .find(|s| s.name() == t.name())
+                        .is_some_and(|s| cast_needs_session_timezone(s.data_type(), t.data_type()))
+                }) || (sf.len() == tf.len()
+                    && sf
+                        .iter()
+                        .zip(tf.iter())
+                        .any(|(l, r)| cast_needs_session_timezone(l.data_type(), r.data_type())))
+            }
+        }
+        (from_list, to_list)
+            if let (Some(sf), Some(tf)) =
+                (list_element_field(from_list), list_element_field(to_list)) =>
+        {
+            cast_needs_session_timezone(sf.data_type(), tf.data_type())
+        }
+        (DataType::Map(se, _), DataType::Map(te, _)) => {
+            cast_needs_session_timezone(se.data_type(), te.data_type())
+        }
+        (DataType::Union(sf, _), DataType::Union(tf, _)) => sf
+            .iter()
+            .zip(tf.iter())
+            .any(|((_, s), (_, t))| cast_needs_session_timezone(s.data_type(), t.data_type())),
+        _ => false,
+    }
+}
+
 fn coerce_scalar_function_argument(
     expr: Expr,
     data_type: &DataType,
@@ -1725,7 +1834,9 @@ fn coerce_scalar_function_argument(
         return cast_preserving_time_precision(expr, data_type, schema);
     };
 
-    if value.data_type() != *data_type {
+    if value.data_type() != *data_type
+        && !cast_needs_session_timezone(&value.data_type(), data_type)
+    {
         let mut src_field = Field::new("lit", value.data_type(), value.is_null());
         if let Some(meta) = &metadata {
             src_field = meta.add_to_field(src_field);
@@ -3866,9 +3977,21 @@ mod test {
                         Some(_) => vec![first.clone()],
                         None => vec![first.clone(), second.clone()],
                     };
+                    let expected = match (first, second) {
+                        (DataType::Struct(l), DataType::Struct(r))
+                            if !sail_common_datafusion::data_type::struct_names_same_unique_set(
+                                l, r,
+                            ) && !sail_common_datafusion::data_type::has_aligned_field_names(
+                                l, r,
+                            ) =>
+                        {
+                            None
+                        }
+                        _ => get_coerce_type_for_case_expression(&then_types, else_type),
+                    };
                     assert_eq!(
                         case_result_type(&then_types, else_type),
-                        get_coerce_type_for_case_expression(&then_types, else_type),
+                        expected,
                         "{first} and {second}"
                     );
                 }
@@ -3901,6 +4024,12 @@ mod test {
             |name: &str, nullable| Arc::new(Field::new(name, DataType::Int32, nullable));
         let r#struct = |nullable| DataType::Struct(vec![int_field("a", nullable)].into());
         let renamed_struct = |nullable| DataType::Struct(vec![int_field("b", nullable)].into());
+        let pair_struct = |nullable| {
+            DataType::Struct(vec![int_field("a", nullable), int_field("c", nullable)].into())
+        };
+        let reordered_pair_struct = |nullable| {
+            DataType::Struct(vec![int_field("c", nullable), int_field("a", nullable)].into())
+        };
         let list =
             |nullable| DataType::List(Arc::new(Field::new_list_field(DataType::Int32, nullable)));
         let map = |nullable| {
@@ -3925,9 +4054,18 @@ mod test {
             DataType::Struct(vec![Arc::new(Field::new("s", r#struct(nullable), true))].into())
         };
 
+        assert_eq!(
+            case_result_type(&[r#struct(true)], Some(&renamed_struct(false))),
+            None
+        );
+        assert_eq!(
+            case_result_type(&[renamed_struct(false)], Some(&r#struct(true))),
+            None
+        );
+
         for (nullable, non_nullable) in [
             (r#struct(true), r#struct(false)),
-            (r#struct(true), renamed_struct(false)),
+            (pair_struct(true), reordered_pair_struct(false)),
             (list(true), list(false)),
             (map(true), map(false)),
             (list_of_struct(true), list_of_struct(false)),

@@ -26,9 +26,7 @@ use sail_function::scalar::array::shuffle::Shuffle;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    cast_local_to_ltz_bijective, cast_timestamp_ntz_to_ltz,
-};
+use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::string::btrim::BTrimFunc;
 use sail_python_udf::udf::expr_contains_python_udf;
@@ -348,10 +346,7 @@ fn sequence_timestamp_ltz_cast(
     timezone: &Arc<str>,
 ) -> expr::Expr {
     match source_type {
-        DataType::Date32 | DataType::Date64 => {
-            cast_local_to_ltz_bijective(argument, timezone, false)
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, None) => {
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(TimeUnit::Microsecond, None) => {
             cast_timestamp_ntz_to_ltz(argument, timezone, false)
         }
         _ => cast_timestamp_ntz_to_ltz(

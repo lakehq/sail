@@ -23,7 +23,7 @@ use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_ne
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion_with_session_timezone;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::datetime::timestamp_cast::{
-    cast_local_to_ltz_bijective, cast_timestamp_ntz_to_ltz, session_wall_clock,
+    cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
 use sail_function::scalar::r#struct::struct_rename::{
     can_cast_struct_for_coercion, cast_struct_for_coercion, cast_struct_for_coercion_to_field,
@@ -349,10 +349,9 @@ pub(crate) fn cast_to_session_timestamp(
 ) -> expr::Expr {
     let target = session_timestamp_type(session_timezone);
     match unwrap_dictionary_and_ree(data_type) {
-        DataType::Date32 | DataType::Date64 => {
-            cast_local_to_ltz_bijective(value, session_timezone, false)
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => {
+            cast_timestamp_ntz_to_ltz(value, session_timezone, false)
         }
-        DataType::Timestamp(_, None) => cast_timestamp_ntz_to_ltz(value, session_timezone, false),
         DataType::Timestamp(_, Some(_)) if data_type != &target => cast(value, target),
         _ => value,
     }

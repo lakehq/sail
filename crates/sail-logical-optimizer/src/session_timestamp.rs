@@ -263,10 +263,8 @@ impl Rewriter<'_> {
                     DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64
                 )
             {
-                let from_date = matches!(value_leaf, DataType::Date32 | DataType::Date64);
                 let out = ScalarUDF::from(
                     ConvertTz::cast(is_try)
-                        .with_bijective_preimage(from_date)
                         .with_output_timezone(Some(Arc::clone(label)))
                         .with_target_field(Some(effective_field)),
                 )
@@ -282,21 +280,17 @@ impl Rewriter<'_> {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
             ) {
                 let ansi_mode = self.config.execution.enable_ansi_mode;
-                let udf = ScalarUDF::from(Timestamp::try_new(
-                    Some(Arc::from(self.session_timezone)),
-                    ansi_mode,
-                    is_try,
-                )?);
+                let udf = ScalarUDF::from(
+                    Timestamp::try_new(Some(Arc::from(self.session_timezone)), ansi_mode, is_try)?
+                        .with_time_unit(unit),
+                );
                 let instant = udf.call(vec![unpack_top(value)]);
                 let leaf_target = if !effective_field.is_nullable() {
                     Arc::new(effective_field.as_ref().clone().with_nullable(true))
                 } else {
                     effective_field
                 };
-                let out = if unit == TimeUnit::Microsecond
-                    && matches_timezone
-                    && leaf_target.metadata().is_empty()
-                {
+                let out = if matches_timezone && leaf_target.metadata().is_empty() {
                     instant
                 } else {
                     cast_or_try_cast_field(instant, leaf_target, is_try)
@@ -358,10 +352,8 @@ impl Rewriter<'_> {
         } else {
             SparkTimeZone::parse(timezone).ok()?
         };
-        let wall = cast_tz.utc_to_local_ticks(utc_ticks, *unit)?;
-        if !is_in_chrono_datetime_range(wall, *unit)
-            || cast_tz.local_to_utc_ticks(wall, *unit) != Some(utc_ticks)
-        {
+        let wall = cast_tz.bijective_monotone_local_ticks(utc_ticks, *unit)?;
+        if !is_in_chrono_datetime_range(wall, *unit) {
             return None;
         }
         let value = if value_unit == *unit {
@@ -578,14 +570,14 @@ fn check_nested_session_cast(
         (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => Some(converts),
         (DataType::Null, _) => Some(false),
         (DataType::Struct(sf), DataType::Struct(tf)) => {
-            if has_unique_field_names(sf) && has_unique_field_names(tf) {
-                if !sf.is_empty()
-                    && !tf.is_empty()
-                    && !sf.iter().any(|s| tf.iter().any(|t| s.name() == t.name()))
-                {
-                    return None;
-                }
-                let mut any_conv = false;
+            let by_name = !has_aligned_field_names(sf, tf)
+                && has_unique_field_names(sf)
+                && has_unique_field_names(tf)
+                && (tf.iter().all(|t| sf.iter().any(|s| s.name() == t.name()))
+                    || (!sf.is_empty()
+                        && sf.iter().all(|s| tf.iter().any(|t| t.name() == s.name()))));
+            let mut any_conv = false;
+            if by_name {
                 for t_field in tf {
                     if let Some(s_field) = sf.iter().find(|s| s.name() == t_field.name()) {
                         if !is_try && s_field.data_type().is_null() && !t_field.is_nullable() {
@@ -602,9 +594,10 @@ fn check_nested_session_cast(
                         return None;
                     }
                 }
-                Some(any_conv)
-            } else if has_aligned_field_names(sf, tf) {
-                let mut any_conv = false;
+            } else {
+                if sf.len() != tf.len() {
+                    return None;
+                }
                 for (s_field, t_field) in sf.iter().zip(tf.iter()) {
                     if !is_try && s_field.data_type().is_null() && !t_field.is_nullable() {
                         return None;
@@ -617,10 +610,8 @@ fn check_nested_session_cast(
                         converts,
                     )?;
                 }
-                Some(any_conv)
-            } else {
-                None
             }
+            Some(any_conv)
         }
         (from_list, to_list)
             if let (Some(sf), Some(tf)) =

@@ -372,11 +372,12 @@ fn common_map_key_type(
     ansi_mode: bool,
     session_timezone: &str,
 ) -> Result<DataType> {
+    let tz_label = sail_common_datafusion::utils::datetime::arrow_timezone_label(session_timezone);
     set_operation_coercion(
         unwrap_dictionary_and_ree(left.data_type()),
         unwrap_dictionary_and_ree(right.data_type()),
         ansi_mode,
-        session_timezone,
+        tz_label.as_ref(),
     )
     .ok_or_else(|| {
         datafusion_common::DataFusionError::Plan(format!(

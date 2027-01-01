@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit, UnionFields};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
@@ -22,13 +22,14 @@ use sail_common_datafusion::data_type::{
 };
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
-    fields_have_same_logical_type, overlay_type_metadata, sync_top_level_type_metadata,
+    field_time_precision, fields_have_same_logical_type, overlay_type_metadata,
+    sync_top_level_type_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::cast_local_to_ltz_bijective;
+use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::map::transform_keys::TransformKeys;
 use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
@@ -405,6 +406,13 @@ impl PlanResolver<'_> {
                     self.config.ansi_mode,
                     &timezone,
                 )
+                .or_else(|| {
+                    if is_union {
+                        merge_structurally_equal_union_type(left_field, right_field)
+                    } else {
+                        None
+                    }
+                })
                 .ok_or_else(|| {
                     PlanError::analysis(format!(
                         "incompatible set operation types: {} and {}",
@@ -703,7 +711,7 @@ impl PlanResolver<'_> {
             (
                 DataType::Date32 | DataType::Date64,
                 DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-            ) => cast_local_to_ltz_bijective(unpacked(), &self.config.session_timezone, false),
+            ) => cast_timestamp_ntz_to_ltz(unpacked(), &self.config.session_timezone, false),
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 DataType::Timestamp(TimeUnit::Microsecond, timezone),
@@ -787,5 +795,100 @@ impl PlanResolver<'_> {
             project(left, left_expressions)?,
             project(right, right_expressions)?,
         ))
+    }
+}
+
+fn fields_have_identical_type_metadata(left: &Field, right: &Field) -> bool {
+    field_time_precision(left) == field_time_precision(right)
+        && TYPE_METADATA_KEYS
+            .iter()
+            .all(|&key| left.metadata().get(key) == right.metadata().get(key))
+}
+
+/// Spark's `Union` accepts structurally equal types (`DataType.equalsStructurally(l, r,
+/// ignoreNullability = true)`) even when nested struct field names differ, preserving the left
+/// branch's field names and merging nullability (`l.is_nullable() || r.is_nullable()`).
+fn merge_structurally_equal_union_field(left: &Field, right: &Field) -> Option<Field> {
+    if !fields_have_identical_type_metadata(left, right) {
+        return None;
+    }
+    let merged_dt = merge_structurally_equal_union_type(left, right)?;
+    Some(
+        left.clone()
+            .with_data_type(merged_dt)
+            .with_nullable(left.is_nullable() || right.is_nullable()),
+    )
+}
+
+fn merge_structurally_equal_union_type(left: &Field, right: &Field) -> Option<DataType> {
+    if !fields_have_identical_type_metadata(left, right) {
+        return None;
+    }
+    match (left.data_type(), right.data_type()) {
+        (DataType::Struct(lf), DataType::Struct(rf)) if lf.len() == rf.len() => {
+            let fields = lf
+                .iter()
+                .zip(rf.iter())
+                .map(|(l, r)| merge_structurally_equal_union_field(l, r).map(Arc::new))
+                .collect::<Option<Vec<_>>>()?;
+            Some(DataType::Struct(fields.into()))
+        }
+        (DataType::List(l), DataType::List(r)) => Some(DataType::List(Arc::new(
+            merge_structurally_equal_union_field(l, r)?,
+        ))),
+        (DataType::LargeList(l), DataType::LargeList(r)) => Some(DataType::LargeList(Arc::new(
+            merge_structurally_equal_union_field(l, r)?,
+        ))),
+        (DataType::FixedSizeList(l, l_len), DataType::FixedSizeList(r, r_len))
+            if l_len == r_len =>
+        {
+            Some(DataType::FixedSizeList(
+                Arc::new(merge_structurally_equal_union_field(l, r)?),
+                *l_len,
+            ))
+        }
+        (DataType::ListView(l), DataType::ListView(r)) => Some(DataType::ListView(Arc::new(
+            merge_structurally_equal_union_field(l, r)?,
+        ))),
+        (DataType::LargeListView(l), DataType::LargeListView(r)) => Some(DataType::LargeListView(
+            Arc::new(merge_structurally_equal_union_field(l, r)?),
+        )),
+        (DataType::Map(l, l_sorted), DataType::Map(r, r_sorted)) => Some(DataType::Map(
+            Arc::new(merge_structurally_equal_union_field(l, r)?),
+            *l_sorted && *r_sorted,
+        )),
+        (DataType::Dictionary(lk, lv), DataType::Dictionary(rk, rv)) if lk == rk => {
+            let lf = Field::new("", lv.as_ref().clone(), left.is_nullable());
+            let rf = Field::new("", rv.as_ref().clone(), right.is_nullable());
+            Some(DataType::Dictionary(
+                lk.clone(),
+                Box::new(merge_structurally_equal_union_type(&lf, &rf)?),
+            ))
+        }
+        (DataType::RunEndEncoded(lre, lv), DataType::RunEndEncoded(rre, rv)) if lre == rre => {
+            Some(DataType::RunEndEncoded(
+                Arc::clone(lre),
+                Arc::new(merge_structurally_equal_union_field(lv, rv)?),
+            ))
+        }
+        (DataType::Union(lf, lm), DataType::Union(rf, rm))
+            if lm == rm
+                && lf.len() == rf.len()
+                && lf
+                    .iter()
+                    .zip(rf.iter())
+                    .all(|((lid, _), (rid, _))| lid == rid) =>
+        {
+            let mut ids = Vec::with_capacity(lf.len());
+            let mut fields = Vec::with_capacity(lf.len());
+            for ((lid, l), (_, r)) in lf.iter().zip(rf.iter()) {
+                ids.push(lid);
+                fields.push(Arc::new(merge_structurally_equal_union_field(l, r)?));
+            }
+            let uf = UnionFields::try_new(ids, fields).ok()?;
+            Some(DataType::Union(uf, *lm))
+        }
+        (l, r) if l == r => Some(l.clone()),
+        _ => None,
     }
 }

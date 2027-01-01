@@ -23,8 +23,7 @@ use sail_function::scalar::datetime::interval::{
 };
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
-    TimestampToTime, cast_local_to_ltz_bijective_with_unit, cast_timestamp_ltz_to_time,
-    cast_timestamp_ntz_to_ltz_with_unit,
+    TimestampToTime, cast_timestamp_ltz_to_time, cast_timestamp_ntz_to_ltz_with_unit,
 };
 use sail_function::scalar::r#struct::struct_rename::{
     StructRename, all_nested_structs_aligned_and_unique, build_rename_target_type,
@@ -283,7 +282,7 @@ impl PlanResolver<'_> {
                 } else {
                     &timezone
                 };
-                cast_local_to_ltz_bijective_with_unit(expr, tz, unit, is_try)
+                cast_timestamp_ntz_to_ltz_with_unit(expr, tz, unit, is_try)
             }
             (DataType::Timestamp(src_unit, Some(_)), DataType::Timestamp(unit, None), is_try) => {
                 let tz = &self.config.session_timezone;
@@ -390,13 +389,16 @@ impl PlanResolver<'_> {
                 .call(vec![expr]),
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                DataType::Timestamp(TimeUnit::Microsecond, tz),
+                DataType::Timestamp(unit, tz),
                 is_try,
-            ) => Arc::new(ScalarUDF::new_from_impl(Timestamp::try_new(
-                tz.map(|_| Arc::clone(&self.config.session_timezone)),
-                self.config.ansi_mode,
-                is_try,
-            )?))
+            ) => Arc::new(ScalarUDF::new_from_impl(
+                Timestamp::try_new(
+                    tz.map(|_| Arc::clone(&self.config.session_timezone)),
+                    self.config.ansi_mode,
+                    is_try,
+                )?
+                .with_time_unit(unit),
+            ))
             .call(vec![expr]),
             (_, DataType::Utf8, _) if override_string_cast => ScalarUDF::new_from_impl(
                 ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),

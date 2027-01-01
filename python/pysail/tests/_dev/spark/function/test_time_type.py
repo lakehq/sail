@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 import pytest
+from pyspark.errors import AnalysisException
 from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql import types as T  # noqa: N812
 
@@ -3937,22 +3938,27 @@ def test_map_zip_with_nested_and_mixed_precision_time_keys(spark):
         assert "12:34:56.78 -> 15" in dict_res
         assert "12:34:57.78 -> 20" in dict_res
 
-        dup_ren = spark.sql(
-            """
-            SELECT
-                CAST(map_zip_with(
+        with pytest.raises(AnalysisException):
+            spark.sql(
+                """
+                SELECT CAST(map_zip_with(
                     map(named_struct('a', CAST(TIME '12:34:56' AS TIME(0)), 'b', 1), 10),
                     map(named_struct('x', '12:34:56.789', 'y', 1L), 20),
                     (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
-                ) AS STRING) AS renamed_k,
-                CAST(map_zip_with(
-                    map(struct(CAST(TIME '12:34:56' AS TIME(0)) AS a, 1 AS a), 10),
-                    map(struct('12:34:56.789' AS a, 1L AS a), 20),
-                    (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
-                ) AS STRING) AS dup_k
+                ) AS STRING)
+                """
+            ).collect()
+
+        dup_row = spark.sql(
+            """
+            SELECT CAST(map_zip_with(
+                map(struct(CAST(TIME '12:34:56' AS TIME(0)) AS a, 1 AS a), 10),
+                map(struct('12:34:56.789' AS a, 1L AS a), 20),
+                (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+            ) AS STRING) AS dup_k
             """
         ).collect()[0]
-        assert tuple(dup_ren) == ("{{12:34:56, 1} -> 30}", "{{12:34:56, 1} -> 30}")
+        assert dup_row.dup_k == "{{12:34:56, 1} -> 30}"
     finally:
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
 

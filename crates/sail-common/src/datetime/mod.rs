@@ -16,7 +16,7 @@ const TIME_ZONE_ENV_VAR: &str = "TZ";
 
 /// Returns the current system wall-clock time as UTC microseconds since `1970-01-01T00:00:00Z`.
 #[inline]
-fn system_now_utc_micros() -> i64 {
+pub fn system_now_utc_micros() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
         Err(e) => {

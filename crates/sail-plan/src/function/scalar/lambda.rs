@@ -25,9 +25,7 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    cast_local_to_ltz_bijective, cast_timestamp_ntz_to_ltz,
-};
+use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
 use sail_function::scalar::map::transform_keys::TransformKeys;
@@ -712,14 +710,7 @@ fn rewrite_map_zip_with_temporal_key(
         (
             DataType::Date32 | DataType::Date64,
             DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-        ) => cast_local_to_ltz_bijective(
-            cast(
-                unpacked_key,
-                DataType::Timestamp(TimeUnit::Microsecond, None),
-            ),
-            session_timezone,
-            false,
-        ),
+        ) => cast_timestamp_ntz_to_ltz(unpacked_key, session_timezone, false),
         (DataType::Timestamp(_, None), DataType::Timestamp(TimeUnit::Microsecond, Some(_))) => {
             cast_timestamp_ntz_to_ltz(
                 cast(
@@ -815,7 +806,7 @@ fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         )?;
     }
     let right = lambda_with_fresh_parameter(right, "__map_zip_right")?;
-    let udf = MapZipWith::new(plan_config.ansi_mode, plan_config.session_timezone_label());
+    let udf = MapZipWith::new(plan_config.ansi_mode, plan_config.session_timezone.clone());
     Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::new(HigherOrderUDF::new_from_impl(udf)),
         vec![left, right, function],

@@ -36,7 +36,7 @@ use sail_function::scalar::datetime::time_diff::TimeDiff;
 use sail_function::scalar::datetime::time_trunc::TimeTrunc;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
-    cast_local_to_ltz_bijective, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
 };
 use sail_function::scalar::datetime::timestamp_now::TimestampNow;
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
@@ -77,8 +77,9 @@ fn session_timestamp(value: Expr, context: &FunctionContextInput) -> PlanResult<
     };
     match leaf {
         DataType::Timestamp(_, Some(_)) => Ok(value),
-        DataType::Date32 | DataType::Date64 => Ok(cast_local_to_ltz_bijective(value, zone, false)),
-        DataType::Timestamp(_, None) => Ok(cast_timestamp_ntz_to_ltz(value, zone, false)),
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => {
+            Ok(cast_timestamp_ntz_to_ltz(value, zone, false))
+        }
         ty if ty.is_string() => Ok(ScalarUDF::from(Timestamp::try_new(
             Some(Arc::clone(zone)),
             context.plan_config.ansi_mode,
@@ -215,34 +216,27 @@ fn trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
 fn date_trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let (part, timestamp) = input.arguments.two()?;
+    let context = &input.function_context;
     // Spark truncates TIMESTAMP in the session time zone, whatever zone labels the values.
     let timestamp = with_session_timezone_label(
-        session_timestamp(timestamp, &input.function_context)?,
-        input.function_context.schema,
-        &input.function_context.plan_config.session_timezone_label(),
+        session_timestamp(timestamp, context)?,
+        context.schema,
+        &context.plan_config.session_timezone_label(),
     )?;
-    let context = &input.function_context;
-    let timestamp = if needs_wall_clock(context) {
-        cast_timestamp_ltz_to_ntz(timestamp, &context.plan_config.session_timezone, false)
-    } else {
-        timestamp
-    };
-    let truncated =
-        ScalarUDF::from(DateTrunc::new()).call(vec![trunc_part_conversion(part), timestamp]);
-    let truncated = match truncated.get_type(input.function_context.schema)? {
-        DataType::Timestamp(TimeUnit::Microsecond, _) => truncated,
-        DataType::Timestamp(_, tz) => {
-            cast(truncated, DataType::Timestamp(TimeUnit::Microsecond, tz))
-        }
+    let truncated = ScalarUDF::from(
+        DateTrunc::new().with_timezone(Some(Arc::clone(&context.plan_config.session_timezone))),
+    )
+    .call(vec![trunc_part_conversion(part), timestamp]);
+    match truncated.get_type(context.schema)? {
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(truncated),
+        DataType::Timestamp(_, tz) => Ok(cast(
+            truncated,
+            DataType::Timestamp(TimeUnit::Microsecond, tz),
+        )),
         other => Err(PlanError::InternalError(format!(
             "date_trunc expected a timestamp result, got {other:?}"
-        )))?,
-    };
-    Ok(if needs_wall_clock(context) {
-        cast_local_to_ltz_bijective(truncated, &context.plan_config.session_timezone, false)
-    } else {
-        truncated
-    })
+        ))),
+    }
 }
 
 fn interval_arithmetic(input: ScalarFunctionInput, unit: &str, op: Operator) -> PlanResult<Expr> {
@@ -956,14 +950,10 @@ fn timestamp_with_try(
                         is_try,
                     ));
                 }
-                (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_))) => {
-                    return Ok(cast_local_to_ltz_bijective(
-                        expr,
-                        &input.function_context.plan_config.session_timezone,
-                        is_try,
-                    ));
-                }
-                (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
+                (
+                    DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
+                    DataType::Timestamp(_, Some(_)),
+                ) => {
                     return Ok(cast_timestamp_ntz_to_ltz(
                         expr,
                         &input.function_context.plan_config.session_timezone,
@@ -995,7 +985,7 @@ fn timestamp_with_try(
                 is_try || !ansi_mode || value.nullable(schema)? || format.nullable(schema)?;
             let value = match value_leaf {
                 DataType::Timestamp(_, _) => value.clone(),
-                _ => cast_local_to_ltz_bijective(
+                _ => cast_timestamp_ntz_to_ltz(
                     value.clone(),
                     &input.function_context.plan_config.session_timezone,
                     is_try,

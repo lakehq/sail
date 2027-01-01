@@ -905,3 +905,66 @@ def test_lambda_nested_nullability_and_dict_struct_same_name_coercion(spark, tmp
         Row(id=0, c=Row(x=42)),
         Row(id=1, c=Row(x=None)),
     ]
+
+
+def test_to_schema_orderby_does_not_hang_on_struct_rename(spark):
+    # Regression test: rebase_to_projection_input must not recursively revisit a qualified column
+    # inside StructRename(Column(q.#0)) AS q.#0 when sorting after df.to(schema).
+    target_schema = StructType(
+        [
+            StructField("id", LongType(), False),
+            StructField(
+                "s",
+                StructType([StructField("a", LongType(), True), StructField("b", LongType(), True)]),
+                True,
+            ),
+        ]
+    )
+    df = spark.sql(
+        """
+        SELECT 2L AS id, named_struct('a', 20L, 'b', 200L) AS s
+        UNION ALL
+        SELECT 1L AS id, named_struct('a', 10L, 'b', 100L) AS s
+        """
+    )
+    result = df.to(target_schema).orderBy("id").collect()
+    assert result == [Row(id=1, s=Row(a=10, b=100)), Row(id=2, s=Row(a=20, b=200))]
+    by_struct = df.to(target_schema).orderBy("s").collect()
+    assert by_struct == [Row(id=1, s=Row(a=10, b=100)), Row(id=2, s=Row(a=20, b=200))]
+
+
+def test_mismatched_struct_field_names_rejected_except_structurally_equal_union(spark):
+    # Spark rejects mismatched struct field names in VALUES, UNPIVOT, CASE, ARRAY, INTERSECT,
+    # EXCEPT, and structurally-unequal UNION, while allowing structurally-equal UNION preserving
+    # the left branch's field names.
+    for query in [
+        "SELECT * FROM VALUES (named_struct('a', 1)), (named_struct('b', 2)) AS t(s)",
+        "SELECT * FROM (SELECT named_struct('a', 1) AS s1, named_struct('b', 2) AS s2) UNPIVOT (v FOR k IN (s1, s2))",
+        "SELECT CASE WHEN id = 0 THEN named_struct('a', 1) ELSE named_struct('b', 2) END FROM range(2)",
+        "SELECT array(named_struct('a', 1), named_struct('b', 2))",
+        "SELECT named_struct('a', 1) AS s INTERSECT SELECT named_struct('b', 1) AS s",
+        "SELECT named_struct('a', 1) AS s EXCEPT SELECT named_struct('b', 1) AS s",
+        "SELECT named_struct('a', 1) AS s UNION ALL SELECT named_struct('b', 2L) AS s",
+    ]:
+        with pytest.raises(AnalysisException):
+            spark.sql(query).collect()
+
+    union_df = spark.sql(
+        """
+        SELECT 1 AS id, named_struct('a', 10, 'c', 'x') AS s
+        UNION ALL
+        SELECT 2 AS id, named_struct('b', 20, 'd', 'y') AS s
+        """
+    ).orderBy("id")
+    assert union_df.schema["s"].dataType.fieldNames() == ["a", "c"]
+    assert union_df.collect() == [Row(id=1, s=Row(a=10, c="x")), Row(id=2, s=Row(a=20, c="y"))]
+
+    union_distinct_df = spark.sql(
+        """
+        SELECT named_struct('a', 10) AS s
+        UNION
+        SELECT named_struct('b', 10) AS s
+        """
+    )
+    assert union_distinct_df.schema["s"].dataType.fieldNames() == ["a"]
+    assert union_distinct_df.collect() == [Row(s=Row(a=10))]

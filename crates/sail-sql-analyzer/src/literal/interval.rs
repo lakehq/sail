@@ -27,44 +27,45 @@ fn create_regex(regex: Result<Regex, regex::Error>) -> Regex {
 
 lazy_static! {
     static ref INTERVAL_YEAR_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<year>[0-9]+)\s*$"));
+        create_regex(Regex::new(r"(?-u)^\s*(?P<sign>[+-]?)(?P<year>[0-9]+)\s*$"));
     static ref INTERVAL_YEAR_TO_MONTH_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<year>[0-9]+)-(?P<month>[0-9]+)\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<year>[0-9]+)-(?P<month>[0-9]+)\s*$"
     ));
     static ref INTERVAL_MONTH_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<month>[0-9]+)\s*$"));
+        create_regex(Regex::new(r"(?-u)^\s*(?P<sign>[+-]?)(?P<month>[0-9]+)\s*$"));
     static ref INTERVAL_DAY_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<day>[0-9]+)\s*$"));
+        create_regex(Regex::new(r"(?-u)^\s*(?P<sign>[+-]?)(?P<day>[0-9]+)\s*$"));
     static ref INTERVAL_DAY_TO_HOUR_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<day>[0-9]+) (?P<hour>[0-9]{1,2})\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<day>[0-9]+) (?P<hour>[0-9]{1,2})\s*$"
     ));
     static ref INTERVAL_DAY_TO_MINUTE_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<day>[0-9]+) (?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{1,2})\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<day>[0-9]+) (?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{1,2})\s*$"
     ));
     static ref INTERVAL_DAY_TO_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<day>[0-9]+) (?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{1,2}):(?P<second>[0-9]{1,2})(?:[.](?P<fraction>[0-9]+))?\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<day>[0-9]+) (?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{1,2}):(?P<second>[0-9]{1,2})(?:[.](?P<fraction>[0-9]+))?\s*$"
     ));
     static ref INTERVAL_HOUR_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+)\s*$"));
+        create_regex(Regex::new(r"(?-u)^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+)\s*$"));
     static ref INTERVAL_HOUR_TO_MINUTE_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+):(?P<minute>[0-9]{1,2})\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+):(?P<minute>[0-9]{1,2})\s*$"
     ));
     static ref INTERVAL_HOUR_TO_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+):(?P<minute>[0-9]{1,2}):(?P<second>[0-9]{1,2})(?:[.](?P<fraction>[0-9]+))?\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+):(?P<minute>[0-9]{1,2}):(?P<second>[0-9]{1,2})(?:[.](?P<fraction>[0-9]+))?\s*$"
     ));
-    static ref INTERVAL_MINUTE_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<minute>[0-9]+)\s*$"));
+    static ref INTERVAL_MINUTE_REGEX: Regex = create_regex(Regex::new(
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<minute>[0-9]+)\s*$"
+    ));
     static ref INTERVAL_MINUTE_TO_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<minute>[0-9]+):(?P<second>[0-9]{1,2})(?:[.](?P<fraction>[0-9]+))?\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<minute>[0-9]+):(?P<second>[0-9]{1,2})(?:[.](?P<fraction>[0-9]+))?\s*$"
     ));
     static ref INTERVAL_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<second>[0-9]+)(?:[.](?P<fraction>[0-9]+))?\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<second>[0-9]+)(?:[.](?P<fraction>[0-9]+))?\s*$"
     ));
     static ref QUALIFIED_INTERVAL_LITERAL_REGEX: Regex = create_regex(Regex::new(
-        r"(?i)^\s*INTERVAL\s+(?P<sign>[+-]?)'(?P<inner>[^']*)'\s+(?P<start>[A-Za-z]+)(?:\s+TO\s+(?P<end>[A-Za-z]+))?\s*$"
+        r"(?i-u)^\s*INTERVAL\s+(?P<sign>[+-]?)'(?P<inner>(?u:[^']*))'\s+(?P<start>[A-Za-z]+)(?:\s+TO\s+(?P<end>[A-Za-z]+))?\s*$"
     ));
     static ref DECIMAL_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?:(?P<second>[0-9]+)[.]?(?P<fraction>[0-9]+)?|[.](?P<point_fraction>[0-9]+))\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?:(?P<second>[0-9]+)[.]?(?P<fraction>[0-9]+)?|[.](?P<point_fraction>[0-9]+))\s*$"
     ));
 }
 
@@ -208,11 +209,21 @@ pub fn from_ast_signed_interval(value: Signed<IntervalExpr>) -> SqlResult<Interv
                     let months = apply_neg_i32(parts.months)?;
                     let days = apply_neg_i32(parts.days)?;
                     let microseconds = apply_neg_i64(parts.microseconds)?;
-                    let nanoseconds = microseconds.checked_mul(1_000).ok_or_else(|| {
+                    let overflow = || {
                         SqlError::invalid(
                             "[INTERVAL_ARITHMETIC_OVERFLOW] Interval arithmetic overflow.",
                         )
-                    })?;
+                    };
+                    let (days, nanoseconds) = match microseconds.checked_mul(1_000) {
+                        Some(nanoseconds) => (days, nanoseconds),
+                        None => {
+                            let extra_days = i32::try_from(microseconds / MICROS_PER_DAY)
+                                .map_err(|_| overflow())?;
+                            let days = days.checked_add(extra_days).ok_or_else(overflow)?;
+                            let nanoseconds = (microseconds % MICROS_PER_DAY) * 1_000;
+                            (days, nanoseconds)
+                        }
+                    };
                     Ok(IntervalValue::MonthDayNanosecond {
                         months,
                         days,

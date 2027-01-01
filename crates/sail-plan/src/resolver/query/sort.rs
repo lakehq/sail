@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion_common::Column;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_expr::expr::{Alias, Sort};
 use datafusion_expr::expr_rewriter::rewrite_sort_cols_by_aggs;
 use datafusion_expr::{
@@ -405,7 +405,7 @@ impl PlanResolver<'_> {
             if let Expr::Column(ref col) = e
                 && let Some(expr) = find(col)
             {
-                return Ok(Transformed::yes(expr));
+                return Ok(Transformed::new(expr, true, TreeNodeRecursion::Jump));
             }
             Ok(Transformed::no(e))
         })

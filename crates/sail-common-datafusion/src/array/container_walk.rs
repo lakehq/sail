@@ -445,7 +445,7 @@ fn merge_outer_field_metadata(outer: &Field, inner: &Field) -> Option<Field> {
 pub enum StructMatchMode {
     Positional,
     ByNameCaseInsensitive,
-    ByNameOrAlignedPositional,
+    ArrowCast,
     Coercion,
 }
 
@@ -1167,16 +1167,19 @@ where
     let use_positional = match cfg.struct_matching {
         StructMatchMode::Positional => true,
         StructMatchMode::ByNameCaseInsensitive => false,
-        StructMatchMode::ByNameOrAlignedPositional => {
-            if has_unique_field_names(source_fields) && has_unique_field_names(target_fields) {
-                false
-            } else if has_aligned_field_names(source_fields, target_fields) {
+        StructMatchMode::ArrowCast => {
+            if has_aligned_field_names(source_fields, target_fields) {
                 true
             } else {
-                return Err(DataFusionError::Plan(format!(
-                    "Cannot cast struct with duplicate field names and unaligned schema: {:?} -> {:?}",
-                    source_fields, target_fields
-                )));
+                !(has_unique_field_names(source_fields)
+                    && has_unique_field_names(target_fields)
+                    && (target_fields
+                        .iter()
+                        .all(|tf| source_fields.iter().any(|sf| sf.name() == tf.name()))
+                        || (!source_fields.is_empty()
+                            && source_fields
+                                .iter()
+                                .all(|sf| target_fields.iter().any(|tf| tf.name() == sf.name())))))
             }
         }
         StructMatchMode::Coercion => !struct_names_same_unique_set(source_fields, target_fields),

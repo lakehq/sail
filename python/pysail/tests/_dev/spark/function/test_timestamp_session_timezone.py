@@ -2627,3 +2627,424 @@ def test_encoded_utf8_timezone_udfs_and_mixed_unit_tz_subtraction(spark, tmp_pat
             assert out_tbl.column("diff_ns").cast(pa.int64()).to_pylist() == [t_ny_ns - t_utc_us * 1_000]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_interval_unicode_whitespace_rejected_and_mixed_calendar_large_hours(spark):
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        for bad in [
+            "INTERVAL\u00a0'1'\u00a0DAY",
+            "INTERVAL\u2003'1'\u2003DAY",
+            "INTERVAL\u3000'1'\u3000DAY",
+            "\u00a01\u00a0",
+        ]:
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql("SELECT CAST(? AS INTERVAL DAY)", args=[bad]).collect()
+
+        rows = spark.sql(
+            """
+            SELECT
+                CAST(INTERVAL 1 YEAR 3000000 HOURS AS STRING) AS pos_large,
+                CAST(INTERVAL -1 YEAR -3000000 HOURS AS STRING) AS neg_large,
+                CAST(INTERVAL 1 YEAR -3000000 HOURS -1 SECOND AS STRING) AS mixed_neg,
+                CAST(INTERVAL 1 YEAR 25 HOURS AS STRING) AS small_hours
+            """
+        ).collect()
+        assert [tuple(r) for r in rows] == [
+            ("1 years 125000 days", "-1 years -125000 days", "1 years -125000 days -1 seconds", "1 years 25 hours")
+        ]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Tests Arrow extreme Date32 (+-110_000_000) TRY_CAST preimage and intentional spring-forward gap fix",
+)
+def test_try_cast_date_extreme_range_and_spring_forward_gap_preimage(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        pq_path = tmp_path / "extreme_dates.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "id": pa.array([0, 1, 2], type=pa.int32()),
+                    "d": pa.array([0, 110_000_000, -110_000_000], type=pa.date32()),
+                }
+            ),
+            pq_path,
+        )
+        df = spark.read.parquet(str(pq_path))
+        for tz in ("UTC", "America/Los_Angeles"):
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            matched = (
+                df.filter("TRY_CAST(d AS TIMESTAMP) > TIMESTAMP '1969-01-01 00:00:00'")
+                .select("id")
+                .orderBy("id")
+                .collect()
+            )
+            assert [r.id for r in matched] == [0]
+
+            matched_lt = (
+                df.filter("TRY_CAST(d AS TIMESTAMP) < TIMESTAMP '2000-01-01 00:00:00'")
+                .select("id")
+                .orderBy("id")
+                .collect()
+            )
+            assert [r.id for r in matched_lt] == [0]
+
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                df.filter("CAST(d AS TIMESTAMP) > TIMESTAMP '1969-01-01 00:00:00'").collect()
+
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+
+        gap_rows = spark.sql(
+            """
+            SELECT id
+            FROM VALUES
+                (0, TIMESTAMP_NTZ '2020-03-08 01:30:00'),
+                (1, TIMESTAMP_NTZ '2020-03-08 02:30:00'),
+                (2, TIMESTAMP_NTZ '2020-03-08 03:30:00')
+            AS t(id, ntz)
+            WHERE CAST(ntz AS TIMESTAMP) = TIMESTAMP '2020-03-08 03:30:00'
+            ORDER BY id
+            """
+        ).collect()
+        assert [r.id for r in gap_rows] == [1, 2]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Tests Arrow TIMESTAMP(0|3|6|9) direct string parsing without microsecond truncation",
+)
+def test_cast_string_to_arrow_timestamp_precisions(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        for tz, expected_ns_utc in [
+            ("UTC", 1714564800_123_456_789),
+            ("+05:30:45", 1714564800_123_456_789 - (5 * 3600 + 30 * 60 + 45) * 1_000_000_000),
+            ("SystemV/EST5EDT", 1714564800_123_456_789 + 4 * 3600 * 1_000_000_000),
+        ]:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            out_dir = tmp_path / f"ts_str_{tz.replace('/', '_').replace('+', 'p').replace(':', '_')}"
+            (
+                spark.sql(
+                    """
+                    SELECT
+                        id,
+                        CAST(s AS TIMESTAMP(0)) AS ts0,
+                        CAST(s AS TIMESTAMP(3)) AS ts3,
+                        CAST(s AS TIMESTAMP(9)) AS ts9,
+                        CAST(s AS TIMESTAMP_NTZ(0)) AS ntz0,
+                        CAST(s AS TIMESTAMP_NTZ(3)) AS ntz3,
+                        CAST(s AS TIMESTAMP_NTZ(9)) AS ntz9
+                    FROM VALUES
+                        (0, '2024-05-01 12:00:00.123456789'),
+                        (1, '1969-12-31 23:59:59.500'),
+                        (2, '1969-12-31 23:59:59.9999')
+                    AS t(id, s)
+                    ORDER BY id
+                    """
+                )
+                .coalesce(1)
+                .write.format("arrow")
+                .save(str(out_dir))
+            )
+            arrow_files = sorted(out_dir.glob("*.arrow"))
+            assert len(arrow_files) == 1
+            with pa.ipc.open_file(str(arrow_files[0])) as reader:
+                tbl = reader.read_all()
+            assert tbl.schema.field("ts0").type.unit == "s"
+            assert tbl.schema.field("ts3").type.unit == "ms"
+            assert tbl.schema.field("ts9").type.unit == "ns"
+            assert tbl.schema.field("ntz0").type == pa.timestamp("s")
+            assert tbl.schema.field("ntz3").type == pa.timestamp("ms")
+            assert tbl.schema.field("ntz9").type == pa.timestamp("ns")
+            assert tbl.column("ts9").cast(pa.int64()).to_pylist()[0] == expected_ns_utc
+            assert tbl.column("ntz9").cast(pa.int64()).to_pylist()[0] == 1714564800_123_456_789
+            # Pre-1970 exact Euclidean floor on Second and Millisecond:
+            assert tbl.column("ntz0").cast(pa.int64()).to_pylist()[1] == -1
+            assert tbl.column("ntz3").cast(pa.int64()).to_pylist()[2] == -1
+            if tz == "UTC":
+                assert tbl.column("ts0").cast(pa.int64()).to_pylist()[1] == -1
+                assert tbl.column("ts3").cast(pa.int64()).to_pylist()[2] == -1
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_volatile_nullif_evaluates_once_and_preserves_left_type(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        df = spark.sql(
+            """
+            SELECT
+                NULLIF(
+                    CASE WHEN rand(1) >= 0 THEN TIMESTAMP_NTZ '2024-03-10 02:30:00' END,
+                    TIMESTAMP '2024-03-10 03:30:00'
+                ) AS ntz_eq,
+                NULLIF(
+                    CASE WHEN rand(2) >= 0 THEN TIMESTAMP_NTZ '2024-03-10 02:30:00' END,
+                    TIMESTAMP '2024-03-10 05:00:00'
+                ) AS ntz_ne,
+                NULLIF(CAST(rand(3) * 0 AS INT), 0L) AS int_eq,
+                NULLIF(CAST(rand(4) * 0 AS INT) + 5, 10L) AS int_ne,
+                NULLIF(
+                    CASE WHEN rand(5) >= 0 THEN DATE '2024-03-10' END,
+                    TIMESTAMP '2024-03-10 00:00:00'
+                ) AS date_eq,
+                NULLIF(
+                    CASE WHEN rand(6) >= 0 THEN DATE '2024-03-10' END,
+                    TIMESTAMP '2024-03-10 01:00:00'
+                ) AS date_ne,
+                NULLIF(
+                    CASE WHEN rand(7) >= 0 THEN CAST('12:34:56.789' AS TIME(3)) END,
+                    CAST('12:34:56.789000' AS TIME(6))
+                ) AS time_eq,
+                NULLIF(
+                    CASE WHEN rand(8) >= 0 THEN CAST('12:34:56.789' AS TIME(3)) END,
+                    CAST('12:34:56.789001' AS TIME(6))
+                ) AS time_ne
+            """
+        )
+        assert df.schema["ntz_eq"].dataType == TimestampNTZType()
+        assert df.schema["ntz_ne"].dataType == TimestampNTZType()
+        assert df.schema["int_eq"].dataType == IntegerType()
+        assert df.schema["int_ne"].dataType == IntegerType()
+        assert df.schema["date_eq"].dataType == T.DateType()
+        assert df.schema["date_ne"].dataType == T.DateType()
+        assert df.schema["time_eq"].dataType.simpleString() == "time(3)"
+        assert df.schema["time_ne"].dataType.simpleString() == "time(3)"
+        rows = df.selectExpr(
+            "CAST(ntz_eq AS STRING)",
+            "CAST(ntz_ne AS STRING)",
+            "int_eq",
+            "int_ne",
+            "CAST(date_eq AS STRING)",
+            "CAST(date_ne AS STRING)",
+            "CAST(time_eq AS STRING)",
+            "CAST(time_ne AS STRING)",
+        ).collect()
+        assert [tuple(r) for r in rows] == [
+            (None, "2024-03-10 02:30:00", None, 5, None, "2024-03-10", None, "12:34:56.789")
+        ]
+
+        # Single evaluation check: volatile left expression cannot be equal on one draw and non-null
+        # with a different draw on the return path.
+        once_rows = spark.sql(
+            """
+            SELECT count(*) AS bad
+            FROM (
+                SELECT NULLIF(CAST(floor(rand() * 2) AS INT), 0L) AS v
+                FROM range(200)
+            )
+            WHERE v = 0
+            """
+        ).collect()
+        assert once_rows[0].bad == 0
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_scalar_function_coerced_literal_respects_spark_timezone(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        for tz, ntz_lit, ltz_lit in [
+            ("America/New_York", "TIMESTAMP_NTZ '2105-03-08 02:30:00'", "TIMESTAMP '2105-03-08 03:30:00'"),
+            # SystemV/EST5EDT springs forward on the last Sunday of April (2024-04-28 02:00 -> 03:00).
+            ("SystemV/EST5EDT", "TIMESTAMP_NTZ '2024-04-28 02:30:00'", "TIMESTAMP '2024-04-28 03:30:00'"),
+            ("+05:30:45", "TIMESTAMP_NTZ '2024-07-15 12:00:00'", "TIMESTAMP '2024-07-15 12:00:00'"),
+        ]:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            row = spark.sql(
+                f"""
+                SELECT
+                    NULLIF({ltz_lit}, {ntz_lit}) AS ltz_eq_ntz,
+                    NULLIF({ntz_lit}, {ltz_lit}) AS ntz_eq_ltz,
+                    NULLIF(TIMESTAMP '2024-07-15 00:00:00', DATE '2024-07-15') AS ltz_eq_date
+                """
+            ).collect()[0]
+            assert tuple(row) == (None, None, None)
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_delta_update_and_merge_map_struct_key_preserves_fields_and_converts_timestamp(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    table_path = str(tmp_path / "delta_map_struct_key")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "SystemV/EST5EDT")
+        spark.sql("DROP TABLE IF EXISTS delta_map_struct_key_r1_10")
+        spark.sql(
+            f"""
+            CREATE TABLE delta_map_struct_key_r1_10 (
+                id INT,
+                m MAP<STRUCT<b: STRING, ts: TIMESTAMP>, INT>
+            ) USING delta LOCATION '{table_path}'
+            """
+        )
+        spark.sql(
+            """
+            INSERT INTO delta_map_struct_key_r1_10
+            VALUES (1, map(named_struct('b', 'init', 'ts', TIMESTAMP '2024-01-01 00:00:00'), 10))
+            """
+        )
+        spark.sql(
+            """
+            UPDATE delta_map_struct_key_r1_10
+            SET m = map(named_struct('B', 'updated', 'ts', TIMESTAMP_NTZ '2024-04-28 02:30:00'), 20)
+            WHERE id = 1
+            """
+        )
+        upd_rows = spark.sql(
+            """
+            SELECT id, CAST(m AS STRING) AS ms, unix_seconds(map_keys(m)[0].ts) AS sec
+            FROM delta_map_struct_key_r1_10
+            ORDER BY id
+            """
+        ).collect()
+        # 2024-04-28 is the last Sunday of April: 02:30:00 in SystemV/EST5EDT springs forward
+        # to 03:30:00 EDT (2024-04-28 07:30:00Z = 1714289400).
+        assert [tuple(r) for r in upd_rows] == [(1, "{{updated, 2024-04-28 03:30:00} -> 20}", 1714289400)]
+
+        spark.sql(
+            """
+            MERGE INTO delta_map_struct_key_r1_10 t
+            USING (
+                SELECT 1 AS id, map(named_struct('B', 'merged', 'ts', TIMESTAMP_NTZ '2024-07-15 12:00:00'), 30) AS m
+                UNION ALL
+                SELECT 2 AS id, map(named_struct('B', 'inserted', 'ts', TIMESTAMP_NTZ '2024-07-15 12:00:00'), 40) AS m
+            ) s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET m = s.m
+            WHEN NOT MATCHED THEN INSERT (id, m) VALUES (s.id, s.m)
+            """
+        )
+        merge_rows = spark.sql(
+            """
+            SELECT id, CAST(m AS STRING) AS ms, unix_seconds(map_keys(m)[0].ts) AS sec
+            FROM delta_map_struct_key_r1_10
+            ORDER BY id
+            """
+        ).collect()
+        assert [tuple(r) for r in merge_rows] == [
+            (1, "{{merged, 2024-07-15 12:00:00} -> 30}", 1721059200),
+            (2, "{{inserted, 2024-07-15 12:00:00} -> 40}", 1721059200),
+        ]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS delta_map_struct_key_r1_10")
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_systemv_and_subminute_timestamp_subtraction_map_zip_with_and_date_trunc(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        # 1. TIMESTAMP - TIMESTAMP_NTZ uses the real Spark session timezone (SystemV/*DT and +05:30:45).
+        for tz in ("SystemV/EST5EDT", "+05:30:45"):
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            sub_row = spark.sql(
+                """
+                SELECT
+                    CAST(TIMESTAMP '2024-07-15 12:00:00' - TIMESTAMP_NTZ '2024-07-15 12:00:00' AS STRING) AS diff_zero,
+                    CAST(TIMESTAMP '2024-07-15 13:00:00' - TIMESTAMP_NTZ '2024-07-15 12:00:00' AS STRING) AS diff_1h
+                """
+            ).collect()[0]
+            assert tuple(sub_row) == ("INTERVAL '0 00:00:00' DAY TO SECOND", "INTERVAL '0 01:00:00' DAY TO SECOND")
+
+            # 2. map_zip_with nested TIMESTAMP_NTZ/TIMESTAMP key coercion in SystemV/*DT and +05:30:45.
+            mzw_row = spark.sql(
+                """
+                SELECT CAST(
+                    map_zip_with(
+                        map(named_struct('ts', TIMESTAMP_NTZ '2024-07-15 12:00:00'), 1),
+                        map(named_struct('ts', TIMESTAMP '2024-07-15 12:00:00'), 2),
+                        (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                    ) AS STRING
+                ) AS m
+                """
+            ).collect()[0]
+            assert mzw_row.m == "{{2024-07-15 12:00:00} -> 3}"
+
+        # 3. map_zip_with DATE/TIMESTAMP key coercion on America/Toronto 1919-03-31 (midnight gap).
+        spark.conf.set("spark.sql.session.timeZone", "America/Toronto")
+        toronto_row = spark.sql(
+            """
+            SELECT
+                CAST(
+                    map_zip_with(
+                        map(DATE '1919-03-31', 10),
+                        map(CAST(DATE '1919-03-31' AS TIMESTAMP), 20),
+                        (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                    ) AS STRING
+                ) AS m,
+                size(
+                    map_zip_with(
+                        map(DATE '1919-03-31', 10),
+                        map(CAST(DATE '1919-03-31' AS TIMESTAMP), 20),
+                        (k, v1, v2) -> coalesce(v1, 0) + coalesce(v2, 0)
+                    )
+                ) AS sz
+            """
+        ).collect()[0]
+        assert toronto_row.sz == 1
+        assert "-> 30" in toronto_row.m
+
+        # 4. date_trunc('hour', ts) preserves distinct fall-back overlap hours in SystemV/EST5EDT
+        #    (last Sunday of October = 2020-10-25) and America/New_York (2020-11-01), and truncates
+        #    cleanly in +05:30:45, pre-1677, and post-2099.
+        spark.conf.set("spark.sql.session.timeZone", "SystemV/EST5EDT")
+        overlap_rows = spark.sql(
+            """
+            SELECT
+                id,
+                unix_seconds(date_trunc('hour', ts)) AS trunc_sec,
+                CAST(date_trunc('day', ts) AS STRING) AS trunc_day
+            FROM VALUES
+                (0, TIMESTAMP '2020-10-25 01:30:00-04:00'),
+                (1, TIMESTAMP '2020-10-25 01:30:00-05:00'),
+                (2, TIMESTAMP '1582-10-15 05:30:00Z'),
+                (3, TIMESTAMP '2105-07-15 12:45:30-04:00')
+            AS t(id, ts)
+            ORDER BY id
+            """
+        ).collect()
+        assert [tuple(r) for r in overlap_rows] == [
+            (0, 1603602000, "2020-10-25 00:00:00"),
+            (1, 1603605600, "2020-10-25 00:00:00"),
+            (2, -12219274800, "1582-10-15 00:00:00"),
+            (3, 4277116800, "2105-07-15 00:00:00"),
+        ]
+
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        ny_overlap_rows = spark.sql(
+            """
+            SELECT
+                id,
+                unix_seconds(date_trunc('hour', ts)) AS trunc_sec
+            FROM VALUES
+                (0, TIMESTAMP '2020-11-01 01:30:00-04:00'),
+                (1, TIMESTAMP '2020-11-01 01:30:00-05:00')
+            AS t(id, ts)
+            ORDER BY id
+            """
+        ).collect()
+        assert [tuple(r) for r in ny_overlap_rows] == [
+            (0, 1604206800),
+            (1, 1604210400),
+        ]
+
+        spark.conf.set("spark.sql.session.timeZone", "+05:30:45")
+        submin_row = spark.sql(
+            """
+            SELECT
+                CAST(date_trunc('hour', TIMESTAMP '2024-07-15 12:45:30') AS STRING) AS h,
+                CAST(date_trunc('day', TIMESTAMP '2024-07-15 12:45:30') AS STRING) AS d
+            """
+        ).collect()[0]
+        assert tuple(submin_row) == ("2024-07-15 12:00:00", "2024-07-15 00:00:00")
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
