@@ -986,6 +986,7 @@ pub fn set_operation_coercion(
             _ if ansi_mode && other.is_integer() => return Some(Int64),
             _ if ansi_mode && other.is_numeric() => return Some(Float64),
             Boolean if ansi_mode => return Some(Boolean),
+            Binary | LargeBinary | BinaryView | FixedSizeBinary(_) if !ansi_mode => return None,
             Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(_, _) if !ansi_mode => {
                 return Some(string.clone());
             }

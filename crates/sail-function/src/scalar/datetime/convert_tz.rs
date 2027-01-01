@@ -32,6 +32,7 @@ use datafusion_functions::utils::make_scalar_function;
 use sail_common::datetime::calendar::{
     MICROS_PER_MILLI, MICROS_PER_SECOND, NANOS_PER_MICRO, ticks_per_second, unit_rank,
 };
+use sail_common::datetime::parse::TimestampParseError;
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone, UtcSpan};
 use sail_common_datafusion::array::container_walk::{
     StructMatchMode, WalkConfig, cast_with_options_euclid, mask_inactive_slots,
@@ -49,6 +50,7 @@ use sail_common_datafusion::time_truncate::truncate_array_time_to_field;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
 use crate::scalar::conversion::to_string::format_array_to_string;
+use crate::scalar::datetime::timestamp::parse_iso_timestamp_array;
 use crate::scalar::utils::lambda::{evaluate_lambdas_until_null, scatter_active_rows};
 
 /// How [`ConvertTz`] converts values, which differs for Spark's casts between TIMESTAMP_NTZ and
@@ -735,6 +737,31 @@ impl ConvertTz {
                             )?))
                         }
                         (
+                            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                            DataType::Timestamp(to_unit, dst_tz),
+                        ) => {
+                            let (is_ltz, parse_tz) = match dst_tz {
+                                Some(label) => {
+                                    let tz = if self.output_timezone.is_some() {
+                                        from_zone
+                                    } else {
+                                        SparkTimeZone::parse(label).unwrap_or(from_zone)
+                                    };
+                                    (true, tz)
+                                }
+                                None => (false, SparkTimeZone::UTC),
+                            };
+                            Ok(Some(cast_string_array_to_timestamp_masked(
+                                arr,
+                                *to_unit,
+                                is_ltz,
+                                &parse_tz,
+                                dst_tz.clone(),
+                                is_try,
+                                active_mask,
+                            )?))
+                        }
+                        (
                             DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _),
                             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                         ) => {
@@ -790,6 +817,48 @@ impl ConvertTz {
                 }
             }
         }
+    }
+}
+
+fn cast_string_array_to_timestamp_masked(
+    source: &ArrayRef,
+    unit: TimeUnit,
+    is_ltz: bool,
+    default_tz: &SparkTimeZone,
+    dst_tz: Option<Arc<str>>,
+    is_try: bool,
+    active_mask: Option<&NullBuffer>,
+) -> Result<ArrayRef> {
+    let active = active_mask.filter(|n| n.null_count() > 0);
+    let input = match active {
+        Some(mask) => mask_inactive_slots(source, mask)?,
+        None => Arc::clone(source),
+    };
+    let target_name = if is_ltz { "TIMESTAMP" } else { "TIMESTAMP_NTZ" };
+    let out = parse_iso_timestamp_array(
+        &input,
+        unit,
+        is_ltz,
+        default_tz,
+        is_try,
+        dst_tz,
+        |s, u, err| match err {
+            TimestampParseError::InvalidSyntax => exec_datafusion_err!(
+                "[CAST_INVALID_INPUT] The value '{s}' of the type \"STRING\" cannot be cast to \"{target_name}\" because it is malformed."
+            ),
+            TimestampParseError::InvalidTimeZone(tz) => {
+                exec_datafusion_err!("[INVALID_TIMEZONE] The timezone: {tz:?} is invalid.")
+            }
+            TimestampParseError::Overflow => {
+                exec_datafusion_err!(
+                    "[DATETIME_OVERFLOW] Timestamp overflow converting '{s}' to {u:?}."
+                )
+            }
+        },
+    )?;
+    match active {
+        Some(mask) => restore_inactive_nulls_after_mask(source, out, mask),
+        None => Ok(out),
     }
 }
 

@@ -14,7 +14,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conditional::nullif::NullIfOnce;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
-use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 
@@ -251,10 +251,17 @@ fn coerce_string_temporal_values(
                     if is_time_type(&data_type) {
                         cast(arg, target_string_type.clone())
                     } else if is_temporal_type(&data_type) {
-                        ScalarUDF::from(ToUtf8::new().with_timezone(Some(
-                            function_context.plan_config.session_timezone.clone(),
-                        )))
-                        .call(vec![arg])
+                        let tz = Some(function_context.plan_config.session_timezone.clone());
+                        let udf = match target_string_type {
+                            DataType::LargeUtf8 => {
+                                ScalarUDF::from(ToLargeUtf8::new().with_timezone(tz))
+                            }
+                            DataType::Utf8View => {
+                                ScalarUDF::from(ToUtf8View::new().with_timezone(tz))
+                            }
+                            _ => ScalarUDF::from(ToUtf8::new().with_timezone(tz)),
+                        };
+                        udf.call(vec![arg])
                     } else {
                         arg
                     }
@@ -318,18 +325,22 @@ fn coerce_to_temporal(
 }
 
 fn common_temporal_type(data_types: &[DataType], session_timezone: &Arc<str>) -> Option<DataType> {
-    if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-    {
+    if data_types.iter().any(|data_type| {
+        matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Timestamp(_, Some(_))
+        )
+    }) {
         Some(DataType::Timestamp(
             TimeUnit::Microsecond,
             Some(Arc::clone(session_timezone)),
         ))
-    } else if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
-    {
+    } else if data_types.iter().any(|data_type| {
+        matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Timestamp(_, None)
+        )
+    }) {
         Some(DataType::Timestamp(TimeUnit::Microsecond, None))
     } else {
         data_types
@@ -369,11 +380,17 @@ fn is_time_type(data_type: &DataType) -> bool {
 fn is_temporal_type(data_type: &DataType) -> bool {
     is_date_type(data_type)
         || is_time_type(data_type)
-        || matches!(data_type, DataType::Timestamp(_, _))
+        || matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Timestamp(_, _)
+        )
 }
 
 fn is_date_type(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Date32 | DataType::Date64)
+    matches!(
+        unwrap_dictionary_and_ree(data_type),
+        DataType::Date32 | DataType::Date64
+    )
 }
 
 pub(super) fn list_built_in_conditional_functions() -> Vec<(&'static str, ScalarFunction)> {

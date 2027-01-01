@@ -6,7 +6,9 @@ use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, expr, lit, when};
-use sail_common_datafusion::data_type::{list_element_field, unwrap_dictionary_and_ree};
+use sail_common_datafusion::data_type::{
+    data_types_have_aligned_struct_names, list_element_field, unwrap_dictionary_and_ree,
+};
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerced_type_field,
     data_type_contains_time, fields_have_same_logical_type, widen_mixed_time_arguments,
@@ -29,7 +31,8 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     TimeStringCoercion, cast_expr_preserving_structs, coerce_time_values,
-    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values, widen_time_types,
+    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
+    contains_nullable_map_key_promotion, data_type_contains_string, widen_time_types,
 };
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -191,72 +194,6 @@ fn map_concat_diff_types_err() -> PlanError {
     )
 }
 
-fn is_nullable_string_key_promotion(src_dt: &DataType, target_dt: &DataType) -> bool {
-    let src = unwrap_dictionary_and_ree(src_dt);
-    let dst = unwrap_dictionary_and_ree(target_dt);
-    src.is_string()
-        && !dst.is_string()
-        && !matches!(
-            dst,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-        )
-}
-
-fn contains_nullable_map_key_promotion(src: &DataType, dst: &DataType, is_key: bool) -> bool {
-    if is_key && is_nullable_string_key_promotion(src, dst) {
-        return true;
-    }
-    match (
-        unwrap_dictionary_and_ree(src),
-        unwrap_dictionary_and_ree(dst),
-    ) {
-        (l_list, r_list)
-            if let (Some(lf), Some(rf)) =
-                (list_element_field(l_list), list_element_field(r_list)) =>
-        {
-            contains_nullable_map_key_promotion(lf.data_type(), rf.data_type(), false)
-        }
-        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
-            .iter()
-            .zip(tf.iter())
-            .any(|(s, t)| contains_nullable_map_key_promotion(s.data_type(), t.data_type(), false)),
-        (DataType::Map(se, _), DataType::Map(te, _)) => {
-            if let (DataType::Struct(skv), DataType::Struct(tkv)) = (se.data_type(), te.data_type())
-                && let ([sk, sv], [tk, tv]) = (skv.as_ref(), tkv.as_ref())
-            {
-                contains_nullable_map_key_promotion(sk.data_type(), tk.data_type(), true)
-                    || contains_nullable_map_key_promotion(sv.data_type(), tv.data_type(), false)
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
-}
-
-fn contains_string_to_timestamp_cast(src: &DataType, dst: &DataType) -> bool {
-    match (
-        unwrap_dictionary_and_ree(src),
-        unwrap_dictionary_and_ree(dst),
-    ) {
-        (s, DataType::Timestamp(_, _)) if s.is_string() => true,
-        (l_list, r_list)
-            if let (Some(lf), Some(rf)) =
-                (list_element_field(l_list), list_element_field(r_list)) =>
-        {
-            contains_string_to_timestamp_cast(lf.data_type(), rf.data_type())
-        }
-        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => sf
-            .iter()
-            .zip(tf.iter())
-            .any(|(s, t)| contains_string_to_timestamp_cast(s.data_type(), t.data_type())),
-        (DataType::Map(se, _), DataType::Map(te, _)) => {
-            contains_string_to_timestamp_cast(se.data_type(), te.data_type())
-        }
-        _ => false,
-    }
-}
-
 fn concat_map_lists_preserving_metadata(
     lists: Vec<expr::Expr>,
     schema: &DFSchemaRef,
@@ -286,18 +223,28 @@ fn concat_map_lists_preserving_metadata(
     let needs_unification = any_time || {
         let mut non_null = elem_fields.iter().filter(|f| !f.data_type().is_null());
         non_null.next().is_some_and(|first| {
-            non_null.any(|f| !f.data_type().equals_datatype(first.data_type()))
+            non_null.any(|f| {
+                !f.data_type().equals_datatype(first.data_type())
+                    || !data_types_have_aligned_struct_names(f.data_type(), first.data_type())
+            })
         })
     };
     let lists = if needs_unification {
         let string_mode = if ansi_mode {
-            TimeStringCoercion::PromoteToTime {
-                reject_nullable_map_key: true,
-            }
+            TimeStringCoercion::PromoteToTime
         } else {
             TimeStringCoercion::PromoteToString
         };
-        let common_elem_dt = elem_fields
+        let ordered_elems: Vec<&Field> = if !ansi_mode && elem_fields.len() > 2 {
+            let (strings, non_strings): (Vec<&Field>, Vec<&Field>) = elem_fields
+                .iter()
+                .copied()
+                .partition(|f| data_type_contains_string(f.data_type()));
+            strings.into_iter().chain(non_strings).collect()
+        } else {
+            elem_fields.clone()
+        };
+        let common_elem_dt = ordered_elems
             .iter()
             .try_fold(None::<DataType>, |acc, f| match acc {
                 None => Some(Some(f.data_type().clone())),
@@ -313,12 +260,10 @@ fn concat_map_lists_preserving_metadata(
             .flatten()
             .ok_or_else(map_concat_diff_types_err)?;
         // Spark's `MapType` widening rejects any key promotion where `Cast.forceNullable` is true
-        // (including all `STRING -> non-STRING/non-BINARY` ANSI map keys), and nested ANSI
-        // `STRING -> TIMESTAMP` lowering is out of scope for Part 1 (do not emit raw UTC Arrow casts).
+        // (including all `STRING -> non-STRING/non-BINARY` ANSI map keys).
         if ansi_mode
             && elem_fields.iter().any(|f| {
                 contains_nullable_map_key_promotion(f.data_type(), &common_elem_dt, is_key)
-                    || contains_string_to_timestamp_cast(f.data_type(), &common_elem_dt)
             })
         {
             return Err(map_concat_diff_types_err());

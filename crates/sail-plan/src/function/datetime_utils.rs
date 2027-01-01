@@ -1076,8 +1076,95 @@ pub(crate) enum TimeStringCoercion {
     /// compatible non-nested atomic types) to `STRING`.
     PromoteToString,
     /// ANSI Spark `findWiderTypeForTwo`: promotes `STRING + TIME(p)` to `TIME(p)` (marking nested
-    /// container elements nullable; rejecting direct `Map` keys when `reject_nullable_map_key`).
-    PromoteToTime { reject_nullable_map_key: bool },
+    /// container elements nullable and rejecting direct `Map` keys where casting can produce NULL).
+    PromoteToTime,
+}
+
+/// Returns `true` when casting `src_dt` to `target_dt` promotes a `STRING` leaf to a non-string,
+/// non-binary target (mirroring Spark's `Cast.forceNullable` for ANSI map keys).
+pub(crate) fn is_nullable_string_key_promotion(src_dt: &DataType, target_dt: &DataType) -> bool {
+    let src = unwrap_dictionary_and_ree(src_dt);
+    let dst = unwrap_dictionary_and_ree(target_dt);
+    src.is_string()
+        && !dst.is_string()
+        && !matches!(
+            dst,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        )
+}
+
+/// Returns `true` when `src -> dst` promotes any direct map key from `STRING` to a non-string,
+/// non-binary type (recursing into nested containers and matching `Struct` fields by name).
+pub(crate) fn contains_nullable_map_key_promotion(
+    src: &DataType,
+    dst: &DataType,
+    is_key: bool,
+) -> bool {
+    if is_key && is_nullable_string_key_promotion(src, dst) {
+        return true;
+    }
+    match (
+        unwrap_dictionary_and_ree(src),
+        unwrap_dictionary_and_ree(dst),
+    ) {
+        (l_list, r_list)
+            if let (Some(lf), Some(rf)) =
+                (list_element_field(l_list), list_element_field(r_list)) =>
+        {
+            contains_nullable_map_key_promotion(lf.data_type(), rf.data_type(), false)
+        }
+        (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == tf.len() => {
+            if let Some(by_name) = struct_fields_by_name(tf, sf, has_unique_field_names(tf)) {
+                tf.iter().any(|t| {
+                    by_name.get(t.name().as_str()).is_some_and(|s| {
+                        contains_nullable_map_key_promotion(s.data_type(), t.data_type(), false)
+                    })
+                })
+            } else {
+                sf.iter().zip(tf.iter()).any(|(s, t)| {
+                    contains_nullable_map_key_promotion(s.data_type(), t.data_type(), false)
+                })
+            }
+        }
+        (DataType::Map(se, _), DataType::Map(te, _)) => {
+            if let (DataType::Struct(skv), DataType::Struct(tkv)) = (se.data_type(), te.data_type())
+                && let ([sk, sv], [tk, tv]) = (skv.as_ref(), tkv.as_ref())
+            {
+                contains_nullable_map_key_promotion(sk.data_type(), tk.data_type(), true)
+                    || contains_nullable_map_key_promotion(sv.data_type(), tv.data_type(), false)
+            } else {
+                false
+            }
+        }
+        (DataType::Union(sf, sm), DataType::Union(tf, tm))
+            if sm == tm
+                && sf.len() == tf.len()
+                && sf.iter().zip(tf.iter()).all(|((l, _), (r, _))| l == r) =>
+        {
+            sf.iter().zip(tf.iter()).any(|((_, s), (_, t))| {
+                contains_nullable_map_key_promotion(s.data_type(), t.data_type(), false)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `data_type` is or contains any `Utf8` / `LargeUtf8` / `Utf8View` leaf.
+pub(crate) fn data_type_contains_string(data_type: &DataType) -> bool {
+    match unwrap_dictionary_and_ree(data_type) {
+        dt if dt.is_string() => true,
+        dt if let Some(elem) = list_element_field(dt) => {
+            data_type_contains_string(elem.data_type())
+        }
+        DataType::Map(entries, _) => data_type_contains_string(entries.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| data_type_contains_string(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| data_type_contains_string(field.data_type())),
+        _ => false,
+    }
 }
 
 /// Widens two data types across `TIME(0..9)` precisions and matching container structures
@@ -1100,7 +1187,7 @@ pub(crate) fn widen_time_types(
     if r.is_null() {
         return Some(l.clone());
     }
-    let promote_to_time = matches!(string_mode, TimeStringCoercion::PromoteToTime { .. });
+    let promote_to_time = string_mode == TimeStringCoercion::PromoteToTime;
     match (l, r) {
         (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
             time_coercion(l, r)
@@ -1112,7 +1199,7 @@ pub(crate) fn widen_time_types(
             match string_mode {
                 TimeStringCoercion::RejectString => None,
                 TimeStringCoercion::PromoteToString => Some(s.clone()),
-                TimeStringCoercion::PromoteToTime { .. } => Some(t.clone()),
+                TimeStringCoercion::PromoteToTime => Some(t.clone()),
             }
         }
         (l_list, r_list)
@@ -1199,19 +1286,9 @@ pub(crate) fn widen_time_types(
                 string_mode,
                 session_timezone,
             )?;
-            let k_leaf = unwrap_dictionary_and_ree(&k);
-            if matches!(
-                string_mode,
-                TimeStringCoercion::PromoteToTime {
-                    reject_nullable_map_key: true
-                }
-            ) && !k_leaf.is_string()
-                && !matches!(
-                    k_leaf,
-                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-                )
-                && (unwrap_dictionary_and_ree(lk.data_type()).is_string()
-                    || unwrap_dictionary_and_ree(rk.data_type()).is_string())
+            if promote_to_time
+                && (is_nullable_string_key_promotion(lk.data_type(), &k)
+                    || is_nullable_string_key_promotion(rk.data_type(), &k))
             {
                 return None;
             }
@@ -1264,42 +1341,25 @@ pub(crate) fn widen_time_types(
                     .then(|| comparison_coercion_with_session_timezone(l, r, session_timezone))
                     .flatten(),
                 TimeStringCoercion::PromoteToString => {
-                    if (l.is_string() || r.is_string())
-                        && !l.is_nested()
-                        && !r.is_nested()
-                        && !matches!(
-                            l,
-                            DataType::Boolean
-                                | DataType::Binary
-                                | DataType::LargeBinary
-                                | DataType::BinaryView
-                                | DataType::Interval(_)
-                                | DataType::Duration(_)
-                        )
-                        && !matches!(
-                            r,
-                            DataType::Boolean
-                                | DataType::Binary
-                                | DataType::LargeBinary
-                                | DataType::BinaryView
-                                | DataType::Interval(_)
-                                | DataType::Duration(_)
-                        )
-                    {
-                        Some(if l.is_string() { l.clone() } else { r.clone() })
+                    if l.is_string() || r.is_string() {
+                        let (string_dt, other) = if l.is_string() { (l, r) } else { (r, l) };
+                        (!other.is_nested()
+                            && !matches!(
+                                other,
+                                DataType::Boolean
+                                    | DataType::Binary
+                                    | DataType::LargeBinary
+                                    | DataType::BinaryView
+                                    | DataType::FixedSizeBinary(_)
+                                    | DataType::Interval(_)
+                                    | DataType::Duration(_)
+                            ))
+                        .then(|| string_dt.clone())
                     } else {
                         comparison_coercion_with_session_timezone(l, r, session_timezone)
                     }
                 }
-                TimeStringCoercion::PromoteToTime { .. } => {
-                    // Avoid emitting unlowered nested STRING -> TIMESTAMP casts.
-                    if matches!(
-                        (l, r),
-                        (DataType::Timestamp(_, _), s) | (s, DataType::Timestamp(_, _))
-                            if s.is_string()
-                    ) {
-                        return None;
-                    }
+                TimeStringCoercion::PromoteToTime => {
                     if let Some(tz) = session_timezone {
                         set_operation_coercion(l, r, true, tz)
                     } else if matches!(
@@ -1374,15 +1434,28 @@ pub(crate) fn coerce_time_values(
         return Ok(arguments);
     }
     let string_mode = if ansi_mode {
-        TimeStringCoercion::PromoteToTime {
-            reject_nullable_map_key: true,
-        }
+        TimeStringCoercion::PromoteToTime
     } else {
         TimeStringCoercion::PromoteToString
     };
-    let Some(common_dt) = rest.iter().try_fold(first.data_type().clone(), |acc, f| {
-        widen_time_types(&acc, f.data_type(), string_mode, session_timezone)
-    }) else {
+    let ordered: Vec<&Field> = if !ansi_mode && non_null.len() > 2 {
+        let (strings, non_strings): (Vec<&Field>, Vec<&Field>) = non_null
+            .iter()
+            .copied()
+            .partition(|f| data_type_contains_string(f.data_type()));
+        strings.into_iter().chain(non_strings).collect()
+    } else {
+        non_null.clone()
+    };
+    let Some((fold_first, fold_rest)) = ordered.split_first() else {
+        return Ok(arguments);
+    };
+    let Some(common_dt) = fold_rest
+        .iter()
+        .try_fold(fold_first.data_type().clone(), |acc, f| {
+            widen_time_types(&acc, f.data_type(), string_mode, session_timezone)
+        })
+    else {
         return Err(PlanError::analysis(
             "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input expressions should all be the same type.",
         ));

@@ -23,7 +23,9 @@ use sail_common_datafusion::array::container_walk::{
     StructMatchMode, WalkConfig, walk_arrow_array,
 };
 use sail_common_datafusion::array::encoding::invoke_lifted_columnar;
-use sail_common_datafusion::data_type::{logical_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::data_type::{
+    data_types_have_aligned_struct_names, logical_values_nullable, unwrap_dictionary_and_ree,
+};
 use sail_common_datafusion::display::{FormatOptions, spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -228,17 +230,14 @@ impl ScalarUDFImpl for Concat {
                     if s.data_type() == *return_type {
                         Ok(ColumnarValue::Scalar(s))
                     } else {
-                        Ok(ColumnarValue::Scalar(cast_scalar_to_type_positional(
-                            &s,
-                            return_type,
-                        )?))
+                        Ok(ColumnarValue::Scalar(cast_scalar_to_type(&s, return_type)?))
                     }
                 }
                 ColumnarValue::Array(arr) => {
                     let casted = if arr.data_type() == return_type {
                         arr
                     } else {
-                        cast_array_to_type_positional(&arr, return_type)?
+                        cast_array_to_type(&arr, return_type)?
                     };
                     if casted.is_empty() {
                         Ok(ColumnarValue::Array(casted))
@@ -256,7 +255,7 @@ impl ScalarUDFImpl for Concat {
         let casted = if concatenated_array.data_type() == return_type {
             concatenated_array
         } else {
-            cast_array_to_type_positional(&concatenated_array, return_type)?
+            cast_array_to_type(&concatenated_array, return_type)?
         };
         Ok(ColumnarValue::Array(nullif(casted.as_ref(), &null_mask)?))
     }
@@ -403,7 +402,7 @@ fn spark_format_timestamp_array(
     Ok(Arc::new(result))
 }
 
-fn cast_array_to_type_positional(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
+fn cast_array_to_type(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
     if array.data_type() == target_type {
         return Ok(Arc::clone(array));
     }
@@ -423,7 +422,7 @@ fn cast_array_to_type_positional(array: &ArrayRef, target_type: &DataType) -> Re
             mask_inactive: true,
             compact_inactive_buffers: false,
             try_cast_bubble_up: false,
-            struct_matching: StructMatchMode::Positional,
+            struct_matching: StructMatchMode::ArrowCast,
         },
         &mut |arr, _, tf, _| {
             if arr.data_type().is_null() {
@@ -438,20 +437,17 @@ fn cast_array_to_type_positional(array: &ArrayRef, target_type: &DataType) -> Re
     )
 }
 
-fn cast_scalar_to_type_positional(
-    scalar: &ScalarValue,
-    target_type: &DataType,
-) -> Result<ScalarValue> {
+fn cast_scalar_to_type(scalar: &ScalarValue, target_type: &DataType) -> Result<ScalarValue> {
     if scalar.data_type() == *target_type {
         return Ok(scalar.clone());
     }
     let arr = scalar.to_array_of_size(1)?;
-    let casted = cast_array_to_type_positional(&arr, target_type)?;
+    let casted = cast_array_to_type(&arr, target_type)?;
     scalar_from_array(&casted, 0)
 }
 
-/// Cast list arrays to the target list type positionally so duplicate-field structs
-/// never overwrite later fields by name.
+/// Cast list arrays to the target list type using Arrow struct matching (which handles aligned
+/// duplicate-field structs positionally while preserving field names on unique structs).
 fn cast_list_columnar_values(
     values: Vec<ColumnarValue>,
     target_type: &DataType,
@@ -465,10 +461,10 @@ fn cast_list_columnar_values(
             if needs_cast {
                 match value {
                     ColumnarValue::Scalar(scalar) => Ok(ColumnarValue::Scalar(
-                        cast_scalar_to_type_positional(&scalar, target_type)?,
+                        cast_scalar_to_type(&scalar, target_type)?,
                     )),
                     ColumnarValue::Array(array) => {
-                        let cast_array = cast_array_to_type_positional(&array, target_type)?;
+                        let cast_array = cast_array_to_type(&array, target_type)?;
                         Ok(ColumnarValue::Array(cast_array))
                     }
                 }
@@ -656,7 +652,7 @@ fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType
             }
         }
         (DataType::Null, other) | (other, DataType::Null) => Ok(Some(other.clone())),
-        _ if left.equals_datatype(right) => {
+        _ if left.equals_datatype(right) && data_types_have_aligned_struct_names(left, right) => {
             Ok(Some(coerce_nested_type(left.clone(), &[left, right])?))
         }
         _ => Ok(None),

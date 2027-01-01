@@ -311,6 +311,7 @@ fn parse_unformatted_array_typed<T: ArrowTimestampType>(
     opts: TimestampParseOptions,
     safe: bool,
     timezone: Option<Arc<str>>,
+    map_err: impl Fn(&str, TimeUnit, TimestampParseError) -> DataFusionError,
 ) -> Result<ArrayRef> {
     let mut cache = TimestampParseCache::default();
     let parsed: PrimitiveArray<T> = string_array_iter(array.as_ref())?
@@ -327,12 +328,46 @@ fn parse_unformatted_array_typed<T: ArrowTimestampType>(
                 ) {
                     Ok(ticks) => Ok(Some(ticks)),
                     Err(_) if safe => Ok(None),
-                    Err(err) => Err(map_iso_parse_error(s, T::UNIT, err)),
+                    Err(err) => Err(map_err(s, T::UNIT, err)),
                 }
             }
         })
         .collect::<Result<_>>()?;
     Ok(Arc::new(parsed.with_timezone_opt(timezone)))
+}
+
+pub(crate) fn parse_iso_timestamp_array(
+    array: &ArrayRef,
+    unit: TimeUnit,
+    is_ltz: bool,
+    default_tz: &SparkTimeZone,
+    safe: bool,
+    timezone: Option<Arc<str>>,
+    map_err: impl Fn(&str, TimeUnit, TimestampParseError) -> DataFusionError,
+) -> Result<ArrayRef> {
+    let now_utc_micros = system_now_utc_micros();
+    let opts = TimestampParseOptions {
+        allow_tz_for_ntz: true,
+        allow_just_time: true,
+        just_time_date_days: is_ltz
+            .then(|| default_tz.current_date_days(now_utc_micros))
+            .flatten(),
+        now_utc_micros: Some(now_utc_micros),
+    };
+    match unit {
+        TimeUnit::Second => parse_unformatted_array_typed::<TimestampSecondType>(
+            array, is_ltz, default_tz, opts, safe, timezone, map_err,
+        ),
+        TimeUnit::Millisecond => parse_unformatted_array_typed::<TimestampMillisecondType>(
+            array, is_ltz, default_tz, opts, safe, timezone, map_err,
+        ),
+        TimeUnit::Microsecond => parse_unformatted_array_typed::<TimestampMicrosecondType>(
+            array, is_ltz, default_tz, opts, safe, timezone, map_err,
+        ),
+        TimeUnit::Nanosecond => parse_unformatted_array_typed::<TimestampNanosecondType>(
+            array, is_ltz, default_tz, opts, safe, timezone, map_err,
+        ),
+    }
 }
 
 fn cast_micros_columnar_to_unit(
@@ -592,57 +627,15 @@ impl ScalarUDFImpl for Timestamp {
                             }
                             Err(err) => return Err(err),
                         };
-                        let now_utc_micros = system_now_utc_micros();
-                        let opts = TimestampParseOptions {
-                            allow_tz_for_ntz: true,
-                            allow_just_time: true,
-                            just_time_date_days: is_ltz
-                                .then(|| default_tz.current_date_days(now_utc_micros))
-                                .flatten(),
-                            now_utc_micros: Some(now_utc_micros),
-                        };
-                        let out = match self.time_unit {
-                            TimeUnit::Second => {
-                                parse_unformatted_array_typed::<TimestampSecondType>(
-                                    &array,
-                                    is_ltz,
-                                    &default_tz,
-                                    opts,
-                                    safe,
-                                    self.timezone.clone(),
-                                )?
-                            }
-                            TimeUnit::Millisecond => {
-                                parse_unformatted_array_typed::<TimestampMillisecondType>(
-                                    &array,
-                                    is_ltz,
-                                    &default_tz,
-                                    opts,
-                                    safe,
-                                    self.timezone.clone(),
-                                )?
-                            }
-                            TimeUnit::Microsecond => {
-                                parse_unformatted_array_typed::<TimestampMicrosecondType>(
-                                    &array,
-                                    is_ltz,
-                                    &default_tz,
-                                    opts,
-                                    safe,
-                                    self.timezone.clone(),
-                                )?
-                            }
-                            TimeUnit::Nanosecond => {
-                                parse_unformatted_array_typed::<TimestampNanosecondType>(
-                                    &array,
-                                    is_ltz,
-                                    &default_tz,
-                                    opts,
-                                    safe,
-                                    self.timezone.clone(),
-                                )?
-                            }
-                        };
+                        let out = parse_iso_timestamp_array(
+                            &array,
+                            self.time_unit,
+                            is_ltz,
+                            &default_tz,
+                            safe,
+                            self.timezone.clone(),
+                            map_iso_parse_error,
+                        )?;
                         Ok(ColumnarValue::Array(out))
                     }
                     ScalarFormat::Format(format, fast) => {

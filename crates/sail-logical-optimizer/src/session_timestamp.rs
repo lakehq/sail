@@ -30,7 +30,7 @@ use sail_common_datafusion::session::time_zone::{effective_query_start, session_
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::convert_tz::{ConvertTz, has_timestamp_ntz};
+use sail_function::scalar::datetime::convert_tz::ConvertTz;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_time;
@@ -211,13 +211,12 @@ impl Rewriter<'_> {
         let target_meta = effective_field.metadata();
 
         // Scalar functions may acquire string casts during type coercion, after the Spark
-        // resolver has handled explicit casts. Render timestamps in the session time zone and
-        // format `TIME(0..9)` and `TIMESTAMP_NTZ` with Spark's canonical string representation
-        // even when no session time zone is configured (e.g. Flight SQL prior to `SET timezone`).
+        // resolver has handled explicit casts. Render timestamps in the session time zone (falling
+        // back to the array's own zone when no session time zone is configured, e.g. Flight SQL
+        // prior to `SET timezone`) and format `TIME(0..9)` and `TIMESTAMP_NTZ` with Spark's
+        // canonical string representation.
         if field.data_type().is_string()
-            && (data_type_contains_time(value_type)
-                || has_timestamp_ntz(value_type)
-                || (self.session_tz.is_some() && has_timestamp(value_type)))
+            && (data_type_contains_time(value_type) || has_any_timestamp(value_type))
         {
             let timezone = self
                 .session_tz
@@ -520,26 +519,6 @@ fn has_any_string(data_type: &DataType) -> bool {
     }
 }
 
-/// Whether the type is or contains `TIMESTAMP_LTZ` (`Timestamp(_, Some(_))`) values.
-fn has_timestamp(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Timestamp(_, Some(_)) => true,
-        DataType::Dictionary(_, inner) => has_timestamp(inner),
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::Map(field, _)
-        | DataType::RunEndEncoded(_, field) => has_timestamp(field.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|field| has_timestamp(field.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, field)| has_timestamp(field.data_type())),
-        _ => false,
-    }
-}
-
 /// Whether the type is or contains any `Timestamp` (`Some(_)` or `None`) values.
 fn has_any_timestamp(data_type: &DataType) -> bool {
     match data_type {
@@ -603,8 +582,9 @@ fn validate_encoding_layers(dt: &DataType) -> bool {
 
 /// Checks whether `(from -> to)` is structurally compatible for [`ConvertTz`]'s single-pass
 /// container walker and returns `Some(true)` when at least one matched leaf requires timezone
-/// conversion, Spark `TIME`/`TIMESTAMP -> STRING` formatting, or a `Union` container changes
-/// child types (which `arrow::compute::cast` cannot execute directly).
+/// conversion, nested `STRING -> TIMESTAMP` parsing, Spark `TIME`/`TIMESTAMP -> STRING`
+/// formatting, or a `Union` container changes child types (which `arrow::compute::cast` cannot
+/// execute directly).
 fn check_nested_session_cast(
     from: &DataType,
     to: &DataType,
@@ -635,14 +615,13 @@ fn check_nested_session_cast(
         (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
             Some(session_tz_label.is_some() && converts)
         }
+        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Timestamp(_, _)) => {
+            Some(true)
+        }
         (
-            DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, None),
+            DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
         ) => Some(true),
-        (
-            DataType::Timestamp(_, Some(_)),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        ) => Some(session_tz_label.is_some()),
         (DataType::Null, _) => Some(false),
         (DataType::Struct(sf), DataType::Struct(tf)) => {
             let use_positional = StructMatchMode::ArrowCast.uses_positional(sf, tf);
