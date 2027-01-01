@@ -234,8 +234,9 @@ fn concat_map_lists_preserving_metadata(
             TimeStringCoercion::PromoteToString
         };
         let elem_types: Vec<&DataType> = elem_fields.iter().map(|f| f.data_type()).collect();
-        let common_elem_dt = widen_common_type(&elem_types, string_mode, Some(session_timezone))
-            .ok_or_else(map_concat_diff_types_err)?;
+        let common_elem_dt =
+            widen_common_type(&elem_types, string_mode, Some(session_timezone), false)
+                .ok_or_else(map_concat_diff_types_err)?;
         // Spark's `MapType` widening rejects any key promotion where `Cast.forceNullable` is true
         // (including all `STRING -> non-STRING/non-BINARY` ANSI map keys).
         if ansi_mode
@@ -264,14 +265,8 @@ fn concat_map_lists_preserving_metadata(
                 } else if can_cast_struct_for_coercion(f.data_type(), &target_list_dt) {
                     cast_expr_preserving_structs(list, target_list_dt.clone(), schema.as_ref())
                 } else if matches!(f.data_type(), DataType::List(_) | DataType::LargeList(_))
-                    && list_element_field(f.data_type()).is_some_and(|elem| {
-                        elem.data_type().is_null()
-                            || (elem.data_type().equals_datatype(target_elem.data_type())
-                                && data_types_have_aligned_struct_names(
-                                    elem.data_type(),
-                                    target_elem.data_type(),
-                                ))
-                    })
+                    && list_element_field(f.data_type())
+                        .is_some_and(|elem| elem.data_type().is_null())
                 {
                     Ok(list)
                 } else {

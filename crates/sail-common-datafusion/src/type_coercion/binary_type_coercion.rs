@@ -1040,7 +1040,7 @@ pub fn values_coercion(
         .or_else(|| ree_coercion(lhs_type, rhs_type, true, recurse))
         .or_else(|| null_coercion(lhs_type, rhs_type))
         .or_else(|| binary_numeric_coercion(lhs_type, rhs_type))
-        .or_else(|| values_temporal_coercion(lhs_type, rhs_type, session_timezone))
+        .or_else(|| values_temporal_coercion(lhs_type, rhs_type, Some(session_timezone)))
         .or_else(|| string_coercion(lhs_type, rhs_type))
         .or_else(|| pure_binary_coercion(lhs_type, rhs_type))
         .or_else(|| list_coercion(lhs_type, rhs_type, recurse))
@@ -1049,20 +1049,27 @@ pub fn values_coercion(
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
 }
 
-fn values_temporal_coercion(
+pub fn values_temporal_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
-    session_timezone: &str,
+    session_timezone: Option<&str>,
 ) -> Option<DataType> {
     use DataType::*;
 
     match (lhs_type, rhs_type) {
+        (Date32, Date32) => Some(Date32),
+        (Date64, Date64) => Some(Date64),
         (Date32, Date64) | (Date64, Date32) => Some(Date64),
         (Timestamp(u1, tz1), Timestamp(u2, tz2)) => {
             let unit = timeunit_coercion(u1, u2);
             let tz = match (tz1, tz2) {
                 (Some(l), Some(r)) if l == r => Some(Arc::clone(l)),
-                (Some(_), _) | (_, Some(_)) => Some(Arc::from(session_timezone)),
+                (Some(l), Some(_)) => {
+                    Some(session_timezone.map_or_else(|| Arc::clone(l), Arc::from))
+                }
+                (Some(existing), None) | (None, Some(existing)) => {
+                    Some(session_timezone.map_or_else(|| Arc::clone(existing), Arc::from))
+                }
                 (None, None) => None,
             };
             Some(Timestamp(unit, tz))
@@ -1070,7 +1077,9 @@ fn values_temporal_coercion(
         (Date32 | Date64, Timestamp(u, tz)) | (Timestamp(u, tz), Date32 | Date64) => {
             Some(Timestamp(
                 timeunit_coercion(&TimeUnit::Microsecond, u),
-                tz.as_ref().map(|_| Arc::from(session_timezone)),
+                tz.as_ref().map(|existing| {
+                    session_timezone.map_or_else(|| Arc::clone(existing), Arc::from)
+                }),
             ))
         }
         (Time32(_) | Time64(_), Time32(_) | Time64(_)) => time_coercion(lhs_type, rhs_type),
@@ -1080,7 +1089,7 @@ fn values_temporal_coercion(
     }
 }
 
-fn pure_binary_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+pub fn pure_binary_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use DataType::*;
 
     match (lhs_type, rhs_type) {

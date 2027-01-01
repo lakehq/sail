@@ -192,6 +192,22 @@ pub fn field_time_precision(field: &Field) -> Option<u8> {
     Some(p)
 }
 
+/// Returns the widest Spark `TIME(p)` precision contributed by `field`, recursing into
+/// `DataType::Union` variant fields (through `Dictionary`, `RunEndEncoded`, and nested `Union`
+/// layers) so coercing `Union<TIME(p), ...>` with a scalar `TIME(q)` preserves `max(p, q)`.
+fn field_widest_time_precision(field: &Field) -> Option<u8> {
+    if let Some(p) = field_time_precision(field) {
+        return Some(p);
+    }
+    match crate::data_type::unwrap_dictionary_and_ree(field.data_type()) {
+        DataType::Union(fields, _) => fields
+            .iter()
+            .filter_map(|(_, variant)| field_widest_time_precision(variant.as_ref()))
+            .max(),
+        _ => None,
+    }
+}
+
 fn data_type_tree_any(data_type: &DataType, pred: &impl Fn(&Field) -> bool) -> bool {
     match data_type {
         DataType::List(child)
@@ -261,9 +277,9 @@ pub fn data_type_contains_ree_time(data_type: &DataType) -> bool {
         DataType::Struct(fields) => fields
             .iter()
             .any(|f| data_type_contains_ree_time(f.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, f)| data_type_contains_ree_time(f.data_type())),
+        // Arrow cannot cast `Union -> Union` across variant type changes (e.g.
+        // `REE(Time64) -> Time64`), so `Union` variants must preserve their encodings.
+        DataType::Union(_, _) => false,
         _ => false,
     }
 }
@@ -332,15 +348,8 @@ pub fn unwrap_time_encodings(dt: &DataType) -> DataType {
             );
             DataType::Map(Arc::new(updated_entries), *sorted)
         }
-        DataType::Union(fields, mode) => {
-            let (type_ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
-                .iter()
-                .map(|(id, f)| (id, unwrap_field_time_encodings(f)))
-                .unzip();
-            arrow::datatypes::UnionFields::try_new(type_ids, new_fields)
-                .map(|uf| DataType::Union(uf, *mode))
-                .unwrap_or_else(|_| dt.clone())
-        }
+        // Arrow cannot cast `Union -> Union` across variant type changes, so leave `Union`
+        // variant encodings intact (mirroring `data_type_contains_ree_time`).
         other => other.clone(),
     }
 }
@@ -730,19 +739,17 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         }
     }
     metadata.remove(SPARK_TIME_PRECISION_METADATA_KEY);
-    let widest_time_precision = if time_precision_for_data_type(
+    let widest_time_precision = time_precision_for_data_type(
         crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
     )
-    .is_some()
-    {
+    .and_then(|target_max_p| {
         sources
             .iter()
             .copied()
-            .filter_map(field_time_precision)
+            .filter_map(field_widest_time_precision)
+            .map(|p| p.min(target_max_p))
             .max()
-    } else {
-        None
-    };
+    });
     if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) == Some(UUID_EXTENSION_NAME)
         && (target.data_type() != &DataType::FixedSizeBinary(16)
             || sources.is_empty()

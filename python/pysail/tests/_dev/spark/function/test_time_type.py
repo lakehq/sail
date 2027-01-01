@@ -6136,9 +6136,58 @@ def test_date_int_mismatch_rejected_across_collections(spark):
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
 
 
+def test_incompatible_interval_mismatch_rejected_across_collections(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        rejected_queries = [
+            "SELECT array_append("
+            "array(named_struct('t', TIME '12:00:00', 'x', INTERVAL '1' YEAR)), "
+            "named_struct('t', TIME '13:00:00', 'x', INTERVAL '1' DAY))",
+            "SELECT array_prepend("
+            "array(named_struct('t', TIME '12:00:00', 'x', INTERVAL '1' YEAR)), "
+            "named_struct('t', TIME '13:00:00', 'x', INTERVAL '1' DAY))",
+            "SELECT array_insert("
+            "array(named_struct('t', TIME '12:00:00', 'x', INTERVAL '1' YEAR)), 1, "
+            "named_struct('t', TIME '13:00:00', 'x', INTERVAL '1' DAY))",
+            "SELECT array_remove("
+            "array(named_struct('t', TIME '12:00:00', 'x', INTERVAL '1' YEAR)), "
+            "named_struct('t', TIME '13:00:00', 'x', INTERVAL '1' DAY))",
+            "SELECT map_contains_key("
+            "map(named_struct('t', TIME '12:00:00', 'x', INTERVAL '1' YEAR), 1), "
+            "named_struct('t', TIME '13:00:00', 'x', INTERVAL '1' DAY))",
+            "SELECT map_concat(map(1, INTERVAL '1' YEAR), map(2, INTERVAL '1' DAY))",
+        ]
+        for ansi in ("false", "true"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            for sql in rejected_queries:
+                with pytest.raises(AnalysisException, match="DATATYPE_MISMATCH"):
+                    spark.sql(sql).collect()
+
+            # Compatible same-category intervals still widen cleanly on both Sail and JVM Spark.
+            ym_rows = spark.sql(
+                "SELECT CAST(map_concat(map(1, INTERVAL '1' YEAR), map(2, INTERVAL '2' YEAR)) AS STRING)"
+            ).first()[0]
+            assert "1" in ym_rows
+            assert "2" in ym_rows
+            dt_rows = spark.sql(
+                "SELECT CAST(map_concat(map(1, INTERVAL '1' DAY), map(2, INTERVAL '2' HOUR)) AS STRING)"
+            ).first()[0]
+            assert "1 00" in dt_rows
+            assert "0 02" in dt_rows
+            app_rows = spark.sql(
+                "SELECT CAST(array_append("
+                "array(named_struct('t', TIME '12:00:00', 'x', INTERVAL '1' YEAR)), "
+                "named_struct('t', TIME '13:00:00', 'x', INTERVAL '2' YEAR)) AS STRING)"
+            ).first()[0]
+            assert "12:00:00" in app_rows
+            assert "13:00:00" in app_rows
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
 @pytest.mark.spark(
     skip_if_jvm=True,
-    reason="Covers Arrow Dense/Sparse Union coercion across map_concat, array, and map",
+    reason="Covers Arrow Dense/Sparse Union coercion across map_concat, array, map, coalesce, and comparisons",
 )
 def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
     orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
@@ -6147,6 +6196,7 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
         t4_us = 43_200_123_400  # 12:00:00.1234
         t6_a = 43_200_100_000  # 12:00:00.1
         t6_b = 46_800_200_000  # 13:00:00.2
+        t9_ns = 43_200_123_456_789  # 12:00:00.123456789
         types_buf = pa.array([0, 1], type=pa.int8()).buffers()[1]
         offsets_buf = pa.array([0, 0], type=pa.int32()).buffers()[1]
 
@@ -6181,6 +6231,18 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
             [None, types_buf, offsets_buf],
             children=[pa.array([t4_us], type=pa.time64("us")), pa.array([20], type=pa.int32())],
         )
+        du_p9 = pa.Array.from_buffers(
+            pa.dense_union(
+                [
+                    pa.field("t", pa.time64("ns")),
+                    pa.field("i", pa.int32()),
+                ],
+                type_codes=[0, 1],
+            ),
+            2,
+            [None, types_buf, offsets_buf],
+            children=[pa.array([t9_ns], type=pa.time64("ns")), pa.array([30], type=pa.int32())],
+        )
         du_i64 = pa.Array.from_buffers(
             pa.dense_union(
                 [
@@ -6206,6 +6268,47 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
             field_names=["t", "i"],
             type_codes=[0, 1],
         )
+        ree_t6_a = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1], type=pa.int32()),
+            pa.array([t6_a], type=pa.time64("us")),
+        )
+        ree_t6_b = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1], type=pa.int32()),
+            pa.array([t6_b], type=pa.time64("us")),
+        )
+        du_ree_t6_a = pa.Array.from_buffers(
+            pa.dense_union([pa.field("t", ree_t6_a.type), pa.field("i", pa.int32())], type_codes=[0, 1]),
+            2,
+            [None, types_buf, offsets_buf],
+            children=[ree_t6_a, pa.array([77], type=pa.int32())],
+        )
+        du_ree_t6_b = pa.Array.from_buffers(
+            pa.dense_union([pa.field("t", ree_t6_b.type), pa.field("i", pa.int32())], type_codes=[0, 1]),
+            2,
+            [None, types_buf, offsets_buf],
+            children=[ree_t6_b, pa.array([88], type=pa.int32())],
+        )
+        st_t2_u = pa.StructArray.from_arrays(
+            [pa.array([t2_us, t2_us], type=pa.time64("us")), du_notime],
+            fields=[
+                pa.field("t", pa.time64("us"), metadata={b"SPARK::time::precision": b"2"}),
+                pa.field("u", du_notime.type),
+            ],
+        )
+        st_badstr_i = pa.StructArray.from_arrays(
+            [pa.array(["not_a_time", "bad2"], type=pa.string()), pa.array([1, 2], type=pa.int32())],
+            names=["t", "u"],
+        )
+        st_str_i = pa.StructArray.from_arrays(
+            [pa.array(["12:00:00.999999", "13:00:00.123456"], type=pa.string()), pa.array([1, 2], type=pa.int32())],
+            names=["t", "u"],
+        )
+        st_u2_a32 = pa.StructArray.from_arrays([du_p2, pa.array([1, 2], type=pa.int32())], names=["u", "a"])
+        st_a32_u4 = pa.StructArray.from_arrays([pa.array([3, 4], type=pa.int32()), du_p4], names=["a", "u"])
+        st_u4_a32 = pa.StructArray.from_arrays([du_p4, pa.array([1, 2], type=pa.int32())], names=["u", "a"])
+        st_a32_u2 = pa.StructArray.from_arrays([pa.array([3, 4], type=pa.int32()), du_p2], names=["a", "u"])
+        st_u4_a64 = pa.StructArray.from_arrays([du_p4, pa.array([300, 400], type=pa.int64())], names=["u", "a"])
+        t2_col = pa.array([t2_us, t2_us], type=pa.time64("us"))
 
         tbl = pa.table(
             {
@@ -6213,10 +6316,45 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
                 "du_notime": du_notime,
                 "du_p2": du_p2,
                 "du_p4": du_p4,
+                "du_p9": du_p9,
                 "du_i64": du_i64,
                 "u_t6_int": u_t6_int,
                 "su_t6_int": su_t6_int,
-            }
+                "du_ree_t6_a": du_ree_t6_a,
+                "du_ree_t6_b": du_ree_t6_b,
+                "st_t2_u": st_t2_u,
+                "st_badstr_i": st_badstr_i,
+                "st_str_i": st_str_i,
+                "st_u2_a32": st_u2_a32,
+                "st_a32_u4": st_a32_u4,
+                "st_u4_a32": st_u4_a32,
+                "st_a32_u2": st_a32_u2,
+                "st_u4_a64": st_u4_a64,
+                "t2_col": t2_col,
+            },
+            schema=pa.schema(
+                [
+                    pa.field("id", pa.int32()),
+                    pa.field("du_notime", du_notime.type),
+                    pa.field("du_p2", du_p2.type),
+                    pa.field("du_p4", du_p4.type),
+                    pa.field("du_p9", du_p9.type),
+                    pa.field("du_i64", du_i64.type),
+                    pa.field("u_t6_int", u_t6_int.type),
+                    pa.field("su_t6_int", su_t6_int.type),
+                    pa.field("du_ree_t6_a", du_ree_t6_a.type),
+                    pa.field("du_ree_t6_b", du_ree_t6_b.type),
+                    pa.field("st_t2_u", st_t2_u.type),
+                    pa.field("st_badstr_i", st_badstr_i.type),
+                    pa.field("st_str_i", st_str_i.type),
+                    pa.field("st_u2_a32", st_u2_a32.type),
+                    pa.field("st_a32_u4", st_a32_u4.type),
+                    pa.field("st_u4_a32", st_u4_a32.type),
+                    pa.field("st_a32_u2", st_a32_u2.type),
+                    pa.field("st_u4_a64", st_u4_a64.type),
+                    pa.field("t2_col", pa.time64("us"), metadata={b"SPARK::time::precision": b"2"}),
+                ]
+            ),
         )
         arrow_path = tmp_path / "unions_coercion.arrow"
         with pa_ipc.new_file(arrow_path, tbl.schema) as writer:
@@ -6228,24 +6366,106 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
         for ansi in ("false", "true"):
             spark.conf.set("spark.sql.ansi.enabled", ansi)
 
-            # Union + scalar and physically differing Union variants reject cleanly in map_concat.
+            # Union + scalar and physically differing Union variants reject cleanly.
             for bad_sql in (
                 "SELECT id, CAST(map_concat(map(1, du_notime), map(2, 42)) AS STRING) FROM union_coercion_v",
                 "SELECT id, CAST(map_concat(map(1, du_p2), map(2, du_i64)) AS STRING) FROM union_coercion_v",
+                "SELECT id, CAST(array(du_p2, du_i64) AS STRING) FROM union_coercion_v",
             ):
                 with pytest.raises(AnalysisException, match=r"DATATYPE_MISMATCH\.DATA_DIFF_TYPES"):
                     spark.sql(bad_sql).collect()
 
-            # Metadata-only TIME(2) + TIME(4) Union widening and empty map() + Union succeed in map_concat.
+            # Metadata-only TIME(2) + TIME(4) Union widening across map_concat (including reordered
+            # structs in both orders and sibling Int32+Int64 widening), array, map, coalesce,
+            # array_append, and array_union.
             mc_rows = spark.sql(
                 "SELECT id, "
                 "CAST(map_concat(map(1, du_p2), map(2, du_p4)) AS STRING) AS widened, "
-                "CAST(map_concat(map(), map(1, du_p2)) AS STRING) AS with_empty "
+                "CAST(map_concat(map(), map(1, du_p2)) AS STRING) AS with_empty, "
+                "CAST(map_concat(map(1, st_u2_a32), map(2, st_a32_u4)) AS STRING) AS reorder_1, "
+                "CAST(map_concat(map(1, st_u4_a32), map(2, st_a32_u2)) AS STRING) AS reorder_2, "
+                "CAST(map_concat(map(1, st_u2_a32), map(2, st_u4_a64)) AS STRING) AS widen_sibling, "
+                "CAST(array(du_p2, du_p4) AS STRING) AS arr_u, "
+                "CAST(map(1, du_p2, 2, du_p4) AS STRING) AS map_u, "
+                "CAST(coalesce(CASE WHEN id = 9 THEN du_p2 END, du_p4) AS STRING) AS coal_u, "
+                "CAST(array_append(array(du_p2), du_p4) AS STRING) AS append_u, "
+                "CAST(array_union(array(du_p2), array(du_p4)) AS STRING) AS union_u "
                 "FROM union_coercion_v ORDER BY id"
             ).collect()
-            assert [(r.id, r.widened, r.with_empty) for r in mc_rows] == [
-                (0, "{1 -> {t=12:00:00.12}, 2 -> {t=12:00:00.1234}}", "{1 -> {t=12:00:00.12}}"),
-                (1, "{1 -> {i=10}, 2 -> {i=20}}", "{1 -> {i=10}}"),
+            assert (
+                mc_rows[0].widened,
+                mc_rows[0].with_empty,
+                mc_rows[0].reorder_1,
+                mc_rows[0].reorder_2,
+                mc_rows[0].widen_sibling,
+                mc_rows[0].arr_u,
+                mc_rows[0].map_u,
+                mc_rows[0].coal_u,
+                mc_rows[0].append_u,
+                mc_rows[0].union_u,
+            ) == (
+                "{1 -> {t=12:00:00.12}, 2 -> {t=12:00:00.1234}}",
+                "{1 -> {t=12:00:00.12}}",
+                "{1 -> {{t=12:00:00.12}, 1}, 2 -> {{t=12:00:00.1234}, 3}}",
+                "{1 -> {{t=12:00:00.1234}, 1}, 2 -> {{t=12:00:00.12}, 3}}",
+                "{1 -> {{t=12:00:00.12}, 1}, 2 -> {{t=12:00:00.1234}, 300}}",
+                "[{t=12:00:00.12}, {t=12:00:00.1234}]",
+                "{1 -> {t=12:00:00.12}, 2 -> {t=12:00:00.1234}}",
+                "{t=12:00:00.1234}",
+                "[{t=12:00:00.12}, {t=12:00:00.1234}]",
+                "[{t=12:00:00.12}, {t=12:00:00.1234}]",
+            )
+            assert (mc_rows[1].widened, mc_rows[1].with_empty) == (
+                "{1 -> {i=10}, 2 -> {i=20}}",
+                "{1 -> {i=10}}",
+            )
+
+            # Union<TIME(p), INT> + scalar TIME(q) widens to max(p, q) without truncating TIME(9) or TIME(4).
+            prec_rows = spark.sql(
+                "SELECT id, "
+                "typeof(array(du_p2, CAST('12:00:00.12' AS TIME(2)))) AS t_p2_2, "
+                "typeof(array(du_p2, CAST('12:00:00.1234' AS TIME(4)))) AS t_p2_4, "
+                "typeof(array(du_p2, CAST('12:00:00' AS TIME(0)))) AS t_p2_0, "
+                "typeof(array(du_p9, CAST('12:00:00.12' AS TIME(2)))) AS t_p9_2, "
+                "CAST(array(du_p9, CAST('12:00:00.12' AS TIME(2))) AS STRING) AS v_p9_2, "
+                "(du_p4 = t2_col) AS eq, "
+                "(du_p4 > t2_col) AS gt, "
+                "(du_p4 != t2_col) AS neq, "
+                "(du_p4 <=> t2_col) AS nseq, "
+                "(named_struct('x', du_p4) = named_struct('x', t2_col)) AS seq, "
+                "typeof(array(named_struct('x', du_p4), named_struct('x', t2_col))) AS s_ty, "
+                "CAST(array(named_struct('x', du_p4), named_struct('x', t2_col)) AS STRING) AS s_val "
+                "FROM union_coercion_v ORDER BY id"
+            ).collect()
+            p0 = prec_rows[0]
+            assert (p0.t_p2_2, p0.t_p2_4, p0.t_p2_0, p0.t_p9_2, p0.v_p9_2) == (
+                "array<time(2)>",
+                "array<time(4)>",
+                "array<time(2)>",
+                "array<time(9)>",
+                "[12:00:00.123456789, 12:00:00.12]",
+            )
+            assert (p0.eq, p0.gt, p0.neq, p0.nseq, p0.seq, p0.s_ty, p0.s_val) == (
+                False,
+                True,
+                True,
+                False,
+                False,
+                "array<struct<x:time(4)>>",
+                "[{12:00:00.1234}, {12:00:00.12}]",
+            )
+
+            # Union<REE(Time64), INT> preserves REE inside Union across map_concat, array, and coalesce.
+            ree_rows = spark.sql(
+                "SELECT id, "
+                "CAST(map_concat(map(du_ree_t6_a, 1), map(du_ree_t6_b, 2)) AS STRING) AS mk, "
+                "CAST(array(du_ree_t6_a, du_ree_t6_b) AS STRING) AS arr, "
+                "CAST(coalesce(du_ree_t6_a, du_ree_t6_b) AS STRING) AS coal "
+                "FROM union_coercion_v ORDER BY id"
+            ).collect()
+            assert [(r.id, r.mk, r.arr, r.coal) for r in ree_rows] == [
+                (0, "{{t=12:00:00.1} -> 1, {t=13:00:00.2} -> 2}", "[{t=12:00:00.1}, {t=13:00:00.2}]", "{t=12:00:00.1}"),
+                (1, "{{i=77} -> 1, {i=88} -> 2}", "[{i=77}, {i=88}]", "{i=77}"),
             ]
 
             # Union<TIME, INT> + scalar/struct succeeds in array() and map() for both Dense & Sparse unions.
@@ -6279,7 +6499,7 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
                     ),
                 ]
 
-        # Non-ANSI Union<TIME, INT> + STRING in array() succeeds cleanly for both Dense & Sparse unions.
+        # Non-ANSI Union<TIME, INT> + STRING and Struct<t: TIME(2), u: Union> + Struct<t: STRING, u: INT>.
         spark.conf.set("spark.sql.ansi.enabled", "false")
         for col, int_val in (("u_t6_int", 10), ("su_t6_int", 20)):
             str_rows = df.selectExpr("id", f"CAST(array({col}, 'abc') AS STRING) AS s").orderBy("id").collect()
@@ -6287,5 +6507,26 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
                 (0, "[{t=12:00:00.1}, abc]"),
                 (1, f"[{{i={int_val}}}, abc]"),
             ]
+        st_rows = spark.sql(
+            "SELECT id, "
+            "typeof(array(st_t2_u, st_badstr_i)) AS ty_bad, "
+            "CAST(array(st_t2_u, st_badstr_i) AS STRING) AS val_bad, "
+            "CAST(array(st_t2_u, st_str_i) AS STRING) AS val_str "
+            "FROM union_coercion_v ORDER BY id"
+        ).collect()
+        assert [(r.id, r.ty_bad, r.val_bad, r.val_str) for r in st_rows] == [
+            (
+                0,
+                "array<struct<t:string,u:int>>",
+                "[{12:00:00.12, 100}, {not_a_time, 1}]",
+                "[{12:00:00.12, 100}, {12:00:00.999999, 1}]",
+            ),
+            (
+                1,
+                "array<struct<t:string,u:int>>",
+                "[{12:00:00.12, null}, {bad2, 2}]",
+                "[{12:00:00.12, null}, {13:00:00.123456, 2}]",
+            ),
+        ]
     finally:
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
