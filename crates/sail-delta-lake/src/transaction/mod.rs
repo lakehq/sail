@@ -480,6 +480,8 @@ impl OperationMetrics {
             | DeltaOperation::EmptyCommit {}
             | DeltaOperation::DeletionVectorTombstones {}
             | DeltaOperation::DomainMetadataCleanup { .. }
+            | DeltaOperation::EnableRowTracking { .. }
+            | DeltaOperation::RowTrackingBackfill { .. }
             | DeltaOperation::RowTrackingUnbackfill {}
             | DeltaOperation::VacuumStart { .. }
             | DeltaOperation::VacuumEnd {} => {}
@@ -1229,7 +1231,6 @@ fn validate_pre_mutation(
     }
 
     row_tracking::validate_row_tracking(read_snapshot, protocol, metadata, &schema, operation)?;
-    row_tracking::validate_untracked_files_replaced(read_snapshot, actions, protocol, metadata)?;
     if !matches!(
         operation,
         DeltaOperation::DropFeature {
@@ -1933,6 +1934,7 @@ impl std::future::IntoFuture for PreparedCommit {
                                 check_row_tracking_concurrent_append(
                                     conflict_snapshot,
                                     &local_actions,
+                                    &this.data.operation,
                                     &summary,
                                 )
                                 .map_err(TransactionError::CommitConflict)?;
@@ -2191,14 +2193,21 @@ impl PreparedCommit {
 
 /// Fails if a winning commit added files while this commit transitions row tracking from
 /// inactive (unsupported, suspended, or disabled) to enabled, or introduces the `rowTracking`
-/// writer feature without suspending it. Such a commit removes the files of the table that it
-/// read and assigns row IDs to the files it adds, so a concurrently added file could stay in the
-/// table without row IDs.
+/// writer feature without suspending it. A concurrent append could otherwise escape the
+/// replacement or backfill of the files in the read snapshot.
 fn check_row_tracking_concurrent_append(
     read_snapshot: &DeltaSnapshot,
     actions: &[CommitAction],
+    operation: &DeltaOperation,
     winning_commit: &WinningCommitSummary,
 ) -> Result<(), CommitConflictError> {
+    // Backfill and enablement select files from the rebased snapshot.
+    if matches!(
+        operation,
+        DeltaOperation::RowTrackingBackfill { .. } | DeltaOperation::EnableRowTracking { .. }
+    ) {
+        return Ok(());
+    }
     let is_active = |protocol: &Protocol, metadata: &Metadata| {
         let configuration = metadata.configuration();
         protocol.supports_writer_feature(&TableFeature::RowTracking)
@@ -2261,7 +2270,7 @@ pub(crate) async fn check_catalog_managed_commit_conflicts(
             None => store.get(&published_path).await?.bytes().await?,
         };
         let summary = WinningCommitSummary::try_from_bytes(version, &bytes)?;
-        check_row_tracking_concurrent_append(read_snapshot, actions, &summary)
+        check_row_tracking_concurrent_append(read_snapshot, actions, operation, &summary)
             .map_err(TransactionError::CommitConflict)?;
         conflict_checker
             .check_winning_commit(&summary)
@@ -5715,6 +5724,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn row_tracking_backfill_reselects_files_after_concurrent_delete_and_append()
+    -> DeltaResult<()> {
+        let store = test_log_store(Arc::new(InMemory::new()));
+        create_row_tracking_table(
+            &store,
+            &[],
+            vec![row_tracking_add("a", 1), row_tracking_add("b", 2)],
+        )
+        .await?;
+        let initial =
+            Arc::new(DeltaSnapshot::try_new(store.as_ref(), Default::default(), None, None).await?);
+        let upgrade = initial
+            .metadata()
+            .clone()
+            .add_config_key("delta.feature.rowtracking".into(), "supported".into());
+        let protocol =
+            crate::schema::manager::protocol_for_existing_table(initial.protocol(), &upgrade)?.0;
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Protocol(protocol)])
+            .build(
+                Some(initial),
+                store.clone(),
+                DeltaOperation::SetTableProperties {
+                    properties: HashMap::new(),
+                },
+            )
+            .await?;
+        let snapshot =
+            Arc::new(DeltaSnapshot::try_new(store.as_ref(), Default::default(), None, None).await?);
+        let batch = CommitBuilder::default()
+            .build(
+                Some(snapshot.clone()),
+                store.clone(),
+                DeltaOperation::RowTrackingBackfill {
+                    batch_id: 0,
+                    max_files: 1,
+                },
+            )
+            .into_prepared_commit_future()
+            .await?;
+
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Remove(
+                row_tracking_add("a", 1).into_remove(0),
+            )])
+            .build(
+                Some(snapshot.clone()),
+                store.clone(),
+                DeltaOperation::Delete { predicate: None },
+            )
+            .await?;
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(row_tracking_add("c", 3))])
+            .build(Some(snapshot), store.clone(), append_operation())
+            .await?;
+        batch.await?.await?;
+
+        let actions = read_commit_actions(&store, 4).await;
+        assert_eq!(row_tracking_adds(&actions), vec![("b", Some(3), Some(4))]);
+        let latest = DeltaSnapshot::try_new(store.as_ref(), Default::default(), None, None).await?;
+        assert_eq!(latest.adds().len(), 2);
+        assert_eq!(latest.row_tracking_high_water_mark()?, Some(4));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optimize_cannot_remove_a_concurrently_backfilled_file_with_stale_ids()
+    -> DeltaResult<()> {
+        let store = test_log_store(Arc::new(InMemory::new()));
+        let old = deletion_vector_add(Some(r#"{"numRecords":2,"tightBounds":false}"#), 1);
+        create_row_tracking_table(
+            &store,
+            &[("delta.enableDeletionVectors", "true")],
+            vec![row_tracking_add("a", 1), old.clone()],
+        )
+        .await?;
+        let initial =
+            Arc::new(DeltaSnapshot::try_new(store.as_ref(), Default::default(), None, None).await?);
+        let upgrade = initial
+            .metadata()
+            .clone()
+            .add_config_key("delta.feature.rowtracking".into(), "supported".into());
+        let protocol =
+            crate::schema::manager::protocol_for_existing_table(initial.protocol(), &upgrade)?.0;
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Protocol(protocol)])
+            .build(
+                Some(initial),
+                store.clone(),
+                DeltaOperation::RowTrackingBackfill {
+                    batch_id: 0,
+                    max_files: 1,
+                },
+            )
+            .await?;
+        let snapshot =
+            Arc::new(DeltaSnapshot::try_new(store.as_ref(), Default::default(), None, None).await?);
+        let operation = DeltaOperation::Optimize {
+            predicate: None,
+            z_order_by: vec![],
+            cluster_by: vec![],
+        };
+        let mut compacted = row_tracking_add("compacted", 1);
+        compacted.data_change = false;
+        let optimize = CommitBuilder::default()
+            .with_actions(vec![
+                optimize_conflict_remove(&old, false),
+                CommitAction::Add(compacted),
+            ])
+            .build(Some(snapshot.clone()), store.clone(), operation)
+            .into_prepared_commit_future()
+            .await?;
+        CommitBuilder::default()
+            .build(
+                Some(snapshot),
+                store.clone(),
+                DeltaOperation::RowTrackingBackfill {
+                    batch_id: 1,
+                    max_files: 1,
+                },
+            )
+            .await?;
+        let actions = read_commit_actions(&store, 2).await;
+        assert_eq!(
+            row_tracking_adds(&actions),
+            vec![(old.path.as_str(), Some(1), Some(2))]
+        );
+        assert!(matches!(
+            optimize.await,
+            Err(DeltaError::Transaction(TransactionError::CommitConflict(
+                CommitConflictError::ConcurrentAppend
+            )))
+        ));
+        assert_eq!(store.get_latest_version(0).await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn row_tracking_requires_the_number_of_records() -> DeltaResult<()> {
         let log_store = test_log_store(Arc::new(InMemory::new()));
         let add = Add {
@@ -5889,8 +6036,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn row_tracking_enabled_by_an_overwrite_conflicts_with_concurrently_added_files()
-    -> DeltaResult<()> {
+    async fn blind_append_rebases_across_row_tracking_enablement_only() -> DeltaResult<()> {
+        let store = test_log_store(Arc::new(InMemory::new()));
+        create_row_tracking_table(&store, &[], vec![row_tracking_add("a", 3)]).await?;
+        let initial =
+            Arc::new(DeltaSnapshot::try_new(store.as_ref(), Default::default(), None, None).await?);
+        let metadata = initial
+            .metadata()
+            .clone()
+            .add_config_key("delta.enableRowTracking".into(), "true".into());
+        let protocol =
+            crate::schema::manager::protocol_for_existing_table(initial.protocol(), &metadata)?.0;
+        let mut config = metadata.configuration().clone();
+        update_materialized_row_tracking_column_names(&protocol, None, &mut config);
+        let metadata = metadata.with_configuration(config);
+        let append = |reads_target| {
+            CommitBuilder::from(CommitProperties::default().with_reads_target_table(reads_target))
+                .with_actions(vec![CommitAction::Add(row_tracking_add("b", 2))])
+                .build(Some(initial.clone()), store.clone(), append_operation())
+        };
+        let pending = append(false).into_prepared_commit_future().await?;
+        let reader = append(true).into_prepared_commit_future().await?;
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Protocol(protocol.clone())])
+            .build(
+                Some(initial.clone()),
+                store.clone(),
+                DeltaOperation::RowTrackingBackfill {
+                    batch_id: 0,
+                    max_files: 1,
+                },
+            )
+            .await?;
+        let batch =
+            Arc::new(DeltaSnapshot::try_new(store.as_ref(), Default::default(), None, None).await?);
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Metadata(metadata.clone())])
+            .build(
+                Some(batch),
+                store.clone(),
+                DeltaOperation::EnableRowTracking {
+                    properties: HashMap::from([("delta.enableRowTracking".into(), "true".into())]),
+                    max_files: 1,
+                },
+            )
+            .await?;
+        assert!(matches!(
+            reader.await,
+            Err(DeltaError::Transaction(TransactionError::CommitConflict(
+                CommitConflictError::ProtocolChanged(_)
+            )))
+        ));
+        pending.await?.await?;
+        let actions = read_commit_actions(&store, 3).await;
+        assert_eq!(row_tracking_adds(&actions), vec![("b", Some(3), Some(3))]);
+        assert_eq!(
+            row_tracking_high_water_mark(&actions).as_deref(),
+            Some(r#"{"rowIdHighWaterMark":4}"#)
+        );
+
+        let mixed = metadata.with_description(Some("other change".into()));
+        assert!(!row_tracking::is_enablement_only(
+            initial.metadata(),
+            &mixed
+        ));
+        let other = protocol.merge_upgrade_requirements(&Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![TableFeature::ChangeDataFeed]),
+        ));
+        assert!(!row_tracking::is_backfill_upgrade(
+            initial.protocol(),
+            &other
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_append_during_row_tracking_enablement() -> DeltaResult<()> {
         // The overwrite removes the files that it read, so a file that a concurrent commit
         // appended would stay in a table with row tracking enabled, without row IDs.
         let log_store = test_log_store(Arc::new(InMemory::new()));
@@ -5983,14 +6207,39 @@ mod tests {
         )
         .await?;
 
-        // A commit to the file system that enables row tracking conflicts with the
-        // concurrently added file, so it cannot keep the file without row IDs.
+        // An overwrite cannot keep the concurrently added file without row IDs.
         let result = CommitBuilder::default()
-            .with_actions(overwrite_actions(Some(metadata)))
-            .build(read_snapshot, log_store.clone(), overwrite)
+            .with_actions(overwrite_actions(Some(metadata.clone())))
+            .build(read_snapshot.clone(), log_store.clone(), overwrite)
             .await
             .map(|_| ());
         assert!(is_concurrent_append(&result), "{result:?}");
+
+        // ALTER reselects the files at commit time. It can cover the append
+        // only if both files still fit in the enablement commit.
+        let enable = |max_files| {
+            CommitBuilder::default()
+                .with_actions(vec![
+                    CommitAction::Protocol(protocol.clone()),
+                    CommitAction::Metadata(metadata.clone()),
+                ])
+                .build(
+                    read_snapshot.clone(),
+                    log_store.clone(),
+                    DeltaOperation::EnableRowTracking {
+                        properties: HashMap::new(),
+                        max_files,
+                    },
+                )
+        };
+        let result = enable(1).await.map(|_| ());
+        assert!(is_concurrent_append(&result), "{result:?}");
+        enable(2).await?;
+        let actions = read_commit_actions(&log_store, 2).await;
+        assert_eq!(
+            row_tracking_adds(&actions),
+            vec![("a", Some(0), Some(2)), ("b", Some(3), Some(2))]
+        );
         Ok(())
     }
 

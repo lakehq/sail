@@ -273,7 +273,7 @@ def test_retention_calendar_interval_forms(spark, property_table, interval):
         ("delta.minReaderVersion", "4", "minReaderVersion"),
         ("delta.minWriterVersion", "0", "minWriterVersion"),
         ("delta.feature.appendOnly", "invalid", "feature"),
-        ("delta.feature.rowTracking", "supported", "(?i)(unsupported|not supported)"),
+        ("delta.feature.rowTracking", "invalid", "feature"),
     ],
 )
 def test_invalid_properties_remain_atomic_with_arbitrary_properties_enabled(spark, property_table, key, value, error):
@@ -513,7 +513,6 @@ def test_retention_partial_alter_uses_defaults_and_restores_check(spark, propert
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/rowid/RowTrackingUpdateSuite.scala#L90-L110
-@pytest.mark.xfail(strict=True, reason="Delta row tracking is not supported")
 def test_row_tracking_preserves_row_ids_across_append_and_update(spark, tmp_path):
     name = "row_tracking_properties"
     path = tmp_path / "row_tracking"

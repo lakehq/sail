@@ -23,6 +23,47 @@ fn supports_row_tracking(protocol: &Protocol) -> bool {
     protocol.supports_writer_feature(&TableFeature::RowTracking)
 }
 
+/// Compare feature sets, including implicit legacy features. The order of
+/// features in a protocol action differs between Delta writers.
+pub(super) fn is_backfill_upgrade(before: &Protocol, after: &Protocol) -> bool {
+    if supports_row_tracking(before)
+        || before.min_reader_version() != after.min_reader_version()
+        || after.min_writer_version() != 7
+    {
+        return false;
+    }
+    let (readers, writers) = before.table_features_for_upgrade();
+    let (new_readers, new_writers) = after.table_features_for_upgrade();
+    let mut expected: HashSet<_> = writers.into_iter().collect();
+    expected.extend([TableFeature::RowTracking, TableFeature::DomainMetadata]);
+    expected == new_writers.into_iter().collect()
+        && readers.into_iter().collect::<HashSet<_>>() == new_readers.into_iter().collect()
+}
+
+/// Only the enablement flag and previously unset materialized column names
+/// may change. Compare the full metadata so e.g. a concurrent schema change
+/// still conflicts, regardless of commit tags.
+pub(super) fn is_enablement_only(before: &Metadata, after: &Metadata) -> bool {
+    if row_tracking_enabled(before.configuration()) || !row_tracking_enabled(after.configuration())
+    {
+        return false;
+    }
+    let mut expected = before.configuration().clone();
+    for key in [
+        ENABLE_ROW_TRACKING_KEY,
+        MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
+        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
+    ] {
+        let Some(value) = after.configuration().get(key) else {
+            return false;
+        };
+        if key == ENABLE_ROW_TRACKING_KEY || !expected.contains_key(key) {
+            expected.insert(key.to_string(), value.clone());
+        }
+    }
+    &before.clone().with_configuration(expected) == after
+}
+
 /// Carries the row tracking configuration of a table that is replaced to the configuration
 /// of the new table, as Delta Spark does (`OptimisticTransaction.scala:1033-1037`).
 ///
@@ -87,34 +128,45 @@ pub(super) fn validate_no_manual_row_tracking_domain(actions: &[CommitAction]) -
     Ok(())
 }
 
-/// Verifies at commit time that enabling row tracking removes or replaces every active
-/// untracked file from `read_snapshot` (requiring `require_files` to be loaded so the check
-/// cannot silently pass against an unloaded file list).
-pub(super) fn validate_untracked_files_replaced(
-    read_snapshot: Option<&Arc<DeltaSnapshot>>,
-    actions: &[CommitAction],
-    protocol: &Protocol,
-    metadata: &Metadata,
+pub(crate) fn untracked_files(snapshot: &DeltaSnapshot) -> impl Iterator<Item = &Add> {
+    snapshot
+        .adds()
+        .iter()
+        .filter(|add| add.base_row_id.is_none() || add.default_row_commit_version.is_none())
+}
+
+/// Select backfill candidates from this attempt's snapshot. Other operations
+/// that enable tracking must already replace or remove those files.
+fn prepare_untracked_files(
+    snapshot: &DeltaSnapshot,
+    actions: &mut Vec<CommitAction>,
+    operation: &DeltaOperation,
 ) -> DeltaResult<()> {
-    let Some(snapshot) = read_snapshot else {
-        return Ok(());
-    };
-    let supported = supports_row_tracking(protocol);
-    let enabled = row_tracking_enabled(metadata.configuration());
-    let suspended = row_tracking_suspended(metadata.configuration());
-    let enabling_row_tracking = supported
-        && !suspended
-        && (!supports_row_tracking(snapshot.protocol())
-            || (enabled && !row_tracking_enabled(snapshot.metadata().configuration())));
-    if !enabling_row_tracking {
-        return Ok(());
-    }
-    if !snapshot.load_config().require_files {
+    if !snapshot.load_config().require_files || !snapshot.has_loaded_files() {
         return Err(DeltaError::Unsupported(
             "Enabling Delta row tracking on an existing table requires loaded active files"
                 .to_string(),
         ));
     }
+    if let DeltaOperation::RowTrackingBackfill { max_files, .. }
+    | DeltaOperation::EnableRowTracking { max_files, .. } = operation
+    {
+        let mut files = untracked_files(snapshot);
+        actions.extend(files.by_ref().take(*max_files).cloned().map(|mut add| {
+            add.data_change = false;
+            CommitAction::Add(add)
+        }));
+        // An append may have pushed a single-commit ALTER above the limit.
+        // Retry as a batched ALTER instead of exposing a partially tracked table.
+        if matches!(operation, DeltaOperation::EnableRowTracking { .. }) && files.next().is_some() {
+            return Err(TransactionError::CommitConflict(
+                crate::spec::CommitConflictError::ConcurrentAppend,
+            )
+            .into());
+        }
+        return Ok(());
+    }
+
     let replaced_keys: HashSet<LogicalFileKey> = actions
         .iter()
         .filter_map(|action| match action {
@@ -130,13 +182,11 @@ pub(super) fn validate_untracked_files_replaced(
             _ => None,
         })
         .collect();
-    let has_remaining_untracked_file = snapshot.adds().iter().any(|add| {
-        (add.base_row_id.is_none() || add.default_row_commit_version.is_none())
-            && !replaced_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
-    });
-    if has_remaining_untracked_file {
+    if untracked_files(snapshot).any(|add| {
+        !replaced_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
+    }) {
         return Err(DeltaError::Unsupported(
-            "Enabling Delta row tracking on an existing table is not supported when active files without row tracking remain"
+            "Cannot enable Delta row tracking while active files without row tracking remain"
                 .to_string(),
         ));
     }
@@ -172,6 +222,17 @@ pub(super) fn assign_row_tracking(
         return Ok(());
     }
     let enabled = row_tracking_enabled(metadata.configuration());
+    // Adding just the writer feature via ALTER tracks future writes. Existing
+    // files can wait until delta.enableRowTracking is set.
+    let feature_only = !enabled && matches!(operation, DeltaOperation::SetTableProperties { .. });
+    if let Some(snapshot) = read_snapshot
+        && (matches!(operation, DeltaOperation::RowTrackingBackfill { .. })
+            || (!feature_only && !supports_row_tracking(snapshot.protocol()))
+            || (enabled && !row_tracking_enabled(snapshot.metadata().configuration())))
+    {
+        prepare_untracked_files(snapshot, actions, operation)?;
+    }
+
     // A table that did not support row tracking before this commit has no row IDs yet.
     let committed_high_water_mark = read_snapshot
         .filter(|snapshot| supports_row_tracking(snapshot.protocol()))
@@ -247,10 +308,18 @@ pub(super) fn assign_row_tracking(
             CommitAction::CommitInfo(info) => Some(info),
             _ => None,
         }) {
-            info.tags.get_or_insert_with(HashMap::new).insert(
+            let tags = info.tags.get_or_insert_with(HashMap::new);
+            tags.insert(
                 ROW_TRACKING_PRESERVED_TAG.to_string(),
                 (!copies_rows).to_string(),
             );
+            if matches!(operation, DeltaOperation::EnableRowTracking { properties, .. }
+                if properties.len() == 1 && row_tracking_enabled(properties))
+                && read_snapshot.is_some_and(|s| is_enablement_only(s.metadata(), metadata))
+            {
+                // Delta Spark uses this tag to rebase concurrent writers.
+                tags.insert("rowTrackingEnablementOnly".to_string(), "true".to_string());
+            }
         }
     }
     Ok(())
@@ -340,23 +409,25 @@ pub(crate) fn validate_row_tracking(
     if supported && !protocol.supports_domain_metadata() {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
     }
-    // The files of an existing table need row IDs before the table can track rows. A table
-    // that is replaced, or overwritten as a whole, removes all of its files.
-    let replaces_or_overwrites_table = operation.is_table_replace()
-        || operation.is_unconditional_overwrite()
-        || matches!(operation, DeltaOperation::Clone { .. });
+    // Only ALTER can backfill in place. Replacement and RESTORE operations
+    // account for surviving files explicitly at commit time.
     if let Some(snapshot) = read_snapshot
-        && !replaces_or_overwrites_table
-        // RESTORE can re-enable tracking. validate_untracked_files_replaced still
-        // verifies every file that survives the restore has tracking metadata
-        // unless row tracking is suspended.
-        && !matches!(operation, DeltaOperation::Restore { .. })
         && supported
         && (!supports_row_tracking(snapshot.protocol())
             || (enabled && !row_tracking_enabled(snapshot.metadata().configuration())))
+        && !operation.is_table_replace()
+        && !operation.is_unconditional_overwrite()
+        && !matches!(
+            operation,
+            DeltaOperation::SetTableProperties { .. }
+                | DeltaOperation::EnableRowTracking { .. }
+                | DeltaOperation::RowTrackingBackfill { .. }
+                | DeltaOperation::Clone { .. }
+                | DeltaOperation::Restore { .. }
+        )
     {
         return Err(DeltaError::Unsupported(
-            "Enabling Delta row tracking on an existing table is not supported".to_string(),
+            "Use ALTER TABLE SET TBLPROPERTIES to enable Delta row tracking".to_string(),
         ));
     }
     if enabled {
@@ -527,7 +598,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_untracked_files_replaced_allows_suspended_row_tracking() -> DeltaResult<()> {
+    async fn suspended_row_tracking_skips_backfill() -> DeltaResult<()> {
         use object_store::memory::InMemory;
         use url::Url;
 
@@ -576,22 +647,39 @@ mod tests {
             (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
             (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
         ])?;
-        validate_untracked_files_replaced(Some(&snapshot), &[], &rt_protocol, &suspended_metadata)?;
+        let operation = DeltaOperation::EnableRowTracking {
+            max_files: 1,
+            properties: HashMap::new(),
+        };
+        let mut actions = vec![];
+        assign_row_tracking(
+            &mut actions,
+            Some(&snapshot),
+            &rt_protocol,
+            &suspended_metadata,
+            1,
+            &operation,
+        )?;
+        assert!(actions.is_empty());
 
         let active_metadata = test_metadata(&[
             (ENABLE_ROW_TRACKING_KEY, "true"),
             (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
             (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
         ])?;
-        let err =
-            validate_untracked_files_replaced(Some(&snapshot), &[], &rt_protocol, &active_metadata)
-                .err()
-                .ok_or_else(|| DeltaError::generic("expected untracked files error"))?;
-        assert!(
-            err.to_string()
-                .contains("active files without row tracking remain"),
-            "{err}"
-        );
+        assign_row_tracking(
+            &mut actions,
+            Some(&snapshot),
+            &rt_protocol,
+            &active_metadata,
+            1,
+            &operation,
+        )?;
+        let mut expected = snapshot.adds()[0].clone();
+        expected.data_change = false;
+        expected.base_row_id = Some(0);
+        expected.default_row_commit_version = Some(1);
+        assert!(matches!(actions.first(), Some(CommitAction::Add(add)) if add == &expected));
         Ok(())
     }
 }
