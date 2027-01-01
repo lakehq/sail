@@ -379,6 +379,7 @@ async fn resolve_delta_cdf_table_function(
         eval_context: &op.eval_context,
         kernels: Arc::clone(&op.kernels),
         sql_frontend: op.sql_frontend.clone(),
+        listing_planner: Arc::clone(&op.listing_planner),
         scope_id,
         selector_key: selector_tag(&request.selector),
         selector: &request.selector,

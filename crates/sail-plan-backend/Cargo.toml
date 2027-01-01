@@ -15,8 +15,10 @@ workspace = true
 [dependencies]
 sail-plan-core = { path = "../sail-plan-core" }
 sail-plan-engine = { path = "../sail-plan-engine" }
+sail-cache = { path = "../sail-cache" }
 sail-common = { path = "../sail-common" }
 sail-common-datafusion = { path = "../sail-common-datafusion" }
+sail-data-source = { path = "../sail-data-source" }
 sail-function = { path = "../sail-function" }
 sail-logical-plan = { path = "../sail-logical-plan" }
 sail-physical-plan = { path = "../sail-physical-plan" }

@@ -148,8 +148,15 @@ pub(crate) async fn prepare(
                     })
                 }
             } else {
-                let (resolved_loc, reservation) =
-                    resolve_create_or_replace_location_with_reservation(
+                let (resolved_loc, reservation) = if planned_def.location.is_some()
+                    || (format.eq_ignore_ascii_case("iceberg")
+                        && manager.has_lakehouse_capability(
+                            &table_parts,
+                            LakehouseCapability::IcebergRestCommit,
+                        )?) {
+                    (planned_def.location.clone(), None)
+                } else {
+                    let (loc, reservation) = resolve_create_or_replace_location_with_reservation(
                         context,
                         manager.as_ref(),
                         config,
@@ -159,6 +166,8 @@ pub(crate) async fn prepare(
                         !for_explain,
                     )
                     .await?;
+                    (Some(loc), reservation)
+                };
                 let is_external = planned_def.external
                     || has_path_or_location(planned_def.location.as_deref(), &planned_def.options);
                 let (_, _, builder) = catalog_builder_with_reservation(
@@ -169,7 +178,7 @@ pub(crate) async fn prepare(
                             columns,
                             comment: planned_def.comment,
                             constraints: Vec::new(),
-                            location: Some(resolved_loc),
+                            location: resolved_loc,
                             format,
                             partition_by,
                             sort_by: planned_def.sort_by,
@@ -306,7 +315,13 @@ pub(super) async fn resolve_default_table_location_with_reservation(
         .unwrap_or(&config.default_warehouse_directory);
     let raw_location = format!("{}/{}", base.trim_end_matches('/'), name);
     let unique_location = || format!("{raw_location}-{}", Uuid::new_v4());
-    if database.location.is_none() {
+    // A non-staged REST write needs a concrete path before CREATE runs.
+    // Multiple namespaces can advertise the same root.
+    if database.location.is_none()
+        || catalog_manager
+            .catalog_capabilities(&database.catalog)?
+            .contains(&LakehouseCapability::IcebergRestCommit)
+    {
         return Ok((unique_location(), None));
     }
     let provider = catalog_manager.session_local_catalog_provider(&database.catalog)?;

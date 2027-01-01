@@ -2554,7 +2554,7 @@ def schedule.pipeline.state.StateHead.into_state
     }
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_bind_columns]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1250:4-1262:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1252:4-1264:5 -/
 def schedule.pipeline.transitions.StateHead.step_bind_columns
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.ExchangesValidMarker) :
@@ -2920,7 +2920,7 @@ def schedule.pipeline.requests.enqueue_command_prepare_requests
     runtime1 waits
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_command_preparations]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1232:4-1248:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1234:4-1250:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_command_preparations
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.SourcesPreparedMarker) :
@@ -3488,7 +3488,7 @@ def schedule.pipeline.requests.enqueue_scan_read_requests
     waits
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_collect_scan_reads]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1213:4-1230:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1215:4-1232:5 -/
 def schedule.pipeline.transitions.StateHead.step_collect_scan_reads
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.LogicalInvariant) :
@@ -3590,7 +3590,7 @@ def schedule.pipeline.transitions.StateHead.step_collect_scan_reads
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_physical_post_req]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1006:4-1211:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1008:4-1213:5 -/
 def schedule.pipeline.transitions.StateHead.step_physical_post_req
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.RequirementsMetMarker)
@@ -5067,7 +5067,7 @@ def schedule.pipeline.transitions.StateHead.step_physical_post_req
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_physical_post_strategy]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 930:4-1004:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 932:4-1006:5 -/
 def schedule.pipeline.transitions.StateHead.step_physical_post_strategy
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.StrategiesSelectedMarker)
@@ -5554,7 +5554,7 @@ def schedule.pipeline.transitions.StateHead.step_physical_post_strategy
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_physical_pre_strategy]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 884:4-928:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 886:4-930:5 -/
 def schedule.pipeline.transitions.StateHead.step_physical_pre_strategy
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.DomainsConsistentMarker)
@@ -5816,7 +5816,7 @@ def schedule.pipeline.transitions.StateHead.step_physical_pre_strategy
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_logical_post]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 856:4-882:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 858:4-884:5 -/
 def schedule.pipeline.transitions.StateHead.step_logical_post
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.LogicalInvariant)
@@ -5926,7 +5926,7 @@ def schedule.pipeline.transitions.StateHead.step_logical_post
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::{sail_plan_engine::schedule::pipeline::state::StateHead}::step_logical_loop]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 548:4-854:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 548:4-856:5 -/
 def schedule.pipeline.transitions.StateHead.step_logical_loop
   (self : schedule.pipeline.state.StateHead)
   (plan : schedule.markers.Plan schedule.markers.LogicalInvariant)
@@ -6945,64 +6945,108 @@ def schedule.pipeline.transitions.StateHead.step_logical_loop
   | schedule.pipeline.state.LogicalLoopPass.OptimizeSharedCtes =>
     let r ←
       schedule.markers.Plan.apply_tracked
-        (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleApplicable
+        (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleApplicable
         schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
         schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
         schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
-        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
-        sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleTrackedRule
+        schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped)
+        sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleTrackedRule
         plan ()
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let (plan1, changed) := val
+      let (plan1, split_changed) := val
       let plan2 ←
         schedule.markers.summarize_logical_invariant
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMDesugared
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMDesugared
           schedule.markers.LogicalInvariant))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
           schedule.markers.LogicalInvariant))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
           schedule.markers.LogicalInvariant))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMWellTyped
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMWellTyped
           schedule.markers.LogicalInvariant))
           (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
           sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
-          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMDecorrelated
-          schedule.markers.LogicalInvariant)) plan1
-      let round_changed1 ← if round_changed
-                             then ok true
-                             else ok changed
-      let next_remaining ← core.num.U32.saturating_sub rounds_remaining 1#u32
-      let next_stage ←
-        if next_remaining = 0#u32
-        then
-          ok (schedule.pipeline.state.EngineStage.LogicalPost plan2
-            schedule.pipeline.state.LogicalPostPass.RewriteBinaryGrouping)
-        else
-          if round_changed1
+          (sail_plan_optimizer.logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated))
+          plan1
+      let r1 ←
+        schedule.markers.Plan.apply_tracked
+          (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleApplicable
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
+          schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated)
+          sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleTrackedRule
+          plan2 ()
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let (plan3, opt_changed) := val1
+        let plan4 ←
+          schedule.markers.summarize_logical_invariant
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMDesugared
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMWellTyped
+            schedule.markers.LogicalInvariant))
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_optimizer.logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+            schedule.markers.LogicalInvariant)) plan3
+        let round_changed1 ←
+          if round_changed
+          then ok true
+          else if split_changed
+               then ok true
+               else ok opt_changed
+        let next_remaining ←
+          core.num.U32.saturating_sub rounds_remaining 1#u32
+        let next_stage ←
+          if next_remaining = 0#u32
           then
-            ok (schedule.pipeline.state.EngineStage.LogicalLoop plan2
-              schedule.pipeline.state.LogicalLoopPass.OptimizeUnions false
-              next_remaining)
-          else
-            ok (schedule.pipeline.state.EngineStage.LogicalPost plan2
+            ok (schedule.pipeline.state.EngineStage.LogicalPost plan4
               schedule.pipeline.state.LogicalPostPass.RewriteBinaryGrouping)
-      let ps ← schedule.pipeline.state.StateHead.into_state self next_stage
-      let s ←
-        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
-          "OptimizeSharedCtes")
-      ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
-        ps s))
+          else
+            if round_changed1
+            then
+              ok (schedule.pipeline.state.EngineStage.LogicalLoop plan4
+                schedule.pipeline.state.LogicalLoopPass.OptimizeUnions false
+                next_remaining)
+            else
+              ok (schedule.pipeline.state.EngineStage.LogicalPost plan4
+                schedule.pipeline.state.LogicalPostPass.RewriteBinaryGrouping)
+        let ps ← schedule.pipeline.state.StateHead.into_state self next_stage
+        let s ←
+          alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+            "OptimizeSharedCtes")
+        ok (core.result.Result.Ok (schedule.pipeline.state.StepOutcome.Advanced
+          ps s))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         schedule.pipeline.state.StepOutcome (core.convert.From.Blanket
@@ -14566,7 +14610,7 @@ def schedule.pipeline.cancel
   ok v
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_round_overflow]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1350:4-1359:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1352:4-1361:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14591,7 +14635,7 @@ def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_round_overflow]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1350:4-1359:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1352:4-1361:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14607,7 +14651,7 @@ def schedule.pipeline.transitions.has_command_analysis_round_overflow_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_round_overflow]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1345:0-1359:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1347:0-1361:1 -/
 @[reducible]
 def schedule.pipeline.transitions.has_command_analysis_round_overflow
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14619,7 +14663,7 @@ def schedule.pipeline.transitions.has_command_analysis_round_overflow
     entries 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_single_command_analysis_make_progress]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1322:0-1343:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1324:0-1345:1 -/
 def schedule.pipeline.transitions.did_single_command_analysis_make_progress
   (graph1 : sail_plan_core.graph.PlanGraph)
   (entry : sail_plan_analyzer.analysis.source.types.CommandAnalysisEntry) :
@@ -14670,7 +14714,7 @@ def schedule.pipeline.transitions.did_single_command_analysis_make_progress
   else ok true
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_command_analysis_make_progress]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1313:4-1320:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1315:4-1322:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.did_command_analysis_make_progress_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14693,7 +14737,7 @@ def schedule.pipeline.transitions.did_command_analysis_make_progress_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_command_analysis_make_progress]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1313:4-1320:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1315:4-1322:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.did_command_analysis_make_progress_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14709,7 +14753,7 @@ def schedule.pipeline.transitions.did_command_analysis_make_progress_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::did_command_analysis_make_progress]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1311:0-1320:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1313:0-1322:1 -/
 @[reducible]
 def schedule.pipeline.transitions.did_command_analysis_make_progress
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14721,7 +14765,7 @@ def schedule.pipeline.transitions.did_command_analysis_make_progress
     entries 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_extra_inputs]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1302:4-1309:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1304:4-1311:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.has_command_analysis_extra_inputs_loop.body
   (entries : Slice
@@ -14741,7 +14785,7 @@ def schedule.pipeline.transitions.has_command_analysis_extra_inputs_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_extra_inputs]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1302:4-1309:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1304:4-1311:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.has_command_analysis_extra_inputs_loop
   (entries : Slice
@@ -14756,7 +14800,7 @@ def schedule.pipeline.transitions.has_command_analysis_extra_inputs_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_command_analysis_extra_inputs]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1300:0-1309:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1302:0-1311:1 -/
 @[reducible]
 def schedule.pipeline.transitions.has_command_analysis_extra_inputs
   (entries : Slice
@@ -14767,7 +14811,7 @@ def schedule.pipeline.transitions.has_command_analysis_extra_inputs
     0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_pending_command_reanalysis]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1291:4-1298:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1293:4-1300:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.has_pending_command_reanalysis_loop.body
   (entries : Slice
@@ -14786,7 +14830,7 @@ def schedule.pipeline.transitions.has_pending_command_reanalysis_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_pending_command_reanalysis]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1291:4-1298:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1293:4-1300:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.has_pending_command_reanalysis_loop
   (entries : Slice
@@ -14801,7 +14845,7 @@ def schedule.pipeline.transitions.has_pending_command_reanalysis_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_pending_command_reanalysis]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1289:0-1298:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1291:0-1300:1 -/
 @[reducible]
 def schedule.pipeline.transitions.has_pending_command_reanalysis
   (entries : Slice
@@ -14812,7 +14856,7 @@ def schedule.pipeline.transitions.has_pending_command_reanalysis
     0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_any_coercion]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1280:4-1287:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1282:4-1289:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.has_any_coercion_loop.body
   (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId))
@@ -14831,7 +14875,7 @@ def schedule.pipeline.transitions.has_any_coercion_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_any_coercion]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1280:4-1287:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1282:4-1289:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.has_any_coercion_loop
   (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId))
@@ -14844,7 +14888,7 @@ def schedule.pipeline.transitions.has_any_coercion_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::has_any_coercion]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1278:0-1287:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1280:0-1289:1 -/
 @[reducible]
 def schedule.pipeline.transitions.has_any_coercion
   (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId)) :
@@ -14853,7 +14897,7 @@ def schedule.pipeline.transitions.has_any_coercion
   schedule.pipeline.transitions.has_any_coercion_loop coercions 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::bound_batch_may_compact]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1267:4-1276:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1269:4-1278:1 -/
 @[rust_loop_body]
 def schedule.pipeline.transitions.bound_batch_may_compact_loop.body
   (bound : Slice
@@ -14878,7 +14922,7 @@ def schedule.pipeline.transitions.bound_batch_may_compact_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::bound_batch_may_compact]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1267:4-1276:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1269:4-1278:1 -/
 @[rust_loop]
 def schedule.pipeline.transitions.bound_batch_may_compact_loop
   (bound : Slice
@@ -14892,7 +14936,7 @@ def schedule.pipeline.transitions.bound_batch_may_compact_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::transitions::bound_batch_may_compact]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1265:0-1276:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/transitions.rs', lines 1267:0-1278:1 -/
 @[reducible]
 def schedule.pipeline.transitions.bound_batch_may_compact
   (bound : Slice

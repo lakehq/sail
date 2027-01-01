@@ -222,7 +222,7 @@ pub(crate) async fn resolve_truncate_lake_table(
                     sort_order: vec![],
                     options: resolved.target.options.clone(),
                     read_case_sensitive: config.case_sensitive,
-                    snapshot_pins: None,
+                    snapshot_pins: op.catalog_state.existing_lake_snapshot_pins(),
                 },
             )
             .await?;

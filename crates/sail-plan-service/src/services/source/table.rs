@@ -253,7 +253,10 @@ impl SourceResolutionContext<'_> {
                                     vec![],
                                 )?);
                             (
-                                Arc::new(RegisteredTableScanAdapter { table_source }),
+                                Arc::new(RegisteredTableScanAdapter {
+                                    table_source,
+                                    listing_planner: Arc::clone(&self.listing_planner),
+                                }),
                                 Vec::new(),
                                 true,
                             )
@@ -350,8 +353,10 @@ impl SourceResolutionContext<'_> {
                                 if first_hidden.is_empty() {
                                     first_hidden = hidden;
                                 }
-                                adapters
-                                    .push(Arc::new(RegisteredTableScanAdapter { table_source }));
+                                adapters.push(Arc::new(RegisteredTableScanAdapter {
+                                    table_source,
+                                    listing_planner: Arc::clone(&self.listing_planner),
+                                }));
                             }
                             if adapters.len() == 1 {
                                 (adapters.remove(0), first_hidden, true)
@@ -386,6 +391,7 @@ impl SourceResolutionContext<'_> {
                             &self.context.state(),
                             Arc::clone(&data_source),
                             table_source,
+                            Arc::clone(&self.listing_planner),
                         )
                         .await;
                         (provider, added_hidden, reusable)

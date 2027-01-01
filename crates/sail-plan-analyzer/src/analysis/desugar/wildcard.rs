@@ -83,6 +83,7 @@ impl DesugarPlanRelationRewriter {
     ) -> PlanResult<ExpandedSelectItems> {
         let mut items = Vec::new();
         let mut output_names = Vec::new();
+        let mut matched_names = Vec::new();
         let mut matched_any = false;
         for (column_idx, column) in input_scope.columns.iter().enumerate() {
             if !column_matches_target(
@@ -98,6 +99,7 @@ impl DesugarPlanRelationRewriter {
             if column.hidden_metadata {
                 continue;
             }
+            matched_names.push(column.name);
             if is_column_excluded(graph, column.name, spec.options, self.case_sensitive) {
                 continue;
             }
@@ -137,20 +139,30 @@ impl DesugarPlanRelationRewriter {
             });
             output_names.push(out_name);
         }
-        if !matched_any
-            && !spec.qualifier.is_empty()
-            && let Some(expanded) = expand_struct_wildcard(
+        if matched_any {
+            validate_wildcard_except(
                 graph,
-                spec.qualifier,
-                spec.plan_id,
-                input_scope,
+                matched_names.as_slice(),
+                spec.options,
                 self.case_sensitive,
                 spec.origin,
-            )?
+            )?;
+            return Ok(ExpandedSelectItems {
+                items,
+                output_names,
+            });
+        }
+        if !spec.qualifier.is_empty()
+            && let Some(expanded) = self.expand_struct_wildcard(graph, spec, input_scope)?
         {
             return Ok(expanded);
         }
-        if !matched_any && (!spec.qualifier.is_empty() || spec.plan_id.is_some()) {
+        if !spec.qualifier.is_empty()
+            && let Some(expanded) = self.expand_lateral_outer_wildcard(graph, spec, input_scope)?
+        {
+            return Ok(expanded);
+        }
+        if !spec.qualifier.is_empty() || spec.plan_id.is_some() {
             return Err(PlanError::UnresolvedColumn {
                 origin: spec.origin,
             });
@@ -159,6 +171,124 @@ impl DesugarPlanRelationRewriter {
             items,
             output_names,
         })
+    }
+
+    fn expand_lateral_outer_wildcard(
+        &self,
+        graph: &mut PlanGraph,
+        spec: WildcardSpec<'_>,
+        input_scope: &ScopeInfo,
+    ) -> PlanResult<Option<ExpandedSelectItems>> {
+        let outer_scope = match self.current_relation {
+            Some(cur_rel) => match self.lateral_outer_relation.get(cur_rel.0 as usize) {
+                Some(Some(outer_rel)) => match self.scopes.get(outer_rel.0 as usize) {
+                    Some(Some(scope)) => Some(scope),
+                    _ => None,
+                },
+                _ => None,
+            },
+            None => None,
+        };
+        match outer_scope {
+            None => Ok(None),
+            Some(outer_scope) => {
+                let mut items = Vec::new();
+                let mut output_names = Vec::new();
+                let mut matched_names = Vec::new();
+                let mut matched_any = false;
+                let mut col_idx = 0usize;
+                while col_idx < outer_scope.columns.len() {
+                    let column = &outer_scope.columns[col_idx];
+                    if column_matches_target(
+                        graph,
+                        column,
+                        spec.qualifier,
+                        spec.plan_id,
+                        self.case_sensitive,
+                    ) {
+                        matched_any = true;
+                        if !column.hidden_metadata {
+                            matched_names.push(column.name);
+                            let excluded = is_column_excluded(
+                                graph,
+                                column.name,
+                                spec.options,
+                                self.case_sensitive,
+                            );
+                            let ilike_ok = match spec.options.ilike_pattern {
+                                Some(ilike) => {
+                                    matches_ilike_pattern(graph, column.name, ilike, spec.origin)?
+                                }
+                                None => true,
+                            };
+                            if !excluded && ilike_ok {
+                                let renamed = find_column_rename(
+                                    graph,
+                                    column.name,
+                                    spec.options,
+                                    self.case_sensitive,
+                                );
+                                let replaced = find_column_replace(
+                                    graph,
+                                    column.name,
+                                    spec.options,
+                                    self.case_sensitive,
+                                );
+                                let (expr, alias_opt, out_name) = match replaced {
+                                    Some(replace_expr) => {
+                                        let desugared = self.desugar_expression(
+                                            graph,
+                                            replace_expr,
+                                            input_scope,
+                                        )?;
+                                        let out = renamed.unwrap_or(column.name);
+                                        (desugared, Some(out), out)
+                                    }
+                                    None => {
+                                        let column_expr = graph.add_expression(Expression::new(
+                                            ExpressionKind::Column(ColumnReference::Unresolved(
+                                                UnresolvedColumn {
+                                                    qualifier: vec![self.outer_index_sentinel],
+                                                    name: column.name,
+                                                    plan_id: Some(col_idx as i64),
+                                                    is_metadata_column: false,
+                                                    resolved_index: None,
+                                                },
+                                            )),
+                                            spec.origin,
+                                        ))?;
+                                        let out = renamed.unwrap_or(column.name);
+                                        (column_expr, renamed, out)
+                                    }
+                                };
+                                items.push(SelectItem::Expression {
+                                    expression: expr,
+                                    alias: alias_opt,
+                                    metadata: None,
+                                });
+                                output_names.push(out_name);
+                            }
+                        }
+                    }
+                    col_idx += 1;
+                }
+                if !matched_any {
+                    Ok(None)
+                } else {
+                    validate_wildcard_except(
+                        graph,
+                        matched_names.as_slice(),
+                        spec.options,
+                        self.case_sensitive,
+                        spec.origin,
+                    )?;
+                    Ok(Some(ExpandedSelectItems {
+                        items,
+                        output_names,
+                    }))
+                }
+            }
+        }
     }
 
     pub(crate) fn expand_regex_item(
@@ -217,17 +347,6 @@ pub(crate) fn is_function_syntax_distinct(function: &Deferred<FunctionId, Functi
     }
 }
 
-pub(crate) fn extract_wildcard_qualifier(
-    graph: &PlanGraph,
-    id: ExpressionId,
-) -> Option<Vec<SymbolId>> {
-    let expr = graph.expression(id)?;
-    match &expr.kind {
-        ExpressionKind::Wildcard { qualifier, .. } => Some(qualifier.clone()),
-        _ => None,
-    }
-}
-
 pub(crate) fn extract_wildcard_with_options(
     graph: &PlanGraph,
     id: ExpressionId,
@@ -238,55 +357,6 @@ pub(crate) fn extract_wildcard_with_options(
             Some((qualifier.clone(), options.clone()))
         }
         _ => None,
-    }
-}
-
-pub(crate) fn expand_count_distinct_star_args(
-    graph: &mut PlanGraph,
-    arguments: Vec<CallArgument>,
-    scope: &ScopeInfo,
-    recovered_start: Option<usize>,
-    case_sensitive: bool,
-    origin: Origin,
-) -> PlanResult<Vec<CallArgument>> {
-    if arguments.len() != 1 {
-        return Ok(arguments);
-    }
-    let Some(qualifier) = extract_wildcard_qualifier(graph, arguments[0].expression) else {
-        return Ok(arguments);
-    };
-    let visible_len = match recovered_start {
-        Some(limit) if limit < scope.columns.len() => limit,
-        _ => scope.columns.len(),
-    };
-    let mut expanded = Vec::new();
-    let mut i = 0usize;
-    while i < visible_len {
-        let column = &scope.columns[i];
-        if !column.hidden_metadata
-            && column_matches_target(graph, column, qualifier.as_slice(), None, case_sensitive)
-        {
-            let column_expr = graph.add_expression(Expression::new(
-                ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
-                    qualifier: Vec::new(),
-                    name: column.name,
-                    plan_id: None,
-                    is_metadata_column: false,
-                    resolved_index: Some(i),
-                })),
-                origin,
-            ))?;
-            expanded.push(CallArgument {
-                name: None,
-                expression: column_expr,
-            });
-        }
-        i += 1;
-    }
-    if expanded.is_empty() {
-        Ok(arguments)
-    } else {
-        Ok(expanded)
     }
 }
 
@@ -358,13 +428,28 @@ fn expand_single_wildcard_call_arg(
     context: WildcardCallContext<'_>,
     expanded: &mut Vec<CallArgument>,
 ) -> PlanResult<()> {
-    if let Some(qualifier) = extract_wildcard_qualifier(graph, argument.expression) {
-        let matched =
-            append_visible_wildcard_call_args(graph, qualifier.as_slice(), context, expanded)?;
+    if let Some((qualifier, options)) = extract_wildcard_with_options(graph, argument.expression) {
+        if argument.name.is_some() {
+            return Err(PlanError::UnsupportedSyntax {
+                origin: context.origin,
+            });
+        }
+        let matched = append_visible_wildcard_call_args(
+            graph,
+            qualifier.as_slice(),
+            options.as_ref(),
+            context,
+            expanded,
+        )?;
         if !matched {
             expanded.push(argument.clone());
         }
     } else if let Some((pattern, plan_id)) = extract_unresolved_regex(graph, argument.expression) {
+        if argument.name.is_some() {
+            return Err(PlanError::UnsupportedSyntax {
+                origin: context.origin,
+            });
+        }
         let matched = append_visible_regex_call_args(graph, pattern, plan_id, context, expanded)?;
         if !matched {
             expanded.push(argument.clone());
@@ -375,7 +460,7 @@ fn expand_single_wildcard_call_arg(
     Ok(())
 }
 
-fn is_empty_wildcard_expr(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+pub(crate) fn is_empty_wildcard_expr(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
     let Some(expr) = graph.expression(expr_id) else {
         return false;
     };
@@ -417,100 +502,229 @@ fn extract_unresolved_regex(
 fn append_visible_wildcard_call_args(
     graph: &mut PlanGraph,
     qualifier: &[SymbolId],
+    options: Option<&WildcardOptions>,
     context: WildcardCallContext<'_>,
     out: &mut Vec<CallArgument>,
 ) -> PlanResult<bool> {
-    let matched_scope = append_visible_scope_wildcard_call_args(graph, qualifier, context, out)?;
+    let matched_scope =
+        append_visible_scope_wildcard_call_args(graph, qualifier, options, context, out)?;
     if matched_scope {
         Ok(true)
     } else {
-        append_visible_struct_wildcard_call_args(graph, qualifier, context, out)
+        append_visible_struct_wildcard_call_args(graph, qualifier, options, context, out)
     }
+}
+
+fn validate_excluded_list(
+    graph: &PlanGraph,
+    matched_names: &[SymbolId],
+    excluded_list: &[SymbolId],
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut err: Option<PlanError> = None;
+    let mut i = 0usize;
+    while err.is_none() && i < excluded_list.len() {
+        let excluded = excluded_list[i];
+        let mut duplicated = false;
+        let mut prev = 0usize;
+        while !duplicated && prev < i {
+            if graph
+                .symbols()
+                .matches(excluded_list[prev], excluded, case_sensitive)
+            {
+                duplicated = true;
+            }
+            prev += 1;
+        }
+        if duplicated {
+            err = Some(PlanError::InvalidProjection { origin });
+        } else {
+            let mut match_count = 0usize;
+            let mut j = 0usize;
+            while j < matched_names.len() {
+                if graph
+                    .symbols()
+                    .matches(matched_names[j], excluded, case_sensitive)
+                {
+                    match_count += 1;
+                }
+                j += 1;
+            }
+            if match_count == 0 {
+                err = Some(PlanError::UnresolvedColumn { origin });
+            } else if match_count > 1 {
+                err = Some(PlanError::AmbiguousColumn { origin });
+            }
+        }
+        i += 1;
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn validate_wildcard_except(
+    graph: &PlanGraph,
+    matched_names: &[SymbolId],
+    options: &WildcardOptions,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<()> {
+    if let Some(columns) = &options.except_columns {
+        validate_excluded_list(
+            graph,
+            matched_names,
+            columns.as_slice(),
+            case_sensitive,
+            origin,
+        )?;
+    }
+    if let Some(columns) = &options.exclude_columns {
+        validate_excluded_list(
+            graph,
+            matched_names,
+            columns.as_slice(),
+            case_sensitive,
+            origin,
+        )?;
+    }
+    Ok(())
 }
 
 fn append_visible_scope_wildcard_call_args(
     graph: &mut PlanGraph,
     qualifier: &[SymbolId],
+    options: Option<&WildcardOptions>,
     context: WildcardCallContext<'_>,
     out: &mut Vec<CallArgument>,
 ) -> PlanResult<bool> {
-    let before = out.len();
+    let mut matched_any = false;
+    let mut matched_names = Vec::new();
     let mut i = 0usize;
     while i < context.visible_len {
         let column = &context.scope.columns[i];
         if !column.hidden_metadata
             && column_matches_target(graph, column, qualifier, None, context.case_sensitive)
         {
-            let column_expr = graph.add_expression(Expression::new(
-                ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
-                    qualifier: Vec::new(),
-                    name: column.name,
-                    plan_id: None,
-                    is_metadata_column: false,
-                    resolved_index: Some(i),
-                })),
-                context.origin,
-            ))?;
-            out.push(CallArgument {
-                name: None,
-                expression: column_expr,
-            });
+            matched_any = true;
+            matched_names.push(column.name);
+            let excluded = match options {
+                Some(opts) => is_column_excluded(graph, column.name, opts, context.case_sensitive),
+                None => false,
+            };
+            let ilike_ok = match options.and_then(|opts| opts.ilike_pattern) {
+                Some(ilike) => matches_ilike_pattern(graph, column.name, ilike, context.origin)?,
+                None => true,
+            };
+            if !excluded && ilike_ok {
+                let column_expr = graph.add_expression(Expression::new(
+                    ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+                        qualifier: Vec::new(),
+                        name: column.name,
+                        plan_id: None,
+                        is_metadata_column: false,
+                        resolved_index: Some(i),
+                    })),
+                    context.origin,
+                ))?;
+                out.push(CallArgument {
+                    name: None,
+                    expression: column_expr,
+                });
+            }
         }
         i += 1;
     }
-    Ok(out.len() > before)
+    if matched_any && let Some(opts) = options {
+        validate_wildcard_except(
+            graph,
+            matched_names.as_slice(),
+            opts,
+            context.case_sensitive,
+            context.origin,
+        )?;
+    }
+    Ok(matched_any)
 }
 
 fn append_visible_struct_wildcard_call_args(
     graph: &mut PlanGraph,
     qualifier: &[SymbolId],
+    options: Option<&WildcardOptions>,
     context: WildcardCallContext<'_>,
     out: &mut Vec<CallArgument>,
 ) -> PlanResult<bool> {
     if qualifier.is_empty() {
-        return Ok(false);
-    }
-    let visible_scope = ScopeInfo {
-        columns: context.scope.columns[..context.visible_len].to_vec(),
-        transparent_parent: None,
-    };
-    let Some(field_names) = find_struct_wildcard_fields(
-        graph,
-        qualifier,
-        None,
-        &visible_scope,
-        context.case_sensitive,
-    ) else {
-        return Ok(false);
-    };
-    let before = out.len();
-    let mut j = 0usize;
-    while j < field_names.len() {
-        let field_name = field_names[j];
-        let expr = desugar_column_expression(
+        Ok(false)
+    } else {
+        let visible_scope = ScopeInfo {
+            columns: context.scope.columns[..context.visible_len].to_vec(),
+            transparent_parent: None,
+        };
+        match find_struct_wildcard_fields(
             graph,
-            &visible_scope,
-            &[],
-            ColumnReference::Unresolved(UnresolvedColumn {
-                qualifier: qualifier.to_vec(),
-                name: field_name,
-                plan_id: None,
-                is_metadata_column: false,
-                resolved_index: None,
-            }),
-            context.case_sensitive,
-            context.recovered_start,
-            false,
+            qualifier,
             None,
-            context.origin,
-        )?;
-        out.push(CallArgument {
-            name: None,
-            expression: expr,
-        });
-        j += 1;
+            &visible_scope,
+            context.case_sensitive,
+        ) {
+            None => Ok(false),
+            Some(field_names) => {
+                if let Some(opts) = options {
+                    validate_wildcard_except(
+                        graph,
+                        field_names.as_slice(),
+                        opts,
+                        context.case_sensitive,
+                        context.origin,
+                    )?;
+                }
+                let mut j = 0usize;
+                while j < field_names.len() {
+                    let field_name = field_names[j];
+                    let excluded = match options {
+                        Some(opts) => {
+                            is_column_excluded(graph, field_name, opts, context.case_sensitive)
+                        }
+                        None => false,
+                    };
+                    let ilike_ok = match options.and_then(|opts| opts.ilike_pattern) {
+                        Some(ilike) => {
+                            matches_ilike_pattern(graph, field_name, ilike, context.origin)?
+                        }
+                        None => true,
+                    };
+                    if !excluded && ilike_ok {
+                        let expr = desugar_column_expression(
+                            graph,
+                            &visible_scope,
+                            &[],
+                            ColumnReference::Unresolved(UnresolvedColumn {
+                                qualifier: qualifier.to_vec(),
+                                name: field_name,
+                                plan_id: None,
+                                is_metadata_column: false,
+                                resolved_index: None,
+                            }),
+                            context.case_sensitive,
+                            context.recovered_start,
+                            false,
+                            None,
+                            context.origin,
+                        )?;
+                        out.push(CallArgument {
+                            name: None,
+                            expression: expr,
+                        });
+                    }
+                    j += 1;
+                }
+                Ok(true)
+            }
+        }
     }
-    Ok(out.len() > before)
 }
 
 fn append_visible_regex_call_args(
@@ -575,43 +789,95 @@ fn try_append_visible_regex_call_arg(
     Ok(true)
 }
 
-fn expand_struct_wildcard(
-    graph: &mut PlanGraph,
-    qualifier: &[SymbolId],
-    plan_id: Option<i64>,
-    input_scope: &ScopeInfo,
-    case_sensitive: bool,
-    origin: Origin,
-) -> PlanResult<Option<ExpandedSelectItems>> {
-    let Some(field_names) =
-        find_struct_wildcard_fields(graph, qualifier, plan_id, input_scope, case_sensitive)
-    else {
-        return Ok(None);
-    };
-    let mut items = Vec::with_capacity(field_names.len());
-    let mut output_names = Vec::with_capacity(field_names.len());
-    for &field_name in &field_names {
-        let column_expr = graph.add_expression(Expression::new(
-            ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
-                qualifier: qualifier.to_vec(),
-                name: field_name,
-                plan_id,
-                is_metadata_column: false,
-                resolved_index: None,
-            })),
-            origin,
-        ))?;
-        items.push(SelectItem::Expression {
-            expression: column_expr,
-            alias: None,
-            metadata: None,
-        });
-        output_names.push(field_name);
+impl DesugarPlanRelationRewriter {
+    fn expand_struct_wildcard(
+        &self,
+        graph: &mut PlanGraph,
+        spec: WildcardSpec<'_>,
+        input_scope: &ScopeInfo,
+    ) -> PlanResult<Option<ExpandedSelectItems>> {
+        match find_struct_wildcard_fields(
+            graph,
+            spec.qualifier,
+            spec.plan_id,
+            input_scope,
+            self.case_sensitive,
+        ) {
+            None => Ok(None),
+            Some(field_names) => {
+                validate_wildcard_except(
+                    graph,
+                    field_names.as_slice(),
+                    spec.options,
+                    self.case_sensitive,
+                    spec.origin,
+                )?;
+                let mut items = Vec::with_capacity(field_names.len());
+                let mut output_names = Vec::with_capacity(field_names.len());
+                let mut idx = 0usize;
+                while idx < field_names.len() {
+                    let field_name = field_names[idx];
+                    let excluded =
+                        is_column_excluded(graph, field_name, spec.options, self.case_sensitive);
+                    let ilike_ok = match spec.options.ilike_pattern {
+                        Some(ilike) => {
+                            matches_ilike_pattern(graph, field_name, ilike, spec.origin)?
+                        }
+                        None => true,
+                    };
+                    if !excluded && ilike_ok {
+                        let renamed = find_column_rename(
+                            graph,
+                            field_name,
+                            spec.options,
+                            self.case_sensitive,
+                        );
+                        let replaced = find_column_replace(
+                            graph,
+                            field_name,
+                            spec.options,
+                            self.case_sensitive,
+                        );
+                        let (expr, alias_opt, out_name) = match replaced {
+                            Some(replace_expr) => {
+                                let desugared =
+                                    self.desugar_expression(graph, replace_expr, input_scope)?;
+                                let out = renamed.unwrap_or(field_name);
+                                (desugared, Some(out), out)
+                            }
+                            None => {
+                                let column_expr = graph.add_expression(Expression::new(
+                                    ExpressionKind::Column(ColumnReference::Unresolved(
+                                        UnresolvedColumn {
+                                            qualifier: spec.qualifier.to_vec(),
+                                            name: field_name,
+                                            plan_id: spec.plan_id,
+                                            is_metadata_column: false,
+                                            resolved_index: None,
+                                        },
+                                    )),
+                                    spec.origin,
+                                ))?;
+                                let out = renamed.unwrap_or(field_name);
+                                (column_expr, renamed, out)
+                            }
+                        };
+                        items.push(SelectItem::Expression {
+                            expression: expr,
+                            alias: alias_opt,
+                            metadata: None,
+                        });
+                        output_names.push(out_name);
+                    }
+                    idx += 1;
+                }
+                Ok(Some(ExpandedSelectItems {
+                    items,
+                    output_names,
+                }))
+            }
+        }
     }
-    Ok(Some(ExpandedSelectItems {
-        items,
-        output_names,
-    }))
 }
 
 fn find_struct_wildcard_fields(

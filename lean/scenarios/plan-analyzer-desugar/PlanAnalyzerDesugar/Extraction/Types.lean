@@ -217,7 +217,7 @@ structure analysis.desugar.partition.ExtractedAggregatePartitionOps where
     sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 99:0-113:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 102:0-118:1 -/
 structure analysis.desugar.DesugarPlanRelationRewriter where
   case_sensitive : Bool
   group_by_aliases : Bool
@@ -229,6 +229,9 @@ structure analysis.desugar.DesugarPlanRelationRewriter where
   preserve_wrappers : alloc.vec.Vec Bool
   has_plan_id_parent : alloc.vec.Vec Bool
   is_leaf_or_alias : alloc.vec.Vec Bool
+  lateral_outer_relation : alloc.vec.Vec (core.option.Option
+    sail_plan_core.graph.id.RelationId)
+  current_relation : core.option.Option sail_plan_core.graph.id.RelationId
   scopes : alloc.vec.Vec (core.option.Option analysis.desugar.scope.ScopeInfo)
   mapped_relations : alloc.vec.Vec (core.option.Option
     sail_plan_core.graph.id.RelationId)
@@ -305,6 +308,13 @@ structure analysis.desugar.wildcard.WildcardCallContext where
   case_sensitive : Bool
   origin : sail_plan_core.graph.origin.Origin
 
+/-- [sail_plan_analyzer::analysis::desugar::wildcard::append_visible_struct_wildcard_call_args::{closure}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/wildcard.rs', lines 693:58-693:83 -/
+@[reducible]
+def analysis.desugar.wildcard.append_visible_struct_wildcard_call_args.closure
+  :=
+Unit
+
 /-- [sail_plan_analyzer::analysis::desugar::recovery::StructFieldMatch]
     Source: 'crates/sail-plan-analyzer/src/analysis/desugar/recovery.rs', lines 38:0-43:1 -/
 @[discriminant isize]
@@ -313,6 +323,13 @@ inductive analysis.desugar.recovery.StructFieldMatch where
 | Missing : analysis.desugar.recovery.StructFieldMatch
 | Unique : analysis.desugar.recovery.StructFieldMatch
 | Ambiguous : analysis.desugar.recovery.StructFieldMatch
+
+/-- [sail_plan_analyzer::analysis::desugar::wildcard::append_visible_scope_wildcard_call_args::{closure}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/wildcard.rs', lines 617:50-617:75 -/
+@[reducible]
+def analysis.desugar.wildcard.append_visible_scope_wildcard_call_args.closure
+  :=
+Unit
 
 /-- [sail_plan_analyzer::analysis::desugar::expression::DesugarPlanExpressionRewriter]
     Source: 'crates/sail-plan-analyzer/src/analysis/desugar/expression.rs', lines 40:0-50:1 -/
@@ -774,7 +791,7 @@ structure analysis.desugar.project.ProjectItemContext where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::maybe_strip_root_hidden_columns::{closure}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 199:58-199:71 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar/mod.rs', lines 235:58-235:71 -/
 @[reducible]
 def analysis.desugar.DesugarPlanRelationRewriter.maybe_strip_root_hidden_columns.closure
   :=

@@ -357,13 +357,11 @@ fn unwrap_ranking_column(graph: &PlanGraph, expr_id: ExpressionId) -> Option<Att
             ExpressionKind::Cast(CastExpression {
                 expression,
                 target_type,
+                is_try,
                 ..
-            }) => {
+            }) if !*is_try => {
                 let target_dt = graph.data_type(*target_type)?;
-                if matches!(
-                    target_dt,
-                    DataType::Int32 | DataType::Int64 | DataType::UInt32 | DataType::UInt64
-                ) {
+                if matches!(target_dt, DataType::Int64 | DataType::UInt64) {
                     current = *expression;
                 } else {
                     return None;

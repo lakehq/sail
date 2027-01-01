@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::common::{Constraints, Statistics};
@@ -13,7 +14,7 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use sail_common_datafusion::input_file::InputFileMetadataSource;
-use sail_common_datafusion::scan::ParquetScanMetadata;
+use sail_common_datafusion::scan::{ParquetRowGroup, ParquetScanMetadata};
 use sail_plan_core::graph::{Deferred, PlanGraph, Scan};
 
 use crate::arrow::{schema_to_arrow, validate_arrow_schema_match};
@@ -200,18 +201,22 @@ fn optimize_parquet_row_group_partitions(
             if !scan.file_source.is::<ParquetSource>() {
                 return Ok(Transformed::no(node));
             }
-            let Some(groups) = repartition_row_groups(scan, min_size) else {
+            let Some(ranges) = repartition_row_groups(scan, min_size) else {
                 return Ok(Transformed::no(node));
             };
-            let new_scan = FileScanConfigBuilder::from(scan.clone())
-                .with_file_groups(groups)
-                .build();
+            let mut new_scan = scan.clone();
+            ranges.replace_file_groups(&mut new_scan.file_groups)?;
             Ok(Transformed::yes(DataSourceExec::from_data_source(new_scan)))
         })
         .data()?)
 }
 
-fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<FileGroup>> {
+struct RowGroupRanges<'a> {
+    count: usize,
+    units: Vec<(u64, &'a PartitionedFile, FileRange)>,
+}
+
+fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<RowGroupRanges<'_>> {
     if scan.file_groups.len() <= 1
         || scan.output_partitioning.is_some()
         || !scan.output_ordering.is_empty()
@@ -220,60 +225,109 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
     {
         return None;
     }
-    let mut units: Vec<(u64, PartitionedFile)> = Vec::new();
-    for file in scan.file_groups.iter().flat_map(FileGroup::iter) {
-        let metadata = file.extensions.get::<ParquetScanMetadata>()?;
-        let file_end = i64::try_from(file.object_meta.size).ok()?;
-        if metadata
-            .row_groups
-            .iter()
-            .any(|group| group.offset < 0 || group.offset >= file_end)
-            || metadata
-                .row_groups
-                .windows(2)
-                .any(|groups| groups[0].offset >= groups[1].offset)
-        {
-            return None;
-        }
-        for (index, group) in metadata.row_groups.iter().enumerate() {
-            if file
-                .range
-                .as_ref()
-                .is_some_and(|range| !range.contains(group.offset))
-            {
-                continue;
-            }
-            let mut unit = file.clone();
-            unit.range = Some(FileRange {
-                start: group.offset,
-                end: metadata
-                    .row_groups
-                    .get(index + 1)
-                    .map_or(file_end, |g| g.offset),
-            });
-            unit.statistics = None;
-            units.push((group.compressed_size.max(1), unit));
-        }
-    }
-    if units.is_empty() {
+    plan_row_group_ranges(&scan.file_groups, min_size)
+}
+
+pub(crate) fn selected_row_groups(
+    file: &PartitionedFile,
+    groups: &[ParquetRowGroup],
+) -> Option<Range<usize>> {
+    let end = i64::try_from(file.object_meta.size).ok()?;
+    if groups.first().is_some_and(|g| g.offset < 0)
+        || groups.last().is_some_and(|g| g.offset >= end)
+        || groups
+            .windows(2)
+            .any(|pair| pair[0].offset >= pair[1].offset)
+    {
         return None;
     }
-    let total_size = units
-        .iter()
-        .try_fold(0u64, |total, (size, _)| total.checked_add(*size))?;
-    let by_size = total_size.div_ceil(min_size.max(1) as u64).max(1);
-    let count = scan
-        .file_groups
-        .len()
-        .min(units.len())
-        .min(usize::try_from(by_size).unwrap_or(usize::MAX));
-    units.sort_by_key(|(size, _)| Reverse(*size));
-    let mut groups = vec![vec![]; count];
-    let mut sizes: BinaryHeap<_> = (0..count).map(|index| Reverse((0u64, index))).collect();
-    for (size, file) in units {
-        let Reverse((used, index)) = sizes.pop()?;
-        groups[index].push(file);
-        sizes.push(Reverse((used.saturating_add(size), index)));
+    let Some(range) = &file.range else {
+        return Some(0..groups.len());
+    };
+    let start = groups.partition_point(|g| g.offset < range.start);
+    let stop = groups.partition_point(|g| g.offset < range.end);
+    (start <= stop).then_some(start..stop)
+}
+
+fn plan_row_group_ranges(files: &[FileGroup], min_size: usize) -> Option<RowGroupRanges<'_>> {
+    let mut inputs = Vec::new();
+    let mut total_size = 0u64;
+    let mut num_groups = 0usize;
+    for file in files.iter().flat_map(FileGroup::iter) {
+        let all = &file.extensions.get::<ParquetScanMetadata>()?.row_groups;
+        let selected = selected_row_groups(file, all)?;
+        let end = all
+            .get(selected.end)
+            .map_or(i64::try_from(file.object_meta.size).ok()?, |g| g.offset);
+        let groups = all.get(selected)?;
+        if groups.is_empty() {
+            continue;
+        }
+        for group in groups {
+            total_size = total_size.checked_add(group.compressed_size.max(1))?;
+        }
+        num_groups = num_groups.checked_add(groups.len())?;
+        inputs.push((file, groups, end));
     }
-    Some(groups.into_iter().map(FileGroup::new).collect())
+    let by_size = total_size.div_ceil(min_size.max(1) as u64);
+    let count = files
+        .len()
+        .min(num_groups)
+        .min(usize::try_from(by_size).unwrap_or(usize::MAX));
+    if count == 0 {
+        return None;
+    }
+
+    let byte_budget = if count == 1 {
+        u64::MAX
+    } else {
+        total_size / count as u64 / 8
+    };
+    let group_cap = num_groups / count;
+    let mut units = Vec::with_capacity(inputs.len());
+    for (file, mut groups, end) in inputs {
+        while let Some(first) = groups.first() {
+            let mut size = first.compressed_size.max(1);
+            let mut len = 1;
+            for group in groups.iter().take(group_cap).skip(1) {
+                let next = size + group.compressed_size.max(1);
+                if next > byte_budget {
+                    break;
+                }
+                size = next;
+                len += 1;
+            }
+            groups = &groups[len..];
+            let range = FileRange {
+                start: first.offset,
+                end: groups.first().map_or(end, |group| group.offset),
+            };
+            units.push((size, file, range));
+        }
+    }
+
+    units.sort_by_key(|(size, ..)| Reverse(*size));
+    Some(RowGroupRanges { count, units })
+}
+
+impl RowGroupRanges<'_> {
+    fn replace_file_groups(self, groups: &mut Vec<FileGroup>) -> datafusion_common::Result<()> {
+        groups.clear();
+        groups.resize(self.count, FileGroup::new(vec![]));
+        let mut sizes: BinaryHeap<_> = (0..self.count)
+            .map(|index| Reverse((0u64, index)))
+            .collect();
+        for (size, file, range) in self.units {
+            let mut unit = file.clone();
+            unit.range = Some(range);
+            unit.statistics = None;
+            let mut smallest = sizes.peek_mut().ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!("missing scan partition")
+            })?;
+            let Reverse((used, index)) = *smallest;
+            groups[index].push(unit);
+            *smallest = Reverse((used + size, index));
+        }
+        Ok(())
+    }
 }

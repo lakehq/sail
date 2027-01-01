@@ -1494,6 +1494,16 @@ fn exact_f64_bits_to_f32_bits(bits: u64) -> Option<u32> {
         let frac32 = (frac64 >> 29) as u32;
         return Some(sign | ((exp32 as u32) << 23) | frac32);
     }
+    // Exact f32 subnormal: exp32 in -22..=0, implicit leading 1 shifts right by (1 - exp32).
+    if (-22..=0).contains(&exp32) {
+        let shift = (30 - exp32) as u32;
+        let full_sig = (1u64 << 52) | frac64;
+        if (full_sig & ((1u64 << shift) - 1)) != 0 {
+            return None;
+        }
+        let frac32 = (full_sig >> shift) as u32;
+        return Some(sign | frac32);
+    }
     None
 }
 

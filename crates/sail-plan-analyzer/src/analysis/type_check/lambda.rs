@@ -359,9 +359,13 @@ fn collect_hof_updates_for_call(
         }
         HigherOrderSignature::ZipWith => {
             if args.len() == 3
-                && let Some(left_element) = extract_list_element_field(graph, args[0].expression)
-                && let Some(right_element) = extract_list_element_field(graph, args[1].expression)
+                && let Some(mut left_element) =
+                    extract_list_element_field(graph, args[0].expression)
+                && let Some(mut right_element) =
+                    extract_list_element_field(graph, args[1].expression)
             {
+                left_element.nullable = true;
+                right_element.nullable = true;
                 updates.push((args[2].expression, vec![left_element, right_element]));
             }
         }

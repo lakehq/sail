@@ -9,6 +9,7 @@ use std::sync::Arc;
 use datafusion::prelude::SessionContext;
 use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_data_source::listing::ListingPhysicalPlanner;
 use sail_plan_backend::registry::{FunctionKernels, ResourceRegistry};
 use sail_plan_core::graph::PlanContext;
 
@@ -38,6 +39,7 @@ pub struct PlanningOperation {
     pub registry: ResourceRegistry,
     pub catalog_state: CatalogLookupState,
     pub sql_frontend: Option<Arc<dyn SqlFrontend>>,
+    pub listing_planner: Arc<ListingPhysicalPlanner>,
     pub(crate) pending_explain_observations: Option<ExplainObservations>,
 }
 
@@ -62,6 +64,7 @@ impl PlanningOperation {
             registry: ResourceRegistry::for_operation(operation_id),
             catalog_state: CatalogLookupState::new(),
             sql_frontend: None,
+            listing_planner: Arc::new(ListingPhysicalPlanner::default()),
             pending_explain_observations: None,
         }
     }
@@ -92,6 +95,7 @@ impl PlanningOperation {
             registry: self.registry.new_child(child_op_id),
             catalog_state: self.catalog_state.clone(),
             sql_frontend: self.sql_frontend.clone(),
+            listing_planner: Arc::clone(&self.listing_planner),
             pending_explain_observations: None,
         }
     }
@@ -120,6 +124,7 @@ impl PlanningOperation {
             registry: self.registry.fork_with_pinned_resources(operation_id),
             catalog_state: self.catalog_state.clone(),
             sql_frontend: self.sql_frontend.clone(),
+            listing_planner: Arc::clone(&self.listing_planner),
             pending_explain_observations: None,
         }
     }
@@ -146,6 +151,7 @@ impl PlanningOperation {
             registry: ResourceRegistry::for_operation(operation_id),
             catalog_state,
             sql_frontend,
+            listing_planner: Arc::new(ListingPhysicalPlanner::default()),
             pending_explain_observations: None,
         }
     }

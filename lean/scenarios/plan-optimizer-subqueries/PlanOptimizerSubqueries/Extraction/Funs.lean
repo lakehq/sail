@@ -1083,7 +1083,7 @@ def logical.rewrite_subqueries.in_subquery.data_type_contains_map
     visited false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::schema_contains_map]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 741:4-748:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 807:4-814:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.schema_contains_map_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1107,7 +1107,7 @@ def logical.rewrite_subqueries.scalar.schema_contains_map_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::schema_contains_map]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 741:4-748:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 807:4-814:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.schema_contains_map_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1120,7 +1120,7 @@ def logical.rewrite_subqueries.scalar.schema_contains_map_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::schema_contains_map]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 739:0-748:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 805:0-814:1 -/
 @[reducible]
 def logical.rewrite_subqueries.scalar.schema_contains_map
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20251,7 +20251,7 @@ def logical.rewrite_subqueries.helpers.stage_input_file_metadata_in_exprs
       ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_call_arg_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1569:4-1582:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1643:4-1656:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.push_reuse_call_arg_pairs_loop.body
   (a : Slice sail_plan_core.graph.expression.CallArgument)
@@ -20286,7 +20286,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_call_arg_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_call_arg_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1569:4-1582:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1643:4-1656:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.push_reuse_call_arg_pairs_loop
   (a : Slice sail_plan_core.graph.expression.CallArgument)
@@ -20305,7 +20305,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_call_arg_pairs_loop
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_call_arg_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1558:0-1582:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1632:0-1656:1 -/
 def logical.rewrite_subqueries.scalar.push_reuse_call_arg_pairs
   (a : Slice sail_plan_core.graph.expression.CallArgument)
   (b : Slice sail_plan_core.graph.expression.CallArgument)
@@ -20324,7 +20324,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_call_arg_pairs
       in_b stack 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::attr_index_in_relation]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1531:4-1538:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1605:4-1612:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.attr_index_in_relation_loop.body
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -20347,7 +20347,7 @@ def logical.rewrite_subqueries.scalar.attr_index_in_relation_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::attr_index_in_relation]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1531:4-1538:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1605:4-1612:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.attr_index_in_relation_loop
   (attr_id : sail_plan_core.graph.id.AttributeId)
@@ -20361,7 +20361,7 @@ def logical.rewrite_subqueries.scalar.attr_index_in_relation_loop
     (attr_id, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::attr_index_in_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1524:0-1538:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1598:0-1612:1 -/
 def logical.rewrite_subqueries.scalar.attr_index_in_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId)
@@ -20379,7 +20379,7 @@ def logical.rewrite_subqueries.scalar.attr_index_in_relation
       Std.Usize residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_starts_with]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1308:4-1315:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1374:4-1381:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.bytes_starts_with_loop.body
   (haystack : Slice Std.U8) («prefix» : Slice Std.U8) (i : Std.Usize) :
@@ -20397,7 +20397,7 @@ def logical.rewrite_subqueries.scalar.bytes_starts_with_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_starts_with]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1308:4-1315:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1374:4-1381:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.bytes_starts_with_loop
   (haystack : Slice Std.U8) («prefix» : Slice Std.U8) (i : Std.Usize) :
@@ -20409,7 +20409,7 @@ def logical.rewrite_subqueries.scalar.bytes_starts_with_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_starts_with]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1303:0-1315:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1369:0-1381:1 -/
 def logical.rewrite_subqueries.scalar.bytes_starts_with
   (haystack : Slice Std.U8) («prefix» : Slice Std.U8) : RustM Bool := do
   let i ← core.slice.Slice.len haystack
@@ -20421,7 +20421,7 @@ def logical.rewrite_subqueries.scalar.bytes_starts_with
       «prefix» 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_leased_udf_primitive]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1355:0-1358:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1421:0-1424:1 -/
 def logical.rewrite_subqueries.scalar.is_leased_udf_primitive
   (prim : Str) : RustM Bool := do
   let bytes ← core.str.Str.as_bytes prim
@@ -20444,7 +20444,7 @@ def logical.rewrite_subqueries.scalar.is_leased_udf_primitive
     logical.rewrite_subqueries.scalar.bytes_starts_with bytes s1
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_prefix_before_leased]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1341:8-1346:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1407:8-1412:9 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.scalar.bytes_prefix_before_leased_loop0_loop0.body
@@ -20470,7 +20470,7 @@ def
   else ok (done matched)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_prefix_before_leased]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1341:8-1346:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1407:8-1412:9 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.bytes_prefix_before_leased_loop0_loop0
   (bytes : Slice Std.U8) (needle : Array Std.U8 8#usize) (pos : Std.Usize)
@@ -20484,7 +20484,7 @@ def logical.rewrite_subqueries.scalar.bytes_prefix_before_leased_loop0_loop0
     (matched, j)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_prefix_before_leased]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1338:4-1353:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1404:4-1419:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.bytes_prefix_before_leased_loop0.body
   (bytes : Slice Std.U8) (needle : Array Std.U8 8#usize) (limit : Std.Usize)
@@ -20508,7 +20508,7 @@ def logical.rewrite_subqueries.scalar.bytes_prefix_before_leased_loop0.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_prefix_before_leased]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1338:4-1353:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1404:4-1419:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.bytes_prefix_before_leased_loop0
   (bytes : Slice Std.U8) (needle : Array Std.U8 8#usize) (limit : Std.Usize)
@@ -20522,7 +20522,7 @@ def logical.rewrite_subqueries.scalar.bytes_prefix_before_leased_loop0
     pos
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_prefix_before_leased]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1331:0-1353:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1397:0-1419:1 -/
 def logical.rewrite_subqueries.scalar.bytes_prefix_before_leased
   (bytes : Slice Std.U8) : RustM (core.option.Option (Slice Std.U8)) := do
   let i ← core.slice.Slice.len bytes
@@ -20543,7 +20543,7 @@ def logical.rewrite_subqueries.scalar.bytes_prefix_before_leased
         ]) limit 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_eq]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1322:4-1329:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1388:4-1395:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.bytes_eq_loop.body
   (a : Slice Std.U8) (b : Slice Std.U8) (i : Std.Usize) :
@@ -20561,7 +20561,7 @@ def logical.rewrite_subqueries.scalar.bytes_eq_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_eq]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1322:4-1329:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1388:4-1395:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.bytes_eq_loop
   (a : Slice Std.U8) (b : Slice Std.U8) (i : Std.Usize) : RustM Bool := do
@@ -20570,7 +20570,7 @@ def logical.rewrite_subqueries.scalar.bytes_eq_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::bytes_eq]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1317:0-1329:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1383:0-1395:1 -/
 def logical.rewrite_subqueries.scalar.bytes_eq
   (a : Slice Std.U8) (b : Slice Std.U8) : RustM Bool := do
   let i ← core.slice.Slice.len a
@@ -20580,7 +20580,7 @@ def logical.rewrite_subqueries.scalar.bytes_eq
   else logical.rewrite_subqueries.scalar.bytes_eq_loop a b 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::functions_share_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1482:0-1517:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1556:0-1591:1 -/
 def logical.rewrite_subqueries.scalar.functions_share_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fn_a : sail_plan_core.graph.id.FunctionId)
@@ -20865,7 +20865,7 @@ def logical.rewrite_subqueries.in_predicate.strip_alias_expr
     visited true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_expr_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1966:0-2081:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2040:0-2155:1 -/
 def logical.rewrite_subqueries.scalar.step_reuse_expr_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a_id : sail_plan_core.graph.id.ExpressionId)
@@ -21181,7 +21181,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_expr_equiv
         ok (false, stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_sort_order_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1951:4-1964:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2025:4-2038:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.push_reuse_sort_order_pairs_loop.body
   (a : Slice sail_plan_core.graph.expression.SortOrderExpression)
@@ -21214,7 +21214,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_sort_order_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_sort_order_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1951:4-1964:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2025:4-2038:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.push_reuse_sort_order_pairs_loop
   (a : Slice sail_plan_core.graph.expression.SortOrderExpression)
@@ -21233,7 +21233,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_sort_order_pairs_loop
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_sort_order_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1940:0-1964:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2014:0-2038:1 -/
 def logical.rewrite_subqueries.scalar.push_reuse_sort_order_pairs
   (a : Slice sail_plan_core.graph.expression.SortOrderExpression)
   (b : Slice sail_plan_core.graph.expression.SortOrderExpression)
@@ -21252,7 +21252,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_sort_order_pairs
       in_b stack 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::join_kind_eq]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1924:0-1938:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1998:0-2012:1 -/
 def logical.rewrite_subqueries.scalar.join_kind_eq
   (a : sail_plan_core.graph.relation.join.JoinKind)
   (b : sail_plan_core.graph.relation.join.JoinKind) :
@@ -21404,7 +21404,7 @@ def logical.rewrite_subqueries.scalar.join_kind_eq
     | sail_plan_core.graph.relation.join.JoinKind.RightMark => ok true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::set_op_kind_eq]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1916:0-1922:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1990:0-1996:1 -/
 def logical.rewrite_subqueries.scalar.set_op_kind_eq
   (a : sail_plan_core.graph.relation.set.SetOpKind)
   (b : sail_plan_core.graph.relation.set.SetOpKind) :
@@ -21428,7 +21428,7 @@ def logical.rewrite_subqueries.scalar.set_op_kind_eq
     | sail_plan_core.graph.relation.set.SetOpKind.Except => ok true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_select_item_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1595:4-1619:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1669:4-1693:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.push_reuse_select_item_pairs_loop.body
   (a : Slice sail_plan_core.graph.expression.SelectItem)
@@ -21472,7 +21472,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_select_item_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_select_item_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1595:4-1619:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1669:4-1693:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.push_reuse_select_item_pairs_loop
   (a : Slice sail_plan_core.graph.expression.SelectItem)
@@ -21491,7 +21491,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_select_item_pairs_loop
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_select_item_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1584:0-1619:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1658:0-1693:1 -/
 def logical.rewrite_subqueries.scalar.push_reuse_select_item_pairs
   (a : Slice sail_plan_core.graph.expression.SelectItem)
   (b : Slice sail_plan_core.graph.expression.SelectItem)
@@ -21510,7 +21510,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_select_item_pairs
       in_a in_b stack 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_expr_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1551:4-1554:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1625:4-1628:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.push_reuse_expr_pairs_loop.body
   (a : Slice sail_plan_core.graph.id.ExpressionId)
@@ -21537,7 +21537,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_expr_pairs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_expr_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1551:4-1554:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1625:4-1628:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.push_reuse_expr_pairs_loop
   (a : Slice sail_plan_core.graph.id.ExpressionId)
@@ -21555,7 +21555,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_expr_pairs_loop
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::push_reuse_expr_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1540:0-1556:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1614:0-1630:1 -/
 def logical.rewrite_subqueries.scalar.push_reuse_expr_pairs
   (a : Slice sail_plan_core.graph.id.ExpressionId)
   (b : Slice sail_plan_core.graph.id.ExpressionId)
@@ -21576,7 +21576,7 @@ def logical.rewrite_subqueries.scalar.push_reuse_expr_pairs
     ok (true, stack1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_rel_equiv]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1895:12-1909:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1969:12-1983:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop0.body
   (ri : sail_plan_core.graph.id.RelationId)
@@ -21615,7 +21615,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop0.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_rel_equiv]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1895:12-1909:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1969:12-1983:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop0
   (stack : alloc.vec.Vec logical.rewrite_subqueries.scalar.ReuseEquivTask)
@@ -21635,7 +21635,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop0
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_rel_equiv]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1862:12-1870:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1936:12-1944:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop1.body
   (ri : sail_plan_core.graph.id.RelationId)
@@ -21668,7 +21668,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop1.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_rel_equiv]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1862:12-1870:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1936:12-1944:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop1
   (stack : alloc.vec.Vec logical.rewrite_subqueries.scalar.ReuseEquivTask)
@@ -21686,7 +21686,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop1
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_rel_equiv]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1815:12-1914:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1889:12-1988:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop2.body
   (i : Std.U32) (i1 : Std.U32)
@@ -21720,7 +21720,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop2.body
   else ok (done (true, stack))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_rel_equiv]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1815:12-1914:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1889:12-1988:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop2
   (i : Std.U32) (i1 : Std.U32)
@@ -21738,7 +21738,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop2
     (stack, r)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_rel_equiv]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1777:12-1785:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1851:12-1859:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop3.body
   (ri : sail_plan_core.graph.id.RelationId)
@@ -21771,7 +21771,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop3.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_rel_equiv]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1777:12-1785:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1851:12-1859:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop3
   (stack : alloc.vec.Vec logical.rewrite_subqueries.scalar.ReuseEquivTask)
@@ -21789,7 +21789,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv_loop3
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::step_reuse_rel_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1621:0-1914:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1695:0-1988:1 -/
 def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : sail_plan_core.graph.id.RelationId)
@@ -23132,7 +23132,7 @@ def logical.rewrite_subqueries.scalar.step_reuse_rel_equiv
           ok (true, stack1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::relations_scalar_reuse_equiv]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2086:4-2102:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2160:4-2176:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.relations_scalar_reuse_equiv_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -23169,7 +23169,7 @@ def logical.rewrite_subqueries.scalar.relations_scalar_reuse_equiv_loop.body
       else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::relations_scalar_reuse_equiv]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2086:4-2102:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2160:4-2176:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.relations_scalar_reuse_equiv_loop
   (stack : alloc.vec.Vec logical.rewrite_subqueries.scalar.ReuseEquivTask)
@@ -23183,7 +23183,7 @@ def logical.rewrite_subqueries.scalar.relations_scalar_reuse_equiv_loop
     (stack, fuel)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::relations_scalar_reuse_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2083:0-2102:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2157:0-2176:1 -/
 def logical.rewrite_subqueries.scalar.relations_scalar_reuse_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : sail_plan_core.graph.id.RelationId)
@@ -23206,7 +23206,7 @@ def logical.rewrite_subqueries.scalar.relations_scalar_reuse_equiv
     graph1 fuel
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::find_reused_uncorrelated_scalar]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2111:4-2120:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2185:4-2194:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.find_reused_uncorrelated_scalar_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -23238,7 +23238,7 @@ def logical.rewrite_subqueries.scalar.find_reused_uncorrelated_scalar_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::find_reused_uncorrelated_scalar]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2111:4-2120:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2185:4-2194:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.find_reused_uncorrelated_scalar_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -23255,7 +23255,7 @@ def logical.rewrite_subqueries.scalar.find_reused_uncorrelated_scalar_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::find_reused_uncorrelated_scalar]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2104:0-2120:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2178:0-2194:1 -/
 @[reducible]
 def logical.rewrite_subqueries.scalar.find_reused_uncorrelated_scalar
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -23728,7 +23728,7 @@ def
         Std.Usize residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_shareable_volatile_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1360:0-1382:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1426:0-1448:1 -/
 def logical.rewrite_subqueries.scalar.is_shareable_volatile_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -23783,7 +23783,7 @@ def logical.rewrite_subqueries.scalar.is_shareable_volatile_call
             core.option.Option.is_some o2
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::expr_is_shareable_for_scalar_reuse]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1388:4-1430:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1454:4-1496:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.scalar.expr_is_shareable_for_scalar_reuse_loop.body
@@ -24112,7 +24112,7 @@ def
   else ok (done ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::expr_is_shareable_for_scalar_reuse]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1388:4-1430:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1454:4-1496:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.expr_is_shareable_for_scalar_reuse_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -24127,7 +24127,7 @@ def logical.rewrite_subqueries.scalar.expr_is_shareable_for_scalar_reuse_loop
     (stack, visited, ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::expr_is_shareable_for_scalar_reuse]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1384:0-1432:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1450:0-1498:1 -/
 def logical.rewrite_subqueries.scalar.expr_is_shareable_for_scalar_reuse
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -24145,7 +24145,7 @@ def logical.rewrite_subqueries.scalar.expr_is_shareable_for_scalar_reuse
     graph1 ret visited true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::all_exprs_shareable_for_scalar_reuse]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1437:4-1442:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1503:4-1508:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse_loop.body
@@ -24172,7 +24172,7 @@ def
   else ok (done ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::all_exprs_shareable_for_scalar_reuse]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1437:4-1442:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1503:4-1508:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -24187,7 +24187,7 @@ def logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse_loop
     (i, ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::all_exprs_shareable_for_scalar_reuse]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1434:0-1444:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1500:0-1510:1 -/
 @[reducible]
 def logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -24198,7 +24198,7 @@ def logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
     graph1 exprs 0#usize true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_shareable_uncorrelated_scalar_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1450:4-1478:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1516:4-1552:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.scalar.is_shareable_uncorrelated_scalar_subquery_loop.body
@@ -24373,26 +24373,759 @@ def
               if b2
               then ok (cont (stack1, visited1, false))
               else
-                let exprs ←
-                  alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
-                let exprs1 ←
-                  sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
-                    rk exprs
-                let s ← alloc.vec.Vec.as_slice exprs1
-                let b3 ←
-                  logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
-                    graph1 s
-                if b3
-                then
-                  let stack2 ←
-                    sail_plan_core.graph.relation.ops.RelationKind.push_inputs
-                      rk stack1
-                  ok (cont (stack2, visited1, ok1))
-                else ok (cont (stack1, visited1, false))
+                match rk with
+                | sail_plan_core.graph.relation.RelationKind.Scan scan =>
+                  match scan.source with
+                  | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+                    let exprs ←
+                      alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                    let exprs1 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                        rk exprs
+                    let s ← alloc.vec.Vec.as_slice exprs1
+                    let b3 ←
+                      logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                        graph1 s
+                    if b3
+                    then
+                      let stack2 ←
+                        sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                          rk stack1
+                      ok (cont (stack2, visited1, ok1))
+                    else ok (cont (stack1, visited1, false))
+                  | sail_plan_core.graph.deferred.Deferred.Ready source_id =>
+                    let pr ←
+                      sail_plan_core.graph.access.PlanGraph.resources graph1
+                    let o2 ←
+                      sail_plan_core.graph.resources.store.PlanResources.source
+                        pr source_id
+                    match o2 with
+                    | core.option.Option.None =>
+                      let exprs ←
+                        alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                      let exprs1 ←
+                        sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                          rk exprs
+                      let s ← alloc.vec.Vec.as_slice exprs1
+                      let b3 ←
+                        logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                          graph1 s
+                      if b3
+                      then
+                        let stack2 ←
+                          sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                            rk stack1
+                        ok (cont (stack2, visited1, ok1))
+                      else ok (cont (stack1, visited1, false))
+                    | core.option.Option.Some source =>
+                      if source.capabilities.is_reusable
+                      then
+                        let exprs ←
+                          alloc.vec.Vec.new
+                            sail_plan_core.graph.id.ExpressionId
+                        let exprs1 ←
+                          sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                            rk exprs
+                        let s ← alloc.vec.Vec.as_slice exprs1
+                        let b3 ←
+                          logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                            graph1 s
+                        if b3
+                        then
+                          let stack2 ←
+                            sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                              rk stack1
+                          ok (cont (stack2, visited1, ok1))
+                        else ok (cont (stack1, visited1, false))
+                      else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Project _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Join _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Window _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _
+                  =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Values _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Range _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.OutputRequirement
+                  _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _
+                  =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.WithParameters _
+                  =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
+                | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+                  let exprs ←
+                    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+                  let exprs1 ←
+                    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+                      rk exprs
+                  let s ← alloc.vec.Vec.as_slice exprs1
+                  let b3 ←
+                    logical.rewrite_subqueries.scalar.all_exprs_shareable_for_scalar_reuse
+                      graph1 s
+                  if b3
+                  then
+                    let stack2 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack1
+                    ok (cont (stack2, visited1, ok1))
+                  else ok (cont (stack1, visited1, false))
   else ok (done ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_shareable_uncorrelated_scalar_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1450:4-1478:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1516:4-1552:5 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.scalar.is_shareable_uncorrelated_scalar_subquery_loop
@@ -24408,7 +25141,7 @@ def
     (stack, visited, ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_shareable_uncorrelated_scalar_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1446:0-1480:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1512:0-1554:1 -/
 def logical.rewrite_subqueries.scalar.is_shareable_uncorrelated_scalar_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId) :
@@ -24426,7 +25159,7 @@ def logical.rewrite_subqueries.scalar.is_shareable_uncorrelated_scalar_subquery
     graph1 ret visited true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::build_raise_more_than_one_row_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2251:0-2299:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2325:0-2373:1 -/
 def logical.rewrite_subqueries.scalar.build_raise_more_than_one_row_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (target_type : sail_plan_core.graph.id.DataTypeId)
@@ -24551,7 +25284,7 @@ def logical.rewrite_subqueries.scalar.build_raise_more_than_one_row_expr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::wrap_correlated_single_row_guard_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2413:0-2468:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2487:0-2542:1 -/
 def logical.rewrite_subqueries.scalar.wrap_correlated_single_row_guard_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (col_expr : sail_plan_core.graph.id.ExpressionId)
@@ -24848,7 +25581,7 @@ def logical.rewrite_subqueries.offset.build_row_number_window_relation
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::build_uncorrelated_single_row_guard]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2388:4-2411:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2462:4-2485:1 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.scalar.build_uncorrelated_single_row_guard_loop.body
@@ -24917,7 +25650,7 @@ def
     ok (done (r, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::build_uncorrelated_single_row_guard]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2388:4-2411:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2462:4-2485:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.build_uncorrelated_single_row_guard_loop
   (ep : sail_plan_core.graph.expression.ExpressionProperties)
@@ -24938,7 +25671,7 @@ def logical.rewrite_subqueries.scalar.build_uncorrelated_single_row_guard_loop
     (graph1, items, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::build_uncorrelated_single_row_guard]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2301:0-2411:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2375:0-2485:1 -/
 def logical.rewrite_subqueries.scalar.build_uncorrelated_single_row_guard
   (graph1 : sail_plan_core.graph.PlanGraph)
   (clean_sub : sail_plan_core.graph.id.RelationId)
@@ -25312,7 +26045,7 @@ def logical.rewrite_subqueries.scalar.build_uncorrelated_single_row_guard
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_resolved_attr_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2153:0-2161:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2227:0-2235:1 -/
 def logical.rewrite_subqueries.scalar.is_resolved_attr_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -25377,7 +26110,7 @@ def logical.rewrite_subqueries.scalar.is_resolved_attr_expr
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::equi_keys_contain_right_attr_at]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2163:0-2176:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2237:0-2250:1 -/
 def logical.rewrite_subqueries.scalar.equi_keys_contain_right_attr_at
   (graph1 : sail_plan_core.graph.PlanGraph)
   (equi_keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -25401,7 +26134,7 @@ def logical.rewrite_subqueries.scalar.equi_keys_contain_right_attr_at
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::equi_keys_contain_right_attr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2178:0-2184:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2252:0-2258:1 -/
 def logical.rewrite_subqueries.scalar.equi_keys_contain_right_attr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (equi_keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -25412,7 +26145,7 @@ def logical.rewrite_subqueries.scalar.equi_keys_contain_right_attr
     equi_keys group_attr 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::equi_keys_cover_group_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2194:4-2199:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2268:4-2273:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.equi_keys_cover_group_attrs_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -25436,7 +26169,7 @@ def logical.rewrite_subqueries.scalar.equi_keys_cover_group_attrs_loop.body
   else ok (done all_covered)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::equi_keys_cover_group_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2194:4-2199:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2268:4-2273:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.equi_keys_cover_group_attrs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -25453,7 +26186,7 @@ def logical.rewrite_subqueries.scalar.equi_keys_cover_group_attrs_loop
     (all_covered, idx)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::equi_keys_cover_group_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2186:0-2201:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2260:0-2275:1 -/
 @[reducible]
 def logical.rewrite_subqueries.scalar.equi_keys_cover_group_attrs
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -25466,7 +26199,7 @@ def logical.rewrite_subqueries.scalar.equi_keys_cover_group_attrs
     attrs group_count equi_keys true 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_single_row_per_equi_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2203:0-2249:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2277:0-2323:1 -/
 def logical.rewrite_subqueries.scalar.is_single_row_per_equi_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
@@ -25564,7 +26297,7 @@ def logical.rewrite_subqueries.scalar.is_single_row_per_equi_keys
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_guaranteed_at_most_one_row]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2122:0-2151:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 2196:0-2225:1 -/
 def logical.rewrite_subqueries.scalar.is_guaranteed_at_most_one_row
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId) (fuel : Std.Usize) :
@@ -25664,7 +26397,7 @@ def logical.rewrite_subqueries.scalar.is_guaranteed_at_most_one_row
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::build_inequality_scalar_final_project]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1111:0-1154:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1177:0-1220:1 -/
 def logical.rewrite_subqueries.scalar.build_inequality_scalar_final_project
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouped : sail_plan_core.graph.id.RelationId)
@@ -25764,7 +26497,7 @@ def logical.rewrite_subqueries.scalar.build_inequality_scalar_final_project
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::build_inequality_scalar_val_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1042:0-1109:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1108:0-1175:1 -/
 def logical.rewrite_subqueries.scalar.build_inequality_scalar_val_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -26163,7 +26896,7 @@ def logical.rewrite_subqueries.scalar.build_inequality_scalar_val_expr
           ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::build_inequality_present_not_null]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 942:0-963:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1008:0-1029:1 -/
 def logical.rewrite_subqueries.scalar.build_inequality_present_not_null
   (graph1 : sail_plan_core.graph.PlanGraph)
   (present_attr : sail_plan_core.graph.data_type.Attribute)
@@ -26211,7 +26944,7 @@ def logical.rewrite_subqueries.scalar.build_inequality_present_not_null
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::append_present_marker_project]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 868:0-913:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 934:0-979:1 -/
 def logical.rewrite_subqueries.scalar.append_present_marker_project
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -26356,7 +27089,7 @@ def logical.rewrite_subqueries.scalar.append_present_marker_project
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::scalar::RefreshExprColumnsFromSchema<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 755:4-776:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 821:4-842:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.scalar.RefreshExprColumnsFromSchema.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -26406,7 +27139,7 @@ def
       ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::scalar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::scalar::RefreshExprColumnsFromSchema<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 754:0-777:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 820:0-843:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.scalar.RefreshExprColumnsFromSchema.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -26417,7 +27150,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::refresh_expr_columns_from_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 779:0-786:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 845:0-852:1 -/
 def logical.rewrite_subqueries.scalar.refresh_expr_columns_from_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -26432,7 +27165,7 @@ def logical.rewrite_subqueries.scalar.refresh_expr_columns_from_schema
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::attach_filter_to_agg_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 788:0-823:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 854:0-889:1 -/
 def logical.rewrite_subqueries.scalar.attach_filter_to_agg_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -26606,7 +27339,7 @@ def logical.rewrite_subqueries.scalar.attach_filter_to_agg_expr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::attach_filter_to_all_agg_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 834:4-844:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 900:4-910:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.attach_filter_to_all_agg_exprs_loop.body
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -26651,7 +27384,7 @@ def logical.rewrite_subqueries.scalar.attach_filter_to_all_agg_exprs_loop.body
   else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::attach_filter_to_all_agg_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 834:4-844:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 900:4-910:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.attach_filter_to_all_agg_exprs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -26674,7 +27407,7 @@ def logical.rewrite_subqueries.scalar.attach_filter_to_all_agg_exprs_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::attach_filter_to_all_agg_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 825:0-844:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 891:0-910:1 -/
 def logical.rewrite_subqueries.scalar.attach_filter_to_all_agg_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -26693,7 +27426,7 @@ def logical.rewrite_subqueries.scalar.attach_filter_to_all_agg_exprs
     ctx.prepared ctx.origin out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::build_inequality_joined_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 965:0-1040:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1031:0-1106:1 -/
 def logical.rewrite_subqueries.scalar.build_inequality_joined_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : logical.rewrite_subqueries.scalar.InequalityJoinedAggInput)
@@ -26851,7 +27584,7 @@ def logical.rewrite_subqueries.scalar.build_inequality_joined_agg
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::build_inequality_outer_with_rid]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 915:0-940:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 981:0-1006:1 -/
 def logical.rewrite_subqueries.scalar.build_inequality_outer_with_rid
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -27014,7 +27747,7 @@ def logical.rewrite_subqueries.lateral.convert_outer_refs_in_schema
   else ok (core.result.Result.Ok root, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::convert_optional_outer_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 846:0-866:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 912:0-932:1 -/
 def logical.rewrite_subqueries.scalar.convert_optional_outer_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_opt : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -27056,7 +27789,7 @@ def logical.rewrite_subqueries.scalar.convert_optional_outer_expr
     else ok (core.result.Result.Ok (true, expr_opt), graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::extract_single_project_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 682:0-690:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 748:0-756:1 -/
 def logical.rewrite_subqueries.scalar.extract_single_project_expr
   (items : Slice sail_plan_core.graph.expression.SelectItem) :
   RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -27075,7 +27808,7 @@ def logical.rewrite_subqueries.scalar.extract_single_project_expr
       ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::skip_subquery_alias_and_sort]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 660:4-678:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 726:4-744:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.skip_subquery_alias_and_sort_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -27112,8 +27845,12 @@ def logical.rewrite_subqueries.scalar.skip_subquery_alias_and_sort_loop.body
         | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
           ok (done cur)
         | sail_plan_core.graph.relation.RelationKind.Sort sort =>
-          let visited1 := index_mut_back true
-          ok (cont (sort.input, visited1))
+          let b1 ← core.option.Option.is_none sort.fetch
+          if b1
+          then
+            let visited1 := index_mut_back true
+            ok (cont (sort.input, visited1))
+          else ok (done cur)
         | sail_plan_core.graph.relation.RelationKind.Limit _ => ok (done cur)
         | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
           ok (done cur)
@@ -27175,7 +27912,7 @@ def logical.rewrite_subqueries.scalar.skip_subquery_alias_and_sort_loop.body
           ok (done cur)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::skip_subquery_alias_and_sort]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 660:4-678:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 726:4-744:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.skip_subquery_alias_and_sort_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -27189,7 +27926,7 @@ def logical.rewrite_subqueries.scalar.skip_subquery_alias_and_sort_loop
     (cur, visited)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::skip_subquery_alias_and_sort]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 657:0-680:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 723:0-746:1 -/
 def logical.rewrite_subqueries.scalar.skip_subquery_alias_and_sort
   (graph1 : sail_plan_core.graph.PlanGraph)
   (start : sail_plan_core.graph.id.RelationId) :
@@ -27205,7 +27942,7 @@ def logical.rewrite_subqueries.scalar.skip_subquery_alias_and_sort
   ok i1
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::unwrap_inequality_scalar_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 692:0-737:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 758:0-803:1 -/
 def logical.rewrite_subqueries.scalar.unwrap_inequality_scalar_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId) :
@@ -28771,7 +29508,7 @@ def logical.rewrite_subqueries.helpers.relation_contains_volatile_expr
     graph1 visited
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::try_rewrite_inequality_scalar_aggregate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 563:0-655:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 629:0-721:1 -/
 def logical.rewrite_subqueries.scalar.try_rewrite_inequality_scalar_aggregate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -29056,7 +29793,7 @@ def logical.rewrite_subqueries.scalar.try_rewrite_inequality_scalar_aggregate
       else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::wrap_zero_on_null_i64]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 499:0-540:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 565:0-606:1 -/
 def logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
   (graph1 : sail_plan_core.graph.PlanGraph)
   (col_expr : sail_plan_core.graph.id.ExpressionId)
@@ -29228,9 +29965,332 @@ def logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
       ok (core.result.Result.Ok col_expr, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_zero_on_empty_count_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 474:4-496:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 505:4-562:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (target_attr : sail_plan_core.graph.id.AttributeId)
+  (cur : sail_plan_core.graph.id.RelationId) (visited : alloc.vec.Vec Bool) :
+  RustM (ControlFlow (sail_plan_core.graph.id.AttributeId ×
+    sail_plan_core.graph.id.RelationId × (alloc.vec.Vec Bool)) Bool)
+  := do
+  let idx ← lift (UScalar.cast .Usize cur)
+  let i ← alloc.vec.Vec.len visited
+  if idx >= i
+  then ok (done false)
+  else
+    let b ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+    if b
+    then ok (done false)
+    else
+      let (_, index_mut_back) ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+      let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 cur
+      match o with
+      | core.option.Option.None => ok (done false)
+      | core.option.Option.Some relation =>
+        match relation.kind with
+        | sail_plan_core.graph.relation.RelationKind.Scan _ => ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Project proj =>
+          match relation.schema with
+          | sail_plan_core.graph.deferred.Deferred.Pending _ => ok (done false)
+          | sail_plan_core.graph.deferred.Deferred.Ready schema =>
+            let o1 ←
+              sail_plan_core.graph.data_type.RelationSchema.find_position
+                schema target_attr
+            match o1 with
+            | core.option.Option.None => ok (done false)
+            | core.option.Option.Some pos =>
+              let s ←
+                alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref proj.items
+              let i1 ← lift (UScalar.cast .Usize pos)
+              let o2 ←
+                core.slice.Slice.get
+                  (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                  sail_plan_core.graph.expression.SelectItem) s i1
+              match o2 with
+              | core.option.Option.None => ok (done false)
+              | core.option.Option.Some si =>
+                match si with
+                | sail_plan_core.graph.expression.SelectItem.Expression
+                  expression _ _ =>
+                  let o3 ←
+                    sail_plan_core.graph.access.PlanGraph.expression graph1
+                      expression
+                  match o3 with
+                  | core.option.Option.None => ok (done false)
+                  | core.option.Option.Some expr =>
+                    match expr.kind with
+                    | sail_plan_core.graph.expression.ExpressionKind.Literal _
+                      =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Column cr
+                      =>
+                      match cr with
+                      |
+                        sail_plan_core.graph.expression.ColumnReference.Unresolved
+                        _ =>
+                        ok (done false)
+                      |
+                        sail_plan_core.graph.expression.ColumnReference.Resolved
+                        inner_attr =>
+                        let visited1 := index_mut_back true
+                        ok (cont (inner_attr, proj.input, visited1))
+                      | sail_plan_core.graph.expression.ColumnReference.Bound _
+                        _ =>
+                        ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                      _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _
+                      =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _
+                      _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.InList _
+                      =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.GetStructField
+                      _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.ExtractValue
+                      _ _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.UpdateFields
+                      _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.FunctionCall
+                      _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Window _
+                      =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Lambda _
+                      =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.LambdaVariable
+                      _ _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.GroupingSet
+                      _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery
+                      _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _
+                      =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.InSubquery
+                      _ _ _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _
+                      _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.TableArgument
+                      _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot
+                      _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias
+                      _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.Between _
+                      =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.SubqueryRef
+                      _ _ _ _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
+                      _ _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.Placeholder
+                      _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
+                      =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
+                      _ =>
+                      ok (done false)
+                    |
+                      sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
+                      _ _ =>
+                      ok (done false)
+                    | sail_plan_core.graph.expression.ExpressionKind.SortOrder
+                      _ =>
+                      ok (done false)
+                | sail_plan_core.graph.expression.SelectItem.Wildcard _ _ _ =>
+                  ok (done false)
+                | sail_plan_core.graph.expression.SelectItem.Regex _ _ =>
+                  ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Join _ => ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Aggregate agg =>
+          let b1 ← core.option.Option.is_some agg.having
+          if b1
+          then ok (done false)
+          else
+            match relation.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done false)
+            | sail_plan_core.graph.deferred.Deferred.Ready schema =>
+              let o1 ←
+                sail_plan_core.graph.data_type.RelationSchema.find_position
+                  schema target_attr
+              match o1 with
+              | core.option.Option.None => ok (done false)
+              | core.option.Option.Some pos =>
+                let pos1 ← lift (UScalar.cast .Usize pos)
+                let i1 ← alloc.vec.Vec.len agg.grouping
+                if pos1 < i1
+                then ok (done false)
+                else
+                  let agg_idx ← pos1 - i1
+                  let i2 ← alloc.vec.Vec.len agg.aggregates
+                  if agg_idx < i2
+                  then
+                    let ei ←
+                      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                        sail_plan_core.graph.id.ExpressionId) agg.aggregates
+                        agg_idx
+                    let b2 ←
+                      logical.rewrite_subqueries.scalar.is_count_aggregate_expr
+                        graph1 ei
+                    ok (done b2)
+                  else ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Window _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Sort _ => ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Limit _ => ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Values _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Range _ => ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Empty _ => ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Tail _ => ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.SubqueryAlias «alias» =>
+          let visited1 := index_mut_back true
+          ok (cont (target_attr, «alias».input, visited1))
+        | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Hint _ => ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+          ok (done false)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_zero_on_empty_count_subquery]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 505:4-562:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (target_attr : sail_plan_core.graph.id.AttributeId)
+  (cur : sail_plan_core.graph.id.RelationId) (visited : alloc.vec.Vec Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (target_attr1, cur1, visited1) =>
+      logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery_loop.body
+      graph1 target_attr1 cur1 visited1)
+    (target_attr, cur, visited)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_zero_on_empty_count_subquery]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 498:0-563:1 -/
+def logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (relation_id : sail_plan_core.graph.id.RelationId)
+  (target_attr : sail_plan_core.graph.id.AttributeId) :
+  RustM Bool
+  := do
+  let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
+  let i ← core.slice.Slice.len s
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
+  logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery_loop graph1
+    target_attr relation_id visited
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::subquery_has_filter_above_aggregate]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 478:4-495:5 -/
+@[rust_loop_body]
+def
+  logical.rewrite_subqueries.scalar.subquery_has_filter_above_aggregate_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (cur : sail_plan_core.graph.id.RelationId) (visited : alloc.vec.Vec Bool) :
   RustM (ControlFlow (sail_plan_core.graph.id.RelationId × (alloc.vec.Vec
@@ -29259,27 +30319,22 @@ def logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery_loop.body
         | sail_plan_core.graph.relation.RelationKind.Project proj =>
           let visited1 := index_mut_back true
           ok (cont (proj.input, visited1))
-        | sail_plan_core.graph.relation.RelationKind.Filter _ =>
-          ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Filter _ => ok (done true)
         | sail_plan_core.graph.relation.RelationKind.Join _ => ok (done false)
         | sail_plan_core.graph.relation.RelationKind.Aggregate agg =>
-          let i1 ← alloc.vec.Vec.len agg.aggregates
-          if i1 = 1#usize
-          then
-            let ei ←
-              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                sail_plan_core.graph.id.ExpressionId) agg.aggregates 0#usize
-            let b1 ←
-              logical.rewrite_subqueries.scalar.is_count_aggregate_expr graph1
-                ei
-            ok (done b1)
-          else ok (done false)
+          let b1 ← core.option.Option.is_some agg.having
+          ok (done b1)
         | sail_plan_core.graph.relation.RelationKind.Window _ =>
           ok (done false)
         | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
           ok (done false)
-        | sail_plan_core.graph.relation.RelationKind.Sort _ => ok (done false)
+        | sail_plan_core.graph.relation.RelationKind.Sort sort =>
+          let b1 ← core.option.Option.is_none sort.fetch
+          if b1
+          then
+            let visited1 := index_mut_back true
+            ok (cont (sort.input, visited1))
+          else ok (done false)
         | sail_plan_core.graph.relation.RelationKind.Limit _ => ok (done false)
         | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
           ok (done false)
@@ -29343,23 +30398,23 @@ def logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery_loop.body
         | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
           ok (done false)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_zero_on_empty_count_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 474:4-496:5 -/
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::subquery_has_filter_above_aggregate]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 478:4-495:5 -/
 @[rust_loop]
-def logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery_loop
+def logical.rewrite_subqueries.scalar.subquery_has_filter_above_aggregate_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (cur : sail_plan_core.graph.id.RelationId) (visited : alloc.vec.Vec Bool) :
   RustM Bool
   := do
   loop
     (fun (cur1, visited1) =>
-      logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery_loop.body
+      logical.rewrite_subqueries.scalar.subquery_has_filter_above_aggregate_loop.body
       graph1 cur1 visited1)
     (cur, visited)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_zero_on_empty_count_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 471:0-497:1 -/
-def logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::subquery_has_filter_above_aggregate]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 475:0-496:1 -/
+def logical.rewrite_subqueries.scalar.subquery_has_filter_above_aggregate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (relation_id : sail_plan_core.graph.id.RelationId) :
   RustM Bool
@@ -29368,8 +30423,8 @@ def logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
   let i ← core.slice.Slice.len s
   let visited ←
     alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
-  logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery_loop graph1
-    relation_id visited
+  logical.rewrite_subqueries.scalar.subquery_has_filter_above_aggregate_loop
+    graph1 relation_id visited
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::offset::build_rn_bound_predicate]:
     Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/offset.rs', lines 521:0-556:1 -/
@@ -34178,7 +35233,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::{sail_plan_optimizer::logical::rewrite_subqueries::scalar::ScalarSubqueryExtractor<'_0>}::rewrite_scalar_subquery_body]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 337:12-340:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 338:12-341:13 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.scalar.ScalarSubqueryExtractor.rewrite_scalar_subquery_body_loop.body
@@ -34201,7 +35256,7 @@ def
   else ok (done part_exprs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::{sail_plan_optimizer::logical::rewrite_subqueries::scalar::ScalarSubqueryExtractor<'_0>}::rewrite_scalar_subquery_body]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 337:12-340:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 338:12-341:13 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.scalar.ScalarSubqueryExtractor.rewrite_scalar_subquery_body_loop
@@ -34217,7 +35272,7 @@ def
     (part_exprs, k)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::{sail_plan_optimizer::logical::rewrite_subqueries::scalar::ScalarSubqueryExtractor<'_0>}::rewrite_scalar_subquery_body]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 218:4-399:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 218:4-403:5 -/
 def
   logical.rewrite_subqueries.scalar.ScalarSubqueryExtractor.rewrite_scalar_subquery_body
   (self : logical.rewrite_subqueries.scalar.ScalarSubqueryExtractor)
@@ -34293,6 +35348,9 @@ def
                     let effective_sub ←
                       logical.rewrite_subqueries.offset.effective_subquery_after_top_sort
                         subquery top
+                    let has_filter_above_agg ←
+                      logical.rewrite_subqueries.scalar.subquery_has_filter_above_aggregate
+                        graph4 effective_sub
                     let (r5, graph5) ←
                       logical.rewrite_subqueries.scalar.try_rewrite_inequality_scalar_aggregate
                         graph4 self.current left_schema effective_sub
@@ -34447,25 +35505,31 @@ def
                                             { self with current := val9 },
                                             graph9)
                                         else
-                                          let b3 ←
-                                            logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                              graph9 clean_sub
-                                          if b3
+                                          if has_filter_above_agg
                                           then
-                                            let (r11, graph10) ←
-                                              logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                graph9 val10
-                                                first_attr.field.name
-                                                first_attr.field.data_type
-                                                self.boolean_type orig_nullable
-                                                expr_ctx.origin
-                                            ok (r11,
-                                              { self with current := val9 },
-                                              graph10)
-                                          else
                                             ok (core.result.Result.Ok val10,
                                               { self with current := val9 },
                                               graph9)
+                                          else
+                                            let b3 ←
+                                              logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                graph9 clean_sub first_attr.id
+                                            if b3
+                                            then
+                                              let (r11, graph10) ←
+                                                logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                  graph9 val10
+                                                  first_attr.field.name
+                                                  first_attr.field.data_type
+                                                  self.boolean_type
+                                                  orig_nullable expr_ctx.origin
+                                              ok (r11,
+                                                { self with current := val9 },
+                                                graph10)
+                                            else
+                                              ok (core.result.Result.Ok val10,
+                                                { self with current := val9 },
+                                                graph9)
                                       | core.ops.control_flow.ControlFlow.Break
                                         residual =>
                                         let r11 ←
@@ -34598,26 +35662,8 @@ def
                                                   { self with current := val10
                                                   }, graph10)
                                               else
-                                                let b5 ←
-                                                  logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                                    graph10 clean_sub
-                                                if b5
+                                                if has_filter_above_agg
                                                 then
-                                                  let (r12, graph11) ←
-                                                    logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                      graph10 val11
-                                                      first_attr.field.name
-                                                      first_attr.field.data_type
-                                                      self.boolean_type
-                                                      orig_nullable
-                                                      expr_ctx.origin
-                                                  ok (r12,
-                                                    {
-                                                      self
-                                                        with
-                                                        current := val10
-                                                    }, graph11)
-                                                else
                                                   ok (core.result.Result.Ok
                                                     val11,
                                                     {
@@ -34625,6 +35671,35 @@ def
                                                         with
                                                         current := val10
                                                     }, graph10)
+                                                else
+                                                  let b5 ←
+                                                    logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                      graph10 clean_sub
+                                                      first_attr.id
+                                                  if b5
+                                                  then
+                                                    let (r12, graph11) ←
+                                                      logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                        graph10 val11
+                                                        first_attr.field.name
+                                                        first_attr.field.data_type
+                                                        self.boolean_type
+                                                        orig_nullable
+                                                        expr_ctx.origin
+                                                    ok (r12,
+                                                      {
+                                                        self
+                                                          with
+                                                          current := val10
+                                                      }, graph11)
+                                                  else
+                                                    ok (core.result.Result.Ok
+                                                      val11,
+                                                      {
+                                                        self
+                                                          with
+                                                          current := val10
+                                                      }, graph10)
                                             |
                                               core.ops.control_flow.ControlFlow.Break
                                               residual =>
@@ -34775,26 +35850,8 @@ def
                                                   { self with current := val10
                                                   }, graph10)
                                               else
-                                                let b5 ←
-                                                  logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                                    graph10 clean_sub
-                                                if b5
+                                                if has_filter_above_agg
                                                 then
-                                                  let (r12, graph11) ←
-                                                    logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                      graph10 val11
-                                                      first_attr.field.name
-                                                      first_attr.field.data_type
-                                                      self.boolean_type
-                                                      orig_nullable
-                                                      expr_ctx.origin
-                                                  ok (r12,
-                                                    {
-                                                      self
-                                                        with
-                                                        current := val10
-                                                    }, graph11)
-                                                else
                                                   ok (core.result.Result.Ok
                                                     val11,
                                                     {
@@ -34802,6 +35859,35 @@ def
                                                         with
                                                         current := val10
                                                     }, graph10)
+                                                else
+                                                  let b5 ←
+                                                    logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                      graph10 clean_sub
+                                                      first_attr.id
+                                                  if b5
+                                                  then
+                                                    let (r12, graph11) ←
+                                                      logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                        graph10 val11
+                                                        first_attr.field.name
+                                                        first_attr.field.data_type
+                                                        self.boolean_type
+                                                        orig_nullable
+                                                        expr_ctx.origin
+                                                    ok (r12,
+                                                      {
+                                                        self
+                                                          with
+                                                          current := val10
+                                                      }, graph11)
+                                                  else
+                                                    ok (core.result.Result.Ok
+                                                      val11,
+                                                      {
+                                                        self
+                                                          with
+                                                          current := val10
+                                                      }, graph10)
                                             |
                                               core.ops.control_flow.ControlFlow.Break
                                               residual =>
@@ -34951,27 +36037,41 @@ def
                                                 { self with current := val10 },
                                                 graph10)
                                             else
-                                              let b4 ←
-                                                logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                                  graph10 clean_sub
-                                              if b4
+                                              if has_filter_above_agg
                                               then
-                                                let (r12, graph11) ←
-                                                  logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                    graph10 val11
-                                                    first_attr.field.name
-                                                    first_attr.field.data_type
-                                                    self.boolean_type
-                                                    orig_nullable
-                                                    expr_ctx.origin
-                                                ok (r12,
-                                                  { self with current := val10
-                                                  }, graph11)
-                                              else
                                                 ok (core.result.Result.Ok
                                                   val11,
                                                   { self with current := val10
                                                   }, graph10)
+                                              else
+                                                let b4 ←
+                                                  logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                    graph10 clean_sub
+                                                    first_attr.id
+                                                if b4
+                                                then
+                                                  let (r12, graph11) ←
+                                                    logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                      graph10 val11
+                                                      first_attr.field.name
+                                                      first_attr.field.data_type
+                                                      self.boolean_type
+                                                      orig_nullable
+                                                      expr_ctx.origin
+                                                  ok (r12,
+                                                    {
+                                                      self
+                                                        with
+                                                        current := val10
+                                                    }, graph11)
+                                                else
+                                                  ok (core.result.Result.Ok
+                                                    val11,
+                                                    {
+                                                      self
+                                                        with
+                                                        current := val10
+                                                    }, graph10)
                                           |
                                             core.ops.control_flow.ControlFlow.Break
                                             residual =>
@@ -35094,25 +36194,31 @@ def
                                             { self with current := val9 },
                                             graph9)
                                         else
-                                          let b3 ←
-                                            logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                              graph9 clean_sub
-                                          if b3
+                                          if has_filter_above_agg
                                           then
-                                            let (r11, graph10) ←
-                                              logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                graph9 val10
-                                                first_attr.field.name
-                                                first_attr.field.data_type
-                                                self.boolean_type orig_nullable
-                                                expr_ctx.origin
-                                            ok (r11,
-                                              { self with current := val9 },
-                                              graph10)
-                                          else
                                             ok (core.result.Result.Ok val10,
                                               { self with current := val9 },
                                               graph9)
+                                          else
+                                            let b3 ←
+                                              logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                graph9 clean_sub first_attr.id
+                                            if b3
+                                            then
+                                              let (r11, graph10) ←
+                                                logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                  graph9 val10
+                                                  first_attr.field.name
+                                                  first_attr.field.data_type
+                                                  self.boolean_type
+                                                  orig_nullable expr_ctx.origin
+                                              ok (r11,
+                                                { self with current := val9 },
+                                                graph10)
+                                            else
+                                              ok (core.result.Result.Ok val10,
+                                                { self with current := val9 },
+                                                graph9)
                                       | core.ops.control_flow.ControlFlow.Break
                                         residual =>
                                         let r11 ←
@@ -35225,25 +36331,34 @@ def
                                               { self with current := val9 },
                                               graph9)
                                           else
-                                            let b4 ←
-                                              logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                                graph9 clean_sub
-                                            if b4
+                                            if has_filter_above_agg
                                             then
-                                              let (r11, graph10) ←
-                                                logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                  graph9 val10
-                                                  first_attr.field.name
-                                                  first_attr.field.data_type
-                                                  self.boolean_type
-                                                  orig_nullable expr_ctx.origin
-                                              ok (r11,
-                                                { self with current := val9 },
-                                                graph10)
-                                            else
                                               ok (core.result.Result.Ok val10,
                                                 { self with current := val9 },
                                                 graph9)
+                                            else
+                                              let b4 ←
+                                                logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                  graph9 clean_sub
+                                                  first_attr.id
+                                              if b4
+                                              then
+                                                let (r11, graph10) ←
+                                                  logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                    graph9 val10
+                                                    first_attr.field.name
+                                                    first_attr.field.data_type
+                                                    self.boolean_type
+                                                    orig_nullable
+                                                    expr_ctx.origin
+                                                ok (r11,
+                                                  { self with current := val9 },
+                                                  graph10)
+                                              else
+                                                ok (core.result.Result.Ok
+                                                  val10,
+                                                  { self with current := val9 },
+                                                  graph9)
                                         |
                                           core.ops.control_flow.ControlFlow.Break
                                           residual =>
@@ -35354,27 +36469,35 @@ def
                                                 { self with current := val9 },
                                                 graph9)
                                             else
-                                              let b4 ←
-                                                logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                                  graph9 clean_sub
-                                              if b4
+                                              if has_filter_above_agg
                                               then
-                                                let (r11, graph10) ←
-                                                  logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                    graph9 val10
-                                                    first_attr.field.name
-                                                    first_attr.field.data_type
-                                                    self.boolean_type
-                                                    orig_nullable
-                                                    expr_ctx.origin
-                                                ok (r11,
-                                                  { self with current := val9 },
-                                                  graph10)
-                                              else
                                                 ok (core.result.Result.Ok
                                                   val10,
                                                   { self with current := val9 },
                                                   graph9)
+                                              else
+                                                let b4 ←
+                                                  logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                    graph9 clean_sub
+                                                    first_attr.id
+                                                if b4
+                                                then
+                                                  let (r11, graph10) ←
+                                                    logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                      graph9 val10
+                                                      first_attr.field.name
+                                                      first_attr.field.data_type
+                                                      self.boolean_type
+                                                      orig_nullable
+                                                      expr_ctx.origin
+                                                  ok (r11,
+                                                    { self with current := val9
+                                                    }, graph10)
+                                                else
+                                                  ok (core.result.Result.Ok
+                                                    val10,
+                                                    { self with current := val9
+                                                    }, graph9)
                                           |
                                             core.ops.control_flow.ControlFlow.Break
                                             residual =>
@@ -35568,28 +36691,9 @@ def
                                                                   val11
                                                             }, graph11)
                                                         else
-                                                          let b7 ←
-                                                            logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                                              graph11 clean_sub
-                                                          if b7
+                                                          if
+                                                            has_filter_above_agg
                                                           then
-                                                            let (r14, graph12)
-                                                              ←
-                                                              logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                                graph11 val13
-                                                                first_attr.field.name
-                                                                first_attr.field.data_type
-                                                                self.boolean_type
-                                                                orig_nullable
-                                                                expr_ctx.origin
-                                                            ok (r14,
-                                                              {
-                                                                self
-                                                                  with
-                                                                  current :=
-                                                                    val11
-                                                              }, graph12)
-                                                          else
                                                             ok
                                                               (core.result.Result.Ok
                                                               val13,
@@ -35599,6 +36703,40 @@ def
                                                                   current :=
                                                                     val11
                                                               }, graph11)
+                                                          else
+                                                            let b7 ←
+                                                              logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                                graph11
+                                                                clean_sub
+                                                                first_attr.id
+                                                            if b7
+                                                            then
+                                                              let (r14,
+                                                                graph12) ←
+                                                                logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                                  graph11 val13
+                                                                  first_attr.field.name
+                                                                  first_attr.field.data_type
+                                                                  self.boolean_type
+                                                                  orig_nullable
+                                                                  expr_ctx.origin
+                                                              ok (r14,
+                                                                {
+                                                                  self
+                                                                    with
+                                                                    current :=
+                                                                    val11
+                                                                }, graph12)
+                                                            else
+                                                              ok
+                                                                (core.result.Result.Ok
+                                                                val13,
+                                                                {
+                                                                  self
+                                                                    with
+                                                                    current :=
+                                                                    val11
+                                                                }, graph11)
                                                       |
                                                         core.ops.control_flow.ControlFlow.Break
                                                         residual =>
@@ -35752,26 +36890,8 @@ def
                                                           current := val9
                                                       }, graph9)
                                                   else
-                                                    let b7 ←
-                                                      logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                                        graph9 clean_sub
-                                                    if b7
+                                                    if has_filter_above_agg
                                                     then
-                                                      let (r11, graph10) ←
-                                                        logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                          graph9 val10
-                                                          first_attr.field.name
-                                                          first_attr.field.data_type
-                                                          self.boolean_type
-                                                          orig_nullable
-                                                          expr_ctx.origin
-                                                      ok (r11,
-                                                        {
-                                                          self
-                                                            with
-                                                            current := val9
-                                                        }, graph10)
-                                                    else
                                                       ok (core.result.Result.Ok
                                                         val10,
                                                         {
@@ -35779,6 +36899,36 @@ def
                                                             with
                                                             current := val9
                                                         }, graph9)
+                                                    else
+                                                      let b7 ←
+                                                        logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                          graph9 clean_sub
+                                                          first_attr.id
+                                                      if b7
+                                                      then
+                                                        let (r11, graph10) ←
+                                                          logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                            graph9 val10
+                                                            first_attr.field.name
+                                                            first_attr.field.data_type
+                                                            self.boolean_type
+                                                            orig_nullable
+                                                            expr_ctx.origin
+                                                        ok (r11,
+                                                          {
+                                                            self
+                                                              with
+                                                              current := val9
+                                                          }, graph10)
+                                                      else
+                                                        ok
+                                                          (core.result.Result.Ok
+                                                          val10,
+                                                          {
+                                                            self
+                                                              with
+                                                              current := val9
+                                                          }, graph9)
                                                 |
                                                   core.ops.control_flow.ControlFlow.Break
                                                   residual =>
@@ -35890,26 +37040,8 @@ def
                                                     { self with current := val9
                                                     }, graph9)
                                                 else
-                                                  let b6 ←
-                                                    logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                                      graph9 clean_sub
-                                                  if b6
+                                                  if has_filter_above_agg
                                                   then
-                                                    let (r11, graph10) ←
-                                                      logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                        graph9 val10
-                                                        first_attr.field.name
-                                                        first_attr.field.data_type
-                                                        self.boolean_type
-                                                        orig_nullable
-                                                        expr_ctx.origin
-                                                    ok (r11,
-                                                      {
-                                                        self
-                                                          with
-                                                          current := val9
-                                                      }, graph10)
-                                                  else
                                                     ok (core.result.Result.Ok
                                                       val10,
                                                       {
@@ -35917,6 +37049,35 @@ def
                                                           with
                                                           current := val9
                                                       }, graph9)
+                                                  else
+                                                    let b6 ←
+                                                      logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                        graph9 clean_sub
+                                                        first_attr.id
+                                                    if b6
+                                                    then
+                                                      let (r11, graph10) ←
+                                                        logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                          graph9 val10
+                                                          first_attr.field.name
+                                                          first_attr.field.data_type
+                                                          self.boolean_type
+                                                          orig_nullable
+                                                          expr_ctx.origin
+                                                      ok (r11,
+                                                        {
+                                                          self
+                                                            with
+                                                            current := val9
+                                                        }, graph10)
+                                                    else
+                                                      ok (core.result.Result.Ok
+                                                        val10,
+                                                        {
+                                                          self
+                                                            with
+                                                            current := val9
+                                                        }, graph9)
                                               |
                                                 core.ops.control_flow.ControlFlow.Break
                                                 residual =>
@@ -36027,27 +37188,41 @@ def
                                                   { self with current := val9 },
                                                   graph9)
                                               else
-                                                let b5 ←
-                                                  logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
-                                                    graph9 clean_sub
-                                                if b5
+                                                if has_filter_above_agg
                                                 then
-                                                  let (r11, graph10) ←
-                                                    logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
-                                                      graph9 val10
-                                                      first_attr.field.name
-                                                      first_attr.field.data_type
-                                                      self.boolean_type
-                                                      orig_nullable
-                                                      expr_ctx.origin
-                                                  ok (r11,
-                                                    { self with current := val9
-                                                    }, graph10)
-                                                else
                                                   ok (core.result.Result.Ok
                                                     val10,
                                                     { self with current := val9
                                                     }, graph9)
+                                                else
+                                                  let b5 ←
+                                                    logical.rewrite_subqueries.scalar.is_zero_on_empty_count_subquery
+                                                      graph9 clean_sub
+                                                      first_attr.id
+                                                  if b5
+                                                  then
+                                                    let (r11, graph10) ←
+                                                      logical.rewrite_subqueries.scalar.wrap_zero_on_null_i64
+                                                        graph9 val10
+                                                        first_attr.field.name
+                                                        first_attr.field.data_type
+                                                        self.boolean_type
+                                                        orig_nullable
+                                                        expr_ctx.origin
+                                                    ok (r11,
+                                                      {
+                                                        self
+                                                          with
+                                                          current := val9
+                                                      }, graph10)
+                                                  else
+                                                    ok (core.result.Result.Ok
+                                                      val10,
+                                                      {
+                                                        self
+                                                          with
+                                                          current := val9
+                                                      }, graph9)
                                             |
                                               core.ops.control_flow.ControlFlow.Break
                                               residual =>
@@ -40482,7 +41657,7 @@ def logical.rewrite_subqueries.helpers.remap_subquery_relation
     | core.option.Option.Some remapped => ok remapped
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::scalar::ScalarSubqueryExtractor<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 403:4-468:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 407:4-472:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.scalar.ScalarSubqueryExtractor.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -40641,7 +41816,7 @@ def
         ok (r1, self1, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::scalar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::scalar::ScalarSubqueryExtractor<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 402:0-469:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 406:0-473:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.scalar.ScalarSubqueryExtractor.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -51080,7 +52255,7 @@ def logical.rewrite_subqueries.scalar.rewrite_expr_list_subqueries
     ctx.origin out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::is_seeded_rand_primitive]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1184:0-1195:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1250:0-1261:1 -/
 def logical.rewrite_subqueries.scalar.is_seeded_rand_primitive
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fn_id : sail_plan_core.graph.id.FunctionId) :
@@ -51107,7 +52282,7 @@ def logical.rewrite_subqueries.scalar.is_seeded_rand_primitive
           "spark.scalar.random")
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::extract_constant_int64_seed]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1158:4-1182:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1224:4-1248:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.scalar.extract_constant_int64_seed_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -51281,7 +52456,7 @@ def logical.rewrite_subqueries.scalar.extract_constant_int64_seed_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::extract_constant_int64_seed]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1158:4-1182:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1224:4-1248:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.scalar.extract_constant_int64_seed_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -51295,7 +52470,7 @@ def logical.rewrite_subqueries.scalar.extract_constant_int64_seed_loop
     (expr_id, depth)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::extract_constant_int64_seed]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1156:0-1182:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1222:0-1248:1 -/
 @[reducible]
 def logical.rewrite_subqueries.scalar.extract_constant_int64_seed
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -51306,7 +52481,7 @@ def logical.rewrite_subqueries.scalar.extract_constant_int64_seed
     expr_id 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::match_seeded_rand_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1197:0-1222:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1263:0-1288:1 -/
 def logical.rewrite_subqueries.scalar.match_seeded_rand_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -51435,7 +52610,7 @@ def logical.rewrite_subqueries.scalar.match_seeded_rand_call
       sail_plan_core.graph.origin.Origin) residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::stage_seeded_rand_item]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1224:0-1286:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1290:0-1352:1 -/
 def logical.rewrite_subqueries.scalar.stage_seeded_rand_item
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current : sail_plan_core.graph.id.RelationId)
@@ -51579,7 +52754,7 @@ def logical.rewrite_subqueries.scalar.stage_seeded_rand_item
     ok (core.result.Result.Ok (current, item), graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::stage_unconditional_seeded_randoms_in_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1295:4-1301:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1361:4-1367:1 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.scalar.stage_unconditional_seeded_randoms_in_items_loop.body
@@ -51621,7 +52796,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::stage_unconditional_seeded_randoms_in_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1295:4-1301:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1361:4-1367:1 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.scalar.stage_unconditional_seeded_randoms_in_items_loop
@@ -51642,7 +52817,7 @@ def
     (iter, graph1, current, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::stage_unconditional_seeded_randoms_in_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1288:0-1301:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1354:0-1367:1 -/
 def
   logical.rewrite_subqueries.scalar.stage_unconditional_seeded_randoms_in_items
   (graph1 : sail_plan_core.graph.PlanGraph)

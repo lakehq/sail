@@ -32,7 +32,7 @@ noncomputable section
 namespace sail_plan_analyzer
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::binary_op_display]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1454:0-1480:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1475:0-1501:1 -/
 def analysis.resolve_columns.display.binary_op_display
   (operator : sail_plan_core.graph.expression.BinaryOperator) : RustM Str := do
   match operator with
@@ -91,7 +91,7 @@ def analysis.resolve_columns.display.decimal_digit_str
   | _ => ok (toStr "9")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_u64_decimal]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1443:4-1446:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1464:4-1467:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_u64_decimal_loop0.body
   (value : Std.U64) (digits : alloc.vec.Vec Std.Usize) :
@@ -108,7 +108,7 @@ def analysis.resolve_columns.display.push_u64_decimal_loop0.body
   else ok (done digits)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_u64_decimal]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1443:4-1446:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1464:4-1467:5 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_u64_decimal_loop0
   (value : Std.U64) (digits : alloc.vec.Vec Std.Usize) :
@@ -121,7 +121,7 @@ def analysis.resolve_columns.display.push_u64_decimal_loop0
     (value, digits)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_u64_decimal]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1448:4-1451:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1469:4-1472:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_u64_decimal_loop1.body
   (digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -140,7 +140,7 @@ def analysis.resolve_columns.display.push_u64_decimal_loop1.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_u64_decimal]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1448:4-1451:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1469:4-1472:5 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_u64_decimal_loop1
   (target : alloc.string.String) (digits : alloc.vec.Vec Std.Usize)
@@ -154,7 +154,7 @@ def analysis.resolve_columns.display.push_u64_decimal_loop1
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_u64_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1437:0-1452:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1458:0-1473:1 -/
 def analysis.resolve_columns.display.push_u64_decimal
   (target : alloc.string.String) (value : Std.U64) :
   RustM alloc.string.String
@@ -169,7 +169,7 @@ def analysis.resolve_columns.display.push_u64_decimal
     analysis.resolve_columns.display.push_u64_decimal_loop1 target digits1 i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_i64_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1426:0-1434:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1447:0-1455:1 -/
 def analysis.resolve_columns.display.push_i64_decimal
   (target : alloc.string.String) (value : Std.I64) :
   RustM alloc.string.String
@@ -184,7 +184,7 @@ def analysis.resolve_columns.display.push_i64_decimal
     analysis.resolve_columns.display.push_u64_decimal target i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_f64_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1423:0-1423:56 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1444:0-1444:56 -/
 def analysis.resolve_columns.display.push_f64_literal
   (_target : alloc.string.String) (_bits : Std.U64) :
   RustM alloc.string.String
@@ -192,7 +192,7 @@ def analysis.resolve_columns.display.push_f64_literal
   ok _target
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_f32_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1415:0-1415:56 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1436:0-1436:56 -/
 def analysis.resolve_columns.display.push_f32_literal
   (_target : alloc.string.String) (_bits : Std.U32) :
   RustM alloc.string.String
@@ -200,7 +200,7 @@ def analysis.resolve_columns.display.push_f32_literal
   ok _target
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::hex_nibble_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1326:0-1345:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1347:0-1366:1 -/
 def analysis.resolve_columns.display.hex_nibble_str
   (n : Std.U8) : RustM Str := do
   let i ← lift (n &&& 15#u8)
@@ -223,7 +223,7 @@ def analysis.resolve_columns.display.hex_nibble_str
   | _ => ok (toStr "F")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_binary_literal]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1351:4-1356:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1372:4-1377:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_binary_literal_loop.body
   (bytes : Slice Std.U8) (target : alloc.string.String) (i : Std.Usize) :
@@ -244,7 +244,7 @@ def analysis.resolve_columns.display.push_binary_literal_loop.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_binary_literal]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1351:4-1356:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1372:4-1377:5 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_binary_literal_loop
   (target : alloc.string.String) (bytes : Slice Std.U8) (i : Std.Usize) :
@@ -257,7 +257,7 @@ def analysis.resolve_columns.display.push_binary_literal_loop
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_binary_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1348:0-1358:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1369:0-1379:1 -/
 def analysis.resolve_columns.display.push_binary_literal
   (target : alloc.string.String) (bytes : Slice Std.U8) :
   RustM alloc.string.String
@@ -269,7 +269,7 @@ def analysis.resolve_columns.display.push_binary_literal
   alloc.string.String.push_str target2 (toStr "\'")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1295:8-1298:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1316:8-1319:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_decimal128_literal_loop0.body
   (rev_digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -289,7 +289,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop0.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1295:8-1298:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1316:8-1319:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_decimal128_literal_loop0
   (target : alloc.string.String) (rev_digits : alloc.vec.Vec Std.Usize)
@@ -303,7 +303,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop0
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1303:8-1310:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1324:8-1331:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_decimal128_literal_loop1.body
   (rev_digits : alloc.vec.Vec Std.Usize) (int_len : Std.Usize)
@@ -329,7 +329,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop1.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1303:8-1310:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1324:8-1331:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_decimal128_literal_loop1
   (target : alloc.string.String) (rev_digits : alloc.vec.Vec Std.Usize)
@@ -343,7 +343,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop1
     (target, i, count)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1314:8-1317:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1335:8-1338:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_decimal128_literal_loop2.body
   (target : alloc.string.String) (zeros : Std.Usize) :
@@ -357,7 +357,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop2.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1314:8-1317:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1335:8-1338:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_decimal128_literal_loop2
   (target : alloc.string.String) (zeros : Std.Usize) :
@@ -370,7 +370,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop2
     (target, zeros)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop body 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1319:8-1322:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1340:8-1343:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_decimal128_literal_loop3.body
   (rev_digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -390,7 +390,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop3.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1319:8-1322:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1340:8-1343:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_decimal128_literal_loop3
   (target : alloc.string.String) (rev_digits : alloc.vec.Vec Std.Usize)
@@ -404,7 +404,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop3
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop body 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1284:8-1287:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1305:8-1308:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_decimal128_literal_loop4.body
   (mag : Std.U128) (rev_digits : alloc.vec.Vec Std.Usize) :
@@ -421,7 +421,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop4.body
   else ok (done rev_digits)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1284:8-1287:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1305:8-1308:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_decimal128_literal_loop4
   (mag : Std.U128) (rev_digits : alloc.vec.Vec Std.Usize) :
@@ -434,7 +434,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop4
     (mag, rev_digits)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop body 5:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1295:8-1298:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1316:8-1319:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_decimal128_literal_loop5.body
   (rev_digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -454,7 +454,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop5.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop 5:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1295:8-1298:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1316:8-1319:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_decimal128_literal_loop5
   (target : alloc.string.String) (rev_digits : alloc.vec.Vec Std.Usize)
@@ -468,7 +468,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop5
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop body 6:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1303:8-1310:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1324:8-1331:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_decimal128_literal_loop6.body
   (rev_digits : alloc.vec.Vec Std.Usize) (int_len : Std.Usize)
@@ -494,7 +494,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop6.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop 6:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1303:8-1310:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1324:8-1331:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_decimal128_literal_loop6
   (target : alloc.string.String) (rev_digits : alloc.vec.Vec Std.Usize)
@@ -508,7 +508,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop6
     (target, i, count)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop body 7:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1314:8-1317:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1335:8-1338:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_decimal128_literal_loop7.body
   (target : alloc.string.String) (zeros : Std.Usize) :
@@ -522,7 +522,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop7.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop 7:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1314:8-1317:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1335:8-1338:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_decimal128_literal_loop7
   (target : alloc.string.String) (zeros : Std.Usize) :
@@ -535,7 +535,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop7
     (target, zeros)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop body 8:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1319:8-1322:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1340:8-1343:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_decimal128_literal_loop8.body
   (rev_digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -555,7 +555,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop8.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]: loop 8:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1319:8-1322:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1340:8-1343:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_decimal128_literal_loop8
   (target : alloc.string.String) (rev_digits : alloc.vec.Vec Std.Usize)
@@ -569,7 +569,7 @@ def analysis.resolve_columns.display.push_decimal128_literal_loop8
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_decimal128_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1277:0-1324:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1298:0-1345:1 -/
 def analysis.resolve_columns.display.push_decimal128_literal
   (target : alloc.string.String) (value : Std.I128) (scale : Std.I8) :
   RustM alloc.string.String
@@ -643,7 +643,7 @@ def analysis.resolve_columns.display.push_decimal128_literal
           rev_digits1 i1
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::rem_euclid_pos]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1223:0-1226:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1244:0-1247:1 -/
 def analysis.resolve_columns.display.rem_euclid_pos
   (a : Std.I64) (b : Std.I64) : RustM Std.I64 := do
   let r ← a % b
@@ -652,7 +652,7 @@ def analysis.resolve_columns.display.rem_euclid_pos
   else ok r
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::div_euclid_pos]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1217:0-1221:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1238:0-1242:1 -/
 def analysis.resolve_columns.display.div_euclid_pos
   (a : Std.I64) (b : Std.I64) : RustM Std.I64 := do
   let q ← a / b
@@ -662,7 +662,7 @@ def analysis.resolve_columns.display.div_euclid_pos
   else ok q
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1182:4-1185:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1203:4-1206:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_padded_u64_loop0.body
   (target : alloc.string.String) (pad : Std.Usize) :
@@ -676,7 +676,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop0.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1182:4-1185:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1203:4-1206:5 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_padded_u64_loop0
   (target : alloc.string.String) (pad : Std.Usize) :
@@ -688,7 +688,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop0
     (target, pad)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1187:4-1190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1208:4-1211:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_padded_u64_loop1.body
   (digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -707,7 +707,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop1.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1187:4-1190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1208:4-1211:5 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_padded_u64_loop1
   (target : alloc.string.String) (digits : alloc.vec.Vec Std.Usize)
@@ -721,7 +721,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop1
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1176:8-1179:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1197:8-1200:9 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_padded_u64_loop2.body
   (digits : alloc.vec.Vec Std.Usize) (v : Std.U64) :
@@ -738,7 +738,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop2.body
   else ok (done digits)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1176:8-1179:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1197:8-1200:9 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_padded_u64_loop2
   (digits : alloc.vec.Vec Std.Usize) (v : Std.U64) :
@@ -750,7 +750,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop2
     (digits, v)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop body 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1182:4-1185:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1203:4-1206:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_padded_u64_loop3.body
   (target : alloc.string.String) (pad : Std.Usize) :
@@ -764,7 +764,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop3.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1182:4-1185:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1203:4-1206:5 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_padded_u64_loop3
   (target : alloc.string.String) (pad : Std.Usize) :
@@ -776,7 +776,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop3
     (target, pad)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop body 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1187:4-1190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1208:4-1211:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_padded_u64_loop4.body
   (digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -795,7 +795,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop4.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]: loop 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1187:4-1190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1208:4-1211:5 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_padded_u64_loop4
   (target : alloc.string.String) (digits : alloc.vec.Vec Std.Usize)
@@ -809,7 +809,7 @@ def analysis.resolve_columns.display.push_padded_u64_loop4
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_padded_u64]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1170:0-1191:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1191:0-1212:1 -/
 def analysis.resolve_columns.display.push_padded_u64
   (target : alloc.string.String) (value : Std.U64) (width : Std.Usize) :
   RustM alloc.string.String
@@ -835,7 +835,7 @@ def analysis.resolve_columns.display.push_padded_u64
     analysis.resolve_columns.display.push_padded_u64_loop4 target1 digits1 i1
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_date32_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1193:0-1215:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1214:0-1236:1 -/
 def analysis.resolve_columns.display.push_date32_str
   (target : alloc.string.String) (days : Std.I64) :
   RustM alloc.string.String
@@ -896,7 +896,7 @@ def analysis.resolve_columns.display.push_date32_str
   analysis.resolve_columns.display.push_padded_u64 target4 d 2#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_interval_fraction]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1109:4-1112:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1130:4-1133:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_interval_fraction_loop.body
   (frac : Std.U64) (width : Std.Usize) :
@@ -914,7 +914,7 @@ def analysis.resolve_columns.display.push_interval_fraction_loop.body
   else ok (done (frac, width))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_interval_fraction]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1109:4-1112:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1130:4-1133:5 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_interval_fraction_loop
   (frac : Std.U64) (width : Std.Usize) : RustM (Std.U64 × Std.Usize) := do
@@ -925,7 +925,7 @@ def analysis.resolve_columns.display.push_interval_fraction_loop
     (frac, width)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_interval_fraction]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1101:0-1114:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1122:0-1135:1 -/
 def analysis.resolve_columns.display.push_interval_fraction
   (out : alloc.string.String) (rem : Std.U64) (max_width : Std.Usize) :
   RustM alloc.string.String
@@ -940,7 +940,7 @@ def analysis.resolve_columns.display.push_interval_fraction
     analysis.resolve_columns.display.push_padded_u64 out1 frac width
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_utc_timestamp_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1250:0-1274:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1271:0-1295:1 -/
 def analysis.resolve_columns.display.push_utc_timestamp_str
   (target : alloc.string.String) (value : Std.I64)
   (unit : sail_plan_core.graph.data_type.TimeUnit) :
@@ -990,7 +990,7 @@ def analysis.resolve_columns.display.push_utc_timestamp_str
   else ok target7
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_time_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1228:0-1248:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1249:0-1269:1 -/
 def analysis.resolve_columns.display.push_time_str
   (target : alloc.string.String) (value : Std.I64)
   (unit : sail_plan_core.graph.data_type.TimeUnit) :
@@ -1033,7 +1033,7 @@ def analysis.resolve_columns.display.push_time_str
   else ok target5
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_interval_day_time_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1143:0-1168:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1164:0-1189:1 -/
 def analysis.resolve_columns.display.push_interval_day_time_literal
   (out : alloc.string.String) (days : Std.I32) (milliseconds : Std.I32) :
   RustM alloc.string.String
@@ -1081,7 +1081,7 @@ def analysis.resolve_columns.display.push_interval_day_time_literal
   alloc.string.String.push_str out10 (toStr "\' DAY TO SECOND")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::duration_micros_of]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 954:0-967:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 975:0-988:1 -/
 def analysis.resolve_columns.display.duration_micros_of
   (graph1 : sail_plan_core.graph.PlanGraph)
   (data_type : sail_plan_core.graph.id.DataTypeId) (raw_val : Std.I64) :
@@ -1179,7 +1179,7 @@ def analysis.resolve_columns.display.duration_micros_of
       ok (IScalar.cast .I128 raw_val)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_duration_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1116:0-1141:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1137:0-1162:1 -/
 def analysis.resolve_columns.display.push_duration_literal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (data_type : sail_plan_core.graph.id.DataTypeId) (raw_val : Std.I64)
@@ -1228,7 +1228,7 @@ def analysis.resolve_columns.display.push_duration_literal
   alloc.string.String.push_str out10 (toStr "\' DAY TO SECOND")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_interval_year_month_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1084:0-1099:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1105:0-1120:1 -/
 def analysis.resolve_columns.display.push_interval_year_month_literal
   (out : alloc.string.String) (months : Std.I32) :
   RustM alloc.string.String
@@ -1254,7 +1254,7 @@ def analysis.resolve_columns.display.push_interval_year_month_literal
   alloc.string.String.push_str out5 (toStr "\' YEAR TO MONTH")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::timestamp_unit_and_ntz_of]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 944:0-952:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 965:0-973:1 -/
 def analysis.resolve_columns.display.timestamp_unit_and_ntz_of
   (graph1 : sail_plan_core.graph.PlanGraph)
   (data_type : sail_plan_core.graph.id.DataTypeId) :
@@ -1346,7 +1346,7 @@ def analysis.resolve_columns.display.timestamp_unit_and_ntz_of
       ok (sail_plan_core.graph.data_type.TimeUnit.Microsecond, true)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::time64_unit_of]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 934:0-942:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 955:0-963:1 -/
 def analysis.resolve_columns.display.time64_unit_of
   (graph1 : sail_plan_core.graph.PlanGraph)
   (data_type : sail_plan_core.graph.id.DataTypeId) :
@@ -1433,7 +1433,7 @@ def analysis.resolve_columns.display.time64_unit_of
       ok sail_plan_core.graph.data_type.TimeUnit.Microsecond
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::time32_unit_of]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 924:0-932:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 945:0-953:1 -/
 def analysis.resolve_columns.display.time32_unit_of
   (graph1 : sail_plan_core.graph.PlanGraph)
   (data_type : sail_plan_core.graph.id.DataTypeId) :
@@ -1520,7 +1520,7 @@ def analysis.resolve_columns.display.time32_unit_of
       ok sail_plan_core.graph.data_type.TimeUnit.Second
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::decimal128_scale_of]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 914:0-922:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 935:0-943:1 -/
 def analysis.resolve_columns.display.decimal128_scale_of
   (graph1 : sail_plan_core.graph.PlanGraph)
   (data_type : sail_plan_core.graph.id.DataTypeId) :
@@ -1646,7 +1646,7 @@ def analysis.resolve_columns.display.push_decimal
     analysis.resolve_columns.display.push_decimal_loop1 target digits1 i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::format_literal_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 970:0-1052:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 991:0-1073:1 -/
 def analysis.resolve_columns.display.format_literal_name
   (graph1 : sail_plan_core.graph.PlanGraph)
   (typed_value : sail_plan_core.graph.value.TypedValue)
@@ -1793,7 +1793,7 @@ def analysis.resolve_columns.display.format_literal_name
       | sail_plan_core.graph.value.Value.Map _ _ => ok out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::extract_utf8_literal_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 902:0-912:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 923:0-933:1 -/
 def analysis.resolve_columns.display.extract_utf8_literal_symbol
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expression_id : sail_plan_core.graph.id.ExpressionId) :
@@ -1946,7 +1946,7 @@ def analysis.resolve_columns.display.extract_utf8_literal_symbol
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_function_display_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 898:0-900:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 919:0-921:1 -/
 def analysis.resolve_columns.display.push_function_display_name
   («name» : Str) (out : alloc.string.String) :
   RustM alloc.string.String
@@ -1954,7 +1954,7 @@ def analysis.resolve_columns.display.push_function_display_name
   alloc.string.String.push_str out «name»
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::function_call_display_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 875:0-896:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 896:0-917:1 -/
 def analysis.resolve_columns.display.function_call_display_name
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -1993,7 +1993,7 @@ def analysis.resolve_columns.display.function_call_display_name
       | core.option.Option.Some text => ok text
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::canonical_display_entry]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 770:0-806:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 791:0-827:1 -/
 def analysis.resolve_columns.display.canonical_display_entry
   (i : Std.Usize) : RustM (core.option.Option (Str × Str)) := do
   match i.val with
@@ -2034,7 +2034,7 @@ def analysis.resolve_columns.display.canonical_display_entry
   | _ => ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::lookup_canonical_display_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 810:4-817:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 831:4-838:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.lookup_canonical_display_name_loop.body
   (raw_name : Str) (i : Std.Usize) :
@@ -2052,7 +2052,7 @@ def analysis.resolve_columns.display.lookup_canonical_display_name_loop.body
          ok (cont i1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::lookup_canonical_display_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 810:4-817:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 831:4-838:1 -/
 @[rust_loop]
 def analysis.resolve_columns.display.lookup_canonical_display_name_loop
   (i : Std.Usize) (raw_name : Str) : RustM (core.option.Option Str) := do
@@ -2063,7 +2063,7 @@ def analysis.resolve_columns.display.lookup_canonical_display_name_loop
     i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::lookup_canonical_display_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 808:0-817:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 829:0-838:1 -/
 @[reducible]
 def analysis.resolve_columns.display.lookup_canonical_display_name
   (raw_name : Str) : RustM (core.option.Option Str) := do
@@ -2071,7 +2071,7 @@ def analysis.resolve_columns.display.lookup_canonical_display_name
     raw_name
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::canonical_function_display_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 819:0-838:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 840:0-859:1 -/
 def analysis.resolve_columns.display.canonical_function_display_name
   (raw_name : Str) (arg_len : Std.Usize) : RustM Str := do
   if arg_len = 1#usize
@@ -2255,7 +2255,7 @@ def analysis.resolve_columns.display.canonical_function_display_name
           | core.option.Option.Some mapped => ok mapped
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::default_trailing_display_entry]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 840:0-861:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 861:0-882:1 -/
 def analysis.resolve_columns.display.default_trailing_display_entry
   (i : Std.Usize) : RustM (core.option.Option (Str × Std.Usize × Str)) := do
   match i.val with
@@ -2300,7 +2300,7 @@ def analysis.resolve_columns.display.default_trailing_display_entry
   | _ => ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::default_trailing_display_arg]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 865:4-872:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 886:4-893:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.default_trailing_display_arg_loop.body
   (raw_name : Str) (arg_len : Std.Usize) (i : Std.Usize) :
@@ -2322,7 +2322,7 @@ def analysis.resolve_columns.display.default_trailing_display_arg_loop.body
          ok (cont i1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::default_trailing_display_arg]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 865:4-872:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 886:4-893:1 -/
 @[rust_loop]
 def analysis.resolve_columns.display.default_trailing_display_arg_loop
   (i : Std.Usize) (raw_name : Str) (arg_len : Std.Usize) :
@@ -2335,7 +2335,7 @@ def analysis.resolve_columns.display.default_trailing_display_arg_loop
     i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::default_trailing_display_arg]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 863:0-872:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 884:0-893:1 -/
 @[reducible]
 def analysis.resolve_columns.display.default_trailing_display_arg
   (raw_name : Str) (arg_len : Std.Usize) : RustM (core.option.Option Str) := do
@@ -2343,7 +2343,7 @@ def analysis.resolve_columns.display.default_trailing_display_arg
     raw_name arg_len
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::is_builtin_foldable_spark_fn]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 691:0-707:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 712:0-728:1 -/
 def analysis.resolve_columns.display.is_builtin_foldable_spark_fn
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -2377,7 +2377,7 @@ def analysis.resolve_columns.display.is_builtin_foldable_spark_fn
         core.slice.Slice.starts_with core.U8.Insts.CoreCmpPartialEqU8 s s1
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_trailing_display_arg_work]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 720:0-737:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 741:0-758:1 -/
 def analysis.resolve_columns.display.push_trailing_display_arg_work
   (graph1 : sail_plan_core.graph.PlanGraph) (raw_name : Str)
   (call : sail_plan_core.graph.expression.FunctionCall)
@@ -2446,7 +2446,7 @@ def analysis.resolve_columns.display.push_trailing_display_arg_work
         (analysis.resolve_columns.display.FormatWork.Static default_arg)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_call_arguments_work]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 711:4-717:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 732:4-738:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.display.push_call_arguments_work_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -2476,7 +2476,7 @@ def analysis.resolve_columns.display.push_call_arguments_work_loop.body
   else ok (done work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_call_arguments_work]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 711:4-717:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 732:4-738:5 -/
 @[rust_loop]
 def analysis.resolve_columns.display.push_call_arguments_work_loop
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -2491,7 +2491,7 @@ def analysis.resolve_columns.display.push_call_arguments_work_loop
     (work, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_call_arguments_work]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 709:0-718:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 730:0-739:1 -/
 def analysis.resolve_columns.display.push_call_arguments_work
   (call : sail_plan_core.graph.expression.FunctionCall)
   (work : alloc.vec.Vec analysis.resolve_columns.display.FormatWork) :
@@ -2502,7 +2502,7 @@ def analysis.resolve_columns.display.push_call_arguments_work
     work i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::is_builtin_spark_fn]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 676:0-689:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 697:0-710:1 -/
 def analysis.resolve_columns.display.is_builtin_spark_fn
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -2533,7 +2533,7 @@ def analysis.resolve_columns.display.is_builtin_spark_fn
         core.slice.Slice.starts_with core.U8.Insts.CoreCmpPartialEqU8 s s1
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::infix_arithmetic_display]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1482:0-1491:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1503:0-1512:1 -/
 def analysis.resolve_columns.display.infix_arithmetic_display
   («name» : Str) : RustM (core.option.Option Str) := do
   let b ← core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "+")
@@ -2558,7 +2558,7 @@ def analysis.resolve_columns.display.infix_arithmetic_display
           else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::is_single_arg_display_fn]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 588:0-601:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 606:0-619:1 -/
 def analysis.resolve_columns.display.is_single_arg_display_fn
   (raw_name : Str) : RustM Bool := do
   let b ← core.str.Str.eq_ignore_ascii_case raw_name (toStr "shuffle")
@@ -2622,7 +2622,7 @@ def analysis.resolve_columns.display.is_single_arg_display_fn
                           "last")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::try_format_single_arg_display_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 603:0-625:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 621:0-643:1 -/
 def analysis.resolve_columns.display.try_format_single_arg_display_call
   (raw_name : Str) (call : sail_plan_core.graph.expression.FunctionCall)
   (out : alloc.string.String)
@@ -2671,7 +2671,7 @@ def analysis.resolve_columns.display.try_format_single_arg_display_call
     else ok (false, out, work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::is_true_boolean_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1071:0-1082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1092:0-1103:1 -/
 def analysis.resolve_columns.display.is_true_boolean_literal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -2769,7 +2769,7 @@ def analysis.resolve_columns.display.is_true_boolean_literal
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::extract_mode_display_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 539:0-561:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 557:0-579:1 -/
 def analysis.resolve_columns.display.extract_mode_display_kind
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -2828,7 +2828,7 @@ def analysis.resolve_columns.display.extract_mode_display_kind
               else ok 0#u8
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::try_format_mode_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 563:0-586:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 581:0-604:1 -/
 def analysis.resolve_columns.display.try_format_mode_call
   (graph1 : sail_plan_core.graph.PlanGraph) (raw_name : Str)
   (call : sail_plan_core.graph.expression.FunctionCall)
@@ -2889,7 +2889,7 @@ def analysis.resolve_columns.display.try_format_mode_call
   else ok (false, out, work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::is_foldable_pending_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 529:0-537:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 547:0-555:1 -/
 def analysis.resolve_columns.display.is_foldable_pending_call
   (call : sail_plan_core.graph.expression.FunctionCall) : RustM Bool := do
   match call.function with
@@ -2899,6 +2899,50 @@ def analysis.resolve_columns.display.is_foldable_pending_call
     | core.option.Option.None => ok false
     | core.option.Option.Some c => ok c.foldable_at_plan_time
   | sail_plan_core.graph.deferred.Deferred.Ready _ => ok false
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::display::try_format_from_avro_call]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 529:0-545:1 -/
+def analysis.resolve_columns.display.try_format_from_avro_call
+  (raw_name : Str) (call : sail_plan_core.graph.expression.FunctionCall)
+  (out : alloc.string.String)
+  (work : alloc.vec.Vec analysis.resolve_columns.display.FormatWork) :
+  RustM (Bool × alloc.string.String × (alloc.vec.Vec
+    analysis.resolve_columns.display.FormatWork))
+  := do
+  let b ← core.str.Str.eq_ignore_ascii_case raw_name (toStr "from_avro")
+  if b
+  then
+    let i ← alloc.vec.Vec.len call.arguments
+    if i != 2#usize
+    then ok (false, out, work)
+    else
+      let out1 ←
+        analysis.resolve_columns.display.push_function_display_name raw_name
+          out
+      let out2 ← alloc.string.String.push out1 '('
+      let work1 ←
+        alloc.vec.Vec.push work
+          (analysis.resolve_columns.display.FormatWork.Static (toStr
+          ", NULL)"))
+      let ca ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.expression.CallArgument) call.arguments 1#usize
+      let work2 ←
+        alloc.vec.Vec.push work1
+          (analysis.resolve_columns.display.FormatWork.Expr ca.expression)
+      let work3 ←
+        alloc.vec.Vec.push work2
+          (analysis.resolve_columns.display.FormatWork.Static (toStr ", "))
+      let ca1 ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.expression.CallArgument) call.arguments 0#usize
+      let work4 ←
+        alloc.vec.Vec.push work3
+          (analysis.resolve_columns.display.FormatWork.Expr ca1.expression)
+      ok (true, out2, work4)
+  else ok (false, out, work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::step_json_map_scan_byte]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 413:0-438:1 -/
@@ -5116,7 +5160,7 @@ def analysis.resolve_columns.display.try_format_from_json_call
   else ok (false, out, work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::is_interval_literal_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1054:0-1069:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 1075:0-1090:1 -/
 def analysis.resolve_columns.display.is_interval_literal_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -5331,7 +5375,7 @@ def analysis.resolve_columns.display.try_format_interval_cast_call
     else ok (false, work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::try_format_special_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 628:0-674:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 646:0-695:1 -/
 def analysis.resolve_columns.display.try_format_special_function_call
   (graph1 : sail_plan_core.graph.PlanGraph) (raw_name : Str)
   (call : sail_plan_core.graph.expression.FunctionCall)
@@ -5388,32 +5432,22 @@ def analysis.resolve_columns.display.try_format_special_function_call
                   if b5
                   then ok (true, out1, work2)
                   else
-                    if i = 1#usize
-                    then
-                      let b6 ←
-                        analysis.resolve_columns.display.is_foldable_pending_call
-                          call
-                      if b6
+                    let (b6, out2, work3) ←
+                      analysis.resolve_columns.display.try_format_from_avro_call
+                        raw_name call out1 work2
+                    if b6
+                    then ok (true, out2, work3)
+                    else
+                      if i = 1#usize
                       then
                         let b7 ←
-                          core.str.Str.eq_ignore_ascii_case raw_name (toStr
-                            "date")
+                          analysis.resolve_columns.display.is_foldable_pending_call
+                            call
                         if b7
                         then
-                          let ca ←
-                            alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                              sail_plan_core.graph.expression.CallArgument)
-                              call.arguments 0#usize
-                          let work3 ←
-                            alloc.vec.Vec.push work2
-                              (analysis.resolve_columns.display.FormatWork.Expr
-                              ca.expression)
-                          ok (true, out1, work3)
-                        else
                           let b8 ←
                             core.str.Str.eq_ignore_ascii_case raw_name (toStr
-                              "timestamp")
+                              "date")
                           if b8
                           then
                             let ca ←
@@ -5421,38 +5455,54 @@ def analysis.resolve_columns.display.try_format_special_function_call
                                 (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                                 sail_plan_core.graph.expression.CallArgument)
                                 call.arguments 0#usize
-                            let work3 ←
-                              alloc.vec.Vec.push work2
+                            let work4 ←
+                              alloc.vec.Vec.push work3
                                 (analysis.resolve_columns.display.FormatWork.Expr
                                 ca.expression)
-                            ok (true, out1, work3)
+                            ok (true, out2, work4)
                           else
-                            let (b9, out2, work3) ←
-                              analysis.resolve_columns.display.try_format_mode_call
-                                graph1 raw_name call out1 work2
+                            let b9 ←
+                              core.str.Str.eq_ignore_ascii_case raw_name (toStr
+                                "timestamp")
                             if b9
-                            then ok (true, out2, work3)
+                            then
+                              let ca ←
+                                alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                                  (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                                  sail_plan_core.graph.expression.CallArgument)
+                                  call.arguments 0#usize
+                              let work4 ←
+                                alloc.vec.Vec.push work3
+                                  (analysis.resolve_columns.display.FormatWork.Expr
+                                  ca.expression)
+                              ok (true, out2, work4)
                             else
-                              analysis.resolve_columns.display.try_format_single_arg_display_call
-                                raw_name call out2 work3
+                              let (b10, out3, work4) ←
+                                analysis.resolve_columns.display.try_format_mode_call
+                                  graph1 raw_name call out2 work3
+                              if b10
+                              then ok (true, out3, work4)
+                              else
+                                analysis.resolve_columns.display.try_format_single_arg_display_call
+                                  raw_name call out3 work4
+                        else
+                          let (b8, out3, work4) ←
+                            analysis.resolve_columns.display.try_format_mode_call
+                              graph1 raw_name call out2 work3
+                          if b8
+                          then ok (true, out3, work4)
+                          else
+                            analysis.resolve_columns.display.try_format_single_arg_display_call
+                              raw_name call out3 work4
                       else
-                        let (b7, out2, work3) ←
+                        let (b7, out3, work4) ←
                           analysis.resolve_columns.display.try_format_mode_call
-                            graph1 raw_name call out1 work2
+                            graph1 raw_name call out2 work3
                         if b7
-                        then ok (true, out2, work3)
+                        then ok (true, out3, work4)
                         else
                           analysis.resolve_columns.display.try_format_single_arg_display_call
-                            raw_name call out2 work3
-                    else
-                      let (b6, out2, work3) ←
-                        analysis.resolve_columns.display.try_format_mode_call
-                          graph1 raw_name call out1 work2
-                      if b6
-                      then ok (true, out2, work3)
-                      else
-                        analysis.resolve_columns.display.try_format_single_arg_display_call
-                          raw_name call out2 work3
+                            raw_name call out3 work4
               else
                 let (b5, out1, work2) ←
                   analysis.resolve_columns.display.try_format_from_json_call
@@ -5460,32 +5510,22 @@ def analysis.resolve_columns.display.try_format_special_function_call
                 if b5
                 then ok (true, out1, work2)
                 else
-                  if i = 1#usize
-                  then
-                    let b6 ←
-                      analysis.resolve_columns.display.is_foldable_pending_call
-                        call
-                    if b6
+                  let (b6, out2, work3) ←
+                    analysis.resolve_columns.display.try_format_from_avro_call
+                      raw_name call out1 work2
+                  if b6
+                  then ok (true, out2, work3)
+                  else
+                    if i = 1#usize
                     then
                       let b7 ←
-                        core.str.Str.eq_ignore_ascii_case raw_name (toStr
-                          "date")
+                        analysis.resolve_columns.display.is_foldable_pending_call
+                          call
                       if b7
                       then
-                        let ca ←
-                          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                            sail_plan_core.graph.expression.CallArgument)
-                            call.arguments 0#usize
-                        let work3 ←
-                          alloc.vec.Vec.push work2
-                            (analysis.resolve_columns.display.FormatWork.Expr
-                            ca.expression)
-                        ok (true, out1, work3)
-                      else
                         let b8 ←
                           core.str.Str.eq_ignore_ascii_case raw_name (toStr
-                            "timestamp")
+                            "date")
                         if b8
                         then
                           let ca ←
@@ -5493,38 +5533,54 @@ def analysis.resolve_columns.display.try_format_special_function_call
                               (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                               sail_plan_core.graph.expression.CallArgument)
                               call.arguments 0#usize
-                          let work3 ←
-                            alloc.vec.Vec.push work2
+                          let work4 ←
+                            alloc.vec.Vec.push work3
                               (analysis.resolve_columns.display.FormatWork.Expr
                               ca.expression)
-                          ok (true, out1, work3)
+                          ok (true, out2, work4)
                         else
-                          let (b9, out2, work3) ←
-                            analysis.resolve_columns.display.try_format_mode_call
-                              graph1 raw_name call out1 work2
+                          let b9 ←
+                            core.str.Str.eq_ignore_ascii_case raw_name (toStr
+                              "timestamp")
                           if b9
-                          then ok (true, out2, work3)
+                          then
+                            let ca ←
+                              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                                sail_plan_core.graph.expression.CallArgument)
+                                call.arguments 0#usize
+                            let work4 ←
+                              alloc.vec.Vec.push work3
+                                (analysis.resolve_columns.display.FormatWork.Expr
+                                ca.expression)
+                            ok (true, out2, work4)
                           else
-                            analysis.resolve_columns.display.try_format_single_arg_display_call
-                              raw_name call out2 work3
+                            let (b10, out3, work4) ←
+                              analysis.resolve_columns.display.try_format_mode_call
+                                graph1 raw_name call out2 work3
+                            if b10
+                            then ok (true, out3, work4)
+                            else
+                              analysis.resolve_columns.display.try_format_single_arg_display_call
+                                raw_name call out3 work4
+                      else
+                        let (b8, out3, work4) ←
+                          analysis.resolve_columns.display.try_format_mode_call
+                            graph1 raw_name call out2 work3
+                        if b8
+                        then ok (true, out3, work4)
+                        else
+                          analysis.resolve_columns.display.try_format_single_arg_display_call
+                            raw_name call out3 work4
                     else
-                      let (b7, out2, work3) ←
+                      let (b7, out3, work4) ←
                         analysis.resolve_columns.display.try_format_mode_call
-                          graph1 raw_name call out1 work2
+                          graph1 raw_name call out2 work3
                       if b7
-                      then ok (true, out2, work3)
+                      then ok (true, out3, work4)
                       else
                         analysis.resolve_columns.display.try_format_single_arg_display_call
-                          raw_name call out2 work3
-                  else
-                    let (b6, out2, work3) ←
-                      analysis.resolve_columns.display.try_format_mode_call
-                        graph1 raw_name call out1 work2
-                    if b6
-                    then ok (true, out2, work3)
-                    else
-                      analysis.resolve_columns.display.try_format_single_arg_display_call
-                        raw_name call out2 work3
+                          raw_name call out3 work4
           else
             let b3 ←
               core.str.Str.eq_ignore_ascii_case raw_name (toStr "current_time")
@@ -5543,6 +5599,90 @@ def analysis.resolve_columns.display.try_format_special_function_call
                 if b5
                 then ok (true, out1, work2)
                 else
+                  let (b6, out2, work3) ←
+                    analysis.resolve_columns.display.try_format_from_avro_call
+                      raw_name call out1 work2
+                  if b6
+                  then ok (true, out2, work3)
+                  else
+                    if i = 1#usize
+                    then
+                      let b7 ←
+                        analysis.resolve_columns.display.is_foldable_pending_call
+                          call
+                      if b7
+                      then
+                        let b8 ←
+                          core.str.Str.eq_ignore_ascii_case raw_name (toStr
+                            "date")
+                        if b8
+                        then
+                          let ca ←
+                            alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                              sail_plan_core.graph.expression.CallArgument)
+                              call.arguments 0#usize
+                          let work4 ←
+                            alloc.vec.Vec.push work3
+                              (analysis.resolve_columns.display.FormatWork.Expr
+                              ca.expression)
+                          ok (true, out2, work4)
+                        else
+                          let b9 ←
+                            core.str.Str.eq_ignore_ascii_case raw_name (toStr
+                              "timestamp")
+                          if b9
+                          then
+                            let ca ←
+                              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                                sail_plan_core.graph.expression.CallArgument)
+                                call.arguments 0#usize
+                            let work4 ←
+                              alloc.vec.Vec.push work3
+                                (analysis.resolve_columns.display.FormatWork.Expr
+                                ca.expression)
+                            ok (true, out2, work4)
+                          else
+                            let (b10, out3, work4) ←
+                              analysis.resolve_columns.display.try_format_mode_call
+                                graph1 raw_name call out2 work3
+                            if b10
+                            then ok (true, out3, work4)
+                            else
+                              analysis.resolve_columns.display.try_format_single_arg_display_call
+                                raw_name call out3 work4
+                      else
+                        let (b8, out3, work4) ←
+                          analysis.resolve_columns.display.try_format_mode_call
+                            graph1 raw_name call out2 work3
+                        if b8
+                        then ok (true, out3, work4)
+                        else
+                          analysis.resolve_columns.display.try_format_single_arg_display_call
+                            raw_name call out3 work4
+                    else
+                      let (b7, out3, work4) ←
+                        analysis.resolve_columns.display.try_format_mode_call
+                          graph1 raw_name call out2 work3
+                      if b7
+                      then ok (true, out3, work4)
+                      else
+                        analysis.resolve_columns.display.try_format_single_arg_display_call
+                          raw_name call out3 work4
+            else
+              let (b4, out1, work2) ←
+                analysis.resolve_columns.display.try_format_from_json_call
+                  graph1 raw_name call out work1
+              if b4
+              then ok (true, out1, work2)
+              else
+                let (b5, out2, work3) ←
+                  analysis.resolve_columns.display.try_format_from_avro_call
+                    raw_name call out1 work2
+                if b5
+                then ok (true, out2, work3)
+                else
                   if i = 1#usize
                   then
                     let b6 ←
@@ -5560,11 +5700,11 @@ def analysis.resolve_columns.display.try_format_special_function_call
                             (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                             sail_plan_core.graph.expression.CallArgument)
                             call.arguments 0#usize
-                        let work3 ←
-                          alloc.vec.Vec.push work2
+                        let work4 ←
+                          alloc.vec.Vec.push work3
                             (analysis.resolve_columns.display.FormatWork.Expr
                             ca.expression)
-                        ok (true, out1, work3)
+                        ok (true, out2, work4)
                       else
                         let b8 ←
                           core.str.Str.eq_ignore_ascii_case raw_name (toStr
@@ -5576,109 +5716,38 @@ def analysis.resolve_columns.display.try_format_special_function_call
                               (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                               sail_plan_core.graph.expression.CallArgument)
                               call.arguments 0#usize
-                          let work3 ←
-                            alloc.vec.Vec.push work2
+                          let work4 ←
+                            alloc.vec.Vec.push work3
                               (analysis.resolve_columns.display.FormatWork.Expr
                               ca.expression)
-                          ok (true, out1, work3)
+                          ok (true, out2, work4)
                         else
-                          let (b9, out2, work3) ←
+                          let (b9, out3, work4) ←
                             analysis.resolve_columns.display.try_format_mode_call
-                              graph1 raw_name call out1 work2
+                              graph1 raw_name call out2 work3
                           if b9
-                          then ok (true, out2, work3)
+                          then ok (true, out3, work4)
                           else
                             analysis.resolve_columns.display.try_format_single_arg_display_call
-                              raw_name call out2 work3
+                              raw_name call out3 work4
                     else
-                      let (b7, out2, work3) ←
+                      let (b7, out3, work4) ←
                         analysis.resolve_columns.display.try_format_mode_call
-                          graph1 raw_name call out1 work2
+                          graph1 raw_name call out2 work3
                       if b7
-                      then ok (true, out2, work3)
+                      then ok (true, out3, work4)
                       else
                         analysis.resolve_columns.display.try_format_single_arg_display_call
-                          raw_name call out2 work3
+                          raw_name call out3 work4
                   else
-                    let (b6, out2, work3) ←
+                    let (b6, out3, work4) ←
                       analysis.resolve_columns.display.try_format_mode_call
-                        graph1 raw_name call out1 work2
+                        graph1 raw_name call out2 work3
                     if b6
-                    then ok (true, out2, work3)
+                    then ok (true, out3, work4)
                     else
                       analysis.resolve_columns.display.try_format_single_arg_display_call
-                        raw_name call out2 work3
-            else
-              let (b4, out1, work2) ←
-                analysis.resolve_columns.display.try_format_from_json_call
-                  graph1 raw_name call out work1
-              if b4
-              then ok (true, out1, work2)
-              else
-                if i = 1#usize
-                then
-                  let b5 ←
-                    analysis.resolve_columns.display.is_foldable_pending_call
-                      call
-                  if b5
-                  then
-                    let b6 ←
-                      core.str.Str.eq_ignore_ascii_case raw_name (toStr "date")
-                    if b6
-                    then
-                      let ca ←
-                        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                          sail_plan_core.graph.expression.CallArgument)
-                          call.arguments 0#usize
-                      let work3 ←
-                        alloc.vec.Vec.push work2
-                          (analysis.resolve_columns.display.FormatWork.Expr
-                          ca.expression)
-                      ok (true, out1, work3)
-                    else
-                      let b7 ←
-                        core.str.Str.eq_ignore_ascii_case raw_name (toStr
-                          "timestamp")
-                      if b7
-                      then
-                        let ca ←
-                          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                            sail_plan_core.graph.expression.CallArgument)
-                            call.arguments 0#usize
-                        let work3 ←
-                          alloc.vec.Vec.push work2
-                            (analysis.resolve_columns.display.FormatWork.Expr
-                            ca.expression)
-                        ok (true, out1, work3)
-                      else
-                        let (b8, out2, work3) ←
-                          analysis.resolve_columns.display.try_format_mode_call
-                            graph1 raw_name call out1 work2
-                        if b8
-                        then ok (true, out2, work3)
-                        else
-                          analysis.resolve_columns.display.try_format_single_arg_display_call
-                            raw_name call out2 work3
-                  else
-                    let (b6, out2, work3) ←
-                      analysis.resolve_columns.display.try_format_mode_call
-                        graph1 raw_name call out1 work2
-                    if b6
-                    then ok (true, out2, work3)
-                    else
-                      analysis.resolve_columns.display.try_format_single_arg_display_call
-                        raw_name call out2 work3
-                else
-                  let (b5, out2, work3) ←
-                    analysis.resolve_columns.display.try_format_mode_call
-                      graph1 raw_name call out1 work2
-                  if b5
-                  then ok (true, out2, work3)
-                  else
-                    analysis.resolve_columns.display.try_format_single_arg_display_call
-                      raw_name call out2 work3
+                        raw_name call out3 work4
       | core.option.Option.Some «infix» =>
         let out1 ← alloc.string.String.push out '('
         let work2 ←
@@ -5738,32 +5807,22 @@ def analysis.resolve_columns.display.try_format_special_function_call
                 if b5
                 then ok (true, out1, work2)
                 else
-                  if i = 1#usize
-                  then
-                    let b6 ←
-                      analysis.resolve_columns.display.is_foldable_pending_call
-                        call
-                    if b6
+                  let (b6, out2, work3) ←
+                    analysis.resolve_columns.display.try_format_from_avro_call
+                      raw_name call out1 work2
+                  if b6
+                  then ok (true, out2, work3)
+                  else
+                    if i = 1#usize
                     then
                       let b7 ←
-                        core.str.Str.eq_ignore_ascii_case raw_name (toStr
-                          "date")
+                        analysis.resolve_columns.display.is_foldable_pending_call
+                          call
                       if b7
                       then
-                        let ca ←
-                          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                            sail_plan_core.graph.expression.CallArgument)
-                            call.arguments 0#usize
-                        let work3 ←
-                          alloc.vec.Vec.push work2
-                            (analysis.resolve_columns.display.FormatWork.Expr
-                            ca.expression)
-                        ok (true, out1, work3)
-                      else
                         let b8 ←
                           core.str.Str.eq_ignore_ascii_case raw_name (toStr
-                            "timestamp")
+                            "date")
                         if b8
                         then
                           let ca ←
@@ -5771,38 +5830,54 @@ def analysis.resolve_columns.display.try_format_special_function_call
                               (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                               sail_plan_core.graph.expression.CallArgument)
                               call.arguments 0#usize
-                          let work3 ←
-                            alloc.vec.Vec.push work2
+                          let work4 ←
+                            alloc.vec.Vec.push work3
                               (analysis.resolve_columns.display.FormatWork.Expr
                               ca.expression)
-                          ok (true, out1, work3)
+                          ok (true, out2, work4)
                         else
-                          let (b9, out2, work3) ←
-                            analysis.resolve_columns.display.try_format_mode_call
-                              graph1 raw_name call out1 work2
+                          let b9 ←
+                            core.str.Str.eq_ignore_ascii_case raw_name (toStr
+                              "timestamp")
                           if b9
-                          then ok (true, out2, work3)
+                          then
+                            let ca ←
+                              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                                sail_plan_core.graph.expression.CallArgument)
+                                call.arguments 0#usize
+                            let work4 ←
+                              alloc.vec.Vec.push work3
+                                (analysis.resolve_columns.display.FormatWork.Expr
+                                ca.expression)
+                            ok (true, out2, work4)
                           else
-                            analysis.resolve_columns.display.try_format_single_arg_display_call
-                              raw_name call out2 work3
+                            let (b10, out3, work4) ←
+                              analysis.resolve_columns.display.try_format_mode_call
+                                graph1 raw_name call out2 work3
+                            if b10
+                            then ok (true, out3, work4)
+                            else
+                              analysis.resolve_columns.display.try_format_single_arg_display_call
+                                raw_name call out3 work4
+                      else
+                        let (b8, out3, work4) ←
+                          analysis.resolve_columns.display.try_format_mode_call
+                            graph1 raw_name call out2 work3
+                        if b8
+                        then ok (true, out3, work4)
+                        else
+                          analysis.resolve_columns.display.try_format_single_arg_display_call
+                            raw_name call out3 work4
                     else
-                      let (b7, out2, work3) ←
+                      let (b7, out3, work4) ←
                         analysis.resolve_columns.display.try_format_mode_call
-                          graph1 raw_name call out1 work2
+                          graph1 raw_name call out2 work3
                       if b7
-                      then ok (true, out2, work3)
+                      then ok (true, out3, work4)
                       else
                         analysis.resolve_columns.display.try_format_single_arg_display_call
-                          raw_name call out2 work3
-                  else
-                    let (b6, out2, work3) ←
-                      analysis.resolve_columns.display.try_format_mode_call
-                        graph1 raw_name call out1 work2
-                    if b6
-                    then ok (true, out2, work3)
-                    else
-                      analysis.resolve_columns.display.try_format_single_arg_display_call
-                        raw_name call out2 work3
+                          raw_name call out3 work4
             else
               let (b5, out1, work2) ←
                 analysis.resolve_columns.display.try_format_from_json_call
@@ -5810,31 +5885,22 @@ def analysis.resolve_columns.display.try_format_special_function_call
               if b5
               then ok (true, out1, work2)
               else
-                if i = 1#usize
-                then
-                  let b6 ←
-                    analysis.resolve_columns.display.is_foldable_pending_call
-                      call
-                  if b6
+                let (b6, out2, work3) ←
+                  analysis.resolve_columns.display.try_format_from_avro_call
+                    raw_name call out1 work2
+                if b6
+                then ok (true, out2, work3)
+                else
+                  if i = 1#usize
                   then
                     let b7 ←
-                      core.str.Str.eq_ignore_ascii_case raw_name (toStr "date")
+                      analysis.resolve_columns.display.is_foldable_pending_call
+                        call
                     if b7
                     then
-                      let ca ←
-                        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                          sail_plan_core.graph.expression.CallArgument)
-                          call.arguments 0#usize
-                      let work3 ←
-                        alloc.vec.Vec.push work2
-                          (analysis.resolve_columns.display.FormatWork.Expr
-                          ca.expression)
-                      ok (true, out1, work3)
-                    else
                       let b8 ←
                         core.str.Str.eq_ignore_ascii_case raw_name (toStr
-                          "timestamp")
+                          "date")
                       if b8
                       then
                         let ca ←
@@ -5842,38 +5908,54 @@ def analysis.resolve_columns.display.try_format_special_function_call
                             (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                             sail_plan_core.graph.expression.CallArgument)
                             call.arguments 0#usize
-                        let work3 ←
-                          alloc.vec.Vec.push work2
+                        let work4 ←
+                          alloc.vec.Vec.push work3
                             (analysis.resolve_columns.display.FormatWork.Expr
                             ca.expression)
-                        ok (true, out1, work3)
+                        ok (true, out2, work4)
                       else
-                        let (b9, out2, work3) ←
-                          analysis.resolve_columns.display.try_format_mode_call
-                            graph1 raw_name call out1 work2
+                        let b9 ←
+                          core.str.Str.eq_ignore_ascii_case raw_name (toStr
+                            "timestamp")
                         if b9
-                        then ok (true, out2, work3)
+                        then
+                          let ca ←
+                            alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                              sail_plan_core.graph.expression.CallArgument)
+                              call.arguments 0#usize
+                          let work4 ←
+                            alloc.vec.Vec.push work3
+                              (analysis.resolve_columns.display.FormatWork.Expr
+                              ca.expression)
+                          ok (true, out2, work4)
                         else
-                          analysis.resolve_columns.display.try_format_single_arg_display_call
-                            raw_name call out2 work3
+                          let (b10, out3, work4) ←
+                            analysis.resolve_columns.display.try_format_mode_call
+                              graph1 raw_name call out2 work3
+                          if b10
+                          then ok (true, out3, work4)
+                          else
+                            analysis.resolve_columns.display.try_format_single_arg_display_call
+                              raw_name call out3 work4
+                    else
+                      let (b8, out3, work4) ←
+                        analysis.resolve_columns.display.try_format_mode_call
+                          graph1 raw_name call out2 work3
+                      if b8
+                      then ok (true, out3, work4)
+                      else
+                        analysis.resolve_columns.display.try_format_single_arg_display_call
+                          raw_name call out3 work4
                   else
-                    let (b7, out2, work3) ←
+                    let (b7, out3, work4) ←
                       analysis.resolve_columns.display.try_format_mode_call
-                        graph1 raw_name call out1 work2
+                        graph1 raw_name call out2 work3
                     if b7
-                    then ok (true, out2, work3)
+                    then ok (true, out3, work4)
                     else
                       analysis.resolve_columns.display.try_format_single_arg_display_call
-                        raw_name call out2 work3
-                else
-                  let (b6, out2, work3) ←
-                    analysis.resolve_columns.display.try_format_mode_call
-                      graph1 raw_name call out1 work2
-                  if b6
-                  then ok (true, out2, work3)
-                  else
-                    analysis.resolve_columns.display.try_format_single_arg_display_call
-                      raw_name call out2 work3
+                        raw_name call out3 work4
         else
           let b3 ←
             core.str.Str.eq_ignore_ascii_case raw_name (toStr "current_time")
@@ -5892,6 +5974,90 @@ def analysis.resolve_columns.display.try_format_special_function_call
               if b5
               then ok (true, out1, work2)
               else
+                let (b6, out2, work3) ←
+                  analysis.resolve_columns.display.try_format_from_avro_call
+                    raw_name call out1 work2
+                if b6
+                then ok (true, out2, work3)
+                else
+                  if i = 1#usize
+                  then
+                    let b7 ←
+                      analysis.resolve_columns.display.is_foldable_pending_call
+                        call
+                    if b7
+                    then
+                      let b8 ←
+                        core.str.Str.eq_ignore_ascii_case raw_name (toStr
+                          "date")
+                      if b8
+                      then
+                        let ca ←
+                          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                            sail_plan_core.graph.expression.CallArgument)
+                            call.arguments 0#usize
+                        let work4 ←
+                          alloc.vec.Vec.push work3
+                            (analysis.resolve_columns.display.FormatWork.Expr
+                            ca.expression)
+                        ok (true, out2, work4)
+                      else
+                        let b9 ←
+                          core.str.Str.eq_ignore_ascii_case raw_name (toStr
+                            "timestamp")
+                        if b9
+                        then
+                          let ca ←
+                            alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                              sail_plan_core.graph.expression.CallArgument)
+                              call.arguments 0#usize
+                          let work4 ←
+                            alloc.vec.Vec.push work3
+                              (analysis.resolve_columns.display.FormatWork.Expr
+                              ca.expression)
+                          ok (true, out2, work4)
+                        else
+                          let (b10, out3, work4) ←
+                            analysis.resolve_columns.display.try_format_mode_call
+                              graph1 raw_name call out2 work3
+                          if b10
+                          then ok (true, out3, work4)
+                          else
+                            analysis.resolve_columns.display.try_format_single_arg_display_call
+                              raw_name call out3 work4
+                    else
+                      let (b8, out3, work4) ←
+                        analysis.resolve_columns.display.try_format_mode_call
+                          graph1 raw_name call out2 work3
+                      if b8
+                      then ok (true, out3, work4)
+                      else
+                        analysis.resolve_columns.display.try_format_single_arg_display_call
+                          raw_name call out3 work4
+                  else
+                    let (b7, out3, work4) ←
+                      analysis.resolve_columns.display.try_format_mode_call
+                        graph1 raw_name call out2 work3
+                    if b7
+                    then ok (true, out3, work4)
+                    else
+                      analysis.resolve_columns.display.try_format_single_arg_display_call
+                        raw_name call out3 work4
+          else
+            let (b4, out1, work2) ←
+              analysis.resolve_columns.display.try_format_from_json_call graph1
+                raw_name call out work1
+            if b4
+            then ok (true, out1, work2)
+            else
+              let (b5, out2, work3) ←
+                analysis.resolve_columns.display.try_format_from_avro_call
+                  raw_name call out1 work2
+              if b5
+              then ok (true, out2, work3)
+              else
                 if i = 1#usize
                 then
                   let b6 ←
@@ -5908,11 +6074,11 @@ def analysis.resolve_columns.display.try_format_special_function_call
                           (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                           sail_plan_core.graph.expression.CallArgument)
                           call.arguments 0#usize
-                      let work3 ←
-                        alloc.vec.Vec.push work2
+                      let work4 ←
+                        alloc.vec.Vec.push work3
                           (analysis.resolve_columns.display.FormatWork.Expr
                           ca.expression)
-                      ok (true, out1, work3)
+                      ok (true, out2, work4)
                     else
                       let b8 ←
                         core.str.Str.eq_ignore_ascii_case raw_name (toStr
@@ -5924,109 +6090,38 @@ def analysis.resolve_columns.display.try_format_special_function_call
                             (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                             sail_plan_core.graph.expression.CallArgument)
                             call.arguments 0#usize
-                        let work3 ←
-                          alloc.vec.Vec.push work2
+                        let work4 ←
+                          alloc.vec.Vec.push work3
                             (analysis.resolve_columns.display.FormatWork.Expr
                             ca.expression)
-                        ok (true, out1, work3)
+                        ok (true, out2, work4)
                       else
-                        let (b9, out2, work3) ←
+                        let (b9, out3, work4) ←
                           analysis.resolve_columns.display.try_format_mode_call
-                            graph1 raw_name call out1 work2
+                            graph1 raw_name call out2 work3
                         if b9
-                        then ok (true, out2, work3)
+                        then ok (true, out3, work4)
                         else
                           analysis.resolve_columns.display.try_format_single_arg_display_call
-                            raw_name call out2 work3
+                            raw_name call out3 work4
                   else
-                    let (b7, out2, work3) ←
+                    let (b7, out3, work4) ←
                       analysis.resolve_columns.display.try_format_mode_call
-                        graph1 raw_name call out1 work2
+                        graph1 raw_name call out2 work3
                     if b7
-                    then ok (true, out2, work3)
+                    then ok (true, out3, work4)
                     else
                       analysis.resolve_columns.display.try_format_single_arg_display_call
-                        raw_name call out2 work3
+                        raw_name call out3 work4
                 else
-                  let (b6, out2, work3) ←
+                  let (b6, out3, work4) ←
                     analysis.resolve_columns.display.try_format_mode_call
-                      graph1 raw_name call out1 work2
+                      graph1 raw_name call out2 work3
                   if b6
-                  then ok (true, out2, work3)
+                  then ok (true, out3, work4)
                   else
                     analysis.resolve_columns.display.try_format_single_arg_display_call
-                      raw_name call out2 work3
-          else
-            let (b4, out1, work2) ←
-              analysis.resolve_columns.display.try_format_from_json_call graph1
-                raw_name call out work1
-            if b4
-            then ok (true, out1, work2)
-            else
-              if i = 1#usize
-              then
-                let b5 ←
-                  analysis.resolve_columns.display.is_foldable_pending_call
-                    call
-                if b5
-                then
-                  let b6 ←
-                    core.str.Str.eq_ignore_ascii_case raw_name (toStr "date")
-                  if b6
-                  then
-                    let ca ←
-                      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                        sail_plan_core.graph.expression.CallArgument)
-                        call.arguments 0#usize
-                    let work3 ←
-                      alloc.vec.Vec.push work2
-                        (analysis.resolve_columns.display.FormatWork.Expr
-                        ca.expression)
-                    ok (true, out1, work3)
-                  else
-                    let b7 ←
-                      core.str.Str.eq_ignore_ascii_case raw_name (toStr
-                        "timestamp")
-                    if b7
-                    then
-                      let ca ←
-                        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                          sail_plan_core.graph.expression.CallArgument)
-                          call.arguments 0#usize
-                      let work3 ←
-                        alloc.vec.Vec.push work2
-                          (analysis.resolve_columns.display.FormatWork.Expr
-                          ca.expression)
-                      ok (true, out1, work3)
-                    else
-                      let (b8, out2, work3) ←
-                        analysis.resolve_columns.display.try_format_mode_call
-                          graph1 raw_name call out1 work2
-                      if b8
-                      then ok (true, out2, work3)
-                      else
-                        analysis.resolve_columns.display.try_format_single_arg_display_call
-                          raw_name call out2 work3
-                else
-                  let (b6, out2, work3) ←
-                    analysis.resolve_columns.display.try_format_mode_call
-                      graph1 raw_name call out1 work2
-                  if b6
-                  then ok (true, out2, work3)
-                  else
-                    analysis.resolve_columns.display.try_format_single_arg_display_call
-                      raw_name call out2 work3
-              else
-                let (b5, out2, work3) ←
-                  analysis.resolve_columns.display.try_format_mode_call graph1
-                    raw_name call out1 work2
-                if b5
-                then ok (true, out2, work3)
-                else
-                  analysis.resolve_columns.display.try_format_single_arg_display_call
-                    raw_name call out2 work3
+                      raw_name call out3 work4
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::uuid_cast_display_prefix]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 327:0-339:1 -/
@@ -6055,7 +6150,7 @@ def analysis.resolve_columns.display.uuid_cast_display_prefix
       else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::display::push_format_function_call_work]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 739:0-768:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns/display.rs', lines 760:0-789:1 -/
 def analysis.resolve_columns.display.push_format_function_call_work
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)

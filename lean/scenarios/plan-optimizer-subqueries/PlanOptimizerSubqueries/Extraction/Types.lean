@@ -264,7 +264,7 @@ structure logical.rewrite_subqueries.helpers.InputFileStageRewriter where
     sail_plan_core.graph.id.AttributeId)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::ReuseEquivTask]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1519:0-1522:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 1593:0-1596:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.scalar.ReuseEquivTask where
 | Rel :
@@ -279,12 +279,12 @@ inductive logical.rewrite_subqueries.scalar.ReuseEquivTask where
   logical.rewrite_subqueries.scalar.ReuseEquivTask
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::RefreshExprColumnsFromSchema]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 750:0-752:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 816:0-818:1 -/
 structure logical.rewrite_subqueries.scalar.RefreshExprColumnsFromSchema where
   schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::InequalityJoinedAggInput]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 551:0-561:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 617:0-627:1 -/
 structure logical.rewrite_subqueries.scalar.InequalityJoinedAggInput where
   outer_with_rid : sail_plan_core.graph.id.RelationId
   outer_rid_schema : sail_plan_core.graph.data_type.RelationSchema
@@ -303,7 +303,7 @@ structure logical.rewrite_subqueries.lateral.ScopedOuterRefToColumnRewriter
   left_schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::scalar::InequalityScalarAggSpec]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 542:0-549:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries/scalar.rs', lines 608:0-615:1 -/
 structure logical.rewrite_subqueries.scalar.InequalityScalarAggSpec where
   top_proj_expr : core.option.Option sail_plan_core.graph.id.ExpressionId
   top_proj_attr : core.option.Option sail_plan_core.graph.data_type.Attribute

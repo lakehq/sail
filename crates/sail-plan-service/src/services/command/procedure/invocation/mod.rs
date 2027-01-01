@@ -31,7 +31,10 @@ fn validate_and_qualify_catalog_procedure_tables(
     procedure_catalog: &str,
     invocation: &mut LakeProcedureInvocation,
 ) -> PlanServiceResult<Option<Vec<String>>> {
-    let register = invocation.procedure.name == "register_table";
+    let catalog_scoped = matches!(
+        invocation.procedure.name.as_str(),
+        "register_table" | "register_view" | "unregister_table"
+    );
     let mut destination = None;
     for (parameter, value) in invocation
         .procedure
@@ -39,7 +42,7 @@ fn validate_and_qualify_catalog_procedure_tables(
         .iter()
         .zip(&mut invocation.arguments)
     {
-        if matches!(parameter.name.as_str(), "source_table" | "table")
+        if matches!(parameter.name.as_str(), "source_table" | "table" | "view")
             && let LakeProcedureValue::Utf8(name) = value
         {
             if name.is_empty() {
@@ -49,12 +52,17 @@ fn validate_and_qualify_catalog_procedure_tables(
                 )));
             }
             let parts = parse_multipart_identifier(name)?;
-            let parts = if register {
+            let parts = if catalog_scoped {
                 let reference = manager
                     .resolve_table_reference_with_default_catalog(procedure_catalog, &parts)?;
                 if reference.catalog() != procedure_catalog {
+                    let kind = if parameter.name == "view" {
+                        "view"
+                    } else {
+                        "table"
+                    };
                     return Err(PlanServiceError::InvalidInput(format!(
-                        "Cannot run procedure from catalog '{procedure_catalog}' against table '{name}' in catalog '{}'",
+                        "Cannot run procedure from catalog '{procedure_catalog}' against {kind} '{name}' in catalog '{}'",
                         reference.catalog()
                     )));
                 }

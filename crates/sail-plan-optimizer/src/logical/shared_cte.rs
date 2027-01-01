@@ -21,7 +21,8 @@ use sail_plan_core::rule::TrackedRule;
 use sail_plan_macro::rule;
 
 use crate::logical::helpers::{
-    expr_is_volatile, is_aggregate_order_irrelevant, remap_relation_children, substitute_attributes,
+    expr_contains_input_file_metadata, expr_is_volatile, is_aggregate_order_irrelevant,
+    remap_relation_children, substitute_attributes,
 };
 
 /// Moves pure deterministic computed expressions out of a `SharedCteRef` body top `Project` into
@@ -219,7 +220,20 @@ fn try_plan_cte_split(
     cte_id: CteId,
     body_id: RelationId,
 ) -> PlanResult<Option<SplitCtePlan>> {
-    let Some(body_rel) = graph.relation(body_id) else {
+    let mut cur_id = body_id;
+    let mut steps = 0usize;
+    while steps < 16 {
+        steps += 1;
+        let Some(rel) = graph.relation(cur_id) else {
+            return Ok(None);
+        };
+        if let RelationKind::SubqueryAlias(alias) = &rel.kind {
+            cur_id = alias.input;
+        } else {
+            break;
+        }
+    }
+    let Some(body_rel) = graph.relation(cur_id) else {
         return Ok(None);
     };
     let RelationKind::Project(proj) = &body_rel.kind else {
@@ -1111,37 +1125,6 @@ fn cte_body_sort_kind(graph: &PlanGraph, body: RelationId) -> (bool, bool) {
     (false, false)
 }
 
-fn cte_body_holds_output(graph: &PlanGraph, body: RelationId) -> bool {
-    let mut cur = body;
-    let mut steps = 0usize;
-    while steps < 32 {
-        steps += 1;
-        let Some(rel) = graph.relation(cur) else {
-            return false;
-        };
-        match &rel.kind {
-            RelationKind::Project(p) => cur = p.input,
-            RelationKind::Filter(f) => cur = f.input,
-            RelationKind::SubqueryAlias(a) => cur = a.input,
-            RelationKind::Repartition(r) => cur = r.input,
-            RelationKind::Cooperative(c) => cur = c.input,
-            RelationKind::Limit(l) => cur = l.input,
-            RelationKind::Aggregate(_)
-            | RelationKind::Distinct(_)
-            | RelationKind::Sort(_)
-            | RelationKind::Window(_)
-            | RelationKind::PartitionedTopK(_) => return true,
-            RelationKind::Join(j) => match j.kind {
-                JoinKind::LeftSemi | JoinKind::LeftAnti => cur = j.left,
-                JoinKind::RightSemi | JoinKind::RightAnti => cur = j.right,
-                _ => return false,
-            },
-            _ => return false,
-        }
-    }
-    false
-}
-
 struct CteSiteDecisions {
     inline_refs: Vec<RelationId>,
     pushed_body_filters: Vec<(CteId, ExpressionId)>,
@@ -1253,11 +1236,205 @@ fn count_matching_filter_sites(
     cnt
 }
 
+fn relation_exprs_contain_input_file_metadata(graph: &PlanGraph, rel: &Relation) -> bool {
+    let mut exprs = Vec::new();
+    rel.kind.push_root_expressions(&mut exprs);
+    let mut found = false;
+    let mut e = 0usize;
+    while !found && e < exprs.len() {
+        if expr_contains_input_file_metadata(graph, exprs[e]) {
+            found = true;
+        }
+        e += 1;
+    }
+    found
+}
+
+fn plan_reads_input_layout(graph: &PlanGraph) -> bool {
+    let mut found = false;
+    let mut i = 0usize;
+    while !found && i < graph.relations().len() {
+        if let Some(rel) = graph.relation(RelationId(i as u32)) {
+            let layout_rel = matches!(
+                rel.kind,
+                RelationKind::SeededRandom(_)
+                    | RelationKind::MonotonicId(_)
+                    | RelationKind::SparkPartitionId(_)
+            );
+            if layout_rel || relation_exprs_contain_input_file_metadata(graph, rel) {
+                found = true;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn cte_body_is_trivial_single_scan(graph: &PlanGraph, body: RelationId) -> bool {
+    let mut cur = body;
+    let mut steps = 0usize;
+    let mut result = false;
+    let mut keep_going = true;
+    while keep_going && steps < 32 {
+        steps += 1;
+        match graph.relation(cur) {
+            None => keep_going = false,
+            Some(rel) => match &rel.kind {
+                RelationKind::Project(p) => cur = p.input,
+                RelationKind::Filter(f) => cur = f.input,
+                RelationKind::SubqueryAlias(a) => cur = a.input,
+                RelationKind::Scan(_)
+                | RelationKind::Range(_)
+                | RelationKind::Values(_)
+                | RelationKind::LocalRelation(_)
+                | RelationKind::Empty(_) => {
+                    result = true;
+                    keep_going = false;
+                }
+                _ => keep_going = false,
+            },
+        }
+    }
+    result
+}
+
+fn cte_body_has_per_reference_ops(graph: &PlanGraph, body: RelationId) -> bool {
+    let mut stack = vec![body];
+    let mut visited = vec![false; graph.relations().len()];
+    let mut steps = 0usize;
+    let limit = graph.relations().len().saturating_mul(2).saturating_add(64);
+    let mut found = false;
+    while !found && steps < limit {
+        let Some(rel_id) = stack.pop() else {
+            break;
+        };
+        steps += 1;
+        let idx = rel_id.0 as usize;
+        if idx < visited.len() && !visited[idx] {
+            visited[idx] = true;
+            if let Some(rel) = graph.relation(rel_id) {
+                let is_per_ref_repart = matches!(
+                    &rel.kind,
+                    RelationKind::Repartition(rep)
+                        if matches!(
+                            rep.kind,
+                            sail_plan_core::graph::RepartitionKind::RoundRobin
+                                | sail_plan_core::graph::RepartitionKind::Coalesce
+                                | sail_plan_core::graph::RepartitionKind::Hash(_)
+                                | sail_plan_core::graph::RepartitionKind::Range { .. }
+                        )
+                );
+                if is_per_ref_repart || relation_exprs_contain_input_file_metadata(graph, rel) {
+                    found = true;
+                } else if !matches!(rel.kind, RelationKind::SharedCteRef(_)) {
+                    rel.kind.push_inputs(&mut stack);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn disjunct_list_contains(
+    graph: &PlanGraph,
+    disjuncts: &[ExpressionId],
+    candidate: ExpressionId,
+) -> bool {
+    let mut duplicate = false;
+    let mut j = 0usize;
+    while !duplicate && j < disjuncts.len() {
+        if expressions_equal_bound(graph, disjuncts[j], candidate) {
+            duplicate = true;
+        }
+        j += 1;
+    }
+    duplicate
+}
+
+fn combine_or_disjuncts(
+    graph: &mut PlanGraph,
+    disjuncts: &[ExpressionId],
+) -> PlanResult<ExpressionId> {
+    let mut combined = disjuncts[0];
+    let mut k = 1usize;
+    while k < disjuncts.len() {
+        let origin = graph
+            .expression(combined)
+            .map_or(Origin::none(), |e| e.origin);
+        let bool_type = graph.add_data_type(sail_plan_core::graph::DataType::Boolean)?;
+        let field = sail_plan_core::graph::Field::new(graph.intern_symbol("or")?, bool_type, true);
+        combined = graph.add_expression(Expression {
+            kind: ExpressionKind::Binary {
+                operator: sail_plan_core::graph::BinaryOperator::Or,
+                left: combined,
+                right: disjuncts[k],
+            },
+            field: Deferred::Ready(field),
+            properties: Deferred::Ready(sail_plan_core::graph::ExpressionProperties::pure_total()),
+            origin,
+        })?;
+        k += 1;
+    }
+    Ok(combined)
+}
+
+fn try_collect_site_disjunct(
+    graph: &mut PlanGraph,
+    site: SharedCteSite,
+    body: RelationId,
+    disjuncts: &mut Vec<ExpressionId>,
+) -> PlanResult<bool> {
+    let direct_filter = site.ctx.direct_filter;
+    match direct_filter {
+        Some((_, pred)) => match remap_site_filter_to_body(graph, site.ref_rel_id, body, pred)? {
+            Some(remapped) => {
+                if !disjunct_list_contains(graph, disjuncts.as_slice(), remapped) {
+                    disjuncts.push(remapped);
+                }
+                Ok(true)
+            }
+            None => Ok(false),
+        },
+        None => Ok(false),
+    }
+}
+
+fn build_disjunctive_volatile_filter(
+    graph: &mut PlanGraph,
+    group: &[SharedCteSite],
+    body: RelationId,
+) -> PlanResult<Option<ExpressionId>> {
+    let mut disjuncts: Vec<ExpressionId> = Vec::with_capacity(group.len());
+    let mut ok = true;
+    let mut i = 0usize;
+    while ok && i < group.len() {
+        ok = try_collect_site_disjunct(graph, group[i], body, &mut disjuncts)?;
+        i += 1;
+    }
+    if !ok || disjuncts.is_empty() {
+        Ok(None)
+    } else {
+        let combined = combine_or_disjuncts(graph, disjuncts.as_slice())?;
+        Ok(Some(combined))
+    }
+}
+
+fn body_already_has_filter(graph: &PlanGraph, body: RelationId, predicate: ExpressionId) -> bool {
+    match graph.relation(body) {
+        Some(r) => match &r.kind {
+            RelationKind::Filter(f) => expressions_equal_bound(graph, f.predicate, predicate),
+            _ => false,
+        },
+        None => false,
+    }
+}
+
 fn decide_one_cte(
     graph: &mut PlanGraph,
     cte_id: CteId,
     sites: &[SharedCteSite],
     share_det: bool,
+    outer_reads_layout: bool,
     inline_refs: &mut Vec<RelationId>,
     pushed_body_filters: &mut Vec<(CteId, ExpressionId)>,
     bypass_filters: &mut Vec<RelationId>,
@@ -1276,12 +1453,10 @@ fn decide_one_cte(
     let body = group[0].body;
     let from_view = group[0].from_view;
     let mut any_nested = false;
-    let mut any_streamed = false;
     let mut any_distinct = false;
     let mut g = 0usize;
     while g < group.len() {
         any_nested |= group[g].nested;
-        any_streamed |= group[g].ctx.streamed;
         any_distinct |= group[g].ctx.distinct;
         g += 1;
     }
@@ -1292,14 +1467,21 @@ fn decide_one_cte(
     let is_volatile = cte_body_contains_volatile(graph, body);
     let has_nested = any_nested || cte_body_contains_shared_cte_ref(graph, body);
     if is_volatile || has_nested {
+        if let Some(disj) = build_disjunctive_volatile_filter(graph, group.as_slice(), body)?
+            && !body_already_has_filter(graph, body, disj)
+        {
+            pushed_body_filters.push((cte_id, disj));
+        }
         return Ok(());
     }
     let (sorted_no_fetch, sorted_with_fetch) = cte_body_sort_kind(graph, body);
     let inline_all = !share_det
         || from_view
+        || outer_reads_layout
         || cte_body_is_empty(graph, body)
+        || cte_body_is_trivial_single_scan(graph, body)
+        || cte_body_has_per_reference_ops(graph, body)
         || sorted_no_fetch
-        || (!cte_body_holds_output(graph, body) && any_streamed)
         || (cte_body_is_join(graph, body) && any_distinct);
     if inline_all {
         let mut k = 0usize;
@@ -1376,6 +1558,7 @@ fn compute_cte_site_decisions(
         i += 1;
     }
     let share_det = graph.context().planning.share_deterministic_ctes;
+    let outer_reads_layout = plan_reads_input_layout(graph);
     let mut inline_refs: Vec<RelationId> = Vec::new();
     let mut pushed_body_filters: Vec<(CteId, ExpressionId)> = Vec::new();
     let mut bypass_filters: Vec<RelationId> = Vec::new();
@@ -1387,6 +1570,7 @@ fn compute_cte_site_decisions(
             cte_ids[c],
             sites,
             share_det,
+            outer_reads_layout,
             &mut inline_refs,
             &mut pushed_body_filters,
             &mut bypass_filters,

@@ -42,30 +42,30 @@ structure logical.helpers.SubqueryOrOuterVisitor where
   found : Bool
 
 /-- [sail_plan_optimizer::logical::helpers::AttributeSubstitutionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:0-614:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 792:0-794:1 -/
 structure logical.helpers.AttributeSubstitutionRewriter where
   substitution : Slice (sail_plan_core.graph.id.AttributeId ×
     sail_plan_core.graph.id.AttributeId)
 
 /-- [sail_plan_optimizer::logical::helpers::AttributeExprSubstitutionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 658:0-660:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 838:0-840:1 -/
 structure logical.helpers.AttributeExprSubstitutionRewriter where
   substitution : Slice (sail_plan_core.graph.id.AttributeId ×
     sail_plan_core.graph.id.ExpressionId)
 
 /-- [sail_plan_optimizer::logical::helpers::ColumnNullabilityAligner]
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 743:0-745:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 923:0-925:1 -/
 structure logical.helpers.ColumnNullabilityAligner where
   entries : alloc.vec.Vec (sail_plan_core.graph.id.AttributeId × Bool)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::OptimizeProjections]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 38:0-38:31
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 39:0-39:31
     Visibility: public -/
 @[reducible]
 def logical.optimize_projections.OptimizeProjections := Unit
 
 /-- [sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 63:0-66:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 64:0-67:1 -/
 structure logical.optimize_projections.OptimizeProjectionsRelationRewriter
   where
   demanded : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
@@ -78,7 +78,7 @@ structure logical.optimize_projections.OptimizeProjectionsRelationRewriter
 def logical.push_down_filter.PushDownFilter := Unit
 
 /-- [sail_plan_optimizer::logical::push_down_filter::JoinConjunctDest]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1711:0-1717:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1709:0-1715:1 -/
 @[discriminant isize]
 inductive logical.push_down_filter.JoinConjunctDest where
 | Left : logical.push_down_filter.JoinConjunctDest
@@ -90,7 +90,7 @@ inductive logical.push_down_filter.JoinConjunctDest where
 | TopResidual : logical.push_down_filter.JoinConjunctDest
 
 /-- [sail_plan_optimizer::logical::push_down_filter::ClassifiedJoinConjuncts]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1703:0-1709:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1701:0-1707:1 -/
 structure logical.push_down_filter.ClassifiedJoinConjuncts where
   left_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
   right_only : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId

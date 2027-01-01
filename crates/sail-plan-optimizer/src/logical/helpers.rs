@@ -507,24 +507,204 @@ pub(crate) fn is_order_irrelevant_aggregate_primitive(name: &str) -> bool {
     is_order_irrelevant_agg_misc(name)
 }
 
-fn is_order_irrelevant_agg_expr(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+fn is_float_order_sensitive_agg_basic(name: &str) -> bool {
+    matches!(
+        name,
+        "sum"
+            | "spark.agg.sum"
+            | "try_sum"
+            | "spark.agg.try_sum"
+            | "avg"
+            | "spark.agg.avg"
+            | "mean"
+            | "spark.agg.mean"
+            | "try_avg"
+            | "spark.agg.try_avg"
+            | "product"
+            | "spark.agg.product"
+    )
+}
+
+fn is_float_order_sensitive_agg_stats(name: &str) -> bool {
+    matches!(
+        name,
+        "var_pop"
+            | "spark.agg.var_pop"
+            | "var_samp"
+            | "spark.agg.var_samp"
+            | "variance"
+            | "spark.agg.variance"
+            | "stddev_pop"
+            | "spark.agg.stddev_pop"
+            | "stddev_samp"
+            | "spark.agg.stddev_samp"
+            | "stddev"
+            | "spark.agg.stddev"
+            | "std"
+            | "spark.agg.std"
+    )
+}
+
+fn is_float_order_sensitive_agg_cov(name: &str) -> bool {
+    matches!(
+        name,
+        "covar_pop"
+            | "spark.agg.covar_pop"
+            | "covar_samp"
+            | "spark.agg.covar_samp"
+            | "corr"
+            | "spark.agg.corr"
+            | "skewness"
+            | "spark.agg.skewness"
+            | "kurtosis"
+            | "spark.agg.kurtosis"
+    )
+}
+
+fn is_float_order_sensitive_agg_name(name: &str) -> bool {
+    if is_float_order_sensitive_agg_basic(name) {
+        return true;
+    }
+    if is_float_order_sensitive_agg_stats(name) {
+        return true;
+    }
+    is_float_order_sensitive_agg_cov(name)
+}
+
+fn is_cast_from_integer(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+    let Some(expr) = graph.expression(expr_id) else {
+        return false;
+    };
+    let ExpressionKind::Cast(cast) = &expr.kind else {
+        return false;
+    };
+    let Some(inner_field) = graph.expression_field(cast.expression) else {
+        return false;
+    };
+    matches!(
+        graph.data_type(inner_field.data_type),
+        Some(
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+        )
+    )
+}
+
+fn call_args_have_volatile(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+    let mut arg_ids = Vec::new();
+    if let Some(expr) = graph.expression(expr_id)
+        && let ExpressionKind::FunctionCall(call) = &expr.kind
+    {
+        let mut a = 0usize;
+        while a < call.arguments.len() {
+            arg_ids.push(call.arguments[a].expression);
+            a += 1;
+        }
+    }
+    let mut found = false;
+    let mut i = 0usize;
+    while !found && i < arg_ids.len() {
+        if expr_is_volatile(graph, arg_ids[i]) {
+            found = true;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn call_has_order_by_or_volatile_filter(graph: &PlanGraph, expr_id: ExpressionId) -> Option<bool> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return None;
+    };
+    if !call.order_by.is_empty() {
+        return Some(true);
+    }
+    match call.filter {
+        Some(filter) => Some(expr_is_volatile(graph, filter)),
+        None => Some(false),
+    }
+}
+
+fn call_first_arg(graph: &PlanGraph, expr_id: ExpressionId) -> Option<ExpressionId> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return None;
+    };
+    let arg = call.arguments.first()?;
+    Some(arg.expression)
+}
+
+fn is_order_irrelevant_agg_expr(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    check_float_order: bool,
+) -> bool {
     let Some(name) = find_function_primitive_name(graph, expr_id) else {
         return false;
     };
-    is_order_irrelevant_aggregate_primitive(name)
+    if !is_order_irrelevant_aggregate_primitive(name) {
+        return false;
+    }
+    match call_has_order_by_or_volatile_filter(graph, expr_id) {
+        Some(false) => {}
+        _ => return false,
+    }
+    if call_args_have_volatile(graph, expr_id) {
+        return false;
+    }
+    if check_float_order
+        && is_float_order_sensitive_agg_name(name)
+        && let Some(arg_id) = call_first_arg(graph, expr_id)
+        && let Some(field) = graph.expression_field(arg_id)
+        && data_type_contains_float(graph, field.data_type)
+    {
+        let is_avg = matches!(name, "avg" | "spark.agg.avg" | "mean" | "spark.agg.mean");
+        if !(is_avg && is_cast_from_integer(graph, arg_id)) {
+            return false;
+        }
+    }
+    true
 }
 
-/// Returns whether every aggregate function in `agg` is insensitive to input row order.
-pub(crate) fn is_aggregate_order_irrelevant(graph: &PlanGraph, agg: &Aggregate) -> bool {
+fn is_aggregate_order_irrelevant_with(
+    graph: &PlanGraph,
+    agg: &Aggregate,
+    check_float_order: bool,
+) -> bool {
+    let mut g = 0usize;
+    while g < agg.grouping.len() {
+        if expr_is_volatile(graph, agg.grouping[g]) {
+            return false;
+        }
+        g += 1;
+    }
     let mut ok = true;
     let mut i = 0usize;
     while ok && i < agg.aggregates.len() {
-        if !is_order_irrelevant_agg_expr(graph, agg.aggregates[i]) {
+        if !is_order_irrelevant_agg_expr(graph, agg.aggregates[i], check_float_order) {
             ok = false;
         }
         i += 1;
     }
     ok
+}
+
+/// Returns whether every aggregate function in `agg` is insensitive to input row order.
+pub(crate) fn is_aggregate_order_irrelevant(graph: &PlanGraph, agg: &Aggregate) -> bool {
+    is_aggregate_order_irrelevant_with(graph, agg, true)
+}
+
+/// Returns whether every aggregate function in `agg` is physically insensitive to input row order,
+/// matching DataFusion `OrderSensitivity::Insensitive` for arithmetic UDAFs.
+pub(crate) fn is_aggregate_order_irrelevant_physical(graph: &PlanGraph, agg: &Aggregate) -> bool {
+    is_aggregate_order_irrelevant_with(graph, agg, false)
 }
 
 /// Returns whether `dt_id` is or recursively contains a floating-point type.
@@ -889,7 +1069,9 @@ fn scan_unique_key_set(
             None => Some(col_idx as usize),
         };
         match out_pos {
-            Some(pos) if pos < schema.attributes.len() => {
+            Some(pos)
+                if pos < schema.attributes.len() && !schema.attributes[pos].field.nullable =>
+            {
                 keys.push(schema.attributes[pos].id);
             }
             _ => {

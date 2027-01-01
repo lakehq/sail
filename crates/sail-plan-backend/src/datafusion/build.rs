@@ -1,24 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_schema::Schema;
 use datafusion::common::Statistics;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::execution::SessionState;
+use datafusion::execution::memory_pool::MemoryLimit;
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::limit::LocalLimitExec;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
-use sail_physical_plan::shared_cte::{SharedCte, SharedCteScanExec, share_ctes};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::session::shared_cte::{SharedCteConfig, SharedCteExecution};
+use sail_physical_plan::range_repartition::{apply_with_samples, transform_up_with_samples};
+use sail_physical_plan::shared_cte::blocking::{ctes_read_without_holding, holds_output};
+use sail_physical_plan::shared_cte::{SharedCte, SharedCteScanExec, ctes_read_again, share_ctes};
 use sail_plan_core::boundary::check_dispatch_constraints;
 use sail_plan_core::graph::{
-    AggregateMode, CommandKind, CteId, Deferred, PlanGraph, PlanRoot, RelationId, RelationKind,
-    RepartitionKind,
+    AggregateMode, CommandKind, CteId, Deferred, ExpressionId, PlanGraph, PlanRoot, RelationId,
+    RelationKind, RepartitionKind,
 };
 use sail_plan_engine::schedule::PhysicalPlan;
 
@@ -279,7 +287,13 @@ async fn build_execution_plan_for_root(
         .map(|_| AtomicBool::new(false))
         .collect();
     let mut partial_agg_meta: HashMap<RelationId, PartialAggregateBuildMeta> = HashMap::new();
-    type SharedCteEntry = (Arc<SharedCte>, Arc<dyn ExecutionPlan>, Arc<Statistics>);
+    type SharedCteEntry = (
+        Arc<SharedCte>,
+        Arc<dyn ExecutionPlan>,
+        Arc<Statistics>,
+        bool,
+        bool,
+    );
     let mut shared_ctes: HashMap<CteId, SharedCteEntry> = HashMap::new();
     let mut shared_cte_order: Vec<CteId> = Vec::new();
 
@@ -540,6 +554,8 @@ async fn build_execution_plan_for_root(
                     let raw_body_exec = get_child(cte.body, "shared_cte")?;
                     let has_query_partitions =
                         sail_physical_plan::writer_input::has_query_partitions(&raw_body_exec);
+                    let is_volatile = cte_body_must_share(graph, cte.body);
+                    let must_share = cte.nested || is_volatile;
                     let body_exec = crate::finalize::finalize_provider_execution_plan(
                         raw_body_exec,
                         state.config_options().as_ref(),
@@ -560,12 +576,13 @@ async fn build_execution_plan_for_root(
                         .with_plan(Arc::clone(&body_exec))
                         .with_query_partitions(has_query_partitions),
                     );
-                    entry.insert((shared, body_exec, stats));
+                    entry.insert((shared, body_exec, stats, must_share, is_volatile));
                     shared_cte_order.push(cte.id);
                 }
-                let (shared, body_exec, stats) = shared_ctes.get(&cte.id).ok_or_else(|| {
-                    PlanBackendError::Admission(format!("missing shared CTE {}", cte.id.0))
-                })?;
+                let (shared, body_exec, stats, _, _) =
+                    shared_ctes.get(&cte.id).ok_or_else(|| {
+                        PlanBackendError::Admission(format!("missing shared CTE {}", cte.id.0))
+                    })?;
                 let scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
                     Arc::clone(shared),
                     body_exec.schema(),
@@ -649,28 +666,354 @@ async fn build_execution_plan_for_root(
 
     let mut ctes = Vec::with_capacity(shared_cte_order.len());
     for cte_id in shared_cte_order {
-        if let Some((shared, body_exec, _)) = shared_ctes.remove(&cte_id) {
-            ctes.push((shared, body_exec));
+        if let Some((shared, body_exec, _, must_share, is_volatile)) = shared_ctes.remove(&cte_id) {
+            ctes.push((shared, body_exec, must_share, is_volatile));
         }
     }
-    let root_plan =
-        reselect_hash_join_modes(root_plan, state, graph.context().planning.enable_join_swap)?;
+    let (root_plan, ctes) = if !ctes.is_empty() {
+        let root_plan = fold_shared_cte_scan_projections(root_plan)?;
+        let mut ctes = ctes;
+        for (_, body, _, _) in &mut ctes {
+            *body = fold_shared_cte_scan_projections(Arc::clone(body))?;
+        }
+        decline_physical_shared_ctes(
+            root_plan,
+            ctes,
+            state,
+            graph.context().planning.share_deterministic_ctes,
+        )?
+    } else {
+        (root_plan, ctes)
+    };
+    let mut ctes: Vec<_> = ctes
+        .into_iter()
+        .map(|(s, p, _must_share, is_volatile)| (s, p, is_volatile))
+        .collect();
     let root_plan = if graph.context().planning.enable_join_reorder {
         crate::early_filter::propagate_with_shared_ctes(root_plan, &mut ctes, state)?
     } else {
         root_plan
     };
     let root_plan = if !ctes.is_empty() {
-        share_ctes(root_plan, ctes)?
+        let kept_ctes: Vec<_> = ctes.into_iter().map(|(s, p, _)| (s, p)).collect();
+        share_ctes(root_plan, kept_ctes)?
     } else {
         root_plan
     };
+    let root_plan =
+        reselect_hash_join_modes(root_plan, state, graph.context().planning.enable_join_swap)?;
+    let root_plan = if graph.context().planning.enable_topk_aggregation {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        datafusion::physical_optimizer::topk_aggregation::TopKAggregation::new()
+            .optimize(root_plan, state.config_options().as_ref())?
+    } else {
+        root_plan
+    };
+    let root_plan = crate::parquet_page_index::project_array_fields_plan(
+        root_plan,
+        state.config_options().as_ref(),
+    )?;
     let root_plan = crate::dynamic_filter::push_down_dynamic_filters(
         root_plan,
         state.config_options().as_ref(),
     )?;
+    let root_plan = crate::parquet_page_index::configure_plan(root_plan)?;
     let root_plan =
         crate::mixed_numeric::specialize_mixed_numeric(root_plan, state.config_options().as_ref())?;
 
     Ok((root_plan, exit_schema))
+}
+
+fn expr_contains_volatile_in_graph(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+    let mut stack = vec![expr_id];
+    let mut steps = 0usize;
+    let limit = graph
+        .expressions()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(64);
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > limit {
+            return true;
+        }
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        if let Deferred::Ready(props) = &expr.properties
+            && props.volatile
+        {
+            return true;
+        }
+        expr.push_children(&mut stack);
+    }
+    false
+}
+
+/// Returns whether a shared CTE body must remain shared (volatile or referencing a volatile
+/// nested CTE) so it is evaluated once and never restricted by early-filter pushdown.
+fn cte_body_must_share(graph: &PlanGraph, body: RelationId) -> bool {
+    let mut stack = vec![body];
+    let mut visited = vec![false; graph.relations().len()];
+    while let Some(rel_id) = stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(rel) = graph.relation(rel_id) else {
+            continue;
+        };
+        match &rel.kind {
+            RelationKind::SeededRandom(_)
+            | RelationKind::MonotonicId(_)
+            | RelationKind::SparkPartitionId(_)
+            | RelationKind::Sample(_) => return true,
+            RelationKind::Extension(ext) if ext.volatile => return true,
+            _ => {}
+        }
+        let mut exprs = Vec::new();
+        rel.kind.push_root_expressions(&mut exprs);
+        if exprs
+            .into_iter()
+            .any(|e| expr_contains_volatile_in_graph(graph, e))
+        {
+            return true;
+        }
+        rel.kind.push_inputs(&mut stack);
+    }
+    false
+}
+
+/// Folds column-only `ProjectionExec` nodes directly above `SharedCteScanExec` into the scan
+/// own projection so broadcast sizing and readers see narrowed CTE columns while preserving
+/// producer field names on `SharedCteScanExec` (required by `share_ctes` and cluster stages).
+fn fold_shared_cte_scan_projections(
+    plan: Arc<dyn ExecutionPlan>,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    Ok(plan
+        .transform_up(|node| {
+            let Some(proj) = node.downcast_ref::<ProjectionExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            // Collapse column-only ProjectionExec -> column-only ProjectionExec -> SharedCteScanExec
+            // or direct column-only ProjectionExec -> SharedCteScanExec.
+            let (scan, indices): (&SharedCteScanExec, Vec<usize>) =
+                if let Some(scan) = proj.input().downcast_ref::<SharedCteScanExec>() {
+                    let mut indices = Vec::with_capacity(proj.expr().len());
+                    for expr in proj.expr() {
+                        let Some(col) = expr.expr.downcast_ref::<Column>() else {
+                            return Ok(Transformed::no(node));
+                        };
+                        indices.push(col.index());
+                    }
+                    (scan, indices)
+                } else if let Some(inner_proj) = proj.input().downcast_ref::<ProjectionExec>()
+                    && let Some(scan) = inner_proj.input().downcast_ref::<SharedCteScanExec>()
+                {
+                    let mut indices = Vec::with_capacity(proj.expr().len());
+                    for expr in proj.expr() {
+                        let Some(col) = expr.expr.downcast_ref::<Column>() else {
+                            return Ok(Transformed::no(node));
+                        };
+                        let Some(inner_col) = inner_proj
+                            .expr()
+                            .get(col.index())
+                            .and_then(|e| e.expr.downcast_ref::<Column>())
+                        else {
+                            return Ok(Transformed::no(node));
+                        };
+                        indices.push(inner_col.index());
+                    }
+                    (scan, indices)
+                } else {
+                    return Ok(Transformed::no(node));
+                };
+
+            let composed_indices: Vec<usize> = match scan.projection() {
+                Some(existing) => indices
+                    .iter()
+                    .map(|&idx| existing.get(idx).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default(),
+                None => indices,
+            };
+            if composed_indices.len() != proj.expr().len() {
+                return Ok(Transformed::no(node));
+            }
+            let Some(full_plan) = scan.cte().plan() else {
+                return Ok(Transformed::no(node));
+            };
+            let full_schema = full_plan.schema();
+            let narrows =
+                scan.projection().is_none() && composed_indices.len() < full_schema.fields().len();
+            let already_narrower = scan
+                .projection()
+                .is_some_and(|existing| composed_indices.len() < existing.len());
+            let all_names_match = proj.expr().iter().enumerate().all(|(i, expr)| {
+                full_schema
+                    .fields()
+                    .get(composed_indices[i])
+                    .is_some_and(|f| f.name() == &expr.alias)
+            });
+            if !narrows && !already_narrower && !all_names_match {
+                return Ok(Transformed::no(node));
+            }
+            let projected_body_schema = Arc::new(full_schema.project(&composed_indices)?);
+            let full_stats =
+                StatisticsContext::new().compute(full_plan.as_ref(), &StatisticsArgs::new())?;
+            let projected_scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
+                Arc::clone(scan.cte()),
+                Arc::clone(&projected_body_schema),
+                &full_stats,
+                Some(composed_indices),
+            ));
+            if all_names_match && projected_scan.schema() == node.schema() {
+                return Ok(Transformed::yes(projected_scan));
+            }
+            let rename_exprs: Vec<ProjectionExpr> = proj
+                .expr()
+                .iter()
+                .enumerate()
+                .map(|(i, expr)| {
+                    let body_name = projected_body_schema.field(i).name();
+                    ProjectionExpr::new(Arc::new(Column::new(body_name, i)), expr.alias.clone())
+                })
+                .collect();
+            let renamed: Arc<dyn ExecutionPlan> =
+                Arc::new(ProjectionExec::try_new_with_schema_metadata(
+                    rename_exprs,
+                    projected_scan,
+                    node.schema().as_ref(),
+                )?);
+            if renamed.schema() == node.schema() {
+                Ok(Transformed::yes(renamed))
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })
+        .data()?)
+}
+
+type PhysicalCteEntry = (Arc<SharedCte>, Arc<dyn ExecutionPlan>, bool, bool);
+
+/// Replicates legacy `decline_shared_ctes` on the actual lowered physical plan (using
+/// `holds_output`, `ctes_read_without_holding`, and `ctes_read_again`). Declined CTEs are
+/// inlined directly at their `SharedCteScanExec` sites.
+fn decline_physical_shared_ctes(
+    mut root_plan: Arc<dyn ExecutionPlan>,
+    mut ctes: Vec<PhysicalCteEntry>,
+    state: &SessionState,
+    share_deterministic_ctes: bool,
+) -> PlanBackendResult<(Arc<dyn ExecutionPlan>, Vec<PhysicalCteEntry>)> {
+    let runtime = state.runtime_env();
+    let execution = state
+        .extension::<SharedCteConfig>()
+        .map(|config| config.execution())
+        .unwrap_or_default();
+    let limited = !matches!(execution, SharedCteExecution::Workers)
+        && matches!(runtime.memory_pool.memory_limit(), MemoryLimit::Finite(_));
+    let spills =
+        matches!(execution, SharedCteExecution::Local) && runtime.disk_manager.tmp_files_enabled();
+    let retains_within_limit = share_deterministic_ctes && (!limited || spills);
+
+    loop {
+        let read_again: HashSet<usize> = if limited && spills {
+            std::iter::once(&root_plan)
+                .chain(ctes.iter().map(|(_, p, _, _)| p))
+                .flat_map(ctes_read_again)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let streamed: HashSet<usize> = std::iter::once(&root_plan)
+            .chain(ctes.iter().map(|(_, p, _, _)| p))
+            .flat_map(ctes_read_without_holding)
+            .collect();
+
+        // Inline declined CTEs in topological order (earlier CTEs first) so that a declined
+        // outer CTE never embeds a dangling `SharedCteScanExec` to a declined inner CTE.
+        let mut declined_ids: Vec<usize> = Vec::new();
+        let mut declined_bodies: HashMap<usize, Arc<dyn ExecutionPlan>> = HashMap::new();
+        for (shared, body, must_share, _is_volatile) in &ctes {
+            let id = shared.id();
+            let covered = holds_output(body) || !streamed.contains(&id);
+            let keep =
+                *must_share || (retains_within_limit && covered && !read_again.contains(&id));
+            if !keep {
+                let resolved_body = if declined_bodies.is_empty() {
+                    Arc::clone(body)
+                } else {
+                    inline_declined_cte_scans(Arc::clone(body), &declined_bodies)?
+                };
+                declined_ids.push(id);
+                declined_bodies.insert(id, resolved_body);
+            }
+        }
+        if declined_ids.is_empty() {
+            break;
+        }
+
+        // Handle any non-topological reference order among declined CTEs by running a quick
+        // fixed-point pass over `declined_bodies`.
+        for _ in 0..declined_ids.len() {
+            let mut any_remaining = false;
+            for &id in &declined_ids {
+                if let Some(body) = declined_bodies.get(&id).cloned() {
+                    let mut has_declined_scan = false;
+                    apply_with_samples(&body, &mut |node| {
+                        if let Some(scan) = node.downcast_ref::<SharedCteScanExec>()
+                            && declined_bodies.contains_key(&scan.cte().id())
+                        {
+                            has_declined_scan = true;
+                        }
+                        Ok(())
+                    })?;
+                    if has_declined_scan {
+                        let resolved = inline_declined_cte_scans(body, &declined_bodies)?;
+                        declined_bodies.insert(id, resolved);
+                        any_remaining = true;
+                    }
+                }
+            }
+            if !any_remaining {
+                break;
+            }
+        }
+
+        root_plan = inline_declined_cte_scans(root_plan, &declined_bodies)?;
+        for (_, body, _, _) in &mut ctes {
+            *body = inline_declined_cte_scans(Arc::clone(body), &declined_bodies)?;
+        }
+        ctes.retain(|(shared, _, _, _)| !declined_bodies.contains_key(&shared.id()));
+    }
+
+    Ok((root_plan, ctes))
+}
+
+fn inline_declined_cte_scans(
+    plan: Arc<dyn ExecutionPlan>,
+    declined: &HashMap<usize, Arc<dyn ExecutionPlan>>,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    Ok(transform_up_with_samples(plan, &mut |node| {
+        let Some(scan) = node.downcast_ref::<SharedCteScanExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(body) = declined.get(&scan.cte().id()) else {
+            return Ok(Transformed::no(node));
+        };
+        let mut inlined = reset_plan_states(Arc::clone(body))?;
+        if let Some(indices) = scan.projection() {
+            let body_schema = inlined.schema();
+            let exprs: Vec<ProjectionExpr> = indices
+                .iter()
+                .map(|&idx| {
+                    let name = body_schema.field(idx).name().clone();
+                    ProjectionExpr::new(Arc::new(Column::new(&name, idx)), name)
+                })
+                .collect();
+            inlined = Arc::new(ProjectionExec::try_new(exprs, inlined)?);
+        }
+        Ok(Transformed::yes(inlined))
+    })?)
 }

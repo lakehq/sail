@@ -388,6 +388,7 @@ impl SourceResolutionContext<'_> {
                         &self.context.state(),
                         Arc::clone(&data_source),
                         table_source,
+                        Arc::clone(&self.listing_planner),
                     )
                     .await;
                     let arrow_schema = provider.schema();

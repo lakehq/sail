@@ -29,7 +29,7 @@ use crate::analysis::desugar::scope::{
 };
 use crate::analysis::desugar::temporal::{desugar_identifier_clause, desugar_temporal_literal};
 use crate::analysis::desugar::wildcard::{
-    expand_count_distinct_star_args, expand_function_call_wildcard_args, is_count_function_syntax,
+    expand_function_call_wildcard_args, is_count_function_syntax, is_empty_wildcard_expr,
     is_function_syntax_distinct, replace_count_star_args,
 };
 use crate::analysis::helpers::{
@@ -335,8 +335,13 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
                 if is_count_function_syntax(graph, &call.function) {
                     let is_distinct =
                         call.is_distinct || is_function_syntax_distinct(&call.function);
-                    if is_distinct {
-                        arguments = expand_count_distinct_star_args(
+                    if !is_distinct
+                        && arguments.len() == 1
+                        && is_empty_wildcard_expr(graph, arguments[0].expression)
+                    {
+                        replace_count_star_args(graph, arguments.as_mut_slice(), origin)?;
+                    } else {
+                        arguments = expand_function_call_wildcard_args(
                             graph,
                             arguments,
                             self.scope,
@@ -344,8 +349,6 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
                             self.case_sensitive,
                             origin,
                         )?;
-                    } else {
-                        replace_count_star_args(graph, arguments.as_mut_slice(), origin)?;
                     }
                 } else {
                     arguments = expand_function_call_wildcard_args(

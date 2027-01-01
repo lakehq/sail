@@ -114,11 +114,9 @@ impl RelationRewriter for FilterNullJoinKeysRewriter {
                     JoinKind::RightOuter => (true, false),
                     JoinKind::LeftSemi => (true, true),
                     JoinKind::RightSemi => (true, true),
-                    JoinKind::FullOuter
-                    | JoinKind::LeftAnti
-                    | JoinKind::RightAnti
-                    | JoinKind::LeftMark
-                    | JoinKind::RightMark => (false, false),
+                    JoinKind::LeftAnti | JoinKind::LeftMark => (false, true),
+                    JoinKind::RightAnti | JoinKind::RightMark => (true, false),
+                    JoinKind::FullOuter => (false, false),
                 };
 
                 let mut left_keys: Vec<ExpressionId> = Vec::new();
@@ -234,28 +232,90 @@ fn expr_list_contains(graph: &PlanGraph, list: &[ExpressionId], target: Expressi
     false
 }
 
-fn child_already_filters_not_null(
+fn filter_conjuncts_require_not_null(
     graph: &PlanGraph,
-    child_id: RelationId,
+    predicate: ExpressionId,
     target_key: ExpressionId,
 ) -> PlanResult<bool> {
-    let Some(rel) = graph.relation(child_id) else {
-        return Ok(false);
-    };
-    let RelationKind::Filter(filter) = &rel.kind else {
-        return Ok(false);
-    };
-    let conjuncts = split_conjuncts(graph, filter.predicate)?;
-    for c in conjuncts {
-        if let Some(expr) = graph.expression(c)
+    let conjuncts = split_conjuncts(graph, predicate)?;
+    let mut found = false;
+    let mut ci = 0usize;
+    while !found && ci < conjuncts.len() {
+        if let Some(expr) = graph.expression(conjuncts[ci])
             && let ExpressionKind::Unary {
                 operator: UnaryOperator::IsNotNull,
                 expression: inner,
             } = expr.kind
             && expressions_equal_bound(graph, inner, target_key)
         {
-            return Ok(true);
+            found = true;
+        }
+        ci += 1;
+    }
+    Ok(found)
+}
+
+fn project_preserves_target_key(
+    graph: &PlanGraph,
+    proj_input: RelationId,
+    target_key: ExpressionId,
+) -> bool {
+    let Some(in_schema) = graph.relation_schema(proj_input) else {
+        return false;
+    };
+    let Ok(attrs) = sail_plan_core::rewrite::collect_referenced_attributes(graph, target_key)
+    else {
+        return false;
+    };
+    let mut all_present = true;
+    let mut ai = 0usize;
+    while all_present && ai < attrs.len() {
+        if in_schema.find_attribute(attrs[ai]).is_none() {
+            all_present = false;
+        }
+        ai += 1;
+    }
+    all_present
+}
+
+fn child_already_filters_not_null(
+    graph: &PlanGraph,
+    child_id: RelationId,
+    target_key: ExpressionId,
+) -> PlanResult<bool> {
+    let mut cur = child_id;
+    let mut steps = 0usize;
+    let limit = graph.relations().len();
+    let mut found = false;
+    let mut keep_going = true;
+    while keep_going && steps < limit {
+        steps += 1;
+        match graph.relation(cur) {
+            None => keep_going = false,
+            Some(rel) => match &rel.kind {
+                RelationKind::Filter(filter) => {
+                    if filter_conjuncts_require_not_null(graph, filter.predicate, target_key)? {
+                        found = true;
+                        keep_going = false;
+                    } else {
+                        cur = filter.input;
+                    }
+                }
+                RelationKind::SubqueryAlias(alias) => cur = alias.input,
+                RelationKind::Sort(sort) => cur = sort.input,
+                RelationKind::Limit(limit_rel) => cur = limit_rel.input,
+                RelationKind::LocalLimit(limit_rel) => cur = limit_rel.input,
+                RelationKind::Repartition(rep) => cur = rep.input,
+                RelationKind::Project(proj) => {
+                    if project_preserves_target_key(graph, proj.input, target_key) {
+                        cur = proj.input;
+                    } else {
+                        keep_going = false;
+                    }
+                }
+                _ => keep_going = false,
+            },
         }
     }
-    Ok(false)
+    Ok(found)
 }

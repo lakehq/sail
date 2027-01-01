@@ -74,8 +74,10 @@ impl RelationRewriter for PropagateEmptyRelationRewriter {
         match &relation.kind {
             RelationKind::Filter(_)
             | RelationKind::Project(_)
+            | RelationKind::SubqueryAlias(_)
             | RelationKind::Sort(_)
             | RelationKind::Limit(_)
+            | RelationKind::LocalLimit(_)
             | RelationKind::Distinct(_)
             | RelationKind::Window(_)
             | RelationKind::Generate(_)

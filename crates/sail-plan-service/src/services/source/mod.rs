@@ -22,6 +22,7 @@ use sail_common_datafusion::array::record_batch::cast_record_batch_positionally;
 use sail_common_datafusion::catalog::{TableKind, TemporaryViewPlan};
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_data_source::listing::ListingPhysicalPlanner;
 use sail_plan_analyzer::analysis::{
     CommandResolutionAction, ExternalSchemaDescription, ExternalSourceDescription,
     ResolvedSourcePayload,
@@ -110,6 +111,7 @@ pub async fn resolve_source_request(
         eval_context: &op.eval_context,
         kernels: Arc::clone(&op.kernels),
         sql_frontend: op.sql_frontend.clone(),
+        listing_planner: Arc::clone(&op.listing_planner),
         scope_id,
         selector_key: selector_tag(&request.selector),
         selector: &request.selector,
@@ -404,6 +406,7 @@ pub(in crate::services::source) struct SourceResolutionContext<'a> {
     pub eval_context: &'a EvaluationContext,
     pub kernels: Arc<dyn FunctionKernels>,
     pub sql_frontend: Option<Arc<dyn SqlFrontend>>,
+    pub listing_planner: Arc<ListingPhysicalPlanner>,
     pub scope_id: u32,
     pub selector_key: String,
     pub selector: &'a SnapshotLookupSelector,

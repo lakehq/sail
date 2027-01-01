@@ -828,9 +828,11 @@ impl StateHead {
                 }
             }
             LogicalLoopPass::OptimizeSharedCtes => {
-                let (plan, changed) = plan.apply_tracked(&OptimizeSharedCtes)?;
+                let (plan, split_changed) = plan.apply_tracked(&SplitSharedCteProjections)?;
                 let plan = summarize_logical_invariant(plan);
-                let round_changed = round_changed || changed;
+                let (plan, opt_changed) = plan.apply_tracked(&OptimizeSharedCtes)?;
+                let plan = summarize_logical_invariant(plan);
+                let round_changed = round_changed || split_changed || opt_changed;
                 let next_remaining = rounds_remaining.saturating_sub(1);
                 let next_stage = if next_remaining == 0 || !round_changed {
                     EngineStage::LogicalPost {

@@ -165,6 +165,23 @@ impl RelationRewriter for SelectStrategiesRelationRewriter {
                                 mode: JoinPartitionMode::Auto,
                                 projection: None,
                             }
+                        } else if prefer_hash
+                            && cond.equi_keys.len() == 1
+                            && !cond.equi_keys[0].null_safe
+                            && cond.filter.is_none()
+                            && cond.null_aware
+                            && matches!(
+                                join.kind,
+                                JoinKind::LeftAnti
+                                    | JoinKind::RightAnti
+                                    | JoinKind::LeftMark
+                                    | JoinKind::RightMark
+                            )
+                        {
+                            JoinStrategy::Hash {
+                                mode: JoinPartitionMode::CollectLeft,
+                                projection: None,
+                            }
                         } else if !prefer_hash
                             && !cond.equi_keys.is_empty()
                             && !cond.null_aware
@@ -188,6 +205,8 @@ impl RelationRewriter for SelectStrategiesRelationRewriter {
                     }
                 };
 
+                let force_collect_left = !graph.context().planning.enable_repartition_joins
+                    || graph.context().planning.target_partitions <= 1;
                 if let JoinStrategy::Hash {
                     mode: JoinPartitionMode::Auto,
                     projection,
@@ -195,8 +214,10 @@ impl RelationRewriter for SelectStrategiesRelationRewriter {
                 {
                     let left_stats = estimate_relation_stats(graph, left);
                     let right_stats = estimate_relation_stats(graph, right);
-                    let left_fits = fits_collect_left(left_stats, byte_threshold, row_threshold);
-                    let right_fits = fits_collect_left(right_stats, byte_threshold, row_threshold);
+                    let left_fits = force_collect_left
+                        || fits_collect_left(left_stats, byte_threshold, row_threshold);
+                    let right_fits = force_collect_left
+                        || fits_collect_left(right_stats, byte_threshold, row_threshold);
 
                     let left_has_ordering = match provided_properties(graph, left) {
                         Some(props) => !matches!(props.ordering, Ordering::Unspecified),
@@ -341,11 +362,14 @@ impl RelationRewriter for SelectStrategiesRelationRewriter {
 }
 
 fn fits_collect_left(stats: EstimatedStats, byte_threshold: u64, row_threshold: u64) -> bool {
+    if byte_threshold == 0 {
+        return false;
+    }
     if let Some(bytes) = stats.total_byte_size {
         return bytes <= byte_threshold;
     }
     if let Some(rows) = stats.num_rows {
-        return rows <= row_threshold;
+        return rows < row_threshold;
     }
     false
 }
@@ -383,7 +407,7 @@ fn swap_join_kind(kind: JoinKind) -> JoinKind {
 }
 
 fn should_swap_inputs(
-    kind: JoinKind,
+    _kind: JoinKind,
     left: EstimatedStats,
     right: EstimatedStats,
     left_fits: bool,
@@ -407,11 +431,7 @@ fn should_swap_inputs(
         }
         _ => {}
     }
-    // Prefer converting RightSemi/RightAnti/RightMark to LeftSemi/LeftAnti/LeftMark if sizes are unknown/equal.
-    matches!(
-        kind,
-        JoinKind::RightSemi | JoinKind::RightAnti | JoinKind::RightMark
-    )
+    false
 }
 
 fn swap_equi_keys(keys: &[JoinKeyPair]) -> Vec<JoinKeyPair> {

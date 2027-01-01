@@ -66,10 +66,10 @@ pub(super) struct Restriction {
 }
 
 /// Propagates selective dimension join keys as deduplicated `RightSemi` reductions below
-/// aggregates and into shared CTE bodies when beneficial.
+/// aggregates and into shared CTE bodies when beneficial (skipping CTEs that `must_share`).
 pub(crate) fn propagate_with_shared_ctes(
     root_plan: Arc<dyn ExecutionPlan>,
-    ctes: &mut [(Arc<SharedCte>, Arc<dyn ExecutionPlan>)],
+    ctes: &mut [(Arc<SharedCte>, Arc<dyn ExecutionPlan>, bool)],
     state: &SessionState,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut context = Context {
@@ -82,16 +82,20 @@ pub(crate) fn propagate_with_shared_ctes(
     if !ctes.is_empty() {
         // Propagate restrictions from the root plan and outer CTEs into inner CTE bodies.
         for idx in (0..ctes.len()).rev() {
+            let must_share = ctes[idx].2;
             let cte_id = ctes[idx].0.id();
-            let all_restrictions = shared_cte_restrictions(
-                std::iter::once(&root_plan).chain(ctes[idx + 1..].iter().map(|(_, p)| p)),
-            );
-            if let Some(ref_restrictions) = all_restrictions.get(&cte_id)
-                && let Some((columns, restriction)) = union_restrictions(ref_restrictions, state)?
-            {
-                let body = Arc::clone(&ctes[idx].1);
-                let restricted = push(body, &columns, &restriction, 0.0, &mut context)?;
-                ctes[idx].1 = restricted;
+            if !must_share {
+                let all_restrictions = shared_cte_restrictions(
+                    std::iter::once(&root_plan).chain(ctes[idx + 1..].iter().map(|(_, p, _)| p)),
+                );
+                if let Some(ref_restrictions) = all_restrictions.get(&cte_id)
+                    && let Some((columns, restriction)) =
+                        union_restrictions(ref_restrictions, state)?
+                {
+                    let body = Arc::clone(&ctes[idx].1);
+                    let restricted = push(body, &columns, &restriction, 0.0, &mut context)?;
+                    ctes[idx].1 = restricted;
+                }
             }
             let body = Arc::clone(&ctes[idx].1);
             ctes[idx].1 = visit(body, &mut context)?;
@@ -167,12 +171,16 @@ fn can_collect(keys: &Arc<dyn ExecutionPlan>, rows: usize, state: &SessionState)
         .cloned()
         .map(StatisticsContext::new_with_registry)
         .unwrap_or_default();
-    let key_stats = stats_ctx.compute(keys.as_ref(), &StatisticsArgs::new())?;
-    let opt = &state.config_options().optimizer;
-    Ok(match key_stats.total_byte_size.get_value() {
-        Some(&bytes) => bytes < opt.hash_join_single_partition_threshold,
-        None => rows < opt.hash_join_single_partition_threshold_rows,
-    })
+    let get_stats =
+        |p: &Arc<dyn ExecutionPlan>| stats_ctx.compute(p.as_ref(), &StatisticsArgs::new());
+    let key_stats = get_stats(keys)?;
+    Ok(crate::datafusion::broadcast::can_collect(
+        keys,
+        &key_stats,
+        Some(rows),
+        &state.config_options().optimizer,
+        get_stats,
+    ))
 }
 
 fn visit(

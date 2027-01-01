@@ -104,7 +104,7 @@ pub(crate) async fn plan_lake_procedure(
     let location_reservation = if proc_caps.staged_table_replace
         && matches!(
             invocation.procedure.name.as_str(),
-            "migrate" | "snapshot" | "register_table"
+            "migrate" | "snapshot" | "register_table" | "register_view" | "unregister_table"
         ) {
         bind_iceberg_catalog_procedure_tables(
             &context,

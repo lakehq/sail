@@ -70,6 +70,7 @@ impl DesugarPlan {
         let preserve_wrappers = collect_deferred_command_wrapper_relations(&graph);
         let has_plan_id_parent = collect_plan_id_scope_children(&graph);
         let is_leaf_or_alias = collect_leaf_or_alias_rels(&graph);
+        let lateral_outer_relation = collect_lateral_outer_relations(&graph);
         let mut rewriter = DesugarPlanRelationRewriter {
             case_sensitive: graph.context().semantic.case_sensitive,
             group_by_aliases: graph.context().semantic.group_by_aliases,
@@ -81,6 +82,8 @@ impl DesugarPlan {
             preserve_wrappers,
             has_plan_id_parent,
             is_leaf_or_alias,
+            lateral_outer_relation,
+            current_relation: None,
             scopes: vec![None; relation_count],
             mapped_relations: vec![None; relation_count],
             plan_id_scopes: Vec::new(),
@@ -107,9 +110,40 @@ pub(crate) struct DesugarPlanRelationRewriter {
     pub(crate) preserve_wrappers: Vec<bool>,
     pub(crate) has_plan_id_parent: Vec<bool>,
     pub(crate) is_leaf_or_alias: Vec<bool>,
+    pub(crate) lateral_outer_relation: Vec<Option<RelationId>>,
+    pub(crate) current_relation: Option<RelationId>,
     pub(crate) scopes: Vec<Option<ScopeInfo>>,
     pub(crate) mapped_relations: Vec<Option<RelationId>>,
     pub(crate) plan_id_scopes: Vec<(i64, ScopeInfo)>,
+}
+
+fn collect_lateral_outer_relations(graph: &PlanGraph) -> Vec<Option<RelationId>> {
+    let relations = graph.relations();
+    let mut outer = vec![None; relations.len()];
+    let mut i = 0usize;
+    while i < relations.len() {
+        if let RelationKind::LateralJoin(join) = &relations[i].kind {
+            let mut stack = vec![join.right];
+            let mut visited = vec![false; relations.len()];
+            while let Some(rel_id) = stack.pop() {
+                let idx = rel_id.0 as usize;
+                if idx >= visited.len() || visited[idx] {
+                    continue;
+                }
+                visited[idx] = true;
+                outer[idx] = Some(join.left);
+                if let Some(rel) = graph.relation(rel_id) {
+                    if let RelationKind::LateralJoin(inner) = &rel.kind {
+                        stack.push(inner.left);
+                    } else {
+                        rel.kind.push_inputs(&mut stack);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    outer
 }
 
 fn collect_leaf_or_alias_rels(graph: &PlanGraph) -> Vec<bool> {
@@ -171,7 +205,9 @@ impl RelationRewriter for DesugarPlanRelationRewriter {
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
         let origin = relation.origin;
+        self.current_relation = Some(id);
         let rewritten = self.rewrite_relation(graph, id, relation, mapped)?;
+        self.current_relation = None;
         let index = id.0 as usize;
         if let Some(Some(scope)) = self.scopes.get_mut(index) {
             stamp_default_column_origins(scope, id);

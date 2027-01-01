@@ -127,7 +127,7 @@ pub(crate) async fn analyze_lake_procedure(
     if lake_caps.staged_table_replace
         && matches!(
             invocation.procedure.name.as_str(),
-            "migrate" | "snapshot" | "register_table"
+            "migrate" | "snapshot" | "register_table" | "register_view" | "unregister_table"
         )
     {
         let _ = validate_and_qualify_catalog_procedure_tables(

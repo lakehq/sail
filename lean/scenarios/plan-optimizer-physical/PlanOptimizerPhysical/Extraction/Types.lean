@@ -147,9 +147,10 @@ def physical.ensure_cooperative.EnsureCooperativeRewriter := Unit
 def physical.explicit_repartition.RewriteExplicitRepartition := Unit
 
 /-- [sail_plan_optimizer::physical::explicit_repartition::RewriteExplicitRepartitionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/explicit_repartition.rs', lines 67:0-67:42 -/
-@[reducible]
-def physical.explicit_repartition.RewriteExplicitRepartitionRewriter := Unit
+    Source: 'crates/sail-plan-optimizer/src/physical/explicit_repartition.rs', lines 94:0-96:1 -/
+structure physical.explicit_repartition.RewriteExplicitRepartitionRewriter
+  where
+  in_cte_body : alloc.vec.Vec Bool
 
 /-- [sail_plan_optimizer::physical::filter_pushdown::PhysicalFilterPushdown]
     Source: 'crates/sail-plan-optimizer/src/physical/filter_pushdown.rs', lines 54:0-54:34
@@ -158,7 +159,7 @@ def physical.explicit_repartition.RewriteExplicitRepartitionRewriter := Unit
 def physical.filter_pushdown.PhysicalFilterPushdown := Unit
 
 /-- [sail_plan_optimizer::physical::helpers::collect_expression_attributes::AttrCollector]
-    Source: 'crates/sail-plan-optimizer/src/physical/helpers.rs', lines 558:4-560:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/helpers.rs', lines 881:4-883:5 -/
 structure physical.helpers.collect_expression_attributes.AttrCollector where
   out : alloc.vec.Vec sail_plan_core.graph.id.AttributeId
 
@@ -200,6 +201,11 @@ structure physical.helpers.EstimatedStats where
   num_rows : core.option.Option Std.U64
   total_byte_size : core.option.Option Std.U64
   is_exact : Bool
+
+/-- [sail_plan_optimizer::physical::helpers::estimate_window_rank_filter_cap::{closure}]
+    Source: 'crates/sail-plan-optimizer/src/physical/helpers.rs', lines 578:19-578:41 -/
+@[reducible]
+def physical.helpers.estimate_window_rank_filter_cap.closure := Unit
 
 /-- [sail_plan_optimizer::physical::import_scan_reads::FilterPushdownStatus]
     Source: 'crates/sail-plan-optimizer/src/physical/import_scan_reads.rs', lines 28:0-32:1
@@ -321,7 +327,7 @@ def physical.input_file_metadata.FallbackMetadataExprRewriter := Unit
 def physical.input_file_metadata.RewriteMetadataFallbackRewriter := Unit
 
 /-- [sail_plan_optimizer::physical::join_reorder::cost_model::CostModel]
-    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/cost_model.rs', lines 10:0-14:1
+    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/cost_model.rs', lines 13:0-17:1
     Visibility: public -/
 structure physical.join_reorder.cost_model.CostModel where
   build_side_weight_milli : Std.U128
@@ -355,38 +361,52 @@ structure physical.join_reorder.dp_plan.DpPlan where
   cardinality_milli : Std.U128
   cost_milli : Std.U128
 
+/-- [sail_plan_optimizer::physical::join_reorder::graph::EquiKeyEndpoint]
+    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/graph.rs', lines 29:0-32:1
+    Visibility: public -/
+structure physical.join_reorder.graph.EquiKeyEndpoint where
+  relation_idx : core.option.Option Std.Usize
+  column_idx : core.option.Option Std.Usize
+
 /-- [sail_plan_optimizer::physical::join_reorder::graph::JoinEdge]
-    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/graph.rs', lines 23:0-28:1
+    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/graph.rs', lines 37:0-43:1
     Visibility: public -/
 structure physical.join_reorder.graph.JoinEdge where
   left_set : physical.join_reorder.join_set.JoinSet
   right_set : physical.join_reorder.join_set.JoinSet
   equi_keys : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair
+  equi_endpoints : alloc.vec.Vec (physical.join_reorder.graph.EquiKeyEndpoint
+    × physical.join_reorder.graph.EquiKeyEndpoint)
   filter : core.option.Option sail_plan_core.graph.id.ExpressionId
 
 /-- [sail_plan_optimizer::physical::join_reorder::graph::QueryRelation]
-    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/graph.rs', lines 13:0-18:1
+    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/graph.rs', lines 12:0-23:1
     Visibility: public -/
 structure physical.join_reorder.graph.QueryRelation where
   relation : sail_plan_core.graph.id.RelationId
   attributes : alloc.vec.Vec sail_plan_core.graph.id.AttributeId
+  column_domains : alloc.vec.Vec (core.option.Option Std.U64)
+  column_has_distinct : alloc.vec.Vec Bool
   cardinality_milli : Std.U128
+  base_cardinality_milli : Std.U128
 
 /-- [sail_plan_optimizer::physical::join_reorder::graph::JoinGraph]
-    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/graph.rs', lines 33:0-38:1
+    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/graph.rs', lines 49:0-52:1
     Visibility: public -/
 structure physical.join_reorder.graph.JoinGraph where
   relations : alloc.vec.Vec physical.join_reorder.graph.QueryRelation
   edges : alloc.vec.Vec physical.join_reorder.graph.JoinEdge
-  neighbors : alloc.vec.Vec physical.join_reorder.join_set.JoinSet
 
 /-- [sail_plan_optimizer::physical::join_reorder::enumerator::JoinEnumerator]
-    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/enumerator.rs', lines 13:0-18:1
+    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/enumerator.rs', lines 22:0-30:1
     Visibility: public -/
 structure physical.join_reorder.enumerator.JoinEnumerator where
   emit_threshold : Std.Usize
   emit_count : Std.Usize
+  threshold_exceeded : Bool
   table : alloc.vec.Vec physical.join_reorder.dp_plan.DpPlan
+  anchor_relations : physical.join_reorder.join_set.JoinSet
+  enable_fact_anchor_heuristic : Bool
 
 /-- [sail_plan_optimizer::physical::join_reorder::JoinReorder]
     Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/mod.rs', lines 57:0-57:23
@@ -395,10 +415,11 @@ structure physical.join_reorder.enumerator.JoinEnumerator where
 def physical.join_reorder.JoinReorder := Unit
 
 /-- [sail_plan_optimizer::physical::join_reorder::JoinReorderRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/mod.rs', lines 81:0-85:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/join_reorder/mod.rs', lines 83:0-88:1 -/
 structure physical.join_reorder.JoinReorderRewriter where
   max_relations : Std.Usize
   emit_threshold : Std.Usize
+  has_reorderable_parent : alloc.vec.Vec Bool
   reordered_roots : alloc.vec.Vec sail_plan_core.graph.id.RelationId
 
 /-- [sail_plan_optimizer::physical::key_distribution::RemoveSatisfiedKeyDistribution]
@@ -441,7 +462,7 @@ def physical.limit_pushdown.LimitPushdownRewriter := Unit
 def physical.limited_distinct_aggregation.LimitedDistinctAggregation := Unit
 
 /-- [sail_plan_optimizer::physical::limited_distinct_aggregation::LimitedDistinctAggregationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/limited_distinct_aggregation.rs', lines 51:0-51:42 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/limited_distinct_aggregation.rs', lines 58:0-58:42 -/
 @[reducible]
 def physical.limited_distinct_aggregation.LimitedDistinctAggregationRewriter :=
 Unit
@@ -502,27 +523,28 @@ def physical.projection_pushdown.ContextSafeProjectionPushdown := Unit
 def physical.projection_pushdown.ContextSafeProjectionPushdownRewriter := Unit
 
 /-- [sail_plan_optimizer::physical::pushdown_sort::PushdownSort]
-    Source: 'crates/sail-plan-optimizer/src/physical/pushdown_sort.rs', lines 45:0-45:24
+    Source: 'crates/sail-plan-optimizer/src/physical/pushdown_sort.rs', lines 51:0-51:24
     Visibility: public -/
 @[reducible]
 def physical.pushdown_sort.PushdownSort := Unit
 
 /-- [sail_plan_optimizer::physical::pushdown_sort::PushdownSortRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/pushdown_sort.rs', lines 57:0-57:28 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/pushdown_sort.rs', lines 63:0-63:28 -/
 @[reducible]
 def physical.pushdown_sort.PushdownSortRewriter := Unit
 
 /-- [sail_plan_optimizer::physical::scan_partitions::OptimizeScanPartitions]
-    Source: 'crates/sail-plan-optimizer/src/physical/scan_partitions.rs', lines 43:0-43:34
+    Source: 'crates/sail-plan-optimizer/src/physical/scan_partitions.rs', lines 44:0-44:34
     Visibility: public -/
 @[reducible]
 def physical.scan_partitions.OptimizeScanPartitions := Unit
 
 /-- [sail_plan_optimizer::physical::scan_partitions::OptimizeScanPartitionsRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/scan_partitions.rs', lines 56:0-59:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/scan_partitions.rs', lines 58:0-62:1 -/
 structure physical.scan_partitions.OptimizeScanPartitionsRewriter where
   repartition_file_scans : Bool
   limited_flags : alloc.vec.Vec Bool
+  allow_count_change_flags : alloc.vec.Vec Bool
 
 /-- [sail_plan_optimizer::physical::select_semi_join_build_side::SelectSemiJoinBuildSide]
     Source: 'crates/sail-plan-optimizer/src/physical/select_semi_join_build_side.rs', lines 45:0-45:35
@@ -559,15 +581,10 @@ def physical.struct_field_pushdown.PushDownStructFieldAccess := Unit
 def physical.struct_field_pushdown.PushDownStructFieldAccessRewriter := Unit
 
 /-- [sail_plan_optimizer::physical::topk_aggregation::TopKAggregation]
-    Source: 'crates/sail-plan-optimizer/src/physical/topk_aggregation.rs', lines 48:0-48:27
+    Source: 'crates/sail-plan-optimizer/src/physical/topk_aggregation.rs', lines 41:0-41:27
     Visibility: public -/
 @[reducible]
 def physical.topk_aggregation.TopKAggregation := Unit
-
-/-- [sail_plan_optimizer::physical::topk_aggregation::TopKAggregationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/topk_aggregation.rs', lines 60:0-60:31 -/
-@[reducible]
-def physical.topk_aggregation.TopKAggregationRewriter := Unit
 
 /-- [sail_plan_optimizer::physical::topk_repartition::TopKRepartition]
     Source: 'crates/sail-plan-optimizer/src/physical/topk_repartition.rs', lines 48:0-48:27

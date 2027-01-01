@@ -2,7 +2,8 @@
 
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    Deferred, PlanGraph, Relation, RelationId, RelationKind, RepartitionKind, Scan, ScanRead,
+    Deferred, JoinPartitionMode, JoinStrategy, PlanGraph, Relation, RelationId, RelationKind,
+    RepartitionKind, Scan, ScanRead, SetOpKind,
 };
 use sail_plan_core::rewrite::{RelationRewriter, require_mapped_relation, rewrite_relations};
 use sail_plan_macro::rule;
@@ -44,10 +45,11 @@ pub struct OptimizeScanPartitions;
 
 impl OptimizeScanPartitions {
     fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
-        let limited_flags = compute_limited_relations(&graph);
+        let (limited_flags, allow_count_change_flags) = compute_scan_partition_flags(&graph);
         let mut rewriter = OptimizeScanPartitionsRewriter {
             repartition_file_scans: graph.context().planning.enable_repartition_file_scans,
             limited_flags,
+            allow_count_change_flags,
         };
         rewrite_relations(graph, &mut rewriter)
     }
@@ -56,6 +58,7 @@ impl OptimizeScanPartitions {
 struct OptimizeScanPartitionsRewriter {
     repartition_file_scans: bool,
     limited_flags: alloc::vec::Vec<bool>,
+    allow_count_change_flags: alloc::vec::Vec<bool>,
 }
 
 fn is_blocking_relation(kind: &RelationKind) -> bool {
@@ -64,9 +67,26 @@ fn is_blocking_relation(kind: &RelationKind) -> bool {
         RelationKind::Aggregate(_)
             | RelationKind::Sort(_)
             | RelationKind::Window(_)
-            | RelationKind::Join(_)
             | RelationKind::Distinct(_)
     )
+}
+
+fn relation_allows_child_count_change(kind: &RelationKind) -> bool {
+    match kind {
+        RelationKind::Join(join) => matches!(
+            join.strategy,
+            Deferred::Ready(JoinStrategy::Hash {
+                mode: JoinPartitionMode::CollectLeft,
+                ..
+            })
+        ),
+        RelationKind::SetOperation(op) => matches!(op.kind, SetOpKind::Union) && op.is_all,
+        _ => {
+            let mut children = alloc::vec::Vec::new();
+            kind.push_inputs(&mut children);
+            children.len() <= 1
+        }
+    }
 }
 
 fn is_limiting_relation(kind: &RelationKind) -> bool {
@@ -82,17 +102,20 @@ fn is_limiting_relation(kind: &RelationKind) -> bool {
     }
 }
 
-fn compute_limited_relations(graph: &PlanGraph) -> alloc::vec::Vec<bool> {
+fn compute_scan_partition_flags(
+    graph: &PlanGraph,
+) -> (alloc::vec::Vec<bool>, alloc::vec::Vec<bool>) {
     let n = graph.relations().len();
     let mut limited = alloc::vec![false; n];
+    let mut allow_count_change = alloc::vec![true; n];
     let sail_plan_core::graph::PlanRoot::Relation(root) = graph.root() else {
-        return limited;
+        return (limited, allow_count_change);
     };
     let mut stack = alloc::vec::Vec::new();
-    stack.push((root, false));
+    stack.push((root, false, true));
     let mut steps = 0usize;
-    let bound = n.saturating_mul(4).saturating_add(4);
-    while let Some((rel_id, parent_limited)) = stack.pop() {
+    let bound = n.saturating_mul(6).saturating_add(4);
+    while let Some((rel_id, parent_limited, parent_allow)) = stack.pop() {
         steps += 1;
         if steps > bound {
             break;
@@ -110,7 +133,9 @@ fn compute_limited_relations(graph: &PlanGraph) -> alloc::vec::Vec<bool> {
         #[expect(clippy::assign_op_pattern)]
         {
             limited[idx] = limited[idx] | here_limited;
+            allow_count_change[idx] = allow_count_change[idx] & parent_allow;
         }
+        let child_allow = parent_allow & relation_allows_child_count_change(&rel.kind);
         let mut children = alloc::vec::Vec::new();
         rel.kind.push_inputs(&mut children);
         let mut ci = 0usize;
@@ -118,15 +143,32 @@ fn compute_limited_relations(graph: &PlanGraph) -> alloc::vec::Vec<bool> {
             let child = children[ci];
             let cidx = child.0 as usize;
             if cidx < n {
-                let should_push = (!limited[cidx]) | (!here_limited);
+                let should_push = (!limited[cidx] & here_limited)
+                    | (allow_count_change[cidx] & !child_allow)
+                    | (steps <= n);
                 if should_push {
-                    stack.push((child, here_limited));
+                    stack.push((child, here_limited, child_allow));
                 }
             }
             ci += 1;
         }
     }
-    limited
+    (limited, allow_count_change)
+}
+
+fn is_parquet_backed_scan(graph: &PlanGraph, scan: &Scan) -> bool {
+    let Deferred::Ready(source_id) = scan.source else {
+        return false;
+    };
+    let Some(source) = graph.resources().source(source_id) else {
+        return false;
+    };
+    let Some(fmt) = graph.symbols().get(source.key.format) else {
+        return false;
+    };
+    fmt.eq_ignore_ascii_case("parquet")
+        || fmt.eq_ignore_ascii_case("delta")
+        || fmt.eq_ignore_ascii_case("iceberg")
 }
 
 impl RelationRewriter for OptimizeScanPartitionsRewriter {
@@ -140,7 +182,12 @@ impl RelationRewriter for OptimizeScanPartitionsRewriter {
         let origin = relation.origin;
         match &relation.kind {
             RelationKind::Scan(scan) => {
+                let rel_idx = id.0 as usize;
+                let allow_count_change = rel_idx >= self.allow_count_change_flags.len()
+                    || self.allow_count_change_flags[rel_idx];
                 if self.repartition_file_scans
+                    && allow_count_change
+                    && is_parquet_backed_scan(graph, scan)
                     && let Deferred::Ready(read) = &scan.read
                     && read.is_file_scan
                     && !read.optimize_row_group_partitions
@@ -208,8 +255,10 @@ fn feeds_from_csv_file_scan(graph: &PlanGraph, id: RelationId) -> bool {
                 if let Deferred::Ready(source_id) = scan.source
                     && let Some(source) = graph.resources().source(source_id)
                     && let Some(fmt) = graph.symbols().get(source.key.format)
+                    && fmt.eq_ignore_ascii_case("csv")
+                    && let Deferred::Ready(read) = &scan.read
                 {
-                    return fmt.eq_ignore_ascii_case("csv");
+                    return !read.pushed_filters.is_empty();
                 }
                 return false;
             }

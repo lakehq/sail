@@ -43,6 +43,13 @@ pub struct LimitedDistinctAggregation;
 
 impl LimitedDistinctAggregation {
     fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+        if !graph
+            .context()
+            .planning
+            .enable_distinct_aggregation_soft_limit
+        {
+            return Ok(graph);
+        }
         let mut rewriter = LimitedDistinctAggregationRewriter;
         rewrite_relations(graph, &mut rewriter)
     }

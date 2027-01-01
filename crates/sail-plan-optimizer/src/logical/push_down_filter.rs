@@ -1639,9 +1639,7 @@ fn build_positional_attr_map(
     let mut map = Vec::with_capacity(from.attributes.len());
     let mut i = 0usize;
     while i < from.attributes.len() {
-        if from.attributes[i].field.data_type != to.attributes[i].field.data_type
-            || from.attributes[i].field.nullable != to.attributes[i].field.nullable
-        {
+        if from.attributes[i].field.data_type != to.attributes[i].field.data_type {
             return None;
         }
         map.push((from.attributes[i].id, to.attributes[i].id));

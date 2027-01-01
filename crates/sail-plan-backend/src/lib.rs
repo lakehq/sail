@@ -9,4 +9,5 @@ pub mod error;
 pub mod finalize;
 pub mod kernel;
 pub mod mixed_numeric;
+pub mod parquet_page_index;
 pub mod registry;

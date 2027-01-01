@@ -131,6 +131,10 @@ impl ServicePlanConfig {
             && runtime.disk_manager.tmp_files_enabled();
         let retains_within_limit = !limited || spills;
         let share_deterministic_ctes = share_cte_definitions && retains_within_limit;
+        let enable_join_reorder = state
+            .physical_optimizers()
+            .iter()
+            .any(|rule| rule.name() == "JoinReorder");
         let planning_options = PlanningOptions {
             batch_size: usize::from(options.execution.batch_size).min(u32::MAX as usize) as u32,
             target_partitions: options
@@ -141,9 +145,9 @@ impl ServicePlanConfig {
             enable_predicate_simplification: true,
             enable_filter_pushdown: true,
             enable_projection_pruning: true,
-            max_optimization_rounds: opt.max_passes.max(1).min(u32::MAX as usize) as u32,
-            enable_join_reorder: opt.join_reordering,
-            enable_join_swap: true,
+            max_optimization_rounds: opt.max_passes.min(u32::MAX as usize) as u32,
+            enable_join_reorder,
+            enable_join_swap: opt.join_reordering,
             prefer_hash_join: opt.prefer_hash_join,
             enable_window_topn: opt.enable_window_topn,
             enable_filter_null_join_keys: opt.filter_null_join_keys,

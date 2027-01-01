@@ -5842,7 +5842,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::concat_schemas]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 518:4-520:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 526:4-528:5 -/
 @[rust_loop_body]
 def logical.eliminate_cross_join.concat_schemas_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -5863,7 +5863,7 @@ def logical.eliminate_cross_join.concat_schemas_loop0.body
     ok (cont (iter1, attributes1))
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::concat_schemas]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 518:4-520:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 526:4-528:5 -/
 @[rust_loop]
 def logical.eliminate_cross_join.concat_schemas_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -5876,7 +5876,7 @@ def logical.eliminate_cross_join.concat_schemas_loop0
     (iter, attributes)
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::concat_schemas]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 521:4-523:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 529:4-531:5 -/
 @[rust_loop_body]
 def logical.eliminate_cross_join.concat_schemas_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -5897,7 +5897,7 @@ def logical.eliminate_cross_join.concat_schemas_loop1.body
     ok (cont (iter1, attributes1))
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::concat_schemas]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 521:4-523:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 529:4-531:5 -/
 @[rust_loop]
 def logical.eliminate_cross_join.concat_schemas_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -5910,7 +5910,7 @@ def logical.eliminate_cross_join.concat_schemas_loop1
     (iter, attributes)
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::concat_schemas]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 515:0-525:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 523:0-533:1 -/
 def logical.eliminate_cross_join.concat_schemas
   (left : sail_plan_core.graph.data_type.RelationSchema)
   (right : sail_plan_core.graph.data_type.RelationSchema) :
@@ -5934,7 +5934,7 @@ def logical.eliminate_cross_join.concat_schemas
   sail_plan_core.graph.data_type.RelationSchema.new attributes2
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::leaf_connects_via_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 560:4-571:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 568:4-579:1 -/
 @[rust_loop_body]
 def logical.eliminate_cross_join.leaf_connects_via_filter_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5991,7 +5991,7 @@ def logical.eliminate_cross_join.leaf_connects_via_filter_loop.body
     else ok (done (core.result.Result.Ok connected))
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::leaf_connects_via_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 560:4-571:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 568:4-579:1 -/
 @[rust_loop]
 def logical.eliminate_cross_join.leaf_connects_via_filter_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6009,7 +6009,7 @@ def logical.eliminate_cross_join.leaf_connects_via_filter_loop
     (connected, k)
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::leaf_connects_via_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 551:0-571:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 559:0-579:1 -/
 def logical.eliminate_cross_join.leaf_connects_via_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (joined_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -6023,7 +6023,7 @@ def logical.eliminate_cross_join.leaf_connects_via_filter
     joined_schema cand_schema filters combined false 0#usize
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::find_leaf_connected_via_filter_from]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 598:0-612:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 606:0-620:1 -/
 def logical.eliminate_cross_join.find_leaf_connected_via_filter_from
   (graph1 : sail_plan_core.graph.PlanGraph)
   (joined_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -6057,7 +6057,7 @@ def logical.eliminate_cross_join.find_leaf_connected_via_filter_from
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::find_leaf_connected_via_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 614:0-621:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 622:0-629:1 -/
 def logical.eliminate_cross_join.find_leaf_connected_via_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (joined_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -6071,7 +6071,7 @@ def logical.eliminate_cross_join.find_leaf_connected_via_filter
     joined_schema remaining filters 0#usize
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::leaf_connects_via_edge]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 535:4-549:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 543:4-557:1 -/
 @[rust_loop_body]
 def logical.eliminate_cross_join.leaf_connects_via_edge_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6160,7 +6160,7 @@ def logical.eliminate_cross_join.leaf_connects_via_edge_loop.body
     else ok (done (core.result.Result.Ok connected))
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::leaf_connects_via_edge]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 535:4-549:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 543:4-557:1 -/
 @[rust_loop]
 def logical.eliminate_cross_join.leaf_connects_via_edge_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6177,7 +6177,7 @@ def logical.eliminate_cross_join.leaf_connects_via_edge_loop
     (connected, k)
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::leaf_connects_via_edge]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 527:0-549:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 535:0-557:1 -/
 @[reducible]
 def logical.eliminate_cross_join.leaf_connects_via_edge
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6190,7 +6190,7 @@ def logical.eliminate_cross_join.leaf_connects_via_edge
     cand_schema edges false 0#usize
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::find_leaf_connected_via_edge_from]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 573:0-587:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 581:0-595:1 -/
 def logical.eliminate_cross_join.find_leaf_connected_via_edge_from
   (graph1 : sail_plan_core.graph.PlanGraph)
   (joined_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -6225,7 +6225,7 @@ def logical.eliminate_cross_join.find_leaf_connected_via_edge_from
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::find_leaf_connected_via_edge]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 589:0-596:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 597:0-604:1 -/
 def logical.eliminate_cross_join.find_leaf_connected_via_edge
   (graph1 : sail_plan_core.graph.PlanGraph)
   (joined_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -6239,7 +6239,7 @@ def logical.eliminate_cross_join.find_leaf_connected_via_edge
     joined_schema remaining edges 0#usize
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::find_next_connected_leaf]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 623:0-635:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 631:0-643:1 -/
 def logical.eliminate_cross_join.find_next_connected_leaf
   (graph1 : sail_plan_core.graph.PlanGraph)
   (joined_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -6511,7 +6511,7 @@ def logical.eliminate_cross_join.partition_join_edges
     current_schema right_schema on_pairs on_pairs
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::build_reordered_join_chain]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 388:4-444:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 392:4-452:1 -/
 @[rust_loop_body]
 def logical.eliminate_cross_join.build_reordered_join_chain_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -6524,24 +6524,25 @@ def logical.eliminate_cross_join.build_reordered_join_chain_loop.body
   sail_plan_core.graph.relation.join.JoinKeyPair)
   (remaining_filters : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (current_id : sail_plan_core.graph.id.RelationId)
-  (current_schema : sail_plan_core.graph.data_type.RelationSchema) :
+  (current_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (reordered : Bool) :
   RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.data_type.RelationSchema)) × (alloc.vec.Vec
     sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) × sail_plan_core.graph.id.RelationId
-    × sail_plan_core.graph.data_type.RelationSchema) ((core.result.Result
-    (sail_plan_core.graph.id.RelationId ×
+    × sail_plan_core.graph.data_type.RelationSchema × Bool)
+    ((core.result.Result (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
     sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph))
+    sail_plan_core.graph.id.ExpressionId) × Bool)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
   := do
   let b ← alloc.vec.Vec.is_empty remaining
   if b
   then
     ok (done (core.result.Result.Ok (current_id, current_schema,
-      remaining_edges, remaining_filters), graph1))
+      remaining_edges, remaining_filters, reordered), graph1))
   else
     let s ← alloc.vec.Vec.as_slice remaining
     let s1 ← alloc.vec.Vec.as_slice remaining_edges
@@ -6552,6 +6553,9 @@ def logical.eliminate_cross_join.build_reordered_join_chain_loop.body
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
+      let reordered1 ← if val != 0#usize
+                         then ok true
+                         else ok reordered
       let ((right_id, right_schema), remaining1) ←
         alloc.vec.Vec.remove remaining val
       let r1 ←
@@ -6625,7 +6629,7 @@ def logical.eliminate_cross_join.build_reordered_join_chain_loop.body
             match cf4 with
             | core.ops.control_flow.ControlFlow.Continue val4 =>
               ok (cont (graph4, remaining2, next_edges, next_filters, val4,
-                combined_schema))
+                combined_schema, reordered1))
             | core.ops.control_flow.ControlFlow.Break residual =>
               let r5 ←
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -6633,7 +6637,7 @@ def logical.eliminate_cross_join.build_reordered_join_chain_loop.body
                   sail_plan_core.graph.data_type.RelationSchema ×
                   (alloc.vec.Vec
                   sail_plan_core.graph.relation.join.JoinKeyPair) ×
-                  (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+                  (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × Bool)
                   (core.convert.From.Blanket sail_plan_core.error.PlanError)
                   residual
               ok (done (r5, graph4))
@@ -6643,7 +6647,7 @@ def logical.eliminate_cross_join.build_reordered_join_chain_loop.body
                 (sail_plan_core.graph.id.RelationId ×
                 sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
                 sail_plan_core.graph.relation.join.JoinKeyPair) ×
-                (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+                (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × Bool)
                 (core.convert.From.Blanket sail_plan_core.error.PlanError)
                 residual
             ok (done (r4, graph2))
@@ -6653,8 +6657,9 @@ def logical.eliminate_cross_join.build_reordered_join_chain_loop.body
               (sail_plan_core.graph.id.RelationId ×
               sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
               sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
-              sail_plan_core.graph.id.ExpressionId)) (core.convert.From.Blanket
-              sail_plan_core.error.PlanError) residual
+              sail_plan_core.graph.id.ExpressionId) × Bool)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
           ok (done (r3, graph1))
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r2 ←
@@ -6662,8 +6667,8 @@ def logical.eliminate_cross_join.build_reordered_join_chain_loop.body
             (sail_plan_core.graph.id.RelationId ×
             sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
             sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
-            sail_plan_core.graph.id.ExpressionId)) (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
+            sail_plan_core.graph.id.ExpressionId) × Bool)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
         ok (done (r2, graph1))
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
@@ -6671,12 +6676,12 @@ def logical.eliminate_cross_join.build_reordered_join_chain_loop.body
           (sail_plan_core.graph.id.RelationId ×
           sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
           sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
-          sail_plan_core.graph.id.ExpressionId)) (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
+          sail_plan_core.graph.id.ExpressionId) × Bool)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done (r1, graph1))
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::build_reordered_join_chain]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 388:4-444:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 392:4-452:1 -/
 @[rust_loop]
 def logical.eliminate_cross_join.build_reordered_join_chain_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6689,24 +6694,25 @@ def logical.eliminate_cross_join.build_reordered_join_chain_loop
   (and_name : sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin)
   (current_id : sail_plan_core.graph.id.RelationId)
-  (current_schema : sail_plan_core.graph.data_type.RelationSchema) :
+  (current_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (reordered : Bool) :
   RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
     sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
+    sail_plan_core.graph.id.ExpressionId) × Bool)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   loop
     (fun (graph2, remaining1, remaining_edges1, remaining_filters1,
-      current_id1, current_schema1) =>
+      current_id1, current_schema1, reordered1) =>
       logical.eliminate_cross_join.build_reordered_join_chain_loop.body
       boolean_type and_name origin graph2 remaining1 remaining_edges1
-      remaining_filters1 current_id1 current_schema1)
+      remaining_filters1 current_id1 current_schema1 reordered1)
     (graph1, remaining, remaining_edges, remaining_filters, current_id,
-      current_schema)
+      current_schema, reordered)
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::build_reordered_join_chain]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 372:0-444:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 380:0-452:1 -/
 def logical.eliminate_cross_join.build_reordered_join_chain
   (graph1 : sail_plan_core.graph.PlanGraph)
   (remaining : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -6720,14 +6726,14 @@ def logical.eliminate_cross_join.build_reordered_join_chain
   RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
     sail_plan_core.graph.relation.join.JoinKeyPair) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
+    sail_plan_core.graph.id.ExpressionId) × Bool)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let ((current_id, current_schema), remaining1) ←
     alloc.vec.Vec.remove remaining 0#usize
   logical.eliminate_cross_join.build_reordered_join_chain_loop graph1
     remaining1 remaining_edges remaining_filters boolean_type and_name origin
-    current_id current_schema
+    current_id current_schema false
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::build_reordered_projection_items]: loop body 0:
     Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 358:4-370:1 -/
@@ -7537,7 +7543,7 @@ def logical.eliminate_cross_join.flatten_inner_cross_tree
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::{sail_plan_optimizer::logical::eliminate_cross_join::EliminateCrossJoinRewriter}::try_eliminate_cross_join]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 475:8-478:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 483:8-486:9 -/
 @[rust_loop_body]
 def
   logical.eliminate_cross_join.EliminateCrossJoinRewriter.try_eliminate_cross_join_loop.body
@@ -7570,7 +7576,7 @@ def
   else ok (done remaining)
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::{sail_plan_optimizer::logical::eliminate_cross_join::EliminateCrossJoinRewriter}::try_eliminate_cross_join]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 475:8-478:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 483:8-486:9 -/
 @[rust_loop]
 def
   logical.eliminate_cross_join.EliminateCrossJoinRewriter.try_eliminate_cross_join_loop
@@ -7588,7 +7594,7 @@ def
     (remaining, i)
 
 /-- [sail_plan_optimizer::logical::eliminate_cross_join::{sail_plan_optimizer::logical::eliminate_cross_join::EliminateCrossJoinRewriter}::try_eliminate_cross_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 447:4-512:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_cross_join.rs', lines 455:4-520:5 -/
 def
   logical.eliminate_cross_join.EliminateCrossJoinRewriter.try_eliminate_cross_join
   (self : logical.eliminate_cross_join.EliminateCrossJoinRewriter)
@@ -7642,75 +7648,80 @@ def
             match cf with
             | core.ops.control_flow.ControlFlow.Continue val =>
               let (current_id, current_schema, remaining_edges,
-                remaining_filters) :=
+                remaining_filters, reordered) :=
                 val
-              let b1 ← alloc.vec.Vec.is_empty remaining_edges
-              if b1
+              if reordered
               then
-                let b2 ← alloc.vec.Vec.is_empty remaining_filters
-                if b2
+                let b1 ← alloc.vec.Vec.is_empty remaining_edges
+                if b1
                 then
-                  let b3 ←
-                    sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCmpPartialEqRelationSchema.eq
-                      current_schema target_schema
-                  if b3
+                  let b2 ← alloc.vec.Vec.is_empty remaining_filters
+                  if b2
                   then
-                    ok (core.result.Result.Ok (core.option.Option.Some
-                      current_id), graph2)
-                  else
-                    let b4 ←
-                      logical.eliminate_cross_join.all_target_attrs_present
+                    let b3 ←
+                      sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCmpPartialEqRelationSchema.eq
                         current_schema target_schema
-                    if b4
+                    if b3
                     then
-                      let (r1, graph3) ←
-                        logical.eliminate_cross_join.build_reordered_projection_items
-                          graph2 current_schema target_schema origin
-                      let cf1 ←
-                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-                      match cf1 with
-                      | core.ops.control_flow.ControlFlow.Continue val1 =>
-                        let rs ←
-                          sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
-                            target_schema
-                        let (r2, graph4) ←
-                          sail_plan_core.graph.builder.PlanGraph.add_relation_detached
-                            graph3
-                            {
-                              kind :=
-                                (sail_plan_core.graph.relation.RelationKind.Project
-                                  { input := current_id, items := val1 }),
-                              schema :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  rs),
-                              origin
-                            }
-                        let cf2 ←
+                      ok (core.result.Result.Ok (core.option.Option.Some
+                        current_id), graph2)
+                    else
+                      let b4 ←
+                        logical.eliminate_cross_join.all_target_attrs_present
+                          current_schema target_schema
+                      if b4
+                      then
+                        let (r1, graph3) ←
+                          logical.eliminate_cross_join.build_reordered_projection_items
+                            graph2 current_schema target_schema origin
+                        let cf1 ←
                           core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                            r2
-                        match cf2 with
-                        | core.ops.control_flow.ControlFlow.Continue val2 =>
-                          ok (core.result.Result.Ok (core.option.Option.Some
-                            val2), graph4)
+                            r1
+                        match cf1 with
+                        | core.ops.control_flow.ControlFlow.Continue val1 =>
+                          let rs ←
+                            sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+                              target_schema
+                          let (r2, graph4) ←
+                            sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                              graph3
+                              {
+                                kind :=
+                                  (sail_plan_core.graph.relation.RelationKind.Project
+                                    { input := current_id, items := val1 }),
+                                schema :=
+                                  (sail_plan_core.graph.deferred.Deferred.Ready
+                                    rs),
+                                origin
+                              }
+                          let cf2 ←
+                            core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                              r2
+                          match cf2 with
+                          | core.ops.control_flow.ControlFlow.Continue val2 =>
+                            ok (core.result.Result.Ok (core.option.Option.Some
+                              val2), graph4)
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            let r3 ←
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                                (core.option.Option
+                                sail_plan_core.graph.id.RelationId)
+                                (core.convert.From.Blanket
+                                sail_plan_core.error.PlanError) residual
+                            ok (r3, graph4)
                         | core.ops.control_flow.ControlFlow.Break residual =>
-                          let r3 ←
+                          let r2 ←
                             core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                               (core.option.Option
                               sail_plan_core.graph.id.RelationId)
                               (core.convert.From.Blanket
                               sail_plan_core.error.PlanError) residual
-                          ok (r3, graph4)
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        let r2 ←
-                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                            (core.option.Option
-                            sail_plan_core.graph.id.RelationId)
-                            (core.convert.From.Blanket
-                            sail_plan_core.error.PlanError) residual
-                        ok (r2, graph3)
-                    else
-                      ok (core.result.Result.Ok core.option.Option.None,
-                        graph2)
+                          ok (r2, graph3)
+                      else
+                        ok (core.result.Result.Ok core.option.Option.None,
+                          graph2)
+                  else
+                    ok (core.result.Result.Ok core.option.Option.None, graph2)
                 else ok (core.result.Result.Ok core.option.Option.None, graph2)
               else ok (core.result.Result.Ok core.option.Option.None, graph2)
             | core.ops.control_flow.ControlFlow.Break residual =>
@@ -8394,7 +8405,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2
     Visibility: public -/
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleRule.requires
@@ -8427,7 +8438,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2
     Visibility: public -/
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleRule.preserves
@@ -8447,7 +8458,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2
     Visibility: public -/
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleRule.ensures
@@ -8480,7 +8491,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::contains_sort_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 98:4-105:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 333:4-340:1 -/
 @[rust_loop_body]
 def logical.eliminate_duplicated_expr.contains_sort_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8502,7 +8513,7 @@ def logical.eliminate_duplicated_expr.contains_sort_expr_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::contains_sort_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 98:4-105:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 333:4-340:1 -/
 @[rust_loop]
 def logical.eliminate_duplicated_expr.contains_sort_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8516,7 +8527,7 @@ def logical.eliminate_duplicated_expr.contains_sort_expr_loop
     i
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::contains_sort_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 92:0-105:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 327:0-340:1 -/
 @[reducible]
 def logical.eliminate_duplicated_expr.contains_sort_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8527,8 +8538,689 @@ def logical.eliminate_duplicated_expr.contains_sort_expr
   logical.eliminate_duplicated_expr.contains_sort_expr_loop graph1 existing
     candidate 0#usize
 
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::grouping_has_grouping_sets]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 296:4-312:1 -/
+@[rust_loop_body]
+def logical.eliminate_duplicated_expr.grouping_has_grouping_sets_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (grouping : Slice sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len grouping
+  if i < i1
+  then
+    let ei ← Slice.index_usize grouping i
+    let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 ei
+    match o with
+    | core.option.Option.None => let i2 ← i + 1#usize
+                                 ok (cont i2)
+    | core.option.Option.Some expr =>
+      let b ←
+        match expr.kind with
+        | sail_plan_core.graph.expression.ExpressionKind.Literal _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Column _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+          ok true
+        | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
+        | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
+          =>
+          ok false
+        | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+          ok false
+      if b
+      then ok (done true)
+      else let i2 ← i + 1#usize
+           ok (cont i2)
+  else ok (done false)
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::grouping_has_grouping_sets]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 296:4-312:1 -/
+@[rust_loop]
+def logical.eliminate_duplicated_expr.grouping_has_grouping_sets_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (grouping : Slice sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 =>
+      logical.eliminate_duplicated_expr.grouping_has_grouping_sets_loop.body
+      graph1 grouping i1)
+    i
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::grouping_has_grouping_sets]:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 294:0-312:1 -/
+@[reducible]
+def logical.eliminate_duplicated_expr.grouping_has_grouping_sets
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  logical.eliminate_duplicated_expr.grouping_has_grouping_sets_loop graph1
+    grouping 0#usize
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::find_duplicate_expr]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 285:4-292:1 -/
+@[rust_loop_body]
+def logical.eliminate_duplicated_expr.find_duplicate_expr_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (existing : Slice sail_plan_core.graph.id.ExpressionId)
+  (candidate : sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.option.Option Std.Usize))
+  := do
+  let i1 ← core.slice.Slice.len existing
+  if i < i1
+  then
+    let ei ← Slice.index_usize existing i
+    let b ←
+      sail_plan_core.graph.compare.expression.expressions_equal_bound graph1 ei
+        candidate
+    if b
+    then ok (done (core.option.Option.Some i))
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done core.option.Option.None)
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::find_duplicate_expr]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 285:4-292:1 -/
+@[rust_loop]
+def logical.eliminate_duplicated_expr.find_duplicate_expr_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (existing : Slice sail_plan_core.graph.id.ExpressionId)
+  (candidate : sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (core.option.Option Std.Usize)
+  := do
+  loop
+    (fun i1 => logical.eliminate_duplicated_expr.find_duplicate_expr_loop.body
+      graph1 existing candidate i1)
+    i
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::find_duplicate_expr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 279:0-292:1 -/
+@[reducible]
+def logical.eliminate_duplicated_expr.find_duplicate_expr
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (existing : Slice sail_plan_core.graph.id.ExpressionId)
+  (candidate : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.option.Option Std.Usize)
+  := do
+  logical.eliminate_duplicated_expr.find_duplicate_expr_loop graph1 existing
+    candidate 0#usize
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::make_col_expr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 314:0-325:1 -/
+def logical.eliminate_duplicated_expr.make_col_expr
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (attr : sail_plan_core.graph.data_type.Attribute)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let f ←
+    sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone attr.field
+  let ep ← sail_plan_core.graph.expression.ExpressionProperties.pure_total
+  sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+    {
+      kind :=
+        (sail_plan_core.graph.expression.ExpressionKind.Column
+          (sail_plan_core.graph.expression.ColumnReference.Resolved
+          attr.id)),
+      field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+      properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+      origin
+    }
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::push_deduped_agg_items]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 199:4-210:1 -/
+@[rust_loop_body]
+def logical.eliminate_duplicated_expr.push_deduped_agg_items_loop.body
+  (new_agg_attrs : Slice sail_plan_core.graph.data_type.Attribute)
+  (kept_group_len : Std.Usize) (origin : sail_plan_core.graph.origin.Origin)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
+  (agg_i : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem) × Std.Usize)
+    ((core.result.Result Unit sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem)))
+  := do
+  let i ← kept_group_len + agg_i
+  let i1 ← core.slice.Slice.len new_agg_attrs
+  if i < i1
+  then
+    let agg_attr ← Slice.index_usize new_agg_attrs i
+    let (r, graph2) ←
+      logical.eliminate_duplicated_expr.make_col_expr graph1 agg_attr origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let items1 ←
+        alloc.vec.Vec.push items
+          (sail_plan_core.graph.expression.SelectItem.Expression val
+          (core.option.Option.Some agg_attr.field.name)
+          core.option.Option.None)
+      let agg_i1 ← agg_i + 1#usize
+      ok (cont (graph2, items1, agg_i1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
+          residual
+      ok (done (r1, graph2, items))
+  else ok (done (core.result.Result.Ok (), graph1, items))
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::push_deduped_agg_items]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 199:4-210:1 -/
+@[rust_loop]
+def logical.eliminate_duplicated_expr.push_deduped_agg_items_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (new_agg_attrs : Slice sail_plan_core.graph.data_type.Attribute)
+  (kept_group_len : Std.Usize) (origin : sail_plan_core.graph.origin.Origin)
+  (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
+  (agg_i : Std.Usize) :
+  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem))
+  := do
+  loop
+    (fun (graph2, items1, agg_i1) =>
+      logical.eliminate_duplicated_expr.push_deduped_agg_items_loop.body
+      new_agg_attrs kept_group_len origin graph2 items1 agg_i1)
+    (graph1, items, agg_i)
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::push_deduped_agg_items]:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 191:0-210:1 -/
+@[reducible]
+def logical.eliminate_duplicated_expr.push_deduped_agg_items
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (new_agg_attrs : Slice sail_plan_core.graph.data_type.Attribute)
+  (kept_group_len : Std.Usize) (origin : sail_plan_core.graph.origin.Origin)
+  (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem) :
+  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem))
+  := do
+  logical.eliminate_duplicated_expr.push_deduped_agg_items_loop graph1
+    new_agg_attrs kept_group_len origin items 0#usize
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::push_deduped_group_items]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 177:4-189:1 -/
+@[rust_loop_body]
+def logical.eliminate_duplicated_expr.push_deduped_group_items_loop.body
+  (new_agg_attrs : Slice sail_plan_core.graph.data_type.Attribute)
+  (orig_attrs : Slice sail_plan_core.graph.data_type.Attribute)
+  (remap_to_kept : Slice Std.Usize)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
+  (g : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem) × Std.Usize)
+    ((core.result.Result Unit sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem)))
+  := do
+  let i ← core.slice.Slice.len remap_to_kept
+  if g < i
+  then
+    let i1 ← Slice.index_usize remap_to_kept g
+    let kept_attr ← Slice.index_usize new_agg_attrs i1
+    let orig_attr ← Slice.index_usize orig_attrs g
+    let (r, graph2) ←
+      logical.eliminate_duplicated_expr.make_col_expr graph1 kept_attr origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let items1 ←
+        alloc.vec.Vec.push items
+          (sail_plan_core.graph.expression.SelectItem.Expression val
+          (core.option.Option.Some orig_attr.field.name)
+          core.option.Option.None)
+      let g1 ← g + 1#usize
+      ok (cont (graph2, items1, g1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
+          residual
+      ok (done (r1, graph2, items))
+  else ok (done (core.result.Result.Ok (), graph1, items))
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::push_deduped_group_items]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 177:4-189:1 -/
+@[rust_loop]
+def logical.eliminate_duplicated_expr.push_deduped_group_items_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (new_agg_attrs : Slice sail_plan_core.graph.data_type.Attribute)
+  (orig_attrs : Slice sail_plan_core.graph.data_type.Attribute)
+  (remap_to_kept : Slice Std.Usize)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
+  (g : Std.Usize) :
+  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem))
+  := do
+  loop
+    (fun (graph2, items1, g1) =>
+      logical.eliminate_duplicated_expr.push_deduped_group_items_loop.body
+      new_agg_attrs orig_attrs remap_to_kept origin graph2 items1 g1)
+    (graph1, items, g)
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::push_deduped_group_items]:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 168:0-189:1 -/
+@[reducible]
+def logical.eliminate_duplicated_expr.push_deduped_group_items
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (new_agg_attrs : Slice sail_plan_core.graph.data_type.Attribute)
+  (orig_attrs : Slice sail_plan_core.graph.data_type.Attribute)
+  (remap_to_kept : Slice Std.Usize)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem) :
+  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem))
+  := do
+  logical.eliminate_duplicated_expr.push_deduped_group_items_loop graph1
+    new_agg_attrs orig_attrs remap_to_kept origin items 0#usize
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::rebuild_deduped_aggregate]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 224:4-229:5 -/
+@[rust_loop_body]
+def logical.eliminate_duplicated_expr.rebuild_deduped_aggregate_loop0.body
+  (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (remap_to_kept : alloc.vec.Vec Std.Usize)
+  (orig_schema_cloned : sail_plan_core.graph.data_type.RelationSchema)
+  (new_agg_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (k : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.data_type.RelationSchema ×
+    (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute) × Std.Usize)
+    (sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Attribute)))
+  := do
+  let i ← alloc.vec.Vec.len v
+  if k < i
+  then
+    let i1 ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Std.Usize)
+        remap_to_kept k
+    let i2 ← alloc.vec.Vec.len new_agg_attrs
+    let (orig_schema_cloned1, new_agg_attrs1) ←
+      if i1 = i2
+      then
+        do
+        let a ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+            sail_plan_core.graph.data_type.Attribute)
+            orig_schema_cloned.attributes k
+        let a1 ←
+          sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone.clone a
+        let new_agg_attrs2 ← alloc.vec.Vec.push new_agg_attrs a1
+        ok (orig_schema_cloned, new_agg_attrs2)
+      else ok (orig_schema_cloned, new_agg_attrs)
+    let k1 ← k + 1#usize
+    ok (cont (orig_schema_cloned1, new_agg_attrs1, k1))
+  else ok (done (orig_schema_cloned, new_agg_attrs))
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::rebuild_deduped_aggregate]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 224:4-229:5 -/
+@[rust_loop]
+def logical.eliminate_duplicated_expr.rebuild_deduped_aggregate_loop0
+  (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (remap_to_kept : alloc.vec.Vec Std.Usize)
+  (orig_schema_cloned : sail_plan_core.graph.data_type.RelationSchema)
+  (new_agg_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (k : Std.Usize) :
+  RustM (sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Attribute))
+  := do
+  loop
+    (fun (orig_schema_cloned1, new_agg_attrs1, k1) =>
+      logical.eliminate_duplicated_expr.rebuild_deduped_aggregate_loop0.body v
+      remap_to_kept orig_schema_cloned1 new_agg_attrs1 k1)
+    (orig_schema_cloned, new_agg_attrs, k)
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::rebuild_deduped_aggregate]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 231:4-234:5 -/
+@[rust_loop_body]
+def logical.eliminate_duplicated_expr.rebuild_deduped_aggregate_loop1.body
+  (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (v1 : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (orig_schema_cloned : sail_plan_core.graph.data_type.RelationSchema)
+  (new_agg_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (a : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+    × Std.Usize) (sail_plan_core.graph.data_type.RelationSchema ×
+    (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)))
+  := do
+  let i ← alloc.vec.Vec.len v1
+  if a < i
+  then
+    let i1 ← alloc.vec.Vec.len v
+    let i2 ← i1 + a
+    let a1 ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.data_type.Attribute) orig_schema_cloned.attributes
+        i2
+    let a2 ←
+      sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone.clone a1
+    let new_agg_attrs1 ← alloc.vec.Vec.push new_agg_attrs a2
+    let a3 ← a + 1#usize
+    ok (cont (new_agg_attrs1, a3))
+  else ok (done (orig_schema_cloned, new_agg_attrs))
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::rebuild_deduped_aggregate]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 231:4-234:5 -/
+@[rust_loop]
+def logical.eliminate_duplicated_expr.rebuild_deduped_aggregate_loop1
+  (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (v1 : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (orig_schema_cloned : sail_plan_core.graph.data_type.RelationSchema)
+  (new_agg_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (a : Std.Usize) :
+  RustM (sail_plan_core.graph.data_type.RelationSchema × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Attribute))
+  := do
+  loop
+    (fun (new_agg_attrs1, a1) =>
+      logical.eliminate_duplicated_expr.rebuild_deduped_aggregate_loop1.body v
+      v1 orig_schema_cloned new_agg_attrs1 a1)
+    (new_agg_attrs, a)
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::rebuild_deduped_aggregate]:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 212:0-277:1 -/
+def logical.eliminate_duplicated_expr.rebuild_deduped_aggregate
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (input : sail_plan_core.graph.id.RelationId)
+  (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
+  (deduped_grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (remap_to_kept : alloc.vec.Vec Std.Usize)
+  (orig_schema_cloned : sail_plan_core.graph.data_type.RelationSchema)
+  (schema : sail_plan_core.graph.deferred.Deferred
+  sail_plan_core.graph.data_type.RelationSchema Unit)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.id.RelationId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← alloc.vec.Vec.len deduped_grouping
+  let i1 ← alloc.vec.Vec.len agg.aggregates
+  let i2 ← i + i1
+  let new_agg_attrs ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Attribute i2
+  let (orig_schema_cloned1, new_agg_attrs1) ←
+    logical.eliminate_duplicated_expr.rebuild_deduped_aggregate_loop0
+      agg.grouping remap_to_kept orig_schema_cloned new_agg_attrs 0#usize
+  let (orig_schema_cloned2, new_agg_attrs2) ←
+    logical.eliminate_duplicated_expr.rebuild_deduped_aggregate_loop1
+      agg.grouping agg.aggregates orig_schema_cloned1 new_agg_attrs1 0#usize
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone
+      new_agg_attrs2
+  let new_agg_schema ← sail_plan_core.graph.data_type.RelationSchema.new v
+  let (r, graph2) ←
+    sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+      {
+        kind :=
+          (sail_plan_core.graph.relation.RelationKind.Aggregate
+            {
+              agg
+                with
+                input,
+                grouping := deduped_grouping,
+                having := core.option.Option.None,
+                slot_mapping := core.option.Option.None
+            }),
+        schema := (sail_plan_core.graph.deferred.Deferred.Ready new_agg_schema),
+        origin
+      }
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let i3 ← alloc.vec.Vec.len orig_schema_cloned2.attributes
+    let items ←
+      alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.SelectItem i3
+    let s ← alloc.vec.Vec.as_slice new_agg_attrs2
+    let s1 ← alloc.vec.Vec.as_slice orig_schema_cloned2.attributes
+    let s2 ← alloc.vec.Vec.as_slice remap_to_kept
+    let (r1, graph3, items1) ←
+      logical.eliminate_duplicated_expr.push_deduped_group_items graph2 s s1 s2
+        origin items
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i4 ← alloc.vec.Vec.len new_agg_attrs2
+      let i5 ← alloc.vec.Vec.len remap_to_kept
+      let i6 ← i3 - i5
+      let kept_group_len ← i4 - i6
+      let (r2, graph4, items2) ←
+        logical.eliminate_duplicated_expr.push_deduped_agg_items graph3 s
+          kept_group_len origin items1
+      let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph4
+          {
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.Project
+                { input := val, items := items2 }),
+            schema,
+            origin
+          }
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r3 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r3, graph4)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r2 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (r2, graph3)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+    ok (r1, graph2)
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::dedup_aggregate_grouping]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 118:4-134:5 -/
+@[rust_loop_body]
+def logical.eliminate_duplicated_expr.dedup_aggregate_grouping_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (deduped_grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (remap_to_kept : alloc.vec.Vec Std.Usize) (has_dup : Bool) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
+    (alloc.vec.Vec Std.Usize) × Bool × Std.Usize) ((alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec Std.Usize) ×
+    Bool))
+  := do
+  let i1 ← alloc.vec.Vec.len v
+  if i < i1
+  then
+    let candidate ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.ExpressionId) v i
+    let b ←
+      sail_plan_optimizer.logical.helpers.expr_is_volatile graph1 candidate
+    let dup_idx ←
+      if b
+      then ok core.option.Option.None
+      else
+        do
+        let s ← alloc.vec.Vec.as_slice deduped_grouping
+        logical.eliminate_duplicated_expr.find_duplicate_expr graph1 s
+          candidate
+    let (deduped_grouping1, remap_to_kept1, has_dup1) ←
+      match dup_idx with
+      | core.option.Option.None =>
+        do
+        let new_idx ← alloc.vec.Vec.len deduped_grouping
+        let deduped_grouping2 ← alloc.vec.Vec.push deduped_grouping candidate
+        let remap_to_kept2 ← alloc.vec.Vec.push remap_to_kept new_idx
+        ok (deduped_grouping2, remap_to_kept2, has_dup)
+      | core.option.Option.Some kept_idx =>
+        do
+        let remap_to_kept2 ← alloc.vec.Vec.push remap_to_kept kept_idx
+        ok (deduped_grouping, remap_to_kept2, true)
+    let i2 ← i + 1#usize
+    ok (cont (deduped_grouping1, remap_to_kept1, has_dup1, i2))
+  else ok (done (deduped_grouping, remap_to_kept, has_dup))
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::dedup_aggregate_grouping]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 118:4-134:5 -/
+@[rust_loop]
+def logical.eliminate_duplicated_expr.dedup_aggregate_grouping_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (deduped_grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (remap_to_kept : alloc.vec.Vec Std.Usize) (has_dup : Bool) (i : Std.Usize) :
+  RustM ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
+    Std.Usize) × Bool)
+  := do
+  loop
+    (fun (deduped_grouping1, remap_to_kept1, has_dup1, i1) =>
+      logical.eliminate_duplicated_expr.dedup_aggregate_grouping_loop.body
+      graph1 v deduped_grouping1 remap_to_kept1 has_dup1 i1)
+    (deduped_grouping, remap_to_kept, has_dup, i)
+
+/-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::dedup_aggregate_grouping]:
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 107:0-166:1 -/
+def logical.eliminate_duplicated_expr.dedup_aggregate_grouping
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (input : sail_plan_core.graph.id.RelationId)
+  (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
+  (schema : sail_plan_core.graph.deferred.Deferred
+  sail_plan_core.graph.data_type.RelationSchema Unit)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (sail_plan_core.graph.id.RelationId × Bool)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← alloc.vec.Vec.len agg.grouping
+  let deduped_grouping ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.id.ExpressionId i
+  let remap_to_kept ← alloc.vec.Vec.with_capacity Std.Usize i
+  let (deduped_grouping1, remap_to_kept1, has_dup) ←
+    logical.eliminate_duplicated_expr.dedup_aggregate_grouping_loop graph1
+      agg.grouping deduped_grouping remap_to_kept false 0#usize
+  let (schema1, orig_schema_opt) ←
+    match schema with
+    | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+      ok (sail_plan_core.graph.deferred.Deferred.Pending (),
+        core.option.Option.None)
+    | sail_plan_core.graph.deferred.Deferred.Ready s =>
+      do
+      let (rs, o) ←
+        if has_dup
+        then
+          do
+          let i1 ← alloc.vec.Vec.len s.attributes
+          let i2 ← alloc.vec.Vec.len agg.grouping
+          let i3 ← alloc.vec.Vec.len agg.aggregates
+          let i4 ← i2 + i3
+          let o1 ←
+            if i1 = i4
+            then
+              do
+              let rs1 ←
+                sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+                  s
+              ok (core.option.Option.Some rs1)
+            else ok core.option.Option.None
+          ok (s, o1)
+        else ok (s, core.option.Option.None)
+      ok (sail_plan_core.graph.deferred.Deferred.Ready rs, o)
+  match orig_schema_opt with
+  | core.option.Option.None =>
+    let (r, graph2) ←
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+        {
+          kind :=
+            (sail_plan_core.graph.relation.RelationKind.Aggregate
+              { agg with input }),
+          schema := schema1,
+          origin
+        }
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (val, false), graph2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (sail_plan_core.graph.id.RelationId × Bool)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph2)
+  | core.option.Option.Some orig_schema_cloned =>
+    let (r, graph2) ←
+      logical.eliminate_duplicated_expr.rebuild_deduped_aggregate graph1 input
+        agg deduped_grouping1 remap_to_kept1 orig_schema_cloned schema1 origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (val, true), graph2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (sail_plan_core.graph.id.RelationId × Bool)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph2)
+
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExprRewriter}::rewrite]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 65:16-75:17
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 66:16-76:17
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -8578,7 +9270,7 @@ def
   else ok (done (self, deduped))
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExprRewriter}::rewrite]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 65:16-75:17
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 66:16-76:17
     Visibility: public -/
 @[rust_loop]
 def
@@ -8598,7 +9290,7 @@ def
     (self, deduped, i)
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExprRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 52:4-89:5
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 53:4-104:5
     Visibility: public -/
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExprRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -8633,11 +9325,76 @@ def
       sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
         relation mapped
     ok (r, self, graph2)
-  | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
-    let (r, graph2) ←
-      sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
-        relation mapped
-    ok (r, self, graph2)
+  | sail_plan_core.graph.relation.RelationKind.Aggregate agg =>
+    let b ←
+      sail_plan_core.graph.relation.aggregate.AggregateMode.Insts.CoreCmpPartialEqAggregateMode.eq
+        agg.mode sail_plan_core.graph.relation.aggregate.AggregateMode.Single
+    if b
+    then
+      let i ← alloc.vec.Vec.len agg.grouping
+      if i > 1#usize
+      then
+        let b1 ← core.option.Option.is_none agg.having
+        if b1
+        then
+          let s ← alloc.vec.Vec.as_slice agg.grouping
+          let b2 ←
+            logical.eliminate_duplicated_expr.grouping_has_grouping_sets graph1
+              s
+          if b2
+          then
+            let (r, graph2) ←
+              sail_plan_optimizer.logical.helpers.remap_relation_children
+                graph1 id relation mapped
+            ok (r, self, graph2)
+          else
+            let r ←
+              sail_plan_core.rewrite.relation.require_mapped_relation mapped
+                agg.input relation.origin
+            let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+            match cf with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              let (r1, graph2) ←
+                logical.eliminate_duplicated_expr.dedup_aggregate_grouping
+                  graph1 val agg relation.schema relation.origin
+              let cf1 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+              match cf1 with
+              | core.ops.control_flow.ControlFlow.Continue val1 =>
+                let (rebuilt, changed) := val1
+                if changed
+                then
+                  ok (core.result.Result.Ok rebuilt, { changed := true },
+                    graph2)
+                else ok (core.result.Result.Ok rebuilt, self, graph2)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r2 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    sail_plan_core.graph.id.RelationId
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r2, self, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r1 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+                  sail_plan_core.error.PlanError) residual
+              ok (r1, self, graph1)
+        else
+          let (r, graph2) ←
+            sail_plan_optimizer.logical.helpers.remap_relation_children graph1
+              id relation mapped
+          ok (r, self, graph2)
+      else
+        let (r, graph2) ←
+          sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
+            relation mapped
+        ok (r, self, graph2)
+    else
+      let (r, graph2) ←
+        sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
+          relation mapped
+      ok (r, self, graph2)
   | sail_plan_core.graph.relation.RelationKind.Window _ =>
     let (r, graph2) ←
       sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
@@ -8845,7 +9602,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExprRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 51:0-90:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 52:0-105:1 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExprRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -8856,7 +9613,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}::run_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 34:4-38:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 35:4-39:5 -/
 def logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.run_tracked
   (self : logical.eliminate_duplicated_expr.EliminateDuplicatedExpr)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -8877,7 +9634,7 @@ def logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.run_tracked
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}::run]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 29:4-32:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 30:4-33:5 -/
 def logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.run
   (self : logical.eliminate_duplicated_expr.EliminateDuplicatedExpr)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -8898,7 +9655,7 @@ def logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.run
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2
     Visibility: public -/
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleRule.apply
@@ -8910,7 +9667,7 @@ def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.run self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleRule
@@ -8927,7 +9684,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleApplicable
@@ -8950,7 +9707,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -8964,7 +9721,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMDecorrelated
@@ -8978,7 +9735,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -8992,7 +9749,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
@@ -9009,7 +9766,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
@@ -9026,7 +9783,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -9040,7 +9797,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 20:0-25:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleProvidesMWellTyped
@@ -9054,7 +9811,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}::apply_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 42:4-44:5
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 43:4-45:5
     Visibility: public -/
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleTrackedRule.apply_tracked
@@ -9067,7 +9824,7 @@ def
     graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::eliminate_duplicated_expr::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr}]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 41:0-45:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 42:0-46:1 -/
 @[reducible]
 def
   logical.eliminate_duplicated_expr.EliminateDuplicatedExpr.Insts.Sail_plan_coreRuleTrackedRule
@@ -13797,7 +14554,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::eliminate_outer_join::is_null_propagating_from_side]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_outer_join.rs', lines 338:0-387:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_outer_join.rs', lines 342:0-391:1 -/
 def logical.eliminate_outer_join.is_null_propagating_from_side
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -14050,7 +14807,7 @@ def logical.eliminate_outer_join.is_null_propagating_from_side
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::eliminate_outer_join::is_expr_null_rejecting_for_side]:
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_outer_join.rs', lines 276:0-334:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_outer_join.rs', lines 276:0-338:1 -/
 def logical.eliminate_outer_join.is_expr_null_rejecting_for_side
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -14244,8 +15001,17 @@ def logical.eliminate_outer_join.is_expr_null_rejecting_for_side
       logical.eliminate_outer_join.is_null_propagating_from_side graph1 expr_id
         null_side
     | sail_plan_core.graph.expression.ExpressionKind.InList in_list =>
-      logical.eliminate_outer_join.is_null_propagating_from_side graph1
-        in_list.expression null_side
+      if in_list.negated
+      then
+        let b ← alloc.vec.Vec.is_empty in_list.list
+        if b
+        then ok false
+        else
+          logical.eliminate_outer_join.is_null_propagating_from_side graph1
+            in_list.expression null_side
+      else
+        logical.eliminate_outer_join.is_null_propagating_from_side graph1
+          in_list.expression null_side
     | sail_plan_core.graph.expression.ExpressionKind.Like like =>
       let b ←
         logical.eliminate_outer_join.is_null_propagating_from_side graph1
@@ -20764,249 +21530,382 @@ def
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::logical::filter_null_join_keys::child_already_filters_not_null]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 249:4-261:1 -/
+/-- [sail_plan_optimizer::logical::filter_null_join_keys::project_preserves_target_key]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 272:4-277:5 -/
 @[rust_loop_body]
-def logical.filter_null_join_keys.child_already_filters_not_null_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (target_key : sail_plan_core.graph.id.ExpressionId)
-  (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId) :
-  RustM (ControlFlow (alloc.vec.into_iter.IntoIter
-    sail_plan_core.graph.id.ExpressionId) Bool)
+def logical.filter_null_join_keys.project_preserves_target_key_loop.body
+  (in_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (attrs : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (all_present : Bool) (ai : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
   := do
-  let (o, iter1) ←
-    alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
-  match o with
-  | core.option.Option.None => ok (done false)
-  | core.option.Option.Some c =>
-    let o1 ← sail_plan_core.graph.access.PlanGraph.expression graph1 c
-    match o1 with
-    | core.option.Option.None => ok (cont iter1)
-    | core.option.Option.Some expr =>
-      match expr.kind with
-      | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Unary uo inner =>
-        match uo with
-        | sail_plan_core.graph.expression.UnaryOperator.Not => ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.Negate =>
-          ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.BitwiseNot =>
-          ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.IsNull =>
-          ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.IsNotNull =>
-          let b ←
-            sail_plan_core.graph.compare.expression.expressions_equal_bound
-              graph1 inner target_key
-          if b
-          then ok (done true)
-          else ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.IsTrue =>
-          ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.IsNotTrue =>
-          ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.IsFalse =>
-          ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.IsNotFalse =>
-          ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.IsUnknown =>
-          ok (cont iter1)
-        | sail_plan_core.graph.expression.UnaryOperator.IsNotUnknown =>
-          ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
-        =>
-        ok (cont iter1)
-      | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-        ok (cont iter1)
+  if all_present
+  then
+    let i ← alloc.vec.Vec.len attrs
+    if ai < i
+    then
+      let ai1 ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.AttributeId) attrs ai
+      let o ←
+        sail_plan_core.graph.data_type.RelationSchema.find_attribute in_schema
+          ai1
+      let b ← core.option.Option.is_none o
+      let all_present1 ← if b
+                           then ok false
+                           else ok all_present
+      let ai2 ← ai + 1#usize
+      ok (cont (all_present1, ai2))
+    else ok (done all_present)
+  else ok (done all_present)
 
-/-- [sail_plan_optimizer::logical::filter_null_join_keys::child_already_filters_not_null]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 249:4-261:1 -/
+/-- [sail_plan_optimizer::logical::filter_null_join_keys::project_preserves_target_key]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 272:4-277:5 -/
 @[rust_loop]
-def logical.filter_null_join_keys.child_already_filters_not_null_loop
-  (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (target_key : sail_plan_core.graph.id.ExpressionId) :
+def logical.filter_null_join_keys.project_preserves_target_key_loop
+  (in_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (attrs : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (all_present : Bool) (ai : Std.Usize) :
   RustM Bool
   := do
   loop
-    (fun iter1 =>
+    (fun (all_present1, ai1) =>
+      logical.filter_null_join_keys.project_preserves_target_key_loop.body
+      in_schema attrs all_present1 ai1)
+    (all_present, ai)
+
+/-- [sail_plan_optimizer::logical::filter_null_join_keys::project_preserves_target_key]:
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 258:0-279:1 -/
+def logical.filter_null_join_keys.project_preserves_target_key
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (proj_input : sail_plan_core.graph.id.RelationId)
+  (target_key : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  let o ←
+    sail_plan_core.graph.access.PlanGraph.relation_schema graph1 proj_input
+  match o with
+  | core.option.Option.None => ok false
+  | core.option.Option.Some in_schema =>
+    let r ←
+      sail_plan_core.rewrite.expression.collect_referenced_attributes graph1
+        target_key
+    match r with
+    | core.result.Result.Ok attrs =>
+      logical.filter_null_join_keys.project_preserves_target_key_loop in_schema
+        attrs true 0#usize
+    | core.result.Result.Err _ => ok false
+
+/-- [sail_plan_optimizer::logical::filter_null_join_keys::filter_conjuncts_require_not_null]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 243:4-254:5 -/
+@[rust_loop_body]
+def logical.filter_null_join_keys.filter_conjuncts_require_not_null_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (target_key : sail_plan_core.graph.id.ExpressionId)
+  (conjuncts : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (found : Bool) (ci : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i ← alloc.vec.Vec.len conjuncts
+    if ci < i
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) conjuncts ci
+      let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 ei
+      let found1 ←
+        match o with
+        | core.option.Option.None => ok found
+        | core.option.Option.Some expr =>
+          match expr.kind with
+          | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Column _ => ok found
+          | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Unary uo inner =>
+            match uo with
+            | sail_plan_core.graph.expression.UnaryOperator.Not => ok found
+            | sail_plan_core.graph.expression.UnaryOperator.Negate => ok found
+            | sail_plan_core.graph.expression.UnaryOperator.BitwiseNot =>
+              ok found
+            | sail_plan_core.graph.expression.UnaryOperator.IsNull => ok found
+            | sail_plan_core.graph.expression.UnaryOperator.IsNotNull =>
+              do
+              let b ←
+                sail_plan_core.graph.compare.expression.expressions_equal_bound
+                  graph1 inner target_key
+              if b
+              then ok true
+              else ok found
+            | sail_plan_core.graph.expression.UnaryOperator.IsTrue => ok found
+            | sail_plan_core.graph.expression.UnaryOperator.IsNotTrue =>
+              ok found
+            | sail_plan_core.graph.expression.UnaryOperator.IsFalse => ok found
+            | sail_plan_core.graph.expression.UnaryOperator.IsNotFalse =>
+              ok found
+            | sail_plan_core.graph.expression.UnaryOperator.IsUnknown =>
+              ok found
+            | sail_plan_core.graph.expression.UnaryOperator.IsNotUnknown =>
+              ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok found
+          | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok found
+          | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok found
+          | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
+            =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok found
+          | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _
+            =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _
+            =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
+            =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
+            =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _
+            _ =>
+            ok found
+          | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+            ok found
+      let ci1 ← ci + 1#usize
+      ok (cont (found1, ci1))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::filter_null_join_keys::filter_conjuncts_require_not_null]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 243:4-254:5 -/
+@[rust_loop]
+def logical.filter_null_join_keys.filter_conjuncts_require_not_null_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (target_key : sail_plan_core.graph.id.ExpressionId)
+  (conjuncts : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (found : Bool) (ci : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, ci1) =>
+      logical.filter_null_join_keys.filter_conjuncts_require_not_null_loop.body
+      graph1 target_key conjuncts found1 ci1)
+    (found, ci)
+
+/-- [sail_plan_optimizer::logical::filter_null_join_keys::filter_conjuncts_require_not_null]:
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 235:0-256:1 -/
+def logical.filter_null_join_keys.filter_conjuncts_require_not_null
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (predicate : sail_plan_core.graph.id.ExpressionId)
+  (target_key : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.result.Result Bool sail_plan_core.error.PlanError)
+  := do
+  let r ← sail_plan_core.rewrite.predicate.split_conjuncts graph1 predicate
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let found ←
+      logical.filter_null_join_keys.filter_conjuncts_require_not_null_loop
+        graph1 target_key val false 0#usize
+    ok (core.result.Result.Ok found)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+      Bool (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+
+/-- [sail_plan_optimizer::logical::filter_null_join_keys::child_already_filters_not_null]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 291:4-321:1 -/
+@[rust_loop_body]
+def logical.filter_null_join_keys.child_already_filters_not_null_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (target_key : sail_plan_core.graph.id.ExpressionId) (limit : Std.Usize)
+  (cur : sail_plan_core.graph.id.RelationId) (steps : Std.Usize) (found : Bool)
+  (keep_going : Bool) :
+  RustM (ControlFlow (sail_plan_core.graph.id.RelationId × Std.Usize × Bool
+    × Bool) (core.result.Result Bool sail_plan_core.error.PlanError))
+  := do
+  if keep_going
+  then
+    if steps < limit
+    then
+      let steps1 ← steps + 1#usize
+      let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 cur
+      match o with
+      | core.option.Option.None => ok (cont (cur, steps1, found, false))
+      | core.option.Option.Some rel =>
+        match rel.kind with
+        | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Project proj =>
+          let b ←
+            logical.filter_null_join_keys.project_preserves_target_key graph1
+              proj.input target_key
+          if b
+          then ok (cont (proj.input, steps1, found, keep_going))
+          else ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Filter filter =>
+          let r ←
+            logical.filter_null_join_keys.filter_conjuncts_require_not_null
+              graph1 filter.predicate target_key
+          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            if val
+            then ok (cont (cur, steps1, true, false))
+            else ok (cont (filter.input, steps1, found, keep_going))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r1 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                Bool (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (done r1)
+        | sail_plan_core.graph.relation.RelationKind.Join _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Window _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Sort sort =>
+          ok (cont (sort.input, steps1, found, keep_going))
+        | sail_plan_core.graph.relation.RelationKind.Limit limit_rel =>
+          ok (cont (limit_rel.input, steps1, found, keep_going))
+        | sail_plan_core.graph.relation.RelationKind.LocalLimit limit_rel =>
+          ok (cont (limit_rel.input, steps1, found, keep_going))
+        | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Values _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Range _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Repartition rep =>
+          ok (cont (rep.input, steps1, found, keep_going))
+        | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.SubqueryAlias «alias» =>
+          ok (cont («alias».input, steps1, found, keep_going))
+        | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+          ok (cont (cur, steps1, found, false))
+        | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+          ok (cont (cur, steps1, found, false))
+    else ok (done (core.result.Result.Ok found))
+  else ok (done (core.result.Result.Ok found))
+
+/-- [sail_plan_optimizer::logical::filter_null_join_keys::child_already_filters_not_null]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 291:4-321:1 -/
+@[rust_loop]
+def logical.filter_null_join_keys.child_already_filters_not_null_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (target_key : sail_plan_core.graph.id.ExpressionId)
+  (cur : sail_plan_core.graph.id.RelationId) (steps : Std.Usize)
+  (limit : Std.Usize) (found : Bool) (keep_going : Bool) :
+  RustM (core.result.Result Bool sail_plan_core.error.PlanError)
+  := do
+  loop
+    (fun (cur1, steps1, found1, keep_going1) =>
       logical.filter_null_join_keys.child_already_filters_not_null_loop.body
-      graph1 target_key iter1)
-    iter
+      graph1 target_key limit cur1 steps1 found1 keep_going1)
+    (cur, steps, found, keep_going)
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::child_already_filters_not_null]:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 237:0-261:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 281:0-321:1 -/
 def logical.filter_null_join_keys.child_already_filters_not_null
   (graph1 : sail_plan_core.graph.PlanGraph)
   (child_id : sail_plan_core.graph.id.RelationId)
   (target_key : sail_plan_core.graph.id.ExpressionId) :
   RustM (core.result.Result Bool sail_plan_core.error.PlanError)
   := do
-  let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 child_id
-  match o with
-  | core.option.Option.None => ok (core.result.Result.Ok false)
-  | core.option.Option.Some rel =>
-    match rel.kind with
-    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Project _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Filter filter =>
-      let r ←
-        sail_plan_core.rewrite.predicate.split_conjuncts graph1
-          filter.predicate
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let iter ←
-          alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
-            val
-        let b ←
-          logical.filter_null_join_keys.child_already_filters_not_null_loop
-            iter graph1 target_key
-        ok (core.result.Result.Ok b)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          Bool (core.convert.From.Blanket sail_plan_core.error.PlanError)
-          residual
-    | sail_plan_core.graph.relation.RelationKind.Join _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Window _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Values _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Range _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
-      ok (core.result.Result.Ok false)
-    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
-      ok (core.result.Result.Ok false)
+  let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
+  let limit ← core.slice.Slice.len s
+  logical.filter_null_join_keys.child_already_filters_not_null_loop graph1
+    target_key child_id 0#usize limit false true
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::expr_list_contains]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 228:4-235:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 226:4-233:1 -/
 @[rust_loop_body]
 def logical.filter_null_join_keys.expr_list_contains_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -21028,7 +21927,7 @@ def logical.filter_null_join_keys.expr_list_contains_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::expr_list_contains]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 228:4-235:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 226:4-233:1 -/
 @[rust_loop]
 def logical.filter_null_join_keys.expr_list_contains_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -21042,7 +21941,7 @@ def logical.filter_null_join_keys.expr_list_contains_loop
     i
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::expr_list_contains]:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 226:0-235:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 224:0-233:1 -/
 @[reducible]
 def logical.filter_null_join_keys.expr_list_contains
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -21054,7 +21953,7 @@ def logical.filter_null_join_keys.expr_list_contains
     0#usize
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::is_nullable_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 219:0-224:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 217:0-222:1 -/
 def logical.filter_null_join_keys.is_nullable_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -21066,7 +21965,7 @@ def logical.filter_null_join_keys.is_nullable_expr
   | core.option.Option.Some field => ok field.nullable
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::{sail_plan_optimizer::logical::filter_null_join_keys::FilterNullJoinKeysRewriter}::wrap_not_null_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 185:8-216:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 183:8-214:5 -/
 @[rust_loop_body]
 def
   logical.filter_null_join_keys.FilterNullJoinKeysRewriter.wrap_not_null_filter_loop.body
@@ -21158,7 +22057,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::{sail_plan_optimizer::logical::filter_null_join_keys::FilterNullJoinKeysRewriter}::wrap_not_null_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 185:8-216:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 183:8-214:5 -/
 @[rust_loop]
 def
   logical.filter_null_join_keys.FilterNullJoinKeysRewriter.wrap_not_null_filter_loop
@@ -21178,7 +22077,7 @@ def
     (iter, graph1, predicates)
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::{sail_plan_optimizer::logical::filter_null_join_keys::FilterNullJoinKeysRewriter}::wrap_not_null_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 177:4-216:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 175:4-214:5 -/
 def
   logical.filter_null_join_keys.FilterNullJoinKeysRewriter.wrap_not_null_filter
   (self : logical.filter_null_join_keys.FilterNullJoinKeysRewriter)
@@ -21199,7 +22098,7 @@ def
     iter self graph1 input origin predicates
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::filter_null_join_keys::FilterNullJoinKeysRewriter}::rewrite]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 126:16-173:5
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 124:16-171:5
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -21573,7 +22472,7 @@ def
         else ok (cont (iter1, left_keys, right_keys))
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::filter_null_join_keys::FilterNullJoinKeysRewriter}::rewrite]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 126:16-173:5
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 124:16-171:5
     Visibility: public -/
 @[rust_loop]
 def
@@ -21608,7 +22507,7 @@ def
     (iter, left_keys, right_keys)
 
 /-- [sail_plan_optimizer::logical::filter_null_join_keys::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::filter_null_join_keys::FilterNullJoinKeysRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 71:4-173:5
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 71:4-171:5
     Visibility: public -/
 def
   logical.filter_null_join_keys.FilterNullJoinKeysRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -21715,19 +22614,19 @@ def
                     true, true)
                 | sail_plan_core.graph.relation.join.JoinKind.LeftAnti =>
                   ok (sail_plan_core.graph.relation.join.JoinKind.LeftAnti,
-                    false, false)
+                    false, true)
                 | sail_plan_core.graph.relation.join.JoinKind.RightAnti =>
                   ok (sail_plan_core.graph.relation.join.JoinKind.RightAnti,
-                    false, false)
+                    true, false)
                 | sail_plan_core.graph.relation.join.JoinKind.Cross =>
                   ok (sail_plan_core.graph.relation.join.JoinKind.Cross, true,
                     true)
                 | sail_plan_core.graph.relation.join.JoinKind.LeftMark =>
                   ok (sail_plan_core.graph.relation.join.JoinKind.LeftMark,
-                    false, false)
+                    false, true)
                 | sail_plan_core.graph.relation.join.JoinKind.RightMark =>
                   ok (sail_plan_core.graph.relation.join.JoinKind.RightMark,
-                    false, false)
+                    true, false)
               let left_keys ←
                 alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
               let iter ←
@@ -21937,7 +22836,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::filter_null_join_keys::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::filter_null_join_keys::FilterNullJoinKeysRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 70:0-174:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/filter_null_join_keys.rs', lines 70:0-172:1 -/
 @[reducible]
 def
   logical.filter_null_join_keys.FilterNullJoinKeysRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -26795,7 +27694,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::fields_match_type_and_nullability]:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 297:0-304:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 299:0-306:1 -/
 def logical.propagate_empty_relation.fields_match_type_and_nullability
   (a : sail_plan_core.graph.data_type.Field)
   (b : sail_plan_core.graph.data_type.Field) :
@@ -26807,7 +27706,7 @@ def logical.propagate_empty_relation.fields_match_type_and_nullability
   ok (same_ty && (a.nullable = b.nullable))
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::build_aligned_projection_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 285:4-295:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 287:4-297:1 -/
 @[rust_loop_body]
 def logical.propagate_empty_relation.build_aligned_projection_items_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -26848,7 +27747,7 @@ def logical.propagate_empty_relation.build_aligned_projection_items_loop.body
   else ok (done (core.result.Result.Ok items, graph1))
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::build_aligned_projection_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 285:4-295:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 287:4-297:1 -/
 @[rust_loop]
 def logical.propagate_empty_relation.build_aligned_projection_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -26867,7 +27766,7 @@ def logical.propagate_empty_relation.build_aligned_projection_items_loop
     (graph1, items, k)
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::build_aligned_projection_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 278:0-295:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 280:0-297:1 -/
 def logical.propagate_empty_relation.build_aligned_projection_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -26883,7 +27782,7 @@ def logical.propagate_empty_relation.build_aligned_projection_items
     branch_schema.attributes origin items 0#usize
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::align_set_op_branch]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 321:4-327:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 323:4-329:5 -/
 @[rust_loop_body]
 def logical.propagate_empty_relation.align_set_op_branch_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -26913,7 +27812,7 @@ def logical.propagate_empty_relation.align_set_op_branch_loop.body
   else ok (done compatible)
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::align_set_op_branch]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 321:4-327:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 323:4-329:5 -/
 @[rust_loop]
 def logical.propagate_empty_relation.align_set_op_branch_loop
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -26928,7 +27827,7 @@ def logical.propagate_empty_relation.align_set_op_branch_loop
     (compatible, i)
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::align_set_op_branch]:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 306:0-355:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 308:0-357:1 -/
 def logical.propagate_empty_relation.align_set_op_branch
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch : sail_plan_core.graph.id.RelationId)
@@ -27064,7 +27963,7 @@ def logical.propagate_empty_relation.align_set_op_branch
       else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::grouping_has_grouping_set]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 264:4-274:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 266:4-276:5 -/
 @[rust_loop_body]
 def logical.propagate_empty_relation.grouping_has_grouping_set_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -27169,7 +28068,7 @@ def logical.propagate_empty_relation.grouping_has_grouping_set_loop.body
     else ok (done found)
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::grouping_has_grouping_set]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 264:4-274:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 266:4-276:5 -/
 @[rust_loop]
 def logical.propagate_empty_relation.grouping_has_grouping_set_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -27184,7 +28083,7 @@ def logical.propagate_empty_relation.grouping_has_grouping_set_loop
     (found, i)
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::grouping_has_grouping_set]:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 258:0-276:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 260:0-278:1 -/
 @[reducible]
 def logical.propagate_empty_relation.grouping_has_grouping_set
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -27251,7 +28150,7 @@ def logical.propagate_empty_relation.is_zero_row_empty
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
 /-- [sail_plan_optimizer::logical::propagate_empty_relation::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::propagate_empty_relation::PropagateEmptyRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 63:4-255:5
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 63:4-257:5
     Visibility: public -/
 def
   logical.propagate_empty_relation.PropagateEmptyRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -28306,10 +29205,41 @@ def
               sail_plan_core.error.PlanError) residual
           ok (r1, self, graph1)
     | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
-      let (r, graph2) ←
-        sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
-          relation mapped
-      ok (r, self, graph2)
+      let o ←
+        sail_plan_core.graph.relation.ops.RelationKind.single_input
+          relation.kind
+      match o with
+      | core.option.Option.None =>
+        let (r, graph2) ←
+          sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
+            relation mapped
+        ok (r, self, graph2)
+      | core.option.Option.Some child_id =>
+        let r ←
+          sail_plan_core.rewrite.relation.require_mapped_relation mapped
+            child_id relation.origin
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let b ←
+            logical.propagate_empty_relation.is_zero_row_empty graph1 val
+          if b
+          then
+            let (r1, graph2) ←
+              sail_plan_optimizer.logical.helpers.make_empty_relation graph1
+                schema false relation.origin
+            ok (r1, { changed := true }, graph2)
+          else
+            let (r1, graph2) ←
+              sail_plan_optimizer.logical.helpers.remap_relation_children
+                graph1 id relation mapped
+            ok (r1, self, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r1, self, graph1)
     | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
       let o ←
         sail_plan_core.graph.relation.ops.RelationKind.single_input
@@ -29213,10 +30143,41 @@ def
           relation mapped
       ok (r, self, graph2)
     | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
-      let (r, graph2) ←
-        sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
-          relation mapped
-      ok (r, self, graph2)
+      let o ←
+        sail_plan_core.graph.relation.ops.RelationKind.single_input
+          relation.kind
+      match o with
+      | core.option.Option.None =>
+        let (r, graph2) ←
+          sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
+            relation mapped
+        ok (r, self, graph2)
+      | core.option.Option.Some child_id =>
+        let r ←
+          sail_plan_core.rewrite.relation.require_mapped_relation mapped
+            child_id relation.origin
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let b ←
+            logical.propagate_empty_relation.is_zero_row_empty graph1 val
+          if b
+          then
+            let (r1, graph2) ←
+              sail_plan_optimizer.logical.helpers.make_empty_relation graph1
+                schema false relation.origin
+            ok (r1, { changed := true }, graph2)
+          else
+            let (r1, graph2) ←
+              sail_plan_optimizer.logical.helpers.remap_relation_children
+                graph1 id relation mapped
+            ok (r1, self, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r1, self, graph1)
     | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
       let (r, graph2) ←
         sail_plan_optimizer.logical.helpers.remap_relation_children graph1 id
@@ -29254,7 +30215,7 @@ def
       ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::propagate_empty_relation::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::propagate_empty_relation::PropagateEmptyRelationRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 62:0-256:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/propagate_empty_relation.rs', lines 62:0-258:1 -/
 @[reducible]
 def
   logical.propagate_empty_relation.PropagateEmptyRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -39929,7 +40890,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2
     Visibility: public -/
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleRule.requires
@@ -39956,7 +40917,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2
     Visibility: public -/
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleRule.preserves
@@ -39983,7 +40944,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2
     Visibility: public -/
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleRule.ensures
@@ -40010,7 +40971,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_cte_wrapper_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 449:4-486:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 463:4-500:1 -/
 @[rust_loop_body]
 def logical.shared_cte.build_cte_wrapper_items_loop.body
   (v : alloc.vec.Vec (sail_plan_core.graph.expression.SelectItem × Bool))
@@ -40121,7 +41082,7 @@ def logical.shared_cte.build_cte_wrapper_items_loop.body
   else ok (done (core.result.Result.Ok wrapper_items, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_cte_wrapper_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 449:4-486:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 463:4-500:1 -/
 @[rust_loop]
 def logical.shared_cte.build_cte_wrapper_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -40145,7 +41106,7 @@ def logical.shared_cte.build_cte_wrapper_items_loop
     (graph1, wrapper_items, k)
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_cte_wrapper_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 438:0-486:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 452:0-500:1 -/
 def logical.shared_cte.build_cte_wrapper_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (plan : logical.shared_cte.SplitCtePlan)
@@ -40167,7 +41128,7 @@ def logical.shared_cte.build_cte_wrapper_items
     orig_len wrapper_items 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_cte_attr_remap]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 429:4-434:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 443:4-448:5 -/
 @[rust_loop_body]
 def logical.shared_cte.build_cte_attr_remap_loop.body
   (trimmed_passthrough_attr : Slice (core.option.Option
@@ -40200,7 +41161,7 @@ def logical.shared_cte.build_cte_attr_remap_loop.body
   else ok (done attr_remap)
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_cte_attr_remap]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 429:4-434:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 443:4-448:5 -/
 @[rust_loop]
 def logical.shared_cte.build_cte_attr_remap_loop
   (trimmed_passthrough_attr : Slice (core.option.Option
@@ -40217,7 +41178,7 @@ def logical.shared_cte.build_cte_attr_remap_loop
     (attr_remap, s)
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_cte_attr_remap]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 423:0-436:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 437:0-450:1 -/
 def logical.shared_cte.build_cte_attr_remap
   (trimmed_passthrough_attr : Slice (core.option.Option
   sail_plan_core.graph.id.AttributeId))
@@ -40232,7 +41193,7 @@ def logical.shared_cte.build_cte_attr_remap
     ref_attrs attr_remap 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::allocate_cte_ref_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 412:4-421:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 426:4-435:1 -/
 @[rust_loop_body]
 def logical.shared_cte.allocate_cte_ref_attrs_loop.body
   (trimmed_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -40270,7 +41231,7 @@ def logical.shared_cte.allocate_cte_ref_attrs_loop.body
   else ok (done (core.result.Result.Ok ref_attrs, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::allocate_cte_ref_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 412:4-421:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 426:4-435:1 -/
 @[rust_loop]
 def logical.shared_cte.allocate_cte_ref_attrs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -40288,7 +41249,7 @@ def logical.shared_cte.allocate_cte_ref_attrs_loop
     (graph1, ref_attrs, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::allocate_cte_ref_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 406:0-421:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 420:0-435:1 -/
 def logical.shared_cte.allocate_cte_ref_attrs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (trimmed_attrs : Slice sail_plan_core.graph.data_type.Attribute) :
@@ -40303,7 +41264,7 @@ def logical.shared_cte.allocate_cte_ref_attrs
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_trimmed_cte_body_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 381:4-404:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 395:4-418:1 -/
 @[rust_loop_body]
 def logical.shared_cte.build_trimmed_cte_body_items_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
@@ -40385,7 +41346,7 @@ def logical.shared_cte.build_trimmed_cte_body_items_loop.body
   else ok (done (core.result.Result.Ok (items, attrs), graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_trimmed_cte_body_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 381:4-404:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 395:4-418:1 -/
 @[rust_loop]
 def logical.shared_cte.build_trimmed_cte_body_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -40408,7 +41369,7 @@ def logical.shared_cte.build_trimmed_cte_body_items_loop
     (graph1, items, attrs, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_trimmed_cte_body_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 373:0-404:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 387:0-418:1 -/
 def logical.shared_cte.build_trimmed_cte_body_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (plan : logical.shared_cte.SplitCtePlan) :
@@ -40428,7 +41389,7 @@ def logical.shared_cte.build_trimmed_cte_body_items
     plan.body_origin items attrs 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::SplitSharedCteRewriter}::find_plan_index]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 363:8-370:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 377:8-384:5 -/
 @[rust_loop_body]
 def logical.shared_cte.SplitSharedCteRewriter.find_plan_index_loop.body
   (self : logical.shared_cte.SplitSharedCteRewriter)
@@ -40452,7 +41413,7 @@ def logical.shared_cte.SplitSharedCteRewriter.find_plan_index_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::SplitSharedCteRewriter}::find_plan_index]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 363:8-370:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 377:8-384:5 -/
 @[rust_loop]
 def logical.shared_cte.SplitSharedCteRewriter.find_plan_index_loop
   (self : logical.shared_cte.SplitSharedCteRewriter)
@@ -40466,7 +41427,7 @@ def logical.shared_cte.SplitSharedCteRewriter.find_plan_index_loop
     i
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::SplitSharedCteRewriter}::find_plan_index]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 361:4-370:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 375:4-384:5 -/
 @[reducible]
 def logical.shared_cte.SplitSharedCteRewriter.find_plan_index
   (self : logical.shared_cte.SplitSharedCteRewriter)
@@ -40477,7 +41438,7 @@ def logical.shared_cte.SplitSharedCteRewriter.find_plan_index
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::shared_cte::SplitSharedCteRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 489:4-565:5
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 503:4-579:5
     Visibility: public -/
 def
   logical.shared_cte.SplitSharedCteRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -40926,7 +41887,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::shared_cte::SplitSharedCteRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 488:0-566:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 502:0-580:1 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -40937,7 +41898,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_orig_items_with_flags]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 210:4-213:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 211:4-214:5 -/
 @[rust_loop_body]
 def logical.shared_cte.build_orig_items_with_flags_loop.body
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -40961,7 +41922,7 @@ def logical.shared_cte.build_orig_items_with_flags_loop.body
   else ok (done orig_items)
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_orig_items_with_flags]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 210:4-213:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 211:4-214:5 -/
 @[rust_loop]
 def logical.shared_cte.build_orig_items_with_flags_loop
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -40977,7 +41938,7 @@ def logical.shared_cte.build_orig_items_with_flags_loop
     (orig_items, m)
 
 /-- [sail_plan_optimizer::logical::shared_cte::build_orig_items_with_flags]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 204:0-215:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 205:0-216:1 -/
 def logical.shared_cte.build_orig_items_with_flags
   (items : Slice sail_plan_core.graph.expression.SelectItem)
   (moved_flags : Slice Bool) :
@@ -40991,7 +41952,7 @@ def logical.shared_cte.build_orig_items_with_flags
     orig_items 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::append_extra_cte_input_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 185:4-202:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 186:4-203:1 -/
 @[rust_loop_body]
 def logical.shared_cte.append_extra_cte_input_attrs_loop.body
   (input_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -41053,7 +42014,7 @@ def logical.shared_cte.append_extra_cte_input_attrs_loop.body
   else ok (done (true, trimmed_items, trimmed_attrs, trimmed_passthrough_attr))
 
 /-- [sail_plan_optimizer::logical::shared_cte::append_extra_cte_input_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 185:4-202:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 186:4-203:1 -/
 @[rust_loop]
 def logical.shared_cte.append_extra_cte_input_attrs_loop
   (input_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -41074,7 +42035,7 @@ def logical.shared_cte.append_extra_cte_input_attrs_loop
     (trimmed_items, trimmed_attrs, trimmed_passthrough_attr, k)
 
 /-- [sail_plan_optimizer::logical::shared_cte::append_extra_cte_input_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 177:0-202:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 178:0-203:1 -/
 @[reducible]
 def logical.shared_cte.append_extra_cte_input_attrs
   (input_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -41092,7 +42053,7 @@ def logical.shared_cte.append_extra_cte_input_attrs
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::direct_column_attr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 281:0-287:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 295:0-301:1 -/
 def logical.shared_cte.direct_column_attr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -41180,7 +42141,7 @@ def logical.shared_cte.direct_column_attr
       sail_plan_core.graph.id.AttributeId residual
 
 /-- [sail_plan_optimizer::logical::shared_cte::partition_cte_project_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 149:4-175:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 150:4-176:1 -/
 @[rust_loop_body]
 def logical.shared_cte.partition_cte_project_items_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -41293,7 +42254,7 @@ def logical.shared_cte.partition_cte_project_items_loop.body
       trimmed_passthrough_attr, kept_slot_for_orig, extra_input_attrs)))
 
 /-- [sail_plan_optimizer::logical::shared_cte::partition_cte_project_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 149:4-175:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 150:4-176:1 -/
 @[rust_loop]
 def logical.shared_cte.partition_cte_project_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -41324,7 +42285,7 @@ def logical.shared_cte.partition_cte_project_items_loop
       kept_slot_for_orig, extra_input_attrs, j)
 
 /-- [sail_plan_optimizer::logical::shared_cte::partition_cte_project_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 137:0-175:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 138:0-176:1 -/
 def logical.shared_cte.partition_cte_project_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -41354,7 +42315,7 @@ def logical.shared_cte.partition_cte_project_items
     kept_slot_for_orig extra_input_attrs 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::is_disallowed_cte_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 289:0-308:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 303:0-322:1 -/
 def logical.shared_cte.is_disallowed_cte_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -41407,7 +42368,7 @@ def logical.shared_cte.is_disallowed_cte_call
                 else ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::is_movable_cte_projection_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 319:4-351:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 333:4-365:5 -/
 @[rust_loop_body]
 def logical.shared_cte.is_movable_cte_projection_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -41942,7 +42903,7 @@ def logical.shared_cte.is_movable_cte_projection_expr_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_optimizer::logical::shared_cte::is_movable_cte_projection_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 319:4-351:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 333:4-365:5 -/
 @[rust_loop]
 def logical.shared_cte.is_movable_cte_projection_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -41956,7 +42917,7 @@ def logical.shared_cte.is_movable_cte_projection_expr_loop
     (stack, ok1)
 
 /-- [sail_plan_optimizer::logical::shared_cte::is_movable_cte_projection_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 310:0-353:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 324:0-367:1 -/
 def logical.shared_cte.is_movable_cte_projection_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -42029,7 +42990,7 @@ def logical.shared_cte.is_movable_cte_projection_expr
       logical.shared_cte.is_movable_cte_projection_expr_loop graph1 ret true
 
 /-- [sail_plan_optimizer::logical::shared_cte::is_movable_select_item]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 101:0-114:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 102:0-115:1 -/
 def logical.shared_cte.is_movable_select_item
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem) :
@@ -42046,7 +43007,7 @@ def logical.shared_cte.is_movable_select_item
   | sail_plan_core.graph.expression.SelectItem.Regex _ _ => ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::compute_movable_flags]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 120:4-125:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 121:4-126:5 -/
 @[rust_loop_body]
 def logical.shared_cte.compute_movable_flags_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -42066,7 +43027,7 @@ def logical.shared_cte.compute_movable_flags_loop.body
   else ok (done (moved_flags, any_moved))
 
 /-- [sail_plan_optimizer::logical::shared_cte::compute_movable_flags]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 120:4-125:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 121:4-126:5 -/
 @[rust_loop]
 def logical.shared_cte.compute_movable_flags_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -42081,7 +43042,7 @@ def logical.shared_cte.compute_movable_flags_loop
     (moved_flags, any_moved, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::compute_movable_flags]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 116:0-127:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 117:0-128:1 -/
 def logical.shared_cte.compute_movable_flags
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem) :
@@ -42092,8 +43053,6439 @@ def logical.shared_cte.compute_movable_flags
   logical.shared_cte.compute_movable_flags_loop graph1 items moved_flags false
     0#usize
 
+/-- [sail_plan_optimizer::logical::shared_cte::try_plan_cte_split]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 225:4-293:1 -/
+@[rust_loop_body]
+def logical.shared_cte.try_plan_cte_split_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (cte_id : sail_plan_core.graph.id.CteId)
+  (cur_id : sail_plan_core.graph.id.RelationId) (steps : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.id.RelationId × Std.Usize)
+    (core.result.Result (core.option.Option logical.shared_cte.SplitCtePlan)
+    sail_plan_core.error.PlanError))
+  := do
+  if steps < 16#usize
+  then
+    let steps1 ← steps + 1#usize
+    let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 cur_id
+    match o with
+    | core.option.Option.None =>
+      ok (done (core.result.Result.Ok core.option.Option.None))
+    | core.option.Option.Some rel =>
+      match rel.kind with
+      | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Project _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Join _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Window _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Values _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Range _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SubqueryAlias «alias» =>
+        ok (cont («alias».input, steps1))
+      | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+        match o with
+        | core.option.Option.None =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | core.option.Option.Some body_rel =>
+          match body_rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Project proj =>
+            match body_rel.schema with
+            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+              ok (done (core.result.Result.Ok core.option.Option.None))
+            | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+              let o1 ←
+                sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                  proj.input
+              match o1 with
+              | core.option.Option.None =>
+                ok (done (core.result.Result.Ok core.option.Option.None))
+              | core.option.Option.Some input_schema =>
+                let i ← alloc.vec.Vec.len proj.items
+                let i1 ← alloc.vec.Vec.len body_schema.attributes
+                if i != i1
+                then ok (done (core.result.Result.Ok core.option.Option.None))
+                else
+                  let s ← alloc.vec.Vec.as_slice proj.items
+                  let (moved_flags, any_moved) ←
+                    logical.shared_cte.compute_movable_flags graph1 s
+                  if any_moved
+                  then
+                    let s1 ← alloc.vec.Vec.as_slice moved_flags
+                    let r ←
+                      logical.shared_cte.partition_cte_project_items graph1 s
+                        body_schema s1
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let (trimmed_items, trimmed_attrs,
+                        trimmed_passthrough_attr, kept_slot_for_orig,
+                        extra_input_attrs) :=
+                        val
+                      let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                      let (b, trimmed_items1, trimmed_attrs1,
+                        trimmed_passthrough_attr1) ←
+                        logical.shared_cte.append_extra_cte_input_attrs
+                          input_schema s2 trimmed_items trimmed_attrs
+                          trimmed_passthrough_attr
+                      if b
+                      then
+                        let orig_items ←
+                          logical.shared_cte.build_orig_items_with_flags s s1
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some
+                          {
+                            cte_id,
+                            trimmed_items := trimmed_items1,
+                            trimmed_attrs := trimmed_attrs1,
+                            orig_items,
+                            kept_slot_for_orig,
+                            trimmed_passthrough_attr :=
+                              trimmed_passthrough_attr1,
+                            body_input := proj.input,
+                            body_origin := body_rel.origin,
+                            built_trimmed_body := core.option.Option.None
+                          })))
+                      else
+                        ok (done (core.result.Result.Ok
+                          core.option.Option.None))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option logical.shared_cte.SplitCtePlan)
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (done r1)
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+  else
+    let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 cur_id
+    match o with
+    | core.option.Option.None =>
+      ok (done (core.result.Result.Ok core.option.Option.None))
+    | core.option.Option.Some body_rel =>
+      match body_rel.kind with
+      | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Project proj =>
+        match body_rel.schema with
+        | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+          ok (done (core.result.Result.Ok core.option.Option.None))
+        | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
+          let o1 ←
+            sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+              proj.input
+          match o1 with
+          | core.option.Option.None =>
+            ok (done (core.result.Result.Ok core.option.Option.None))
+          | core.option.Option.Some input_schema =>
+            let i ← alloc.vec.Vec.len proj.items
+            let i1 ← alloc.vec.Vec.len body_schema.attributes
+            if i != i1
+            then ok (done (core.result.Result.Ok core.option.Option.None))
+            else
+              let s ← alloc.vec.Vec.as_slice proj.items
+              let (moved_flags, any_moved) ←
+                logical.shared_cte.compute_movable_flags graph1 s
+              if any_moved
+              then
+                let s1 ← alloc.vec.Vec.as_slice moved_flags
+                let r ←
+                  logical.shared_cte.partition_cte_project_items graph1 s
+                    body_schema s1
+                let cf ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                match cf with
+                | core.ops.control_flow.ControlFlow.Continue val =>
+                  let (trimmed_items, trimmed_attrs, trimmed_passthrough_attr,
+                    kept_slot_for_orig, extra_input_attrs) :=
+                    val
+                  let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
+                  let (b, trimmed_items1, trimmed_attrs1,
+                    trimmed_passthrough_attr1) ←
+                    logical.shared_cte.append_extra_cte_input_attrs
+                      input_schema s2 trimmed_items trimmed_attrs
+                      trimmed_passthrough_attr
+                  if b
+                  then
+                    let orig_items ←
+                      logical.shared_cte.build_orig_items_with_flags s s1
+                    ok (done (core.result.Result.Ok (core.option.Option.Some
+                      {
+                        cte_id,
+                        trimmed_items := trimmed_items1,
+                        trimmed_attrs := trimmed_attrs1,
+                        orig_items,
+                        kept_slot_for_orig,
+                        trimmed_passthrough_attr := trimmed_passthrough_attr1,
+                        body_input := proj.input,
+                        body_origin := body_rel.origin,
+                        built_trimmed_body := core.option.Option.None
+                      })))
+                  else
+                    ok (done (core.result.Result.Ok core.option.Option.None))
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r1 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      (core.option.Option logical.shared_cte.SplitCtePlan)
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (done r1)
+              else ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Join _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Window _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Values _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Range _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+      | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+        ok (done (core.result.Result.Ok core.option.Option.None))
+
+/-- [sail_plan_optimizer::logical::shared_cte::try_plan_cte_split]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 225:4-293:1 -/
+@[rust_loop]
+def logical.shared_cte.try_plan_cte_split_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (cte_id : sail_plan_core.graph.id.CteId)
+  (cur_id : sail_plan_core.graph.id.RelationId) (steps : Std.Usize) :
+  RustM (core.result.Result (core.option.Option
+    logical.shared_cte.SplitCtePlan) sail_plan_core.error.PlanError)
+  := do
+  loop
+    (fun (cur_id1, steps1) => logical.shared_cte.try_plan_cte_split_loop.body
+      graph1 cte_id cur_id1 steps1)
+    (cur_id, steps)
+
 /-- [sail_plan_optimizer::logical::shared_cte::try_plan_cte_split]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 217:0-279:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 218:0-293:1 -/
+@[reducible]
 def logical.shared_cte.try_plan_cte_split
   (graph1 : sail_plan_core.graph.PlanGraph)
   (cte_id : sail_plan_core.graph.id.CteId)
@@ -42101,155 +49493,10 @@ def logical.shared_cte.try_plan_cte_split
   RustM (core.result.Result (core.option.Option
     logical.shared_cte.SplitCtePlan) sail_plan_core.error.PlanError)
   := do
-  let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 body_id
-  match o with
-  | core.option.Option.None =>
-    ok (core.result.Result.Ok core.option.Option.None)
-  | core.option.Option.Some body_rel =>
-    match body_rel.kind with
-    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Project proj =>
-      match body_rel.schema with
-      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
-        ok (core.result.Result.Ok core.option.Option.None)
-      | sail_plan_core.graph.deferred.Deferred.Ready body_schema =>
-        let o1 ←
-          sail_plan_core.graph.access.PlanGraph.relation_schema graph1
-            proj.input
-        match o1 with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None)
-        | core.option.Option.Some input_schema =>
-          let i ← alloc.vec.Vec.len proj.items
-          let i1 ← alloc.vec.Vec.len body_schema.attributes
-          if i != i1
-          then ok (core.result.Result.Ok core.option.Option.None)
-          else
-            let s ← alloc.vec.Vec.as_slice proj.items
-            let (moved_flags, any_moved) ←
-              logical.shared_cte.compute_movable_flags graph1 s
-            if any_moved
-            then
-              let s1 ← alloc.vec.Vec.as_slice moved_flags
-              let r ←
-                logical.shared_cte.partition_cte_project_items graph1 s
-                  body_schema s1
-              let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-              match cf with
-              | core.ops.control_flow.ControlFlow.Continue val =>
-                let (trimmed_items, trimmed_attrs, trimmed_passthrough_attr,
-                  kept_slot_for_orig, extra_input_attrs) :=
-                  val
-                let s2 ← alloc.vec.Vec.as_slice extra_input_attrs
-                let (b, trimmed_items1, trimmed_attrs1,
-                  trimmed_passthrough_attr1) ←
-                  logical.shared_cte.append_extra_cte_input_attrs input_schema
-                    s2 trimmed_items trimmed_attrs trimmed_passthrough_attr
-                if b
-                then
-                  let orig_items ←
-                    logical.shared_cte.build_orig_items_with_flags s s1
-                  ok (core.result.Result.Ok (core.option.Option.Some
-                    {
-                      cte_id,
-                      trimmed_items := trimmed_items1,
-                      trimmed_attrs := trimmed_attrs1,
-                      orig_items,
-                      kept_slot_for_orig,
-                      trimmed_passthrough_attr := trimmed_passthrough_attr1,
-                      body_input := proj.input,
-                      body_origin := body_rel.origin,
-                      built_trimmed_body := core.option.Option.None
-                    }))
-                else ok (core.result.Result.Ok core.option.Option.None)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  (core.option.Option logical.shared_cte.SplitCtePlan)
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-            else ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Join _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Window _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Values _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Range _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
-    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
-      ok (core.result.Result.Ok core.option.Option.None)
+  logical.shared_cte.try_plan_cte_split_loop graph1 cte_id body_id 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::analyze_splittable_ctes]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 85:4-99:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 86:4-100:1 -/
 @[rust_loop_body]
 def logical.shared_cte.analyze_splittable_ctes_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (count : Std.Usize)
@@ -42422,7 +49669,7 @@ def logical.shared_cte.analyze_splittable_ctes_loop.body
   else ok (done (core.result.Result.Ok plans))
 
 /-- [sail_plan_optimizer::logical::shared_cte::analyze_splittable_ctes]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 85:4-99:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 86:4-100:1 -/
 @[rust_loop]
 def logical.shared_cte.analyze_splittable_ctes_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -42439,7 +49686,7 @@ def logical.shared_cte.analyze_splittable_ctes_loop
     (seen_ids, plans, idx)
 
 /-- [sail_plan_optimizer::logical::shared_cte::analyze_splittable_ctes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 80:0-99:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 81:0-100:1 -/
 def logical.shared_cte.analyze_splittable_ctes
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result (alloc.vec.Vec logical.shared_cte.SplitCtePlan)
@@ -42453,7 +49700,7 @@ def logical.shared_cte.analyze_splittable_ctes
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}::run_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 47:4-58:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 48:4-59:5 -/
 def logical.shared_cte.SplitSharedCteProjections.run_tracked
   (self : logical.shared_cte.SplitSharedCteProjections)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -42486,7 +49733,7 @@ def logical.shared_cte.SplitSharedCteProjections.run_tracked
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}::run]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 42:4-45:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 43:4-46:5 -/
 def logical.shared_cte.SplitSharedCteProjections.run
   (self : logical.shared_cte.SplitSharedCteProjections)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -42506,7 +49753,7 @@ def logical.shared_cte.SplitSharedCteProjections.run
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2
     Visibility: public -/
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleRule.apply
@@ -42518,7 +49765,7 @@ def
   logical.shared_cte.SplitSharedCteProjections.run self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2 -/
 @[reducible]
 def logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule logical.shared_cte.SplitSharedCteProjections := {
@@ -42533,7 +49780,7 @@ def logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleApplicable
@@ -42553,7 +49800,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -42567,7 +49814,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMDecorrelated
@@ -42583,7 +49830,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -42597,7 +49844,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
@@ -42613,7 +49860,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
@@ -42629,7 +49876,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -42643,7 +49890,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 33:0-38:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 34:0-39:2 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleProvidesMWellTyped
@@ -42657,7 +49904,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}::apply_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 62:4-64:5
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 63:4-65:5
     Visibility: public -/
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleTrackedRule.apply_tracked
@@ -42669,7 +49916,7 @@ def
   logical.shared_cte.SplitSharedCteProjections.run_tracked self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 61:0-65:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 62:0-66:1 -/
 @[reducible]
 def
   logical.shared_cte.SplitSharedCteProjections.Insts.Sail_plan_coreRuleTrackedRule
@@ -42682,7 +49929,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl core::clone::Clone for sail_plan_optimizer::logical::shared_cte::SplitCtePlan}::clone]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 67:9-67:14
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 68:9-68:14
     Visibility: public -/
 def logical.shared_cte.SplitCtePlan.Insts.CoreCloneClone.clone
   (self : logical.shared_cte.SplitCtePlan) :
@@ -42734,7 +49981,7 @@ def logical.shared_cte.SplitCtePlan.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl core::clone::Clone for sail_plan_optimizer::logical::shared_cte::SplitCtePlan}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 67:9-67:14 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 68:9-68:14 -/
 @[reducible]
 impl_def logical.shared_cte.SplitCtePlan.Insts.CoreCloneClone :
   core.clone.Clone logical.shared_cte.SplitCtePlan := {
@@ -42744,7 +49991,7 @@ impl_def logical.shared_cte.SplitCtePlan.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2
     Visibility: public -/
 def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleRule.requires
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -42776,7 +50023,7 @@ def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleRule.requires
   else ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2
     Visibility: public -/
 def
   logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleRule.preserves
@@ -42796,7 +50043,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2
     Visibility: public -/
 def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleRule.ensures
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -42828,7 +50075,7 @@ def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleRule.ensures
   else ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::lookup_attr_remap]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1927:4-1934:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 2111:4-2118:1 -/
 @[rust_loop_body]
 def logical.shared_cte.lookup_attr_remap_loop.body
   (attr_remap : Slice (sail_plan_core.graph.id.AttributeId ×
@@ -42851,7 +50098,7 @@ def logical.shared_cte.lookup_attr_remap_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::shared_cte::lookup_attr_remap]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1927:4-1934:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 2111:4-2118:1 -/
 @[rust_loop]
 def logical.shared_cte.lookup_attr_remap_loop
   (attr_remap : Slice (sail_plan_core.graph.id.AttributeId ×
@@ -42865,7 +50112,7 @@ def logical.shared_cte.lookup_attr_remap_loop
     i
 
 /-- [sail_plan_optimizer::logical::shared_cte::lookup_attr_remap]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1922:0-1934:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 2106:0-2118:1 -/
 @[reducible]
 def logical.shared_cte.lookup_attr_remap
   (attr_remap : Slice (sail_plan_core.graph.id.AttributeId ×
@@ -42876,7 +50123,7 @@ def logical.shared_cte.lookup_attr_remap
   logical.shared_cte.lookup_attr_remap_loop attr_remap old 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_cloned_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1713:4-1733:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1897:4-1917:1 -/
 @[rust_loop_body]
 def logical.shared_cte.remap_cloned_schema_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -42940,7 +50187,7 @@ def logical.shared_cte.remap_cloned_schema_loop.body
       graph1, attr_remap))
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_cloned_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1713:4-1733:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1897:4-1917:1 -/
 @[rust_loop]
 def logical.shared_cte.remap_cloned_schema_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -42962,7 +50209,7 @@ def logical.shared_cte.remap_cloned_schema_loop
     (graph1, attr_remap, new_attrs, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_cloned_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1706:0-1733:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1890:0-1917:1 -/
 def logical.shared_cte.remap_cloned_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (old_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -42980,7 +50227,7 @@ def logical.shared_cte.remap_cloned_schema
     old_schema.metadata attr_remap new_attrs 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_join_key_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1695:4-1704:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1879:4-1888:1 -/
 @[rust_loop_body]
 def logical.shared_cte.remap_join_key_pairs_loop.body
   (equi_keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -43030,7 +50277,7 @@ def logical.shared_cte.remap_join_key_pairs_loop.body
   else ok (done (core.result.Result.Ok keys, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_join_key_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1695:4-1704:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1879:4-1888:1 -/
 @[rust_loop]
 def logical.shared_cte.remap_join_key_pairs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -43050,7 +50297,7 @@ def logical.shared_cte.remap_join_key_pairs_loop
     (graph1, keys, k)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_join_key_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1688:0-1704:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1872:0-1888:1 -/
 def logical.shared_cte.remap_join_key_pairs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (equi_keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -43068,7 +50315,7 @@ def logical.shared_cte.remap_join_key_pairs
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_window_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1678:4-1686:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1862:4-1870:1 -/
 @[rust_loop_body]
 def logical.shared_cte.remap_window_items_loop.body
   (items : Slice sail_plan_core.graph.relation.window.WindowItem)
@@ -43105,7 +50352,7 @@ def logical.shared_cte.remap_window_items_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_window_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1678:4-1686:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1862:4-1870:1 -/
 @[rust_loop]
 def logical.shared_cte.remap_window_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -43124,7 +50371,7 @@ def logical.shared_cte.remap_window_items_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_window_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1671:0-1686:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1855:0-1870:1 -/
 def logical.shared_cte.remap_window_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.relation.window.WindowItem)
@@ -43142,7 +50389,7 @@ def logical.shared_cte.remap_window_items
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_seeded_random_cols]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1661:4-1669:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1845:4-1853:1 -/
 @[rust_loop_body]
 def logical.shared_cte.remap_seeded_random_cols_loop.body
   (cols : Slice sail_plan_core.graph.relation.misc.SeededRandomColumn)
@@ -43179,7 +50426,7 @@ def logical.shared_cte.remap_seeded_random_cols_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_seeded_random_cols]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1661:4-1669:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1845:4-1853:1 -/
 @[rust_loop]
 def logical.shared_cte.remap_seeded_random_cols_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -43199,7 +50446,7 @@ def logical.shared_cte.remap_seeded_random_cols_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_seeded_random_cols]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1654:0-1669:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1838:0-1853:1 -/
 def logical.shared_cte.remap_seeded_random_cols
   (graph1 : sail_plan_core.graph.PlanGraph)
   (cols : Slice sail_plan_core.graph.relation.misc.SeededRandomColumn)
@@ -43217,7 +50464,7 @@ def logical.shared_cte.remap_seeded_random_cols
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_expr_slice]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1552:4-1557:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1736:4-1741:1 -/
 @[rust_loop_body]
 def logical.shared_cte.remap_expr_slice_loop.body
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -43252,7 +50499,7 @@ def logical.shared_cte.remap_expr_slice_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_expr_slice]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1552:4-1557:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1736:4-1741:1 -/
 @[rust_loop]
 def logical.shared_cte.remap_expr_slice_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -43270,7 +50517,7 @@ def logical.shared_cte.remap_expr_slice_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_expr_slice]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1545:0-1557:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1729:0-1741:1 -/
 def logical.shared_cte.remap_expr_slice
   (graph1 : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -43286,7 +50533,7 @@ def logical.shared_cte.remap_expr_slice
   logical.shared_cte.remap_expr_slice_loop graph1 exprs attr_remap out 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_values_rows]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1647:4-1652:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1831:4-1836:1 -/
 @[rust_loop_body]
 def logical.shared_cte.remap_values_rows_loop.body
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -43323,7 +50570,7 @@ def logical.shared_cte.remap_values_rows_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_values_rows]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1647:4-1652:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1831:4-1836:1 -/
 @[rust_loop]
 def logical.shared_cte.remap_values_rows_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -43342,7 +50589,7 @@ def logical.shared_cte.remap_values_rows_loop
     (graph1, out, r)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_values_rows]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1640:0-1652:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1824:0-1836:1 -/
 def logical.shared_cte.remap_values_rows
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -43359,7 +50606,7 @@ def logical.shared_cte.remap_values_rows
   logical.shared_cte.remap_values_rows_loop graph1 rows attr_remap out 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1566:4-1577:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1750:4-1761:1 -/
 @[rust_loop_body]
 def logical.shared_cte.remap_sort_orders_loop.body
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpression)
@@ -43405,7 +50652,7 @@ def logical.shared_cte.remap_sort_orders_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1566:4-1577:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1750:4-1761:1 -/
 @[rust_loop]
 def logical.shared_cte.remap_sort_orders_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -43424,7 +50671,7 @@ def logical.shared_cte.remap_sort_orders_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_sort_orders]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1559:0-1577:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1743:0-1761:1 -/
 def logical.shared_cte.remap_sort_orders
   (graph1 : sail_plan_core.graph.PlanGraph)
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpression)
@@ -43442,7 +50689,7 @@ def logical.shared_cte.remap_sort_orders
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_repartition_kind]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1606:0-1638:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1790:0-1822:1 -/
 def logical.shared_cte.remap_repartition_kind
   (graph1 : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.misc.RepartitionKind)
@@ -43547,7 +50794,7 @@ def logical.shared_cte.remap_repartition_kind
       ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_select_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1586:4-1604:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1770:4-1788:1 -/
 @[rust_loop_body]
 def logical.shared_cte.remap_select_items_loop.body
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -43608,7 +50855,7 @@ def logical.shared_cte.remap_select_items_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_select_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1586:4-1604:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1770:4-1788:1 -/
 @[rust_loop]
 def logical.shared_cte.remap_select_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -43627,7 +50874,7 @@ def logical.shared_cte.remap_select_items_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_select_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1579:0-1604:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1763:0-1788:1 -/
 def logical.shared_cte.remap_select_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -43644,7 +50891,7 @@ def logical.shared_cte.remap_select_items
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::lookup_cloned_rel]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1536:4-1543:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1720:4-1727:1 -/
 @[rust_loop_body]
 def logical.shared_cte.lookup_cloned_rel_loop.body
   (rel_remap : Slice (sail_plan_core.graph.id.RelationId ×
@@ -43666,7 +50913,7 @@ def logical.shared_cte.lookup_cloned_rel_loop.body
   else ok (done old)
 
 /-- [sail_plan_optimizer::logical::shared_cte::lookup_cloned_rel]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1536:4-1543:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1720:4-1727:1 -/
 @[rust_loop]
 def logical.shared_cte.lookup_cloned_rel_loop
   (rel_remap : Slice (sail_plan_core.graph.id.RelationId ×
@@ -43679,7 +50926,7 @@ def logical.shared_cte.lookup_cloned_rel_loop
     i
 
 /-- [sail_plan_optimizer::logical::shared_cte::lookup_cloned_rel]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1534:0-1543:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1718:0-1727:1 -/
 @[reducible]
 def logical.shared_cte.lookup_cloned_rel
   (rel_remap : Slice (sail_plan_core.graph.id.RelationId ×
@@ -43690,7 +50937,7 @@ def logical.shared_cte.lookup_cloned_rel
   logical.shared_cte.lookup_cloned_rel_loop rel_remap old 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::clone_single_relation_node]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1735:0-1920:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1919:0-2104:1 -/
 def logical.shared_cte.clone_single_relation_node
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel : sail_plan_core.graph.relation.Relation)
@@ -45842,7 +53089,7 @@ def logical.shared_cte.clone_single_relation_node
         ok (r1, graph2, attr_remap1)
 
 /-- [sail_plan_optimizer::logical::shared_cte::collect_inline_postorder]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1525:12-1528:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1709:12-1712:13 -/
 @[rust_loop_body]
 def logical.shared_cte.collect_inline_postorder_loop0_loop0.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -45864,7 +53111,7 @@ def logical.shared_cte.collect_inline_postorder_loop0_loop0.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::collect_inline_postorder]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1525:12-1528:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1709:12-1712:13 -/
 @[rust_loop]
 def logical.shared_cte.collect_inline_postorder_loop0_loop0
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool))
@@ -45879,7 +53126,7 @@ def logical.shared_cte.collect_inline_postorder_loop0_loop0
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::collect_inline_postorder]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1504:4-1530:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1688:4-1714:5 -/
 @[rust_loop_body]
 def logical.shared_cte.collect_inline_postorder_loop0.body
   (order : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -46073,7 +53320,7 @@ def logical.shared_cte.collect_inline_postorder_loop0.body
                 ok (cont (stack3, visited1, order1, steps1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::collect_inline_postorder]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1504:4-1530:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1688:4-1714:5 -/
 @[rust_loop]
 def logical.shared_cte.collect_inline_postorder_loop0
   (order : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -46090,7 +53337,7 @@ def logical.shared_cte.collect_inline_postorder_loop0
     (stack, visited, order1, steps)
 
 /-- [sail_plan_optimizer::logical::shared_cte::collect_inline_postorder]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1498:0-1532:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1682:0-1716:1 -/
 def logical.shared_cte.collect_inline_postorder
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId) :
@@ -46112,7 +53359,7 @@ def logical.shared_cte.collect_inline_postorder
     order 0#usize limit
 
 /-- [sail_plan_optimizer::logical::shared_cte::clone_cte_body_for_inline]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1966:8-1989:10 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 2150:8-2173:10 -/
 @[rust_loop_body]
 def logical.shared_cte.clone_cte_body_for_inline_loop0_loop0.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -46188,7 +53435,7 @@ def logical.shared_cte.clone_cte_body_for_inline_loop0_loop0.body
     ok (done (r, graph2))
 
 /-- [sail_plan_optimizer::logical::shared_cte::clone_cte_body_for_inline]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1966:8-1989:10 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 2150:8-2173:10 -/
 @[rust_loop]
 def logical.shared_cte.clone_cte_body_for_inline_loop0_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -46209,7 +53456,7 @@ def logical.shared_cte.clone_cte_body_for_inline_loop0_loop0
     (graph1, items, k)
 
 /-- [sail_plan_optimizer::logical::shared_cte::clone_cte_body_for_inline]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1946:4-1992:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 2130:4-2176:1 -/
 @[rust_loop_body]
 def logical.shared_cte.clone_cte_body_for_inline_loop0.body
   (body : sail_plan_core.graph.id.RelationId)
@@ -46293,7 +53540,7 @@ def logical.shared_cte.clone_cte_body_for_inline_loop0.body
       else ok (done (core.result.Result.Ok root_cloned, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::clone_cte_body_for_inline]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1946:4-1992:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 2130:4-2176:1 -/
 @[rust_loop]
 def logical.shared_cte.clone_cte_body_for_inline_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -46315,7 +53562,7 @@ def logical.shared_cte.clone_cte_body_for_inline_loop0
     (graph1, rel_remap, attr_remap, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::clone_cte_body_for_inline]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1936:0-1992:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 2120:0-2176:1 -/
 def logical.shared_cte.clone_cte_body_for_inline
   (graph1 : sail_plan_core.graph.PlanGraph)
   (body : sail_plan_core.graph.id.RelationId)
@@ -46336,7 +53583,7 @@ def logical.shared_cte.clone_cte_body_for_inline
     origin postorder rel_remap attr_remap 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtesRewriter}::find_built_filtered_body]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1426:8-1433:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1610:8-1617:5 -/
 @[rust_loop_body]
 def
   logical.shared_cte.OptimizeSharedCtesRewriter.find_built_filtered_body_loop.body
@@ -46360,7 +53607,7 @@ def
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtesRewriter}::find_built_filtered_body]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1426:8-1433:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1610:8-1617:5 -/
 @[rust_loop]
 def logical.shared_cte.OptimizeSharedCtesRewriter.find_built_filtered_body_loop
   (self : logical.shared_cte.OptimizeSharedCtesRewriter)
@@ -46374,7 +53621,7 @@ def logical.shared_cte.OptimizeSharedCtesRewriter.find_built_filtered_body_loop
     (cte_id, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtesRewriter}::find_built_filtered_body]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1424:4-1433:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1608:4-1617:5 -/
 @[reducible]
 def logical.shared_cte.OptimizeSharedCtesRewriter.find_built_filtered_body
   (self : logical.shared_cte.OptimizeSharedCtesRewriter)
@@ -46385,7 +53632,7 @@ def logical.shared_cte.OptimizeSharedCtesRewriter.find_built_filtered_body
     self cte_id 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtesRewriter}::find_pushed_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1415:8-1422:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1599:8-1606:5 -/
 @[rust_loop_body]
 def logical.shared_cte.OptimizeSharedCtesRewriter.find_pushed_filter_loop.body
   (self : logical.shared_cte.OptimizeSharedCtesRewriter)
@@ -46408,7 +53655,7 @@ def logical.shared_cte.OptimizeSharedCtesRewriter.find_pushed_filter_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtesRewriter}::find_pushed_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1415:8-1422:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1599:8-1606:5 -/
 @[rust_loop]
 def logical.shared_cte.OptimizeSharedCtesRewriter.find_pushed_filter_loop
   (self : logical.shared_cte.OptimizeSharedCtesRewriter)
@@ -46422,7 +53669,7 @@ def logical.shared_cte.OptimizeSharedCtesRewriter.find_pushed_filter_loop
     (cte_id, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtesRewriter}::find_pushed_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1413:4-1422:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1597:4-1606:5 -/
 @[reducible]
 def logical.shared_cte.OptimizeSharedCtesRewriter.find_pushed_filter
   (self : logical.shared_cte.OptimizeSharedCtesRewriter)
@@ -46433,7 +53680,7 @@ def logical.shared_cte.OptimizeSharedCtesRewriter.find_pushed_filter
     cte_id 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::rel_id_slice_contains]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 714:4-721:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 728:4-735:1 -/
 @[rust_loop_body]
 def logical.shared_cte.rel_id_slice_contains_loop.body
   (ids : Slice sail_plan_core.graph.id.RelationId)
@@ -46451,7 +53698,7 @@ def logical.shared_cte.rel_id_slice_contains_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::shared_cte::rel_id_slice_contains]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 714:4-721:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 728:4-735:1 -/
 @[rust_loop]
 def logical.shared_cte.rel_id_slice_contains_loop
   (ids : Slice sail_plan_core.graph.id.RelationId)
@@ -46464,7 +53711,7 @@ def logical.shared_cte.rel_id_slice_contains_loop
     (target, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::rel_id_slice_contains]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 712:0-721:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 726:0-735:1 -/
 @[reducible]
 def logical.shared_cte.rel_id_slice_contains
   (ids : Slice sail_plan_core.graph.id.RelationId)
@@ -46474,7 +53721,7 @@ def logical.shared_cte.rel_id_slice_contains
   logical.shared_cte.rel_id_slice_contains_loop ids target 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtesRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1437:4-1495:5
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1621:4-1679:5
     Visibility: public -/
 def
   logical.shared_cte.OptimizeSharedCtesRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -46827,7 +54074,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtesRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1436:0-1496:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1620:0-1680:1 -/
 @[reducible]
 def
   logical.shared_cte.OptimizeSharedCtesRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -46837,71 +54084,121 @@ def
     logical.shared_cte.OptimizeSharedCtesRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
 }
 
-/-- [sail_plan_optimizer::logical::shared_cte::count_matching_filter_sites]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1242:4-1252:5 -/
-@[rust_loop_body]
-def logical.shared_cte.count_matching_filter_sites_loop.body
+/-- [sail_plan_optimizer::logical::shared_cte::body_already_has_filter]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1422:0-1430:1 -/
+def logical.shared_cte.body_already_has_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (remaining : Slice (logical.shared_cte.SharedCteSite × (core.option.Option
-  sail_plan_core.graph.id.ExpressionId)))
-  (target : core.option.Option sail_plan_core.graph.id.ExpressionId)
-  (cnt : Std.Usize) (b : Std.Usize) :
-  RustM (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  (body : sail_plan_core.graph.id.RelationId)
+  (predicate : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
   := do
-  let i ← core.slice.Slice.len remaining
-  if b < i
-  then
-    let (_, o) ← Slice.index_usize remaining b
-    let same ←
-      match target with
-      | core.option.Option.None =>
-        match o with
-        | core.option.Option.None => ok true
-        | core.option.Option.Some _ => ok false
-      | core.option.Option.Some ea =>
-        match o with
-        | core.option.Option.None => ok false
-        | core.option.Option.Some eb =>
-          sail_plan_core.graph.compare.expression.expressions_equal_bound
-            graph1 ea eb
-    let cnt1 ← if same
-                 then cnt + 1#usize
-                 else ok cnt
-    let b1 ← b + 1#usize
-    ok (cont (cnt1, b1))
-  else ok (done cnt)
+  let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 body
+  match o with
+  | core.option.Option.None => ok false
+  | core.option.Option.Some r =>
+    match r.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Project _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Filter f =>
+      sail_plan_core.graph.compare.expression.expressions_equal_bound graph1
+        f.predicate predicate
+    | sail_plan_core.graph.relation.RelationKind.Join _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Window _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Sort _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Limit _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.LocalLimit _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Values _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Range _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Empty _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Generate _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Buffer _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Cooperative _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+      ok false
+    | sail_plan_core.graph.relation.RelationKind.Sample _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Tail _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Extension _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.Hint _ => ok false
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
-/-- [sail_plan_optimizer::logical::shared_cte::count_matching_filter_sites]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1242:4-1252:5 -/
-@[rust_loop]
-def logical.shared_cte.count_matching_filter_sites_loop
+/-- [sail_plan_optimizer::logical::shared_cte::disjunct_list_contains]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1345:4-1350:5 -/
+@[rust_loop_body]
+def logical.shared_cte.disjunct_list_contains_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (remaining : Slice (logical.shared_cte.SharedCteSite × (core.option.Option
-  sail_plan_core.graph.id.ExpressionId)))
-  (target : core.option.Option sail_plan_core.graph.id.ExpressionId)
-  (cnt : Std.Usize) (b : Std.Usize) :
-  RustM Std.Usize
+  (disjuncts : Slice sail_plan_core.graph.id.ExpressionId)
+  (candidate : sail_plan_core.graph.id.ExpressionId) (duplicate : Bool)
+  (j : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if duplicate
+  then ok (done duplicate)
+  else
+    let i ← core.slice.Slice.len disjuncts
+    if j < i
+    then
+      let ei ← Slice.index_usize disjuncts j
+      let b ←
+        sail_plan_core.graph.compare.expression.expressions_equal_bound graph1
+          ei candidate
+      let duplicate1 ← if b
+                         then ok true
+                         else ok duplicate
+      let j1 ← j + 1#usize
+      ok (cont (duplicate1, j1))
+    else ok (done duplicate)
+
+/-- [sail_plan_optimizer::logical::shared_cte::disjunct_list_contains]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1345:4-1350:5 -/
+@[rust_loop]
+def logical.shared_cte.disjunct_list_contains_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (disjuncts : Slice sail_plan_core.graph.id.ExpressionId)
+  (candidate : sail_plan_core.graph.id.ExpressionId) (duplicate : Bool)
+  (j : Std.Usize) :
+  RustM Bool
   := do
   loop
-    (fun (cnt1, b1) => logical.shared_cte.count_matching_filter_sites_loop.body
-      graph1 remaining target cnt1 b1)
-    (cnt, b)
+    (fun (duplicate1, j1) =>
+      logical.shared_cte.disjunct_list_contains_loop.body graph1 disjuncts
+      candidate duplicate1 j1)
+    (duplicate, j)
 
-/-- [sail_plan_optimizer::logical::shared_cte::count_matching_filter_sites]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1235:0-1254:1 -/
+/-- [sail_plan_optimizer::logical::shared_cte::disjunct_list_contains]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1338:0-1352:1 -/
 @[reducible]
-def logical.shared_cte.count_matching_filter_sites
+def logical.shared_cte.disjunct_list_contains
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (remaining : Slice (logical.shared_cte.SharedCteSite × (core.option.Option
-  sail_plan_core.graph.id.ExpressionId)))
-  (target : core.option.Option sail_plan_core.graph.id.ExpressionId) :
-  RustM Std.Usize
+  (disjuncts : Slice sail_plan_core.graph.id.ExpressionId)
+  (candidate : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
   := do
-  logical.shared_cte.count_matching_filter_sites_loop graph1 remaining target
-    0#usize 0#usize
+  logical.shared_cte.disjunct_list_contains_loop graph1 disjuncts candidate
+    false 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::all_attrs_in_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1154:4-1159:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1137:4-1142:5 -/
 @[rust_loop_body]
 def logical.shared_cte.all_attrs_in_schema_loop.body
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -46927,7 +54224,7 @@ def logical.shared_cte.all_attrs_in_schema_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_optimizer::logical::shared_cte::all_attrs_in_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1154:4-1159:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1137:4-1142:5 -/
 @[rust_loop]
 def logical.shared_cte.all_attrs_in_schema_loop
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -46941,7 +54238,7 @@ def logical.shared_cte.all_attrs_in_schema_loop
     (ok1, r)
 
 /-- [sail_plan_optimizer::logical::shared_cte::all_attrs_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1151:0-1161:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1134:0-1144:1 -/
 @[reducible]
 def logical.shared_cte.all_attrs_in_schema
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -46951,7 +54248,7 @@ def logical.shared_cte.all_attrs_in_schema
   logical.shared_cte.all_attrs_in_schema_loop schema attrs true 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_site_filter_to_body]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1184:4-1187:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1167:4-1170:5 -/
 @[rust_loop_body]
 def logical.shared_cte.remap_site_filter_to_body_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -46980,7 +54277,7 @@ def logical.shared_cte.remap_site_filter_to_body_loop.body
   else ok (done remap)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_site_filter_to_body]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1184:4-1187:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1167:4-1170:5 -/
 @[rust_loop]
 def logical.shared_cte.remap_site_filter_to_body_loop
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -46996,7 +54293,7 @@ def logical.shared_cte.remap_site_filter_to_body_loop
     (remap, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::remap_site_filter_to_body]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1163:0-1190:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1146:0-1173:1 -/
 def logical.shared_cte.remap_site_filter_to_body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (ref_rel_id : sail_plan_core.graph.id.RelationId)
@@ -47069,8 +54366,935 @@ def logical.shared_cte.remap_site_filter_to_body
               residual
           ok (r1, graph1)
 
+/-- [sail_plan_optimizer::logical::shared_cte::try_collect_site_disjunct]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1381:0-1400:1 -/
+def logical.shared_cte.try_collect_site_disjunct
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (site : logical.shared_cte.SharedCteSite)
+  (body : sail_plan_core.graph.id.RelationId)
+  (disjuncts : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
+  RustM ((core.result.Result Bool sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId))
+  := do
+  match site.ctx.direct_filter with
+  | core.option.Option.None =>
+    ok (core.result.Result.Ok false, graph1, disjuncts)
+  | core.option.Option.Some p =>
+    let (_, pred) := p
+    let (r, graph2) ←
+      logical.shared_cte.remap_site_filter_to_body graph1 site.ref_rel_id body
+        pred
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      match val with
+      | core.option.Option.None =>
+        ok (core.result.Result.Ok false, graph2, disjuncts)
+      | core.option.Option.Some remapped =>
+        let s ← alloc.vec.Vec.as_slice disjuncts
+        let b ← logical.shared_cte.disjunct_list_contains graph2 s remapped
+        if b
+        then ok (core.result.Result.Ok true, graph2, disjuncts)
+        else
+          let disjuncts1 ← alloc.vec.Vec.push disjuncts remapped
+          ok (core.result.Result.Ok true, graph2, disjuncts1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          Bool (core.convert.From.Blanket sail_plan_core.error.PlanError)
+          residual
+      ok (r1, graph2, disjuncts)
+
+/-- [sail_plan_optimizer::logical::shared_cte::combine_or_disjuncts::{impl core::ops::function::FnOnce<(&'_2 sail_plan_core::graph::expression::Expression,), sail_plan_core::graph::origin::Origin> for sail_plan_optimizer::logical::shared_cte::combine_or_disjuncts::{closure}<'_0, '_1, '_2>}::call_once]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1363:36-1363:48 -/
+def
+  logical.shared_cte.combine_or_disjuncts.closure.Insts.CoreOpsFunctionFnOnceTupleShared2ExpressionOrigin.call_once
+  (c : logical.shared_cte.combine_or_disjuncts.closure)
+  (tupled_args : sail_plan_core.graph.expression.Expression) :
+  RustM sail_plan_core.graph.origin.Origin
+  := do
+  ok tupled_args.origin
+
+/-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::combine_or_disjuncts::{impl core::ops::function::FnOnce<(&'_2 sail_plan_core::graph::expression::Expression,), sail_plan_core::graph::origin::Origin> for sail_plan_optimizer::logical::shared_cte::combine_or_disjuncts::{closure}<'_0, '_1, '_2>}]
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1363:36-1363:48 -/
+@[reducible]
+def
+  logical.shared_cte.combine_or_disjuncts.closure.Insts.CoreOpsFunctionFnOnceTupleShared2ExpressionOrigin
+  : core.ops.function.FnOnce logical.shared_cte.combine_or_disjuncts.closure
+  sail_plan_core.graph.expression.Expression sail_plan_core.graph.origin.Origin
+  := {
+  call_once :=
+    logical.shared_cte.combine_or_disjuncts.closure.Insts.CoreOpsFunctionFnOnceTupleShared2ExpressionOrigin.call_once
+}
+
+/-- [sail_plan_optimizer::logical::shared_cte::combine_or_disjuncts]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1360:4-1379:1 -/
+@[rust_loop_body]
+def logical.shared_cte.combine_or_disjuncts_loop.body
+  (disjuncts : Slice sail_plan_core.graph.id.ExpressionId)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (combined : sail_plan_core.graph.id.ExpressionId) (k : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph ×
+    sail_plan_core.graph.id.ExpressionId × Std.Usize) ((core.result.Result
+    sail_plan_core.graph.id.ExpressionId sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph))
+  := do
+  let i ← core.slice.Slice.len disjuncts
+  if k < i
+  then
+    let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 combined
+    let o1 ← sail_plan_core.graph.origin.Origin.none
+    let origin ←
+      core.option.Option.map_or
+        logical.shared_cte.combine_or_disjuncts.closure.Insts.CoreOpsFunctionFnOnceTupleShared2ExpressionOrigin
+        o o1 ()
+    let (r, graph2) ←
+      sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+        sail_plan_core.graph.data_type.DataType.Boolean
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, graph3) ←
+        sail_plan_core.graph.builder.PlanGraph.intern_symbol graph2 (toStr
+          "or")
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let field ← sail_plan_core.graph.data_type.Field.new val1 val true
+        let ei ← Slice.index_usize disjuncts k
+        let ep ←
+          sail_plan_core.graph.expression.ExpressionProperties.pure_total
+        let (r2, graph4) ←
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph3
+            {
+              kind :=
+                (sail_plan_core.graph.expression.ExpressionKind.Binary
+                  sail_plan_core.graph.expression.BinaryOperator.Or
+                  combined
+                  ei),
+              field := (sail_plan_core.graph.deferred.Deferred.Ready field),
+              properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+              origin
+            }
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          let k1 ← k + 1#usize
+          ok (cont (graph4, val2, k1))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (done (r3, graph4))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done (r2, graph3))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph2))
+  else ok (done (core.result.Result.Ok combined, graph1))
+
+/-- [sail_plan_optimizer::logical::shared_cte::combine_or_disjuncts]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1360:4-1379:1 -/
+@[rust_loop]
+def logical.shared_cte.combine_or_disjuncts_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (disjuncts : Slice sail_plan_core.graph.id.ExpressionId)
+  (combined : sail_plan_core.graph.id.ExpressionId) (k : Std.Usize) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (graph2, combined1, k1) =>
+      logical.shared_cte.combine_or_disjuncts_loop.body disjuncts graph2
+      combined1 k1)
+    (graph1, combined, k)
+
+/-- [sail_plan_optimizer::logical::shared_cte::combine_or_disjuncts]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1354:0-1379:1 -/
+def logical.shared_cte.combine_or_disjuncts
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (disjuncts : Slice sail_plan_core.graph.id.ExpressionId) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let combined ← Slice.index_usize disjuncts 0#usize
+  logical.shared_cte.combine_or_disjuncts_loop graph1 disjuncts combined
+    1#usize
+
+/-- [sail_plan_optimizer::logical::shared_cte::build_disjunctive_volatile_filter]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1410:4-1420:1 -/
+@[rust_loop_body]
+def logical.shared_cte.build_disjunctive_volatile_filter_loop.body
+  (group : Slice logical.shared_cte.SharedCteSite)
+  (body : sail_plan_core.graph.id.RelationId)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (disjuncts : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (ok1 : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId) × Bool × Std.Usize)
+    ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph))
+  := do
+  if ok1
+  then
+    let i1 ← core.slice.Slice.len group
+    if i < i1
+    then
+      let scs ← Slice.index_usize group i
+      let (r, graph2, disjuncts1) ←
+        logical.shared_cte.try_collect_site_disjunct graph1 scs body disjuncts
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let i2 ← i + 1#usize
+        ok (cont (graph2, disjuncts1, val, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.ExpressionId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (done (r1, graph2))
+    else
+      if ok1
+      then
+        let b ← alloc.vec.Vec.is_empty disjuncts
+        if b
+        then ok (done (core.result.Result.Ok core.option.Option.None, graph1))
+        else
+          let s ← alloc.vec.Vec.as_slice disjuncts
+          let (r, graph2) ← logical.shared_cte.combine_or_disjuncts graph1 s
+          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            ok (done (core.result.Result.Ok (core.option.Option.Some val),
+              graph2))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r1 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.ExpressionId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (done (r1, graph2))
+      else ok (done (core.result.Result.Ok core.option.Option.None, graph1))
+  else
+    if ok1
+    then
+      let b ← alloc.vec.Vec.is_empty disjuncts
+      if b
+      then ok (done (core.result.Result.Ok core.option.Option.None, graph1))
+      else
+        let s ← alloc.vec.Vec.as_slice disjuncts
+        let (r, graph2) ← logical.shared_cte.combine_or_disjuncts graph1 s
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          ok (done (core.result.Result.Ok (core.option.Option.Some val),
+            graph2))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (core.option.Option sail_plan_core.graph.id.ExpressionId)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (done (r1, graph2))
+    else ok (done (core.result.Result.Ok core.option.Option.None, graph1))
+
+/-- [sail_plan_optimizer::logical::shared_cte::build_disjunctive_volatile_filter]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1410:4-1420:1 -/
+@[rust_loop]
+def logical.shared_cte.build_disjunctive_volatile_filter_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (group : Slice logical.shared_cte.SharedCteSite)
+  (body : sail_plan_core.graph.id.RelationId)
+  (disjuncts : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (ok1 : Bool)
+  (i : Std.Usize) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (graph2, disjuncts1, ok2, i1) =>
+      logical.shared_cte.build_disjunctive_volatile_filter_loop.body group body
+      graph2 disjuncts1 ok2 i1)
+    (graph1, disjuncts, ok1, i)
+
+/-- [sail_plan_optimizer::logical::shared_cte::build_disjunctive_volatile_filter]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1402:0-1420:1 -/
+def logical.shared_cte.build_disjunctive_volatile_filter
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (group : Slice logical.shared_cte.SharedCteSite)
+  (body : sail_plan_core.graph.id.RelationId) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len group
+  let disjuncts ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.id.ExpressionId i
+  logical.shared_cte.build_disjunctive_volatile_filter_loop graph1 group body
+    disjuncts true 0#usize
+
+/-- [sail_plan_optimizer::logical::shared_cte::relation_exprs_contain_input_file_metadata]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1244:4-1249:5 -/
+@[rust_loop_body]
+def logical.shared_cte.relation_exprs_contain_input_file_metadata_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (e : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i ← alloc.vec.Vec.len exprs
+    if e < i
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) exprs e
+      let b ←
+        sail_plan_optimizer.logical.helpers.expr_contains_input_file_metadata
+          graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let e1 ← e + 1#usize
+      ok (cont (found1, e1))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::shared_cte::relation_exprs_contain_input_file_metadata]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1244:4-1249:5 -/
+@[rust_loop]
+def logical.shared_cte.relation_exprs_contain_input_file_metadata_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (e : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, e1) =>
+      logical.shared_cte.relation_exprs_contain_input_file_metadata_loop.body
+      graph1 exprs found1 e1)
+    (found, e)
+
+/-- [sail_plan_optimizer::logical::shared_cte::relation_exprs_contain_input_file_metadata]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1239:0-1251:1 -/
+def logical.shared_cte.relation_exprs_contain_input_file_metadata
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (rel : sail_plan_core.graph.relation.Relation) :
+  RustM Bool
+  := do
+  let exprs ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+  let exprs1 ←
+    sail_plan_core.graph.relation.ops.RelationKind.push_root_expressions
+      rel.kind exprs
+  logical.shared_cte.relation_exprs_contain_input_file_metadata_loop graph1
+    exprs1 false 0#usize
+
+/-- [sail_plan_optimizer::logical::shared_cte::cte_body_has_per_reference_ops]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1307:4-1334:5 -/
+@[rust_loop_body]
+def logical.shared_cte.cte_body_has_per_reference_ops_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph) (limit : Std.Usize)
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (visited : alloc.vec.Vec Bool) (steps : Std.Usize) (found : Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) ×
+    (alloc.vec.Vec Bool) × Std.Usize × Bool) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    if steps < limit
+    then
+      let (o, stack1) ← alloc.vec.Vec.pop stack
+      match o with
+      | core.option.Option.None => ok (done found)
+      | core.option.Option.Some rel_id =>
+        let steps1 ← steps + 1#usize
+        let idx ← lift (UScalar.cast .Usize rel_id)
+        let i ← alloc.vec.Vec.len visited
+        if idx < i
+        then
+          let b ←
+            alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited
+              idx
+          if b
+          then ok (cont (stack1, visited, steps1, found))
+          else
+            let (_, index_mut_back) ←
+              alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited
+                idx
+            let o1 ←
+              sail_plan_core.graph.access.PlanGraph.relation graph1 rel_id
+            match o1 with
+            | core.option.Option.None =>
+              let visited1 := index_mut_back true
+              ok (cont (stack1, visited1, steps1, found))
+            | core.option.Option.Some rel =>
+              let (stack2, visited1, rk, is_per_ref_repart) ←
+                match rel.kind with
+                | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Project _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Join _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Window _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _
+                  =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Values _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Range _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Repartition rep =>
+                  do
+                  let (visited2, rk1, b1) ←
+                    match rep.kind with
+                    |
+                      sail_plan_core.graph.relation.misc.RepartitionKind.RoundRobin
+                      =>
+                      let visited3 := index_mut_back true
+                      ok (visited3,
+                        sail_plan_core.graph.relation.misc.RepartitionKind.RoundRobin,
+                        true)
+                    |
+                      sail_plan_core.graph.relation.misc.RepartitionKind.Coalesce
+                      =>
+                      let visited3 := index_mut_back true
+                      ok (visited3,
+                        sail_plan_core.graph.relation.misc.RepartitionKind.Coalesce,
+                        true)
+                    | sail_plan_core.graph.relation.misc.RepartitionKind.Hash _
+                      =>
+                      let visited3 := index_mut_back true
+                      ok (visited3, rep.kind, true)
+                    | sail_plan_core.graph.relation.misc.RepartitionKind.Range
+                      _ =>
+                      let visited3 := index_mut_back true
+                      ok (visited3, rep.kind, true)
+                    |
+                      sail_plan_core.graph.relation.misc.RepartitionKind.OptimizerRoundRobin
+                      =>
+                      let visited3 := index_mut_back true
+                      ok (visited3,
+                        sail_plan_core.graph.relation.misc.RepartitionKind.OptimizerRoundRobin,
+                        false)
+                    |
+                      sail_plan_core.graph.relation.misc.RepartitionKind.OptimizerHash
+                      _ _ =>
+                      let visited3 := index_mut_back true
+                      ok (visited3, rep.kind, false)
+                    |
+                      sail_plan_core.graph.relation.misc.RepartitionKind.LoweredCoalesce
+                      =>
+                      let visited3 := index_mut_back true
+                      ok (visited3,
+                        sail_plan_core.graph.relation.misc.RepartitionKind.LoweredCoalesce,
+                        false)
+                    | sail_plan_core.graph.relation.misc.RepartitionKind.Single
+                      _ =>
+                      let visited3 := index_mut_back true
+                      ok (visited3, rep.kind, false)
+                    |
+                      sail_plan_core.graph.relation.misc.RepartitionKind.SortPreservingMerge
+                      _ _ =>
+                      let visited3 := index_mut_back true
+                      ok (visited3, rep.kind, false)
+                    |
+                      sail_plan_core.graph.relation.misc.RepartitionKind.KeyDistribution
+                      _ =>
+                      let visited3 := index_mut_back true
+                      ok (visited3, rep.kind, false)
+                  let b2 ← if b1
+                             then ok true
+                             else ok false
+                  ok (stack1, visited2,
+                    sail_plan_core.graph.relation.RelationKind.Repartition
+                    { rep with kind := rk1 }, b2)
+                | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.OutputRequirement
+                  _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _
+                  =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.WithParameters _
+                  =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+                | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+                  let visited2 := index_mut_back true
+                  ok (stack1, visited2, rel.kind, false)
+              if is_per_ref_repart
+              then ok (cont (stack2, visited1, steps1, true))
+              else
+                let b1 ←
+                  logical.shared_cte.relation_exprs_contain_input_file_metadata
+                    graph1 { rel with kind := rk }
+                if b1
+                then ok (cont (stack2, visited1, steps1, true))
+                else
+                  let b2 ←
+                    match rk with
+                    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Join _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+                      ok false
+                    |
+                      sail_plan_core.graph.relation.RelationKind.PartitionedTopK
+                      _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.LocalLimit _
+                      =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.SetOperation _
+                      =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.LocalRelation
+                      _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.LateralJoin _
+                      =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Repartition _
+                      =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Cooperative _
+                      =>
+                      ok false
+                    |
+                      sail_plan_core.graph.relation.RelationKind.OutputRequirement
+                      _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.MonotonicId _
+                      =>
+                      ok false
+                    |
+                      sail_plan_core.graph.relation.RelationKind.SparkPartitionId
+                      _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.SeededRandom _
+                      =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _
+                      =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.SharedCteRef _
+                      =>
+                      ok true
+                    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite
+                      _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _
+                      =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.FragmentInput
+                      _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias
+                      _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.WithRelations
+                      _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.WithParameters
+                      _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.NamedWindows _
+                      =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _
+                      =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+                      ok false
+                    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+                      ok false
+                  if b2
+                  then ok (cont (stack2, visited1, steps1, found))
+                  else
+                    let stack3 ←
+                      sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                        rk stack2
+                    ok (cont (stack3, visited1, steps1, found))
+        else ok (cont (stack1, visited, steps1, found))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::shared_cte::cte_body_has_per_reference_ops]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1307:4-1334:5 -/
+@[rust_loop]
+def logical.shared_cte.cte_body_has_per_reference_ops_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (visited : alloc.vec.Vec Bool) (steps : Std.Usize) (limit : Std.Usize)
+  (found : Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (stack1, visited1, steps1, found1) =>
+      logical.shared_cte.cte_body_has_per_reference_ops_loop.body graph1 limit
+      stack1 visited1 steps1 found1)
+    (stack, visited, steps, found)
+
+/-- [sail_plan_optimizer::logical::shared_cte::cte_body_has_per_reference_ops]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1301:0-1336:1 -/
+def logical.shared_cte.cte_body_has_per_reference_ops
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (body : sail_plan_core.graph.id.RelationId) :
+  RustM Bool
+  := do
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ body ] : Array
+      sail_plan_core.graph.id.RelationId 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
+  let i ← core.slice.Slice.len s
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
+  let i1 ← core.slice.Slice.len s
+  let i2 ← core.num.Usize.saturating_mul i1 2#usize
+  let limit ← core.num.Usize.saturating_add i2 64#usize
+  logical.shared_cte.cte_body_has_per_reference_ops_loop graph1 ret visited
+    0#usize limit false
+
+/-- [sail_plan_optimizer::logical::shared_cte::cte_body_is_trivial_single_scan]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1278:4-1297:5 -/
+@[rust_loop_body]
+def logical.shared_cte.cte_body_is_trivial_single_scan_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (cur : sail_plan_core.graph.id.RelationId) (steps : Std.Usize)
+  (result : Bool) (keep_going : Bool) :
+  RustM (ControlFlow (sail_plan_core.graph.id.RelationId × Std.Usize × Bool
+    × Bool) Bool)
+  := do
+  if keep_going
+  then
+    if steps < 32#usize
+    then
+      let steps1 ← steps + 1#usize
+      let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 cur
+      match o with
+      | core.option.Option.None => ok (cont (cur, steps1, result, false))
+      | core.option.Option.Some rel =>
+        match rel.kind with
+        | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+          ok (cont (cur, steps1, true, false))
+        | sail_plan_core.graph.relation.RelationKind.Project p =>
+          ok (cont (p.input, steps1, result, keep_going))
+        | sail_plan_core.graph.relation.RelationKind.Filter f =>
+          ok (cont (f.input, steps1, result, keep_going))
+        | sail_plan_core.graph.relation.RelationKind.Join _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Window _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Values _ =>
+          ok (cont (cur, steps1, true, false))
+        | sail_plan_core.graph.relation.RelationKind.Range _ =>
+          ok (cont (cur, steps1, true, false))
+        | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+          ok (cont (cur, steps1, true, false))
+        | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+          ok (cont (cur, steps1, true, false))
+        | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.SubqueryAlias a =>
+          ok (cont (a.input, steps1, result, keep_going))
+        | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+          ok (cont (cur, steps1, result, false))
+        | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+          ok (cont (cur, steps1, result, false))
+    else ok (done result)
+  else ok (done result)
+
+/-- [sail_plan_optimizer::logical::shared_cte::cte_body_is_trivial_single_scan]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1278:4-1297:5 -/
+@[rust_loop]
+def logical.shared_cte.cte_body_is_trivial_single_scan_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (cur : sail_plan_core.graph.id.RelationId) (steps : Std.Usize)
+  (result : Bool) (keep_going : Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (cur1, steps1, result1, keep_going1) =>
+      logical.shared_cte.cte_body_is_trivial_single_scan_loop.body graph1 cur1
+      steps1 result1 keep_going1)
+    (cur, steps, result, keep_going)
+
+/-- [sail_plan_optimizer::logical::shared_cte::cte_body_is_trivial_single_scan]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1273:0-1299:1 -/
+@[reducible]
+def logical.shared_cte.cte_body_is_trivial_single_scan
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (body : sail_plan_core.graph.id.RelationId) :
+  RustM Bool
+  := do
+  logical.shared_cte.cte_body_is_trivial_single_scan_loop graph1 body 0#usize
+    false true
+
+/-- [sail_plan_optimizer::logical::shared_cte::count_matching_filter_sites]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1225:4-1235:5 -/
+@[rust_loop_body]
+def logical.shared_cte.count_matching_filter_sites_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (remaining : Slice (logical.shared_cte.SharedCteSite × (core.option.Option
+  sail_plan_core.graph.id.ExpressionId)))
+  (target : core.option.Option sail_plan_core.graph.id.ExpressionId)
+  (cnt : Std.Usize) (b : Std.Usize) :
+  RustM (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  let i ← core.slice.Slice.len remaining
+  if b < i
+  then
+    let (_, o) ← Slice.index_usize remaining b
+    let same ←
+      match target with
+      | core.option.Option.None =>
+        match o with
+        | core.option.Option.None => ok true
+        | core.option.Option.Some _ => ok false
+      | core.option.Option.Some ea =>
+        match o with
+        | core.option.Option.None => ok false
+        | core.option.Option.Some eb =>
+          sail_plan_core.graph.compare.expression.expressions_equal_bound
+            graph1 ea eb
+    let cnt1 ← if same
+                 then cnt + 1#usize
+                 else ok cnt
+    let b1 ← b + 1#usize
+    ok (cont (cnt1, b1))
+  else ok (done cnt)
+
+/-- [sail_plan_optimizer::logical::shared_cte::count_matching_filter_sites]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1225:4-1235:5 -/
+@[rust_loop]
+def logical.shared_cte.count_matching_filter_sites_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (remaining : Slice (logical.shared_cte.SharedCteSite × (core.option.Option
+  sail_plan_core.graph.id.ExpressionId)))
+  (target : core.option.Option sail_plan_core.graph.id.ExpressionId)
+  (cnt : Std.Usize) (b : Std.Usize) :
+  RustM Std.Usize
+  := do
+  loop
+    (fun (cnt1, b1) => logical.shared_cte.count_matching_filter_sites_loop.body
+      graph1 remaining target cnt1 b1)
+    (cnt, b)
+
+/-- [sail_plan_optimizer::logical::shared_cte::count_matching_filter_sites]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1218:0-1237:1 -/
+@[reducible]
+def logical.shared_cte.count_matching_filter_sites
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (remaining : Slice (logical.shared_cte.SharedCteSite × (core.option.Option
+  sail_plan_core.graph.id.ExpressionId)))
+  (target : core.option.Option sail_plan_core.graph.id.ExpressionId) :
+  RustM Std.Usize
+  := do
+  logical.shared_cte.count_matching_filter_sites_loop graph1 remaining target
+    0#usize 0#usize
+
 /-- [sail_plan_optimizer::logical::shared_cte::classify_remaining_cte_sites]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1215:4-1233:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1198:4-1216:1 -/
 @[rust_loop_body]
 def logical.shared_cte.classify_remaining_cte_sites_loop.body
   (group : Slice logical.shared_cte.SharedCteSite)
@@ -47180,7 +55404,7 @@ def logical.shared_cte.classify_remaining_cte_sites_loop.body
   else ok (done (core.result.Result.Ok remaining, graph1, inline_refs))
 
 /-- [sail_plan_optimizer::logical::shared_cte::classify_remaining_cte_sites]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1215:4-1233:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1198:4-1216:1 -/
 @[rust_loop]
 def logical.shared_cte.classify_remaining_cte_sites_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -47201,7 +55425,7 @@ def logical.shared_cte.classify_remaining_cte_sites_loop
     (graph1, inline_refs, remaining, k)
 
 /-- [sail_plan_optimizer::logical::shared_cte::classify_remaining_cte_sites]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1206:0-1233:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1189:0-1216:1 -/
 def logical.shared_cte.classify_remaining_cte_sites
   (graph1 : sail_plan_core.graph.PlanGraph)
   (group : Slice logical.shared_cte.SharedCteSite)
@@ -47219,7 +55443,7 @@ def logical.shared_cte.classify_remaining_cte_sites
     sorted_with_fetch inline_refs remaining 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::filter_rel_has_direct_input]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1192:0-1204:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1175:0-1187:1 -/
 def logical.shared_cte.filter_rel_has_direct_input
   (graph1 : sail_plan_core.graph.PlanGraph)
   (filter_rel_id : sail_plan_core.graph.id.RelationId)
@@ -47276,140 +55500,8 @@ def logical.shared_cte.filter_rel_has_direct_input
     | sail_plan_core.graph.relation.RelationKind.Hint _ => ok false
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
-/-- [sail_plan_optimizer::logical::shared_cte::cte_body_holds_output]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1117:4-1143:1 -/
-@[rust_loop_body]
-def logical.shared_cte.cte_body_holds_output_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (cur : sail_plan_core.graph.id.RelationId) (steps : Std.Usize) :
-  RustM (ControlFlow (sail_plan_core.graph.id.RelationId × Std.Usize) Bool)
-  := do
-  if steps < 32#usize
-  then
-    let steps1 ← steps + 1#usize
-    let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 cur
-    match o with
-    | core.option.Option.None => ok (done false)
-    | core.option.Option.Some rel =>
-      match rel.kind with
-      | sail_plan_core.graph.relation.RelationKind.Scan _ => ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Project p =>
-        ok (cont (p.input, steps1))
-      | sail_plan_core.graph.relation.RelationKind.Filter f =>
-        ok (cont (f.input, steps1))
-      | sail_plan_core.graph.relation.RelationKind.Join j =>
-        match j.kind with
-        | sail_plan_core.graph.relation.join.JoinKind.Inner => ok (done false)
-        | sail_plan_core.graph.relation.join.JoinKind.LeftOuter =>
-          ok (done false)
-        | sail_plan_core.graph.relation.join.JoinKind.RightOuter =>
-          ok (done false)
-        | sail_plan_core.graph.relation.join.JoinKind.FullOuter =>
-          ok (done false)
-        | sail_plan_core.graph.relation.join.JoinKind.LeftSemi =>
-          ok (cont (j.left, steps1))
-        | sail_plan_core.graph.relation.join.JoinKind.RightSemi =>
-          ok (cont (j.right, steps1))
-        | sail_plan_core.graph.relation.join.JoinKind.LeftAnti =>
-          ok (cont (j.left, steps1))
-        | sail_plan_core.graph.relation.join.JoinKind.RightAnti =>
-          ok (cont (j.right, steps1))
-        | sail_plan_core.graph.relation.join.JoinKind.Cross => ok (done false)
-        | sail_plan_core.graph.relation.join.JoinKind.LeftMark =>
-          ok (done false)
-        | sail_plan_core.graph.relation.join.JoinKind.RightMark =>
-          ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
-        ok (done true)
-      | sail_plan_core.graph.relation.RelationKind.Window _ => ok (done true)
-      | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
-        ok (done true)
-      | sail_plan_core.graph.relation.RelationKind.Sort _ => ok (done true)
-      | sail_plan_core.graph.relation.RelationKind.Limit l =>
-        ok (cont (l.input, steps1))
-      | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Distinct _ => ok (done true)
-      | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Values _ => ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Range _ => ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Empty _ => ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Generate _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Repartition r =>
-        ok (cont (r.input, steps1))
-      | sail_plan_core.graph.relation.RelationKind.Buffer _ => ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Cooperative c =>
-        ok (cont (c.input, steps1))
-      | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Sample _ => ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Tail _ => ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Extension _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.SubqueryAlias a =>
-        ok (cont (a.input, steps1))
-      | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
-        ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.Hint _ => ok (done false)
-      | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
-        ok (done false)
-  else ok (done false)
-
-/-- [sail_plan_optimizer::logical::shared_cte::cte_body_holds_output]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1117:4-1143:1 -/
-@[rust_loop]
-def logical.shared_cte.cte_body_holds_output_loop
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (cur : sail_plan_core.graph.id.RelationId) (steps : Std.Usize) :
-  RustM Bool
-  := do
-  loop
-    (fun (cur1, steps1) => logical.shared_cte.cte_body_holds_output_loop.body
-      graph1 cur1 steps1)
-    (cur, steps)
-
-/-- [sail_plan_optimizer::logical::shared_cte::cte_body_holds_output]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1114:0-1143:1 -/
-@[reducible]
-def logical.shared_cte.cte_body_holds_output
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (body : sail_plan_core.graph.id.RelationId) :
-  RustM Bool
-  := do
-  logical.shared_cte.cte_body_holds_output_loop graph1 body 0#usize
-
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_sort_kind]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1090:4-1112:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1104:4-1126:1 -/
 @[rust_loop_body]
 def logical.shared_cte.cte_body_sort_kind_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -47522,7 +55614,7 @@ def logical.shared_cte.cte_body_sort_kind_loop.body
   else ok (done (false, false))
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_sort_kind]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1090:4-1112:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1104:4-1126:1 -/
 @[rust_loop]
 def logical.shared_cte.cte_body_sort_kind_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -47537,7 +55629,7 @@ def logical.shared_cte.cte_body_sort_kind_loop
     (cur, steps, saw_limit)
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_sort_kind]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1086:0-1112:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1100:0-1126:1 -/
 @[reducible]
 def logical.shared_cte.cte_body_sort_kind
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -47547,7 +55639,7 @@ def logical.shared_cte.cte_body_sort_kind
   logical.shared_cte.cte_body_sort_kind_loop graph1 body 0#usize false
 
 /-- [sail_plan_optimizer::logical::shared_cte::unwrap_passthrough_body]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1051:4-1064:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1065:4-1078:1 -/
 @[rust_loop_body]
 def logical.shared_cte.unwrap_passthrough_body_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -47653,7 +55745,7 @@ def logical.shared_cte.unwrap_passthrough_body_loop.body
   else ok (done (core.option.Option.Some cur))
 
 /-- [sail_plan_optimizer::logical::shared_cte::unwrap_passthrough_body]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1051:4-1064:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1065:4-1078:1 -/
 @[rust_loop]
 def logical.shared_cte.unwrap_passthrough_body_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -47666,7 +55758,7 @@ def logical.shared_cte.unwrap_passthrough_body_loop
     (cur, steps)
 
 /-- [sail_plan_optimizer::logical::shared_cte::unwrap_passthrough_body]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1048:0-1064:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1062:0-1078:1 -/
 @[reducible]
 def logical.shared_cte.unwrap_passthrough_body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -47676,7 +55768,7 @@ def logical.shared_cte.unwrap_passthrough_body
   logical.shared_cte.unwrap_passthrough_body_loop graph1 start 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_is_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1076:0-1084:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1090:0-1098:1 -/
 def logical.shared_cte.cte_body_is_join
   (graph1 : sail_plan_core.graph.PlanGraph)
   (body : sail_plan_core.graph.id.RelationId) :
@@ -47737,7 +55829,7 @@ def logical.shared_cte.cte_body_is_join
       | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_is_empty]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1066:0-1074:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1080:0-1088:1 -/
 def logical.shared_cte.cte_body_is_empty
   (graph1 : sail_plan_core.graph.PlanGraph)
   (body : sail_plan_core.graph.id.RelationId) :
@@ -47798,7 +55890,7 @@ def logical.shared_cte.cte_body_is_empty
       | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_contains_shared_cte_ref]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1027:4-1046:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1041:4-1060:1 -/
 @[rust_loop_body]
 def logical.shared_cte.cte_body_contains_shared_cte_ref_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (limit : Std.Usize)
@@ -47973,7 +56065,7 @@ def logical.shared_cte.cte_body_contains_shared_cte_ref_loop.body
               ok (cont (stack2, visited1, steps1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_contains_shared_cte_ref]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1027:4-1046:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1041:4-1060:1 -/
 @[rust_loop]
 def logical.shared_cte.cte_body_contains_shared_cte_ref_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -47988,7 +56080,7 @@ def logical.shared_cte.cte_body_contains_shared_cte_ref_loop
     (stack, visited, steps)
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_contains_shared_cte_ref]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1022:0-1046:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1036:0-1060:1 -/
 def logical.shared_cte.cte_body_contains_shared_cte_ref
   (graph1 : sail_plan_core.graph.PlanGraph)
   (body : sail_plan_core.graph.id.RelationId) :
@@ -48009,7 +56101,7 @@ def logical.shared_cte.cte_body_contains_shared_cte_ref
     0#usize limit
 
 /-- [sail_plan_optimizer::logical::shared_cte::relation_kind_is_volatile]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 977:0-986:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 991:0-1000:1 -/
 def logical.shared_cte.relation_kind_is_volatile
   (kind : sail_plan_core.graph.relation.RelationKind) : RustM Bool := do
   match kind with
@@ -48056,7 +56148,7 @@ def logical.shared_cte.relation_kind_is_volatile
   | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
 /-- [sail_plan_optimizer::logical::shared_cte::expr_slice_contains_volatile]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 968:4-973:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 982:4-987:5 -/
 @[rust_loop_body]
 def logical.shared_cte.expr_slice_contains_volatile_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -48080,7 +56172,7 @@ def logical.shared_cte.expr_slice_contains_volatile_loop.body
     else ok (done found)
 
 /-- [sail_plan_optimizer::logical::shared_cte::expr_slice_contains_volatile]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 968:4-973:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 982:4-987:5 -/
 @[rust_loop]
 def logical.shared_cte.expr_slice_contains_volatile_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -48095,7 +56187,7 @@ def logical.shared_cte.expr_slice_contains_volatile_loop
     (found, e)
 
 /-- [sail_plan_optimizer::logical::shared_cte::expr_slice_contains_volatile]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 965:0-975:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 979:0-989:1 -/
 @[reducible]
 def logical.shared_cte.expr_slice_contains_volatile
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -48106,7 +56198,7 @@ def logical.shared_cte.expr_slice_contains_volatile
     0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_contains_volatile]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 994:4-1018:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1008:4-1032:5 -/
 @[rust_loop_body]
 def logical.shared_cte.cte_body_contains_volatile_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (limit : Std.Usize)
@@ -48342,7 +56434,7 @@ def logical.shared_cte.cte_body_contains_volatile_loop.body
           else ok (cont (stack1, visited, steps1, found))
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_contains_volatile]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 994:4-1018:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1008:4-1032:5 -/
 @[rust_loop]
 def logical.shared_cte.cte_body_contains_volatile_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -48358,7 +56450,7 @@ def logical.shared_cte.cte_body_contains_volatile_loop
     (stack, visited, steps, found)
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_body_contains_volatile]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 988:0-1020:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1002:0-1034:1 -/
 def logical.shared_cte.cte_body_contains_volatile
   (graph1 : sail_plan_core.graph.PlanGraph)
   (body : sail_plan_core.graph.id.RelationId) :
@@ -48379,7 +56471,7 @@ def logical.shared_cte.cte_body_contains_volatile
     limit false
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1267:4-1272:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1444:4-1449:5 -/
 @[rust_loop_body]
 def logical.shared_cte.decide_one_cte_loop0.body
   (sites : Slice logical.shared_cte.SharedCteSite)
@@ -48404,7 +56496,7 @@ def logical.shared_cte.decide_one_cte_loop0.body
   else ok (done (cte_id, group))
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1267:4-1272:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1444:4-1449:5 -/
 @[rust_loop]
 def logical.shared_cte.decide_one_cte_loop0
   (cte_id : sail_plan_core.graph.id.CteId)
@@ -48419,13 +56511,12 @@ def logical.shared_cte.decide_one_cte_loop0
     (cte_id, group, s)
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1282:4-1287:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1458:4-1462:5 -/
 @[rust_loop_body]
 def logical.shared_cte.decide_one_cte_loop1.body
   (group : alloc.vec.Vec logical.shared_cte.SharedCteSite) (any_nested : Bool)
-  (any_streamed : Bool) (any_distinct : Bool) (g : Std.Usize) :
-  RustM (ControlFlow (Bool × Bool × Bool × Std.Usize) (Bool × Bool ×
-    Bool))
+  (any_distinct : Bool) (g : Std.Usize) :
+  RustM (ControlFlow (Bool × Bool × Std.Usize) (Bool × Bool))
   := do
   let i ← alloc.vec.Vec.len group
   if g < i
@@ -48435,26 +56526,25 @@ def logical.shared_cte.decide_one_cte_loop1.body
         (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
         logical.shared_cte.SharedCteSite) group g
     let g1 ← g + 1#usize
-    ok (cont (any_nested || scs.nested, any_streamed || scs.ctx.streamed,
-      any_distinct || scs.ctx.distinct, g1))
-  else ok (done (any_nested, any_streamed, any_distinct))
+    ok (cont (any_nested || scs.nested, any_distinct || scs.ctx.distinct, g1))
+  else ok (done (any_nested, any_distinct))
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1282:4-1287:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1458:4-1462:5 -/
 @[rust_loop]
 def logical.shared_cte.decide_one_cte_loop1
   (group : alloc.vec.Vec logical.shared_cte.SharedCteSite) (any_nested : Bool)
-  (any_streamed : Bool) (any_distinct : Bool) (g : Std.Usize) :
-  RustM (Bool × Bool × Bool)
+  (any_distinct : Bool) (g : Std.Usize) :
+  RustM (Bool × Bool)
   := do
   loop
-    (fun (any_nested1, any_streamed1, any_distinct1, g1) =>
+    (fun (any_nested1, any_distinct1, g1) =>
       logical.shared_cte.decide_one_cte_loop1.body group any_nested1
-      any_streamed1 any_distinct1 g1)
-    (any_nested, any_streamed, any_distinct, g)
+      any_distinct1 g1)
+    (any_nested, any_distinct, g)
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1306:8-1309:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1488:8-1491:9 -/
 @[rust_loop_body]
 def logical.shared_cte.decide_one_cte_loop2.body
   (group : alloc.vec.Vec logical.shared_cte.SharedCteSite)
@@ -48476,7 +56566,7 @@ def logical.shared_cte.decide_one_cte_loop2.body
   else ok (done inline_refs)
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1306:8-1309:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1488:8-1491:9 -/
 @[rust_loop]
 def logical.shared_cte.decide_one_cte_loop2
   (inline_refs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -48489,7 +56579,7 @@ def logical.shared_cte.decide_one_cte_loop2
     (inline_refs, k)
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1322:4-1330:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1504:4-1512:5 -/
 @[rust_loop_body]
 def logical.shared_cte.decide_one_cte_loop3.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -48531,7 +56621,7 @@ def logical.shared_cte.decide_one_cte_loop3.body
   else ok (done (inline_refs, kept_sites))
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1322:4-1330:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1504:4-1512:5 -/
 @[rust_loop]
 def logical.shared_cte.decide_one_cte_loop3
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -48551,7 +56641,7 @@ def logical.shared_cte.decide_one_cte_loop3
     (inline_refs, kept_sites, r)
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop body 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1337:8-1351:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1519:8-1533:9 -/
 @[rust_loop_body]
 def logical.shared_cte.decide_one_cte_loop4.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -48593,7 +56683,7 @@ def logical.shared_cte.decide_one_cte_loop4.body
   else ok (done all_same_direct)
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1337:8-1351:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1519:8-1533:9 -/
 @[rust_loop]
 def logical.shared_cte.decide_one_cte_loop4
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -48610,7 +56700,7 @@ def logical.shared_cte.decide_one_cte_loop4
     (all_same_direct, idx)
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop body 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1355:12-1360:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1537:12-1542:13 -/
 @[rust_loop_body]
 def logical.shared_cte.decide_one_cte_loop5.body
   (kept_sites : alloc.vec.Vec (logical.shared_cte.SharedCteSite ×
@@ -48639,7 +56729,7 @@ def logical.shared_cte.decide_one_cte_loop5.body
   else ok (done bypass_filters)
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]: loop 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1355:12-1360:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1537:12-1542:13 -/
 @[rust_loop]
 def logical.shared_cte.decide_one_cte_loop5
   (bypass_filters : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -48655,11 +56745,12 @@ def logical.shared_cte.decide_one_cte_loop5
     (bypass_filters, idx)
 
 /-- [sail_plan_optimizer::logical::shared_cte::decide_one_cte]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1256:0-1364:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1432:0-1546:1 -/
 def logical.shared_cte.decide_one_cte
   (graph1 : sail_plan_core.graph.PlanGraph)
   (cte_id : sail_plan_core.graph.id.CteId)
   (sites : Slice logical.shared_cte.SharedCteSite) (share_det : Bool)
+  (outer_reads_layout : Bool)
   (inline_refs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (pushed_body_filters : alloc.vec.Vec (sail_plan_core.graph.id.CteId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -48683,8 +56774,8 @@ def logical.shared_cte.decide_one_cte
       alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
         (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
         logical.shared_cte.SharedCteSite) group1 0#usize
-    let (any_nested, any_streamed, any_distinct) ←
-      logical.shared_cte.decide_one_cte_loop1 group1 false false false 0#usize
+    let (any_nested, any_distinct) ←
+      logical.shared_cte.decide_one_cte_loop1 group1 false false 0#usize
     let i ← alloc.vec.Vec.len group1
     if i = 1#usize
     then
@@ -48705,13 +56796,67 @@ def logical.shared_cte.decide_one_cte
           logical.shared_cte.cte_body_contains_shared_cte_ref graph1 scs.body
       if is_volatile
       then
-        ok (core.result.Result.Ok (), graph1, inline_refs, pushed_body_filters,
-          bypass_filters)
+        let s ← alloc.vec.Vec.as_slice group1
+        let (r, graph2) ←
+          logical.shared_cte.build_disjunctive_volatile_filter graph1 s
+            scs.body
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          match val with
+          | core.option.Option.None =>
+            ok (core.result.Result.Ok (), graph2, inline_refs,
+              pushed_body_filters, bypass_filters)
+          | core.option.Option.Some disj =>
+            let b1 ←
+              logical.shared_cte.body_already_has_filter graph2 scs.body disj
+            if b1
+            then
+              ok (core.result.Result.Ok (), graph2, inline_refs,
+                pushed_body_filters, bypass_filters)
+            else
+              let pushed_body_filters1 ←
+                alloc.vec.Vec.push pushed_body_filters (cte_id1, disj)
+              ok (core.result.Result.Ok (), graph2, inline_refs,
+                pushed_body_filters1, bypass_filters)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r1, graph2, inline_refs, pushed_body_filters, bypass_filters)
       else
         if has_nested
         then
-          ok (core.result.Result.Ok (), graph1, inline_refs,
-            pushed_body_filters, bypass_filters)
+          let s ← alloc.vec.Vec.as_slice group1
+          let (r, graph2) ←
+            logical.shared_cte.build_disjunctive_volatile_filter graph1 s
+              scs.body
+          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            match val with
+            | core.option.Option.None =>
+              ok (core.result.Result.Ok (), graph2, inline_refs,
+                pushed_body_filters, bypass_filters)
+            | core.option.Option.Some disj =>
+              let b1 ←
+                logical.shared_cte.body_already_has_filter graph2 scs.body disj
+              if b1
+              then
+                ok (core.result.Result.Ok (), graph2, inline_refs,
+                  pushed_body_filters, bypass_filters)
+              else
+                let pushed_body_filters1 ←
+                  alloc.vec.Vec.push pushed_body_filters (cte_id1, disj)
+                ok (core.result.Result.Ok (), graph2, inline_refs,
+                  pushed_body_filters1, bypass_filters)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r1 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r1, graph2, inline_refs, pushed_body_filters, bypass_filters)
         else
           let (sorted_no_fetch, sorted_with_fetch) ←
             logical.shared_cte.cte_body_sort_kind graph1 scs.body
@@ -48721,32 +56866,35 @@ def logical.shared_cte.decide_one_cte
               if scs.from_view
               then ok true
               else
-                do
-                let b1 ← logical.shared_cte.cte_body_is_empty graph1 scs.body
-                if b1
+                if outer_reads_layout
                 then ok true
                 else
-                  if sorted_no_fetch
+                  do
+                  let b1 ←
+                    logical.shared_cte.cte_body_is_empty graph1 scs.body
+                  if b1
                   then ok true
                   else
                     let b2 ←
-                      logical.shared_cte.cte_body_holds_output graph1 scs.body
+                      logical.shared_cte.cte_body_is_trivial_single_scan graph1
+                        scs.body
                     if b2
-                    then
-                      let b3 ←
-                        logical.shared_cte.cte_body_is_join graph1 scs.body
-                      if b3
-                      then ok any_distinct
-                      else ok false
+                    then ok true
                     else
-                      if any_streamed
+                      let b3 ←
+                        logical.shared_cte.cte_body_has_per_reference_ops
+                          graph1 scs.body
+                      if b3
                       then ok true
                       else
-                        let b3 ←
-                          logical.shared_cte.cte_body_is_join graph1 scs.body
-                        if b3
-                        then ok any_distinct
-                        else ok false
+                        if sorted_no_fetch
+                        then ok true
+                        else
+                          let b4 ←
+                            logical.shared_cte.cte_body_is_join graph1 scs.body
+                          if b4
+                          then ok any_distinct
+                          else ok false
             else ok true
           if inline_all
           then
@@ -48809,8 +56957,145 @@ def logical.shared_cte.decide_one_cte
               ok (r1, graph2, inline_refs1, pushed_body_filters,
                 bypass_filters)
 
+/-- [sail_plan_optimizer::logical::shared_cte::plan_reads_input_layout]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1256:4-1269:5 -/
+@[rust_loop_body]
+def logical.shared_cte.plan_reads_input_layout_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph) (found : Bool) (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
+    let i1 ← core.slice.Slice.len s
+    if i < i1
+    then
+      let i2 ← lift (UScalar.cast .U32 i)
+      let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 i2
+      let found1 ←
+        match o with
+        | core.option.Option.None => ok found
+        | core.option.Option.Some rel =>
+          do
+          let (rk, layout_rel) ←
+            match rel.kind with
+            | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Project _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Join _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Window _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.PartitionedTopK _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.LocalLimit _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Values _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Range _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Buffer _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+              ok (rel.kind, true)
+            | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+              ok (rel.kind, true)
+            | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+              ok (rel.kind, true)
+            | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+              ok (rel.kind, false)
+            | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+              ok (rel.kind, false)
+          if layout_rel
+          then ok true
+          else
+            let b ←
+              logical.shared_cte.relation_exprs_contain_input_file_metadata
+                graph1 { rel with kind := rk }
+            if b
+            then ok true
+            else ok found
+      let i3 ← i + 1#usize
+      ok (cont (found1, i3))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::shared_cte::plan_reads_input_layout]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1256:4-1269:5 -/
+@[rust_loop]
+def logical.shared_cte.plan_reads_input_layout_loop
+  (graph1 : sail_plan_core.graph.PlanGraph) (found : Bool) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.shared_cte.plan_reads_input_layout_loop.body
+      graph1 found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::shared_cte::plan_reads_input_layout]:
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1253:0-1271:1 -/
+@[reducible]
+def logical.shared_cte.plan_reads_input_layout
+  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  logical.shared_cte.plan_reads_input_layout_loop graph1 false 0#usize
+
 /-- [sail_plan_optimizer::logical::shared_cte::cte_id_slice_contains]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 703:4-710:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 717:4-724:1 -/
 @[rust_loop_body]
 def logical.shared_cte.cte_id_slice_contains_loop.body
   (ids : Slice sail_plan_core.graph.id.CteId)
@@ -48828,7 +57113,7 @@ def logical.shared_cte.cte_id_slice_contains_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_id_slice_contains]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 703:4-710:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 717:4-724:1 -/
 @[rust_loop]
 def logical.shared_cte.cte_id_slice_contains_loop
   (ids : Slice sail_plan_core.graph.id.CteId)
@@ -48841,7 +57126,7 @@ def logical.shared_cte.cte_id_slice_contains_loop
     (target, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::cte_id_slice_contains]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 701:0-710:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 715:0-724:1 -/
 @[reducible]
 def logical.shared_cte.cte_id_slice_contains
   (ids : Slice sail_plan_core.graph.id.CteId)
@@ -48851,7 +57136,7 @@ def logical.shared_cte.cte_id_slice_contains
   logical.shared_cte.cte_id_slice_contains_loop ids target 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::compute_cte_site_decisions]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1372:4-1377:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1554:4-1559:5 -/
 @[rust_loop_body]
 def logical.shared_cte.compute_cte_site_decisions_loop0.body
   (sites : Slice logical.shared_cte.SharedCteSite)
@@ -48874,7 +57159,7 @@ def logical.shared_cte.compute_cte_site_decisions_loop0.body
   else ok (done cte_ids)
 
 /-- [sail_plan_optimizer::logical::shared_cte::compute_cte_site_decisions]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1372:4-1377:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1554:4-1559:5 -/
 @[rust_loop]
 def logical.shared_cte.compute_cte_site_decisions_loop0
   (sites : Slice logical.shared_cte.SharedCteSite)
@@ -48888,12 +57173,12 @@ def logical.shared_cte.compute_cte_site_decisions_loop0
     (cte_ids, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::compute_cte_site_decisions]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1384:4-1402:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1567:4-1586:1 -/
 @[rust_loop_body]
 def logical.shared_cte.compute_cte_site_decisions_loop1.body
   (sites : Slice logical.shared_cte.SharedCteSite)
   (cte_ids : alloc.vec.Vec sail_plan_core.graph.id.CteId) (share_det : Bool)
-  (graph1 : sail_plan_core.graph.PlanGraph)
+  (outer_reads_layout : Bool) (graph1 : sail_plan_core.graph.PlanGraph)
   (inline_refs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (pushed_body_filters : alloc.vec.Vec (sail_plan_core.graph.id.CteId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -48914,8 +57199,8 @@ def logical.shared_cte.compute_cte_site_decisions_loop1.body
         (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
         sail_plan_core.graph.id.CteId) cte_ids c
     let (r, graph2, inline_refs1, pushed_body_filters1, bypass_filters1) ←
-      logical.shared_cte.decide_one_cte graph1 ci sites share_det inline_refs
-        pushed_body_filters bypass_filters
+      logical.shared_cte.decide_one_cte graph1 ci sites share_det
+        outer_reads_layout inline_refs pushed_body_filters bypass_filters
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -48933,12 +57218,13 @@ def logical.shared_cte.compute_cte_site_decisions_loop1.body
       { inline_refs, pushed_body_filters, bypass_filters }, graph1))
 
 /-- [sail_plan_optimizer::logical::shared_cte::compute_cte_site_decisions]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1384:4-1402:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1567:4-1586:1 -/
 @[rust_loop]
 def logical.shared_cte.compute_cte_site_decisions_loop1
   (graph1 : sail_plan_core.graph.PlanGraph)
   (sites : Slice logical.shared_cte.SharedCteSite)
   (cte_ids : alloc.vec.Vec sail_plan_core.graph.id.CteId) (share_det : Bool)
+  (outer_reads_layout : Bool)
   (inline_refs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (pushed_body_filters : alloc.vec.Vec (sail_plan_core.graph.id.CteId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -48950,11 +57236,12 @@ def logical.shared_cte.compute_cte_site_decisions_loop1
   loop
     (fun (graph2, inline_refs1, pushed_body_filters1, bypass_filters1, c1) =>
       logical.shared_cte.compute_cte_site_decisions_loop1.body sites cte_ids
-      share_det graph2 inline_refs1 pushed_body_filters1 bypass_filters1 c1)
+      share_det outer_reads_layout graph2 inline_refs1 pushed_body_filters1
+      bypass_filters1 c1)
     (graph1, inline_refs, pushed_body_filters, bypass_filters, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::compute_cte_site_decisions]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1366:0-1402:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1548:0-1586:1 -/
 def logical.shared_cte.compute_cte_site_decisions
   (graph1 : sail_plan_core.graph.PlanGraph)
   (sites : Slice logical.shared_cte.SharedCteSite) :
@@ -48965,16 +57252,17 @@ def logical.shared_cte.compute_cte_site_decisions
   let cte_ids1 ←
     logical.shared_cte.compute_cte_site_decisions_loop0 sites cte_ids 0#usize
   let pc ← sail_plan_core.graph.access.PlanGraph.context graph1
+  let outer_reads_layout ← logical.shared_cte.plan_reads_input_layout graph1
   let inline_refs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
   let pushed_body_filters ←
     alloc.vec.Vec.new (sail_plan_core.graph.id.CteId ×
       sail_plan_core.graph.id.ExpressionId)
   logical.shared_cte.compute_cte_site_decisions_loop1 graph1 sites cte_ids1
-    pc.planning.share_deterministic_ctes inline_refs pushed_body_filters
-    inline_refs 0#usize
+    pc.planning.share_deterministic_ctes outer_reads_layout inline_refs
+    pushed_body_filters inline_refs 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::agg_consumer_ctx]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 723:0-736:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 737:0-750:1 -/
 def logical.shared_cte.agg_consumer_ctx
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate) :
@@ -48998,7 +57286,7 @@ def logical.shared_cte.agg_consumer_ctx
     }
 
 /-- [sail_plan_optimizer::logical::shared_cte::project_is_column_passthrough]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 662:4-672:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 676:4-686:1 -/
 @[rust_loop_body]
 def logical.shared_cte.project_is_column_passthrough_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -49026,7 +57314,7 @@ def logical.shared_cte.project_is_column_passthrough_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::shared_cte::project_is_column_passthrough]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 662:4-672:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 676:4-686:1 -/
 @[rust_loop]
 def logical.shared_cte.project_is_column_passthrough_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -49039,7 +57327,7 @@ def logical.shared_cte.project_is_column_passthrough_loop
     i
 
 /-- [sail_plan_optimizer::logical::shared_cte::project_is_column_passthrough]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 660:0-672:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 674:0-686:1 -/
 @[reducible]
 def logical.shared_cte.project_is_column_passthrough
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -49049,7 +57337,7 @@ def logical.shared_cte.project_is_column_passthrough
   logical.shared_cte.project_is_column_passthrough_loop graph1 project 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::find_direct_cte_ref_below_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 647:4-658:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 661:4-672:1 -/
 @[rust_loop_body]
 def logical.shared_cte.find_direct_cte_ref_below_filter_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -49158,7 +57446,7 @@ def logical.shared_cte.find_direct_cte_ref_below_filter_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::shared_cte::find_direct_cte_ref_below_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 647:4-658:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 661:4-672:1 -/
 @[rust_loop]
 def logical.shared_cte.find_direct_cte_ref_below_filter_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -49172,7 +57460,7 @@ def logical.shared_cte.find_direct_cte_ref_below_filter_loop
     (cur, steps)
 
 /-- [sail_plan_optimizer::logical::shared_cte::find_direct_cte_ref_below_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 644:0-658:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 658:0-672:1 -/
 @[reducible]
 def logical.shared_cte.find_direct_cte_ref_below_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -49182,7 +57470,7 @@ def logical.shared_cte.find_direct_cte_ref_below_filter
   logical.shared_cte.find_direct_cte_ref_below_filter_loop graph1 start 0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::CteConsumerContext}::default_ctx]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 623:4-631:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 637:4-645:5 -/
 def logical.shared_cte.CteConsumerContext.default_ctx
   : RustM logical.shared_cte.CteConsumerContext := do
   ok
@@ -49195,7 +57483,7 @@ def logical.shared_cte.CteConsumerContext.default_ctx
     }
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop0.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49220,7 +57508,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop0.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop0
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49237,7 +57525,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop0
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop1.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49262,7 +57550,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop1.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop1
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49279,7 +57567,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop1
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop2.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49304,7 +57592,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop2.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop2
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49321,7 +57609,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop2
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop3.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49346,7 +57634,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop3.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop3
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49363,7 +57651,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop3
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop4.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49388,7 +57676,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop4.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop4
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49405,7 +57693,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop4
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop5.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49430,7 +57718,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop5.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop5
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49447,7 +57735,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop5
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop6.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49472,7 +57760,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop6.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop6
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49489,7 +57777,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop6
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop7.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49514,7 +57802,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop7.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop7
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49531,7 +57819,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop7
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop8.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49556,7 +57844,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop8.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop8
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49573,7 +57861,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop8
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop9.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49598,7 +57886,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop9.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop9
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49615,7 +57903,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop9
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop10.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49640,7 +57928,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop10.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop10
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49657,7 +57945,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop10
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop11.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49682,7 +57970,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop11.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop11
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49699,7 +57987,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop11
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop12.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49724,7 +58012,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop12.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop12
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49741,7 +58029,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop12
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop13.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49766,7 +58054,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop13.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop13
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49783,7 +58071,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop13
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 14:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop14.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49808,7 +58096,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop14.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 14:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop14
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49825,7 +58113,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop14
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 15:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop15.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49850,7 +58138,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop15.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 15:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop15
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49867,7 +58155,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop15
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 16:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop16.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49892,7 +58180,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop16.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 16:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop16
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49909,7 +58197,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop16
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 17:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop17.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49934,7 +58222,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop17.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 17:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop17
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49951,7 +58239,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop17
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 18:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop18.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -49976,7 +58264,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop18.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 18:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop18
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -49993,7 +58281,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop18
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 19:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop19.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50018,7 +58306,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop19.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 19:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop19
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50035,7 +58323,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop19
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 20:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop20.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50060,7 +58348,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop20.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 20:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop20
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50077,7 +58365,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop20
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 21:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop21.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50102,7 +58390,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop21.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 21:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop21
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50119,7 +58407,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop21
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 22:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop22.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50144,7 +58432,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop22.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 22:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop22
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50161,7 +58449,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop22
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 23:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop23.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50186,7 +58474,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop23.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 23:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop23
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50203,7 +58491,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop23
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 24:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop24.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50228,7 +58516,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop24.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 24:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop24
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50245,7 +58533,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop24
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 25:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop25.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50270,7 +58558,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop25.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 25:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop25
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50287,7 +58575,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop25
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 26:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop26.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50312,7 +58600,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop26.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 26:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop26
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50329,7 +58617,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop26
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 27:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop27.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50354,7 +58642,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop27.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 27:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop27
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50371,7 +58659,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop27
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop body 28:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop_body]
 def logical.shared_cte.step_collect_shared_cte_site_loop28.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50396,7 +58684,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop28.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]: loop 28:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 929:12-932:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 943:12-946:13 -/
 @[rust_loop]
 def logical.shared_cte.step_collect_shared_cte_site_loop28
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -50413,7 +58701,7 @@ def logical.shared_cte.step_collect_shared_cte_site_loop28
     (stack, c)
 
 /-- [sail_plan_optimizer::logical::shared_cte::step_collect_shared_cte_site]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 738:0-935:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 752:0-949:1 -/
 def logical.shared_cte.step_collect_shared_cte_site
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId)
@@ -50962,7 +59250,7 @@ def logical.shared_cte.step_collect_shared_cte_site
       ok (stack1, sites, visited_bodies)
 
 /-- [sail_plan_optimizer::logical::shared_cte::push_root_relations_for_cte_scan]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 692:16-695:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 706:16-709:17 -/
 @[rust_loop_body]
 def logical.shared_cte.push_root_relations_for_cte_scan_loop.body
   (rels : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -50994,7 +59282,7 @@ def logical.shared_cte.push_root_relations_for_cte_scan_loop.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::shared_cte::push_root_relations_for_cte_scan]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 692:16-695:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 706:16-709:17 -/
 @[rust_loop]
 def logical.shared_cte.push_root_relations_for_cte_scan_loop
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -51010,7 +59298,7 @@ def logical.shared_cte.push_root_relations_for_cte_scan_loop
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::shared_cte::push_root_relations_for_cte_scan]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 674:0-699:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 688:0-713:1 -/
 def logical.shared_cte.push_root_relations_for_cte_scan
   (graph1 : sail_plan_core.graph.PlanGraph)
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
@@ -51041,7 +59329,7 @@ def logical.shared_cte.push_root_relations_for_cte_scan
         0#usize
 
 /-- [sail_plan_optimizer::logical::shared_cte::collect_shared_cte_sites]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 949:4-961:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 963:4-975:5 -/
 @[rust_loop_body]
 def logical.shared_cte.collect_shared_cte_sites_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (limit : Std.Usize)
@@ -51076,7 +59364,7 @@ def logical.shared_cte.collect_shared_cte_sites_loop.body
   else ok (done sites)
 
 /-- [sail_plan_optimizer::logical::shared_cte::collect_shared_cte_sites]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 949:4-961:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 963:4-975:5 -/
 @[rust_loop]
 def logical.shared_cte.collect_shared_cte_sites_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -51094,7 +59382,7 @@ def logical.shared_cte.collect_shared_cte_sites_loop
     (stack, sites, visited_bodies, steps)
 
 /-- [sail_plan_optimizer::logical::shared_cte::collect_shared_cte_sites]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 937:0-963:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 951:0-977:1 -/
 def logical.shared_cte.collect_shared_cte_sites
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec logical.shared_cte.SharedCteSite)
@@ -51114,7 +59402,7 @@ def logical.shared_cte.collect_shared_cte_sites
     visited_bodies 0#usize limit
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}::run_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:4-604:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 600:4-618:5 -/
 def logical.shared_cte.OptimizeSharedCtes.run_tracked
   (self : logical.shared_cte.OptimizeSharedCtes)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -51190,7 +59478,7 @@ def logical.shared_cte.OptimizeSharedCtes.run_tracked
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::shared_cte::{sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}::run]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 581:4-584:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 595:4-598:5 -/
 def logical.shared_cte.OptimizeSharedCtes.run
   (self : logical.shared_cte.OptimizeSharedCtes)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -51209,7 +59497,7 @@ def logical.shared_cte.OptimizeSharedCtes.run
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2
     Visibility: public -/
 def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleRule.apply
   (self : logical.shared_cte.OptimizeSharedCtes)
@@ -51220,7 +59508,7 @@ def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleRule.apply
   logical.shared_cte.OptimizeSharedCtes.run self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2 -/
 @[reducible]
 def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule logical.shared_cte.OptimizeSharedCtes := {
@@ -51235,7 +59523,7 @@ def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2 -/
 @[reducible]
 def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleApplicable {M
   : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
@@ -51256,7 +59544,7 @@ def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleApplicable {M
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2 -/
 @[reducible]
 def
   logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -51270,7 +59558,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2 -/
 @[reducible]
 def
   logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMDecorrelated
@@ -51284,7 +59572,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2 -/
 @[reducible]
 def
   logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -51298,7 +59586,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2 -/
 @[reducible]
 def
   logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
@@ -51314,7 +59602,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2 -/
 @[reducible]
 def
   logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
@@ -51330,7 +59618,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2 -/
 @[reducible]
 def
   logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -51344,7 +59632,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 572:0-577:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 586:0-591:2 -/
 @[reducible]
 def
   logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleProvidesMWellTyped
@@ -51358,7 +59646,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}::apply_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 608:4-610:5
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 622:4-624:5
     Visibility: public -/
 def
   logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleTrackedRule.apply_tracked
@@ -51370,7 +59658,7 @@ def
   logical.shared_cte.OptimizeSharedCtes.run_tracked self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 607:0-611:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 621:0-625:1 -/
 @[reducible]
 def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleTrackedRule :
   sail_plan_core.rule.TrackedRule logical.shared_cte.OptimizeSharedCtes := {
@@ -51381,7 +59669,7 @@ def logical.shared_cte.OptimizeSharedCtes.Insts.Sail_plan_coreRuleTrackedRule :
 }
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl core::clone::Clone for sail_plan_optimizer::logical::shared_cte::CteConsumerContext}::clone]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 613:9-613:14
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 627:9-627:14
     Visibility: public -/
 def logical.shared_cte.CteConsumerContext.Insts.CoreCloneClone.clone
   (self : logical.shared_cte.CteConsumerContext) :
@@ -51390,7 +59678,7 @@ def logical.shared_cte.CteConsumerContext.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl core::clone::Clone for sail_plan_optimizer::logical::shared_cte::CteConsumerContext}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 613:9-613:14 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 627:9-627:14 -/
 @[reducible]
 impl_def logical.shared_cte.CteConsumerContext.Insts.CoreCloneClone :
   core.clone.Clone logical.shared_cte.CteConsumerContext := {
@@ -51400,7 +59688,7 @@ impl_def logical.shared_cte.CteConsumerContext.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_optimizer::logical::shared_cte::{impl core::clone::Clone for sail_plan_optimizer::logical::shared_cte::SharedCteSite}::clone]:
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 634:9-634:14
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 648:9-648:14
     Visibility: public -/
 def logical.shared_cte.SharedCteSite.Insts.CoreCloneClone.clone
   (self : logical.shared_cte.SharedCteSite) :
@@ -51409,7 +59697,7 @@ def logical.shared_cte.SharedCteSite.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_optimizer::logical::shared_cte::{impl core::clone::Clone for sail_plan_optimizer::logical::shared_cte::SharedCteSite}]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 634:9-634:14 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 648:9-648:14 -/
 @[reducible]
 impl_def logical.shared_cte.SharedCteSite.Insts.CoreCloneClone :
   core.clone.Clone logical.shared_cte.SharedCteSite := {

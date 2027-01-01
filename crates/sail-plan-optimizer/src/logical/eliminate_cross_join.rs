@@ -369,6 +369,14 @@ fn build_reordered_projection_items(
     Ok(items)
 }
 
+type ReorderedJoinResult = (
+    RelationId,
+    RelationSchema,
+    Vec<JoinKeyPair>,
+    Vec<ExpressionId>,
+    bool,
+);
+
 fn build_reordered_join_chain(
     graph: &mut PlanGraph,
     mut remaining: Vec<(RelationId, RelationSchema)>,
@@ -377,13 +385,9 @@ fn build_reordered_join_chain(
     boolean_type: DataTypeId,
     and_name: SymbolId,
     origin: Origin,
-) -> PlanResult<(
-    RelationId,
-    RelationSchema,
-    Vec<JoinKeyPair>,
-    Vec<ExpressionId>,
-)> {
+) -> PlanResult<ReorderedJoinResult> {
     let (mut current_id, mut current_schema) = remaining.remove(0);
+    let mut reordered = false;
 
     while !remaining.is_empty() {
         let next_idx = find_next_connected_leaf(
@@ -393,6 +397,9 @@ fn build_reordered_join_chain(
             remaining_edges.as_slice(),
             remaining_filters.as_slice(),
         )?;
+        if next_idx != 0 {
+            reordered = true;
+        }
         let (right_id, right_schema) = remaining.remove(next_idx);
 
         let (on_pairs, next_edges) =
@@ -440,6 +447,7 @@ fn build_reordered_join_chain(
         current_schema,
         remaining_edges,
         remaining_filters,
+        reordered,
     ))
 }
 
@@ -477,7 +485,7 @@ impl EliminateCrossJoinRewriter {
             i += 1;
         }
 
-        let (current_id, current_schema, remaining_edges, remaining_filters) =
+        let (current_id, current_schema, remaining_edges, remaining_filters, reordered) =
             build_reordered_join_chain(
                 graph,
                 remaining,
@@ -488,7 +496,7 @@ impl EliminateCrossJoinRewriter {
                 origin,
             )?;
 
-        if !remaining_edges.is_empty() || !remaining_filters.is_empty() {
+        if !reordered || !remaining_edges.is_empty() || !remaining_filters.is_empty() {
             return Ok(None);
         }
 

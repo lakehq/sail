@@ -613,7 +613,7 @@ fn agg_has_distinct_or_order_by(graph: &PlanGraph, agg: &Aggregate) -> bool {
     while i < agg.aggregates.len() {
         if let Some(expr) = graph.expression(agg.aggregates[i])
             && let ExpressionKind::FunctionCall(call) = &expr.kind
-            && call.is_distinct
+            && (call.is_distinct || !call.order_by.is_empty())
         {
             return true;
         }

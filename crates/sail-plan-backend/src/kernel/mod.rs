@@ -11,7 +11,7 @@ mod metadata_aggregate;
 mod misc;
 mod project;
 mod random;
-mod scan;
+pub(crate) mod scan;
 mod sort;
 mod window;
 

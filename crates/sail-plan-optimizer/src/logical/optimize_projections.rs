@@ -9,8 +9,9 @@ use alloc::vec::Vec;
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
     Attribute, AttributeId, ColumnReference, CommandKind, Deferred, Expression, ExpressionId,
-    ExpressionKind, Field, JoinKind, Origin, PlanGraph, PlanRoot, Project, Relation, RelationId,
-    RelationKind, RelationSchema, SelectItem, SymbolId, WindowRelation,
+    ExpressionKind, ExpressionProperties, Field, JoinKind, Origin, PlanGraph, PlanRoot, Project,
+    Relation, RelationId, RelationKind, RelationSchema, SelectItem, SetOpKind, SetOperation,
+    SymbolId, WindowRelation,
 };
 use sail_plan_core::rewrite::{
     RelationRewriter, collect_referenced_attributes, is_pure_total_expression,
@@ -229,6 +230,27 @@ impl RelationRewriter for OptimizeProjectionsRelationRewriter {
                     origin,
                 })
             }
+            RelationKind::SetOperation(op)
+                if matches!(op.kind, SetOpKind::Union) && op.is_all && !op.by_name =>
+            {
+                if let Some(pruned) =
+                    try_prune_union_all(graph, &op, &relation.schema, mapped, required, origin)?
+                {
+                    self.changed = true;
+                    return Ok(pruned);
+                }
+                let updated_relation = sync_passthrough_schema(
+                    graph,
+                    Relation {
+                        kind: RelationKind::SetOperation(op),
+                        schema: relation.schema,
+                        origin,
+                    },
+                    mapped,
+                    origin,
+                )?;
+                remap_relation_children(graph, id, updated_relation, mapped)
+            }
             RelationKind::Join(join) if join.join_data_type.is_none() => {
                 if !required.is_empty()
                     && let Some(simplified) =
@@ -255,6 +277,162 @@ impl RelationRewriter for OptimizeProjectionsRelationRewriter {
             }
         }
     }
+}
+
+fn try_prune_union_all_branch(
+    graph: &mut PlanGraph,
+    orig_branch: RelationId,
+    mapped_branch: RelationId,
+    kept_positions: &[usize],
+    origin: Origin,
+) -> PlanResult<Option<RelationId>> {
+    let orig_schema = match graph.relation_schema(orig_branch).cloned() {
+        Some(s) => s,
+        None => return Ok(None),
+    };
+    let mapped_schema = match graph.relation_schema(mapped_branch).cloned() {
+        Some(s) => s,
+        None => return Ok(None),
+    };
+    let mut expected_ids = Vec::with_capacity(kept_positions.len());
+    let mut valid_positions = true;
+    let mut i = 0usize;
+    while valid_positions && i < kept_positions.len() {
+        let pos = kept_positions[i];
+        if pos >= orig_schema.attributes.len() {
+            valid_positions = false;
+        } else {
+            expected_ids.push(orig_schema.attributes[pos].id);
+        }
+        i += 1;
+    }
+    if !valid_positions {
+        return Ok(None);
+    }
+    if mapped_schema.attributes.len() == expected_ids.len() {
+        let mut all_match = true;
+        let mut k = 0usize;
+        while all_match && k < expected_ids.len() {
+            if mapped_schema.attributes[k].id != expected_ids[k] {
+                all_match = false;
+            }
+            k += 1;
+        }
+        if all_match {
+            return Ok(Some(mapped_branch));
+        }
+    }
+    let mut found_attrs = Vec::with_capacity(expected_ids.len());
+    let mut all_found = true;
+    let mut j = 0usize;
+    while all_found && j < expected_ids.len() {
+        match mapped_schema.find_attribute(expected_ids[j]).cloned() {
+            Some(attr) => found_attrs.push(attr),
+            None => all_found = false,
+        }
+        j += 1;
+    }
+    if !all_found {
+        return Ok(None);
+    }
+    let projected = build_union_all_branch_project(graph, mapped_branch, found_attrs, origin)?;
+    Ok(Some(projected))
+}
+
+fn build_union_all_branch_project(
+    graph: &mut PlanGraph,
+    mapped_branch: RelationId,
+    attrs: Vec<Attribute>,
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    let mut items = Vec::with_capacity(attrs.len());
+    let mut j = 0usize;
+    while j < attrs.len() {
+        let col = graph.add_expression(Expression {
+            kind: ExpressionKind::Column(ColumnReference::Resolved(attrs[j].id)),
+            field: Deferred::Ready(attrs[j].field.clone()),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin,
+        })?;
+        items.push(SelectItem::Expression {
+            expression: col,
+            alias: Some(attrs[j].field.name),
+            metadata: None,
+        });
+        j += 1;
+    }
+    graph.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project {
+            input: mapped_branch,
+            items,
+        }),
+        schema: Deferred::Ready(RelationSchema::new(attrs)),
+        origin,
+    })
+}
+
+fn try_prune_union_all(
+    graph: &mut PlanGraph,
+    op: &SetOperation,
+    schema: &Deferred<RelationSchema>,
+    mapped: &[Option<RelationId>],
+    required: &[AttributeId],
+    origin: Origin,
+) -> PlanResult<Option<RelationId>> {
+    if required.is_empty() {
+        return Ok(None);
+    }
+    let Some(orig_schema) = schema.as_ready() else {
+        return Ok(None);
+    };
+    let mut kept_positions = Vec::new();
+    let mut kept_attrs = Vec::new();
+    let mut i = 0usize;
+    while i < orig_schema.attributes.len() {
+        if attr_list_contains(required, orig_schema.attributes[i].id) {
+            kept_positions.push(i);
+            kept_attrs.push(orig_schema.attributes[i].clone());
+        }
+        i += 1;
+    }
+    if kept_positions.is_empty() || kept_positions.len() >= orig_schema.attributes.len() {
+        return Ok(None);
+    }
+    let mapped_left = require_mapped_relation(mapped, op.left, origin)?;
+    let mapped_right = require_mapped_relation(mapped, op.right, origin)?;
+    let Some(new_left) = try_prune_union_all_branch(
+        graph,
+        op.left,
+        mapped_left,
+        kept_positions.as_slice(),
+        origin,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(new_right) = try_prune_union_all_branch(
+        graph,
+        op.right,
+        mapped_right,
+        kept_positions.as_slice(),
+        origin,
+    )?
+    else {
+        return Ok(None);
+    };
+    let rebuilt = graph.add_relation_detached(Relation {
+        kind: RelationKind::SetOperation(SetOperation {
+            left: new_left,
+            right: new_right,
+            kind: op.kind,
+            is_all: op.is_all,
+            by_name: op.by_name,
+            allow_missing_columns: op.allow_missing_columns,
+        }),
+        schema: Deferred::Ready(RelationSchema::new(kept_attrs)),
+        origin,
+    })?;
+    Ok(Some(rebuilt))
 }
 
 fn schema_has_any_demanded_attr(schema: &RelationSchema, required: &[AttributeId]) -> bool {
@@ -1222,6 +1400,44 @@ fn propagate_one_relation_demand(
                         i += 1;
                     }
                 }
+            }
+        }
+        RelationKind::SetOperation(op)
+            if matches!(op.kind, SetOpKind::Union) && op.is_all && !op.by_name =>
+        {
+            if let Some(rel_schema) = relation.schema.as_ready()
+                && !current.is_empty()
+                && let Some(left_schema) = graph.relation_schema(op.left)
+                && let Some(right_schema) = graph.relation_schema(op.right)
+                && left_schema.attributes.len() == rel_schema.attributes.len()
+                && right_schema.attributes.len() == rel_schema.attributes.len()
+            {
+                let mut left_needed = Vec::new();
+                let mut right_needed = Vec::new();
+                let mut p = 0usize;
+                while p < rel_schema.attributes.len() {
+                    if attr_list_contains(current.as_slice(), rel_schema.attributes[p].id) {
+                        left_needed.push(left_schema.attributes[p].id);
+                        right_needed.push(right_schema.attributes[p].id);
+                    }
+                    p += 1;
+                }
+                if !left_needed.is_empty() {
+                    let left_idx = op.left.0 as usize;
+                    if left_idx < demanded.len() {
+                        push_unique_attributes(&mut demanded[left_idx], left_needed.as_slice());
+                    }
+                    let right_idx = op.right.0 as usize;
+                    if right_idx < demanded.len() {
+                        push_unique_attributes(&mut demanded[right_idx], right_needed.as_slice());
+                    }
+                } else {
+                    seed_relation_all_attrs(graph, op.left, demanded);
+                    seed_relation_all_attrs(graph, op.right, demanded);
+                }
+            } else {
+                seed_relation_all_attrs(graph, op.left, demanded);
+                seed_relation_all_attrs(graph, op.right, demanded);
             }
         }
         RelationKind::Join(join) if join.join_data_type.is_none() => {

@@ -22501,7 +22501,7 @@ def analysis.type_check.lambda.clone_hof_call_at
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::lambda::select_lambda_param_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 421:0-433:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 425:0-437:1 -/
 def analysis.type_check.lambda.select_lambda_param_field
   (param_fields : Slice sail_plan_core.graph.data_type.Field)
   (index : Std.Usize) (null_type : sail_plan_core.graph.id.DataTypeId) :
@@ -22524,7 +22524,7 @@ def analysis.type_check.lambda.select_lambda_param_field
       ok (core.option.Option.Some f1)
 
 /-- [sail_plan_analyzer::analysis::type_check::lambda::lambda_field_changed]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 404:0-419:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 408:0-423:1 -/
 def analysis.type_check.lambda.lambda_field_changed
   (current : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.data_type.Field Unit)
@@ -22541,7 +22541,7 @@ def analysis.type_check.lambda.lambda_field_changed
     else ok (previous.nullable != updated_nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::lambda::apply_lambda_param_update]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 447:8-464:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 451:8-468:9 -/
 @[rust_loop_body]
 def analysis.type_check.lambda.apply_lambda_param_update_loop.body
   (param_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -22614,7 +22614,7 @@ def analysis.type_check.lambda.apply_lambda_param_update_loop.body
   else ok (done (known, changed, lambda.parameters, lambda.body))
 
 /-- [sail_plan_analyzer::analysis::type_check::lambda::apply_lambda_param_update]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 447:8-464:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 451:8-468:9 -/
 @[rust_loop]
 def analysis.type_check.lambda.apply_lambda_param_update_loop
   (param_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -22634,7 +22634,7 @@ def analysis.type_check.lambda.apply_lambda_param_update_loop
     (known, changed, lambda, p)
 
 /-- [sail_plan_analyzer::analysis::type_check::lambda::apply_lambda_param_update]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 435:0-467:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 439:0-471:1 -/
 def analysis.type_check.lambda.apply_lambda_param_update
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lambda_expression_id : sail_plan_core.graph.id.ExpressionId)
@@ -23476,7 +23476,7 @@ def analysis.type_check.lambda.extract_list_element_field
       sail_plan_core.graph.data_type.Field residual
 
 /-- [sail_plan_analyzer::analysis::type_check::lambda::collect_hof_updates_for_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 329:0-402:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check/lambda.rs', lines 329:0-406:1 -/
 def analysis.type_check.lambda.collect_hof_updates_for_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)
@@ -23576,8 +23576,10 @@ def analysis.type_check.lambda.collect_hof_updates_for_call
           let ca2 ← Slice.index_usize args 2#usize
           let y ←
             lift (Std.Array.to_slice
-              (Array.make 2#usize [ left_element, right_element ] : Array
-              sail_plan_core.graph.data_type.Field 2#usize))
+              (Array.make 2#usize [
+                 { left_element with nullable := true },
+                 { right_element with nullable := true }
+                 ] : Array sail_plan_core.graph.data_type.Field 2#usize))
           let ret ← alloc.slice.Slice.into_vec y
           let updates1 ← alloc.vec.Vec.push updates (ca2.expression, ret)
           ok (graph1, updates1)

@@ -526,6 +526,24 @@ fn try_format_from_json_call(
     true
 }
 
+fn try_format_from_avro_call(
+    raw_name: &str,
+    call: &FunctionCall,
+    out: &mut String,
+    work: &mut Vec<FormatWork>,
+) -> bool {
+    if !raw_name.eq_ignore_ascii_case("from_avro") || call.arguments.len() != 2 {
+        return false;
+    }
+    push_function_display_name(raw_name, out);
+    out.push('(');
+    work.push(FormatWork::Static(", NULL)"));
+    work.push(FormatWork::Expr(call.arguments[1].expression));
+    work.push(FormatWork::Static(", "));
+    work.push(FormatWork::Expr(call.arguments[0].expression));
+    true
+}
+
 fn is_foldable_pending_call(call: &FunctionCall) -> bool {
     let Deferred::Pending(s) = &call.function else {
         return false;
@@ -658,6 +676,9 @@ fn try_format_special_function_call(
         return true;
     }
     if try_format_from_json_call(graph, raw_name, call, out, work) {
+        return true;
+    }
+    if try_format_from_avro_call(raw_name, call, out, work) {
         return true;
     }
     if call.arguments.len() == 1

@@ -177,8 +177,7 @@ fn strip_round_robin_for_positional(
         return Ok((id, false));
     };
     if let RelationKind::Repartition(rep) = &rel.kind
-        && let RepartitionKind::Single { fetch }
-        | RepartitionKind::SortPreservingMerge { fetch, .. } = &rep.kind
+        && let RepartitionKind::Single { fetch } = &rep.kind
     {
         let (stripped_child, changed) = strip_optimizer_round_robin(graph, rep.input)?;
         if !changed {
@@ -256,6 +255,50 @@ fn strip_optimizer_round_robin(
                     order: sort.order,
                     is_global: sort.is_global,
                     fetch: sort.fetch,
+                }),
+                schema: rel.schema,
+                origin: rel.origin,
+            })?;
+            Ok((rebuilt, true))
+        }
+        RelationKind::Cooperative(coop) => {
+            let (inner, changed) = strip_optimizer_round_robin(graph, coop.input)?;
+            if !changed {
+                return Ok((id, false));
+            }
+            let rebuilt = graph.add_relation_detached(Relation {
+                kind: RelationKind::Cooperative(sail_plan_core::graph::Cooperative {
+                    input: inner,
+                }),
+                schema: rel.schema,
+                origin: rel.origin,
+            })?;
+            Ok((rebuilt, true))
+        }
+        RelationKind::Buffer(buf) => {
+            let (inner, changed) = strip_optimizer_round_robin(graph, buf.input)?;
+            if !changed {
+                return Ok((id, false));
+            }
+            let rebuilt = graph.add_relation_detached(Relation {
+                kind: RelationKind::Buffer(sail_plan_core::graph::Buffer {
+                    input: inner,
+                    capacity: buf.capacity,
+                }),
+                schema: rel.schema,
+                origin: rel.origin,
+            })?;
+            Ok((rebuilt, true))
+        }
+        RelationKind::LocalLimit(lim) => {
+            let (inner, changed) = strip_optimizer_round_robin(graph, lim.input)?;
+            if !changed {
+                return Ok((id, false));
+            }
+            let rebuilt = graph.add_relation_detached(Relation {
+                kind: RelationKind::LocalLimit(sail_plan_core::graph::LocalLimit {
+                    input: inner,
+                    fetch: lim.fetch,
                 }),
                 schema: rel.schema,
                 origin: rel.origin,

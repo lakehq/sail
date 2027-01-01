@@ -14,7 +14,7 @@ use sail_plan_core::properties::{Distribution, Ordering, provided_properties};
 use sail_plan_core::rewrite::{ExpressionVisitor, WalkControl, walk_expression_unique};
 
 use crate::logical::helpers::{
-    expr_contains_input_file_metadata, expr_contains_lambda, is_aggregate_order_irrelevant,
+    expr_contains_input_file_metadata, expr_contains_lambda, is_aggregate_order_irrelevant_physical,
 };
 
 /// Fixed-point scaling factor for cardinality and cost computations (1000 = 1.0).
@@ -102,13 +102,16 @@ fn estimate_relation_stats_inner(
             None => EstimatedStats::unknown(),
         },
         RelationKind::Scan(scan) => match &scan.read {
-            Deferred::Ready(read) => estimate_scan_stats(read, row_width),
+            Deferred::Ready(read) => estimate_scan_stats(graph, read, row_width),
             Deferred::Pending(_) => EstimatedStats::unknown(),
         },
         RelationKind::Filter(filter) => {
             let child = estimate_relation_stats_inner(graph, filter.input, memo, active);
-            let sel = estimate_predicate_selectivity_milli(graph, filter.predicate);
-            estimate_filter_stats(child, sel)
+            estimate_filter_relation_stats(graph, filter, child, row_width)
+        }
+        RelationKind::Window(window) => {
+            let child = estimate_relation_stats_inner(graph, window.input, memo, active);
+            stats_from_rows(child.num_rows, row_width, child.is_exact)
         }
         RelationKind::Limit(limit) => {
             let child = estimate_relation_stats_inner(graph, limit.input, memo, active);
@@ -129,17 +132,29 @@ fn estimate_relation_stats_inner(
         }
         RelationKind::Aggregate(agg) => {
             let child = estimate_relation_stats_inner(graph, agg.input, memo, active);
+            let group_domain = estimate_aggregate_group_domain(graph, agg);
             estimate_aggregate_stats(
                 agg.grouping.is_empty(),
                 agg.limit,
                 child.num_rows,
+                group_domain,
                 row_width,
             )
         }
         RelationKind::Join(join) => {
             let left = estimate_relation_stats_inner(graph, join.left, memo, active);
             let right = estimate_relation_stats_inner(graph, join.right, memo, active);
-            estimate_join_stats(join.kind, left.num_rows, right.num_rows, row_width)
+            let has_filter = match &join.condition {
+                Deferred::Ready(cond) => cond.filter.is_some(),
+                Deferred::Pending(_) => false,
+            };
+            estimate_join_stats(
+                join.kind,
+                left.num_rows,
+                right.num_rows,
+                has_filter,
+                row_width,
+            )
         }
         RelationKind::SetOperation(op) => {
             let left = estimate_relation_stats_inner(graph, op.left, memo, active);
@@ -162,6 +177,27 @@ fn estimate_relation_stats_inner(
     active[idx] = false;
     memo[idx] = Some(result);
     result
+}
+
+fn estimate_filter_relation_stats(
+    graph: &PlanGraph,
+    filter: &sail_plan_core::graph::Filter,
+    child: EstimatedStats,
+    row_width: u64,
+) -> EstimatedStats {
+    match estimate_window_rank_filter_cap(graph, filter) {
+        Some(rank_cap) => {
+            let capped_rows = match child.num_rows {
+                Some(r) => Some(min_u64(r, rank_cap)),
+                None => Some(rank_cap),
+            };
+            stats_from_rows(capped_rows, row_width, false)
+        }
+        None => {
+            let sel = estimate_predicate_selectivity_milli(graph, filter.predicate);
+            estimate_filter_stats(child, sel)
+        }
+    }
 }
 
 fn estimate_opt_input_stats(
@@ -302,7 +338,11 @@ fn scale_opt_milli(val: Option<u64>, milli: u64) -> Option<u64> {
 }
 
 #[expect(clippy::manual_map)]
-fn estimate_scan_stats(read: &sail_plan_core::graph::ScanRead, row_width: u64) -> EstimatedStats {
+fn estimate_scan_stats(
+    graph: &PlanGraph,
+    read: &sail_plan_core::graph::ScanRead,
+    row_width: u64,
+) -> EstimatedStats {
     let stats = &read.statistics.relation;
     let (mut num_rows, mut is_exact) = match stats.row_count {
         StatisticPrecision::Exact(n) => (Some(n), true),
@@ -320,10 +360,32 @@ fn estimate_scan_stats(read: &sail_plan_core::graph::ScanRead, row_width: u64) -
             None => None,
         },
     };
+    if num_rows.is_none()
+        && let Some(bytes) = total_byte_size
+    {
+        let width = max_u64(row_width, 1);
+        let derived = if bytes == 0 {
+            0
+        } else {
+            max_u64(bytes / width, 1)
+        };
+        num_rows = Some(derived);
+        is_exact = false;
+    }
     if !read.pushed_filters.is_empty() {
         is_exact = false;
-        num_rows = scale_opt_milli(num_rows, 200);
-        total_byte_size = scale_opt_milli(total_byte_size, 200);
+        let mut combined_sel: u128 = FIXED_SCALE;
+        let mut fi = 0usize;
+        while fi < read.pushed_filters.len() {
+            let f_sel =
+                estimate_predicate_selectivity_milli(graph, read.pushed_filters[fi].expression)
+                    as u128;
+            combined_sel = max_u128((combined_sel * f_sel) / FIXED_SCALE, 1);
+            fi += 1;
+        }
+        let sel = combined_sel as u64;
+        num_rows = scale_opt_milli(num_rows, sel);
+        total_byte_size = scale_opt_milli(total_byte_size, sel);
     }
     if let Some(limit) = read.limit {
         match num_rows {
@@ -345,6 +407,251 @@ fn estimate_scan_stats(read: &sail_plan_core::graph::ScanRead, row_width: u64) -
         total_byte_size,
         is_exact,
     }
+}
+
+/// Estimates the domain size (TDom) of an attribute and whether explicit distinct-count statistics
+/// exist by tracing column passthroughs down to a `Scan` node.
+pub(crate) fn lookup_column_domain(
+    graph: &PlanGraph,
+    start_rel: RelationId,
+    start_attr: sail_plan_core::graph::AttributeId,
+) -> (Option<u64>, bool) {
+    let mut current_rel = start_rel;
+    let mut current_attr = start_attr;
+    let mut steps = 0usize;
+    let limit = graph.relations().len();
+    while steps < limit {
+        steps += 1;
+        let Some(rel) = graph.relation(current_rel) else {
+            return (None, false);
+        };
+        match &rel.kind {
+            RelationKind::Scan(scan) => {
+                let Deferred::Ready(read) = &scan.read else {
+                    return (None, false);
+                };
+                let Deferred::Ready(schema) = &rel.schema else {
+                    return (None, false);
+                };
+                let Some(pos) = schema.find_position(current_attr) else {
+                    return (None, false);
+                };
+                let col_idx = match &read.projection {
+                    Some(proj) => {
+                        let p = pos as usize;
+                        if p < proj.len() {
+                            proj[p] as usize
+                        } else {
+                            return (None, false);
+                        }
+                    }
+                    None => pos as usize,
+                };
+                let Some(col_stats) = read.statistics.columns.get(col_idx) else {
+                    return (None, false);
+                };
+                match col_stats.distinct_count {
+                    StatisticPrecision::Exact(n) | StatisticPrecision::Estimate(n) if n > 0 => {
+                        return (Some(n), true);
+                    }
+                    _ => {}
+                }
+                if let (Some(min_v), Some(max_v)) = (&col_stats.min_value, &col_stats.max_value)
+                    && let Some(span) = discrete_value_span(graph, min_v, max_v)
+                {
+                    return (Some(span), false);
+                }
+                return (None, false);
+            }
+            RelationKind::Project(proj) => {
+                let Deferred::Ready(schema) = &rel.schema else {
+                    return (None, false);
+                };
+                let Some(pos) = schema.find_position(current_attr) else {
+                    return (None, false);
+                };
+                let Some(item) = proj.items.get(pos as usize) else {
+                    return (None, false);
+                };
+                let sail_plan_core::graph::SelectItem::Expression { expression, .. } = item else {
+                    return (None, false);
+                };
+                let Some(expr) = graph.expression(*expression) else {
+                    return (None, false);
+                };
+                let ExpressionKind::Column(ColumnReference::Resolved(inner_attr)) = expr.kind
+                else {
+                    return (None, false);
+                };
+                current_attr = inner_attr;
+                current_rel = proj.input;
+            }
+            RelationKind::Filter(f) => current_rel = f.input,
+            RelationKind::Sort(s) => current_rel = s.input,
+            RelationKind::Limit(l) => current_rel = l.input,
+            RelationKind::LocalLimit(l) => current_rel = l.input,
+            RelationKind::Repartition(r) => current_rel = r.input,
+            RelationKind::Cooperative(c) => current_rel = c.input,
+            RelationKind::Buffer(b) => current_rel = b.input,
+            RelationKind::SubqueryAlias(a) => current_rel = a.input,
+            RelationKind::SharedCteRef(cte) => {
+                let Deferred::Ready(ref_schema) = &rel.schema else {
+                    return (None, false);
+                };
+                let Some(pos) = ref_schema.find_position(current_attr) else {
+                    return (None, false);
+                };
+                let Some(body_schema) = graph.relation_schema(cte.body) else {
+                    return (None, false);
+                };
+                let Some(body_attr) = body_schema.attributes.get(pos as usize) else {
+                    return (None, false);
+                };
+                current_attr = body_attr.id;
+                current_rel = cte.body;
+            }
+            _ => return (None, false),
+        }
+    }
+    (None, false)
+}
+
+fn typed_value_as_i128(graph: &PlanGraph, tv: &sail_plan_core::graph::TypedValue) -> Option<i128> {
+    let val_id = tv.value?;
+    let val = graph.value(val_id)?;
+    match *val {
+        sail_plan_core::graph::Value::Int8(v) => Some(v as i128),
+        sail_plan_core::graph::Value::Int16(v) => Some(v as i128),
+        sail_plan_core::graph::Value::Int32(v) => Some(v as i128),
+        sail_plan_core::graph::Value::Int64(v) => Some(v as i128),
+        sail_plan_core::graph::Value::UInt8(v) => Some(v as i128),
+        sail_plan_core::graph::Value::UInt16(v) => Some(v as i128),
+        sail_plan_core::graph::Value::UInt32(v) => Some(v as i128),
+        sail_plan_core::graph::Value::UInt64(v) => Some(v as i128),
+        sail_plan_core::graph::Value::Date32(v) => Some(v as i128),
+        sail_plan_core::graph::Value::Boolean(v) => Some(i128::from(v)),
+        _ => None,
+    }
+}
+
+fn discrete_value_span(
+    graph: &PlanGraph,
+    min_v: &sail_plan_core::graph::TypedValue,
+    max_v: &sail_plan_core::graph::TypedValue,
+) -> Option<u64> {
+    let lo = typed_value_as_i128(graph, min_v)?;
+    let hi = typed_value_as_i128(graph, max_v)?;
+    if hi < lo {
+        return None;
+    }
+    let diff = (hi - lo) as u128;
+    let span = diff.saturating_add(1);
+    Some(min_u128(span, u64::MAX as u128) as u64)
+}
+
+fn extract_positive_int_literal(graph: &PlanGraph, expr_id: ExpressionId) -> Option<u64> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::Literal(tv) = &expr.kind else {
+        return None;
+    };
+    let v = typed_value_as_i128(graph, tv)?;
+    if v < 0 {
+        None
+    } else {
+        Some(min_u128(v as u128, u64::MAX as u128) as u64)
+    }
+}
+
+fn estimate_window_rank_filter_cap(
+    graph: &PlanGraph,
+    filter: &sail_plan_core::graph::Filter,
+) -> Option<u64> {
+    let child_rel = graph.relation(filter.input)?;
+    let RelationKind::Window(window) = &child_rel.kind else {
+        return None;
+    };
+    let Deferred::Ready(win_schema) = &child_rel.schema else {
+        return None;
+    };
+    let input_len = graph
+        .relation_schema(window.input)
+        .map_or(0, |s| s.attributes.len());
+    let pred = graph.expression(filter.predicate)?;
+    let ExpressionKind::Binary {
+        operator,
+        left,
+        right,
+    } = pred.kind
+    else {
+        return None;
+    };
+    let (col_expr, cap_k) = match operator {
+        BinaryOperator::LessThanOrEqual => (left, extract_positive_int_literal(graph, right)?),
+        BinaryOperator::LessThan => (
+            left,
+            extract_positive_int_literal(graph, right)?.saturating_sub(1),
+        ),
+        BinaryOperator::Equal => (left, extract_positive_int_literal(graph, right)?),
+        BinaryOperator::GreaterThanOrEqual => (right, extract_positive_int_literal(graph, left)?),
+        BinaryOperator::GreaterThan => (
+            right,
+            extract_positive_int_literal(graph, left)?.saturating_sub(1),
+        ),
+        _ => return None,
+    };
+    let col_node = graph.expression(col_expr)?;
+    let ExpressionKind::Column(ColumnReference::Resolved(rank_attr)) = col_node.kind else {
+        return None;
+    };
+    let pos = win_schema.find_position(rank_attr)? as usize;
+    if pos < input_len {
+        return None;
+    }
+    let item_idx = pos - input_len;
+    let item = window.items.get(item_idx)?;
+    let expr = graph.expression(item.expression)?;
+    let ExpressionKind::Window(win_expr) = &expr.kind else {
+        return None;
+    };
+    let prim = crate::logical::helpers::find_function_primitive_name(graph, win_expr.function)?;
+    if prim != "spark.win.row_number" {
+        return None;
+    }
+    let sail_plan_core::graph::WindowSpec::Inline {
+        partition_by,
+        cluster_by,
+        ..
+    } = &win_expr.spec
+    else {
+        return None;
+    };
+    if partition_by.is_empty() && cluster_by.is_empty() {
+        Some(cap_k)
+    } else {
+        None
+    }
+}
+
+fn estimate_aggregate_group_domain(
+    graph: &PlanGraph,
+    agg: &sail_plan_core::graph::Aggregate,
+) -> Option<u64> {
+    if agg.grouping.is_empty() || aggregate_has_grouping_sets(graph, agg) {
+        return None;
+    }
+    let mut product: u128 = 1;
+    let mut i = 0usize;
+    while i < agg.grouping.len() {
+        let g_expr = graph.expression(agg.grouping[i])?;
+        let ExpressionKind::Column(ColumnReference::Resolved(attr_id)) = g_expr.kind else {
+            return None;
+        };
+        let (dom_opt, _) = lookup_column_domain(graph, agg.input, attr_id);
+        let dom = dom_opt?;
+        product = product.saturating_mul(max_u64(dom, 1) as u128);
+        i += 1;
+    }
+    Some(min_u128(product, u64::MAX as u128) as u64)
 }
 
 fn estimate_filter_stats(child: EstimatedStats, sel: u64) -> EstimatedStats {
@@ -372,9 +679,10 @@ fn estimate_join_stats(
     kind: JoinKind,
     left_rows: Option<u64>,
     right_rows: Option<u64>,
+    has_filter: bool,
     row_width: u64,
 ) -> EstimatedStats {
-    let num_rows = match (left_rows, right_rows) {
+    let mut num_rows = match (left_rows, right_rows) {
         (Some(l), Some(r)) => Some(match kind {
             JoinKind::Cross => l.saturating_mul(r),
             JoinKind::Inner => {
@@ -392,6 +700,18 @@ fn estimate_join_stats(
         }),
         _ => None,
     };
+    if has_filter
+        && matches!(
+            kind,
+            JoinKind::Inner
+                | JoinKind::LeftSemi
+                | JoinKind::LeftAnti
+                | JoinKind::RightSemi
+                | JoinKind::RightAnti
+        )
+    {
+        num_rows = scale_opt_milli(num_rows, 250);
+    }
     stats_from_rows(num_rows, row_width, false)
 }
 
@@ -469,6 +789,7 @@ fn estimate_aggregate_stats(
     is_global: bool,
     limit: Option<u64>,
     child_rows: Option<u64>,
+    group_domain: Option<u64>,
     row_width: u64,
 ) -> EstimatedStats {
     if is_global {
@@ -478,11 +799,13 @@ fn estimate_aggregate_stats(
             is_exact: true,
         };
     }
-    let scaled = match child_rows {
-        Some(r) => Some(scale_milli(r, 500)),
-        None => None,
+    let estimated = match (child_rows, group_domain) {
+        (Some(r), Some(dom)) => Some(min_u64(r, dom)),
+        (None, Some(dom)) => Some(dom),
+        (Some(r), None) => Some(scale_milli(r, 500)),
+        (None, None) => None,
     };
-    let rows = apply_optional_limit(scaled, limit);
+    let rows = apply_optional_limit(estimated, limit);
     let total_byte_size = match rows {
         Some(r) => Some(r.saturating_mul(row_width)),
         None => None,
@@ -626,9 +949,9 @@ pub(crate) fn aggregate_has_grouping_sets(graph: &PlanGraph, agg: &Aggregate) ->
     false
 }
 
-/// Returns whether an `Aggregate` is sensitive to its input ordering.
+/// Returns whether an `Aggregate` is physically sensitive to its input ordering.
 pub(crate) fn is_order_sensitive_aggregate(graph: &PlanGraph, agg: &Aggregate) -> bool {
-    !is_aggregate_order_irrelevant(graph, agg)
+    !is_aggregate_order_irrelevant_physical(graph, agg)
 }
 
 /// Returns whether a `Project` contains any lambda expression or input file metadata expression.

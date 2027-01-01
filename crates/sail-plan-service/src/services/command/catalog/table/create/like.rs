@@ -447,9 +447,18 @@ impl ExecutionPlan for CreateTableLikeExec {
             }
             let is_external = definition.external
                 || has_path_or_location(definition.location.as_deref(), &definition.options);
-            let (resolved_loc, _reservation) = match definition.location.clone() {
-                Some(loc) => (loc, None),
-                None => resolve_default_table_location_with_reservation(
+            let (location, _reservation) = if definition.location.is_some()
+                || (format.eq_ignore_ascii_case("iceberg")
+                    && manager
+                        .has_lakehouse_capability(
+                            &table,
+                            sail_catalog::lakehouse::LakehouseCapability::IcebergRestCommit,
+                        )
+                        .map_err(|e| plan_datafusion_err!("{e}"))?)
+            {
+                (definition.location.clone(), None)
+            } else {
+                let (loc, reservation) = resolve_default_table_location_with_reservation(
                     &session_ctx,
                     manager.as_ref(),
                     &config,
@@ -457,9 +466,9 @@ impl ExecutionPlan for CreateTableLikeExec {
                     true,
                 )
                 .await
-                .map_err(|e| plan_datafusion_err!("{e}"))?,
+                .map_err(|e| plan_datafusion_err!("{e}"))?;
+                (Some(loc), reservation)
             };
-            let location = Some(resolved_loc);
 
             properties.extend(
                 definition

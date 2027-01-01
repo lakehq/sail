@@ -1669,72 +1669,2074 @@ def logical.helpers.is_order_irrelevant_aggregate_primitive
         then ok true
         else logical.helpers.is_order_irrelevant_agg_misc «name»
 
-/-- [sail_plan_optimizer::logical::helpers::is_order_irrelevant_agg_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 510:0-515:1 -/
-def logical.helpers.is_order_irrelevant_agg_expr
+/-- [sail_plan_optimizer::logical::helpers::is_float_order_sensitive_agg_basic]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 510:0-526:1 -/
+def logical.helpers.is_float_order_sensitive_agg_basic
+  («name» : Str) : RustM Bool := do
+  let b ← core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "sum")
+  if b
+  then ok true
+  else
+    let b1 ←
+      core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "spark.agg.sum")
+    if b1
+    then ok true
+    else
+      let b2 ←
+        core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "try_sum")
+      if b2
+      then ok true
+      else
+        let b3 ←
+          core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+            "spark.agg.try_sum")
+        if b3
+        then ok true
+        else
+          let b4 ←
+            core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "avg")
+          if b4
+          then ok true
+          else
+            let b5 ←
+              core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                "spark.agg.avg")
+            if b5
+            then ok true
+            else
+              let b6 ←
+                core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "mean")
+              if b6
+              then ok true
+              else
+                let b7 ←
+                  core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                    "spark.agg.mean")
+                if b7
+                then ok true
+                else
+                  let b8 ←
+                    core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                      "try_avg")
+                  if b8
+                  then ok true
+                  else
+                    let b9 ←
+                      core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                        "spark.agg.try_avg")
+                    if b9
+                    then ok true
+                    else
+                      let b10 ←
+                        core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                          "product")
+                      if b10
+                      then ok true
+                      else
+                        let b11 ←
+                          core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                            "spark.agg.product")
+                        if b11
+                        then ok true
+                        else ok false
+
+/-- [sail_plan_optimizer::logical::helpers::is_float_order_sensitive_agg_stats]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 528:0-546:1 -/
+def logical.helpers.is_float_order_sensitive_agg_stats
+  («name» : Str) : RustM Bool := do
+  let b ← core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "var_pop")
+  if b
+  then ok true
+  else
+    let b1 ←
+      core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+        "spark.agg.var_pop")
+    if b1
+    then ok true
+    else
+      let b2 ←
+        core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "var_samp")
+      if b2
+      then ok true
+      else
+        let b3 ←
+          core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+            "spark.agg.var_samp")
+        if b3
+        then ok true
+        else
+          let b4 ←
+            core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "variance")
+          if b4
+          then ok true
+          else
+            let b5 ←
+              core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                "spark.agg.variance")
+            if b5
+            then ok true
+            else
+              let b6 ←
+                core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                  "stddev_pop")
+              if b6
+              then ok true
+              else
+                let b7 ←
+                  core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                    "spark.agg.stddev_pop")
+                if b7
+                then ok true
+                else
+                  let b8 ←
+                    core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                      "stddev_samp")
+                  if b8
+                  then ok true
+                  else
+                    let b9 ←
+                      core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                        "spark.agg.stddev_samp")
+                    if b9
+                    then ok true
+                    else
+                      let b10 ←
+                        core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                          "stddev")
+                      if b10
+                      then ok true
+                      else
+                        let b11 ←
+                          core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                            "spark.agg.stddev")
+                        if b11
+                        then ok true
+                        else
+                          let b12 ←
+                            core.Str.Insts.CoreCmpPartialEqStr.eq «name»
+                              (toStr "std")
+                          if b12
+                          then ok true
+                          else
+                            let b13 ←
+                              core.Str.Insts.CoreCmpPartialEqStr.eq «name»
+                                (toStr "spark.agg.std")
+                            if b13
+                            then ok true
+                            else ok false
+
+/-- [sail_plan_optimizer::logical::helpers::is_float_order_sensitive_agg_cov]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 548:0-562:1 -/
+def logical.helpers.is_float_order_sensitive_agg_cov
+  («name» : Str) : RustM Bool := do
+  let b ← core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "covar_pop")
+  if b
+  then ok true
+  else
+    let b1 ←
+      core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+        "spark.agg.covar_pop")
+    if b1
+    then ok true
+    else
+      let b2 ←
+        core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "covar_samp")
+      if b2
+      then ok true
+      else
+        let b3 ←
+          core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+            "spark.agg.covar_samp")
+        if b3
+        then ok true
+        else
+          let b4 ←
+            core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "corr")
+          if b4
+          then ok true
+          else
+            let b5 ←
+              core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                "spark.agg.corr")
+            if b5
+            then ok true
+            else
+              let b6 ←
+                core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                  "skewness")
+              if b6
+              then ok true
+              else
+                let b7 ←
+                  core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                    "spark.agg.skewness")
+                if b7
+                then ok true
+                else
+                  let b8 ←
+                    core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                      "kurtosis")
+                  if b8
+                  then ok true
+                  else
+                    let b9 ←
+                      core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                        "spark.agg.kurtosis")
+                    if b9
+                    then ok true
+                    else ok false
+
+/-- [sail_plan_optimizer::logical::helpers::is_float_order_sensitive_agg_name]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 564:0-572:1 -/
+def logical.helpers.is_float_order_sensitive_agg_name
+  («name» : Str) : RustM Bool := do
+  let b ← logical.helpers.is_float_order_sensitive_agg_basic «name»
+  if b
+  then ok true
+  else
+    let b1 ← logical.helpers.is_float_order_sensitive_agg_stats «name»
+    if b1
+    then ok true
+    else logical.helpers.is_float_order_sensitive_agg_cov «name»
+
+/-- [sail_plan_optimizer::logical::helpers::is_cast_from_integer]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 574:0-597:1 -/
+def logical.helpers.is_cast_from_integer
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
   RustM Bool
   := do
-  let o ← logical.helpers.find_function_primitive_name graph1 expr_id
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 expr_id
   match o with
   | core.option.Option.None => ok false
-  | core.option.Option.Some «name» =>
-    logical.helpers.is_order_irrelevant_aggregate_primitive «name»
+  | core.option.Option.Some expr =>
+    match expr.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Cast cast =>
+      let o1 ←
+        sail_plan_core.graph.access.PlanGraph.expression_field graph1
+          cast.expression
+      match o1 with
+      | core.option.Option.None => ok false
+      | core.option.Option.Some inner_field =>
+        let o2 ←
+          sail_plan_core.graph.access.PlanGraph.data_type graph1
+            inner_field.data_type
+        match o2 with
+        | core.option.Option.None => ok false
+        | core.option.Option.Some dt =>
+          match dt with
+          | sail_plan_core.graph.data_type.DataType.Null => ok false
+          | sail_plan_core.graph.data_type.DataType.Boolean => ok false
+          | sail_plan_core.graph.data_type.DataType.Int8 => ok true
+          | sail_plan_core.graph.data_type.DataType.Int16 => ok true
+          | sail_plan_core.graph.data_type.DataType.Int32 => ok true
+          | sail_plan_core.graph.data_type.DataType.Int64 => ok true
+          | sail_plan_core.graph.data_type.DataType.UInt8 => ok true
+          | sail_plan_core.graph.data_type.DataType.UInt16 => ok true
+          | sail_plan_core.graph.data_type.DataType.UInt32 => ok true
+          | sail_plan_core.graph.data_type.DataType.UInt64 => ok true
+          | sail_plan_core.graph.data_type.DataType.Float16 => ok false
+          | sail_plan_core.graph.data_type.DataType.Float32 => ok false
+          | sail_plan_core.graph.data_type.DataType.Float64 => ok false
+          | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
+          | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
+          | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
+          | sail_plan_core.graph.data_type.DataType.Binary => ok false
+          | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
+          | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
+          | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+            ok false
+          | sail_plan_core.graph.data_type.DataType.Date32 => ok false
+          | sail_plan_core.graph.data_type.DataType.Date64 => ok false
+          | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
+          | sail_plan_core.graph.data_type.DataType.List _ => ok false
+          | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
+          | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+            ok false
+          | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.RunEndEncoded _ _ =>
+            ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
-/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 521:4-526:5 -/
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
 @[rust_loop_body]
-def logical.helpers.is_aggregate_order_irrelevant_loop.body
+def logical.helpers.call_args_have_volatile_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (agg : sail_plan_core.graph.relation.aggregate.Aggregate) (ok1 : Bool)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
   (i : Std.Usize) :
   RustM (ControlFlow (Bool × Std.Usize) Bool)
   := do
-  if ok1
-  then
-    let i1 ← alloc.vec.Vec.len agg.aggregates
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
     if i < i1
     then
       let ei ←
         alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
           (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-          sail_plan_core.graph.id.ExpressionId) agg.aggregates i
-      let b ← logical.helpers.is_order_irrelevant_agg_expr graph1 ei
-      let ok2 ← if b
-                  then ok ok1
-                  else ok false
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
       let i2 ← i + 1#usize
-      ok (cont (ok2, i2))
-    else ok (done ok1)
-  else ok (done ok1)
+      ok (cont (found1, i2))
+    else ok (done found)
 
-/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 521:4-526:5 -/
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
 @[rust_loop]
-def logical.helpers.is_aggregate_order_irrelevant_loop
+def logical.helpers.call_args_have_volatile_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (agg : sail_plan_core.graph.relation.aggregate.Aggregate) (ok1 : Bool)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
   (i : Std.Usize) :
   RustM Bool
   := do
   loop
-    (fun (ok2, i1) => logical.helpers.is_aggregate_order_irrelevant_loop.body
-      graph1 agg ok2 i1)
-    (ok1, i)
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop0.body
+      graph1 arg_ids found1 i1)
+    (found, i)
 
-/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 518:0-528:1 -/
-@[reducible]
-def logical.helpers.is_aggregate_order_irrelevant
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (agg : sail_plan_core.graph.relation.aggregate.Aggregate) :
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop1
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
   RustM Bool
   := do
-  logical.helpers.is_aggregate_order_irrelevant_loop graph1 agg true 0#usize
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop1.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 2:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop2.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 2:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop2
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop2.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 3:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop3.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 3:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop3
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop3.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 4:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop4.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 4:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop4
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop4.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 5:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop5.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 5:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop5
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop5.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 6:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop6.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 6:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop6
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop6.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 7:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop7.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 7:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop7
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop7.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 8:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop8.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 8:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop8
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop8.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 9:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop9.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 9:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop9
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop9.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 10:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop10.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 10:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop10
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop10.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 11:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop11.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 11:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop11
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop11.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 12:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop12.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 12:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop12
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop12.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 13:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 605:8-608:9 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop13.body
+  (call : sail_plan_core.graph.expression.FunctionCall)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (a : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
+    Std.Usize) (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+  := do
+  let i ← alloc.vec.Vec.len call.arguments
+  if a < i
+  then
+    let ca ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.expression.CallArgument) call.arguments a
+    let arg_ids1 ← alloc.vec.Vec.push arg_ids ca.expression
+    let a1 ← a + 1#usize
+    ok (cont (arg_ids1, a1))
+  else ok (done arg_ids)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 13:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 605:8-608:9 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop13
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (call : sail_plan_core.graph.expression.FunctionCall) (a : Std.Usize) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  := do
+  loop
+    (fun (arg_ids1, a1) => logical.helpers.call_args_have_volatile_loop13.body
+      call arg_ids1 a1)
+    (arg_ids, a)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 14:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop14.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 14:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop14
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop14.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 15:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop15.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 15:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop15
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop15.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 16:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop16.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 16:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop16
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop16.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 17:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop17.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 17:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop17
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop17.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 18:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop18.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 18:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop18
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop18.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 19:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop19.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 19:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop19
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop19.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 20:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop20.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 20:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop20
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop20.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 21:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop21.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 21:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop21
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop21.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 22:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop22.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 22:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop22
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop22.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 23:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop23.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 23:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop23
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop23.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 24:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop24.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 24:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop24
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop24.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 25:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop25.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 25:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop25
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop25.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 26:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop26.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 26:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop26
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop26.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 27:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop27.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 27:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop27
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop27.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 28:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop28.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 28:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop28
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop28.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 29:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop29.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 29:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop29
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop29.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 30:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop30.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 30:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop30
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop30.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 31:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop31.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 31:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop31
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop31.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 32:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop32.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 32:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop32
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop32.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 33:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop33.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 33:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop33
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop33.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop body 34:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop_body]
+def logical.helpers.call_args_have_volatile_loop34.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 ← alloc.vec.Vec.len arg_ids
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) arg_ids i
+      let b ← logical.helpers.expr_is_volatile graph1 ei
+      let found1 ← if b
+                     then ok true
+                     else ok found
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]: loop 34:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 612:4-617:5 -/
+@[rust_loop]
+def logical.helpers.call_args_have_volatile_loop34
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (found : Bool)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (found1, i1) => logical.helpers.call_args_have_volatile_loop34.body
+      graph1 arg_ids found1 i1)
+    (found, i)
+
+/-- [sail_plan_optimizer::logical::helpers::call_args_have_volatile]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 599:0-619:1 -/
+def logical.helpers.call_args_have_volatile
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  let arg_ids ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 expr_id
+  match o with
+  | core.option.Option.None =>
+    logical.helpers.call_args_have_volatile_loop0 graph1 arg_ids false 0#usize
+  | core.option.Option.Some expr =>
+    match expr.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+      logical.helpers.call_args_have_volatile_loop1 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+      logical.helpers.call_args_have_volatile_loop2 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      logical.helpers.call_args_have_volatile_loop3 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+      logical.helpers.call_args_have_volatile_loop4 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+      logical.helpers.call_args_have_volatile_loop5 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+      logical.helpers.call_args_have_volatile_loop6 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+      logical.helpers.call_args_have_volatile_loop7 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+      logical.helpers.call_args_have_volatile_loop8 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+      logical.helpers.call_args_have_volatile_loop9 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      logical.helpers.call_args_have_volatile_loop10 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      logical.helpers.call_args_have_volatile_loop11 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+      logical.helpers.call_args_have_volatile_loop12 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
+      let arg_ids1 ←
+        logical.helpers.call_args_have_volatile_loop13 arg_ids call 0#usize
+      logical.helpers.call_args_have_volatile_loop14 graph1 arg_ids1 false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+      logical.helpers.call_args_have_volatile_loop15 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+      logical.helpers.call_args_have_volatile_loop16 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      logical.helpers.call_args_have_volatile_loop17 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+      logical.helpers.call_args_have_volatile_loop18 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      logical.helpers.call_args_have_volatile_loop19 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+      logical.helpers.call_args_have_volatile_loop20 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      logical.helpers.call_args_have_volatile_loop21 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+      logical.helpers.call_args_have_volatile_loop22 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      logical.helpers.call_args_have_volatile_loop23 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      logical.helpers.call_args_have_volatile_loop24 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+      logical.helpers.call_args_have_volatile_loop25 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+      logical.helpers.call_args_have_volatile_loop26 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+      logical.helpers.call_args_have_volatile_loop27 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      logical.helpers.call_args_have_volatile_loop28 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      logical.helpers.call_args_have_volatile_loop29 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+      logical.helpers.call_args_have_volatile_loop30 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      logical.helpers.call_args_have_volatile_loop31 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      logical.helpers.call_args_have_volatile_loop32 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      logical.helpers.call_args_have_volatile_loop33 graph1 arg_ids false
+        0#usize
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+      logical.helpers.call_args_have_volatile_loop34 graph1 arg_ids false
+        0#usize
+
+/-- [sail_plan_optimizer::logical::helpers::call_has_order_by_or_volatile_filter]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 621:0-633:1 -/
+def logical.helpers.call_has_order_by_or_volatile_filter
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.option.Option Bool)
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 expr_id
+  let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
+      let b ← alloc.vec.Vec.is_empty call.order_by
+      if b
+      then
+        match call.filter with
+        | core.option.Option.None => ok (core.option.Option.Some false)
+        | core.option.Option.Some filter =>
+          let b1 ← logical.helpers.expr_is_volatile graph1 filter
+          ok (core.option.Option.Some b1)
+      else ok (core.option.Option.Some true)
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+      ok core.option.Option.None
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+      Bool residual
+
+/-- [sail_plan_optimizer::logical::helpers::call_first_arg]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 635:0-642:1 -/
+def logical.helpers.call_first_arg
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 expr_id
+  let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
+      let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref call.arguments
+      let o1 ← core.slice.Slice.first s
+      let cf1 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.option.Option.Some val1.expression)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+          sail_plan_core.graph.id.ExpressionId residual
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+      ok core.option.Option.None
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+      sail_plan_core.graph.id.ExpressionId residual
 
 /-- [sail_plan_optimizer::logical::helpers::data_type_contains_float]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 551:16-553:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 731:16-733:17 -/
 @[rust_loop_body]
 def logical.helpers.data_type_contains_float_loop0_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -1753,7 +3755,7 @@ def logical.helpers.data_type_contains_float_loop0_loop0.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_optimizer::logical::helpers::data_type_contains_float]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 551:16-553:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 731:16-733:17 -/
 @[rust_loop]
 def logical.helpers.data_type_contains_float_loop0_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -1766,7 +3768,7 @@ def logical.helpers.data_type_contains_float_loop0_loop0
     (iter, stack)
 
 /-- [sail_plan_optimizer::logical::helpers::data_type_contains_float]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 560:16-562:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 740:16-742:17 -/
 @[rust_loop_body]
 def logical.helpers.data_type_contains_float_loop0_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.UnionField)
@@ -1785,7 +3787,7 @@ def logical.helpers.data_type_contains_float_loop0_loop1.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_optimizer::logical::helpers::data_type_contains_float]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 560:16-562:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 740:16-742:17 -/
 @[rust_loop]
 def logical.helpers.data_type_contains_float_loop0_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.UnionField)
@@ -1798,7 +3800,7 @@ def logical.helpers.data_type_contains_float_loop0_loop1
     (iter, stack)
 
 /-- [sail_plan_optimizer::logical::helpers::data_type_contains_float]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 534:4-576:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 714:4-756:1 -/
 @[rust_loop_body]
 def logical.helpers.data_type_contains_float_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1960,7 +3962,7 @@ def logical.helpers.data_type_contains_float_loop0.body
             ok (cont (stack3, visited1))
 
 /-- [sail_plan_optimizer::logical::helpers::data_type_contains_float]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 534:4-576:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 714:4-756:1 -/
 @[rust_loop]
 def logical.helpers.data_type_contains_float_loop0
   (stack : alloc.vec.Vec sail_plan_core.graph.id.DataTypeId)
@@ -1974,7 +3976,7 @@ def logical.helpers.data_type_contains_float_loop0
     (stack, visited)
 
 /-- [sail_plan_optimizer::logical::helpers::data_type_contains_float]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 531:0-576:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 711:0-756:1 -/
 def logical.helpers.data_type_contains_float
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt_id : sail_plan_core.graph.id.DataTypeId) :
@@ -1990,8 +3992,209 @@ def logical.helpers.data_type_contains_float
     alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.helpers.data_type_contains_float_loop0 ret graph1 visited
 
+/-- [sail_plan_optimizer::logical::helpers::is_order_irrelevant_agg_expr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 644:0-674:1 -/
+def logical.helpers.is_order_irrelevant_agg_expr
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId) (check_float_order : Bool) :
+  RustM Bool
+  := do
+  let o ← logical.helpers.find_function_primitive_name graph1 expr_id
+  match o with
+  | core.option.Option.None => ok false
+  | core.option.Option.Some «name» =>
+    let b ← logical.helpers.is_order_irrelevant_aggregate_primitive «name»
+    if b
+    then
+      let o1 ←
+        logical.helpers.call_has_order_by_or_volatile_filter graph1 expr_id
+      match o1 with
+      | core.option.Option.None => ok false
+      | core.option.Option.Some b1 =>
+        if b1
+        then ok false
+        else
+          let b2 ← logical.helpers.call_args_have_volatile graph1 expr_id
+          if b2
+          then ok false
+          else
+            if check_float_order
+            then
+              let b3 ←
+                logical.helpers.is_float_order_sensitive_agg_name «name»
+              if b3
+              then
+                let o2 ← logical.helpers.call_first_arg graph1 expr_id
+                match o2 with
+                | core.option.Option.None => ok true
+                | core.option.Option.Some arg_id =>
+                  let o3 ←
+                    sail_plan_core.graph.access.PlanGraph.expression_field
+                      graph1 arg_id
+                  match o3 with
+                  | core.option.Option.None => ok true
+                  | core.option.Option.Some field =>
+                    let b4 ←
+                      logical.helpers.data_type_contains_float graph1
+                        field.data_type
+                    if b4
+                    then
+                      let b5 ←
+                        core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                          "avg")
+                      let is_avg ←
+                        if b5
+                        then ok true
+                        else
+                          do
+                          let b6 ←
+                            core.Str.Insts.CoreCmpPartialEqStr.eq «name»
+                              (toStr "spark.agg.avg")
+                          if b6
+                          then ok true
+                          else
+                            let b7 ←
+                              core.Str.Insts.CoreCmpPartialEqStr.eq «name»
+                                (toStr "mean")
+                            if b7
+                            then ok true
+                            else
+                              let b8 ←
+                                core.Str.Insts.CoreCmpPartialEqStr.eq «name»
+                                  (toStr "spark.agg.mean")
+                              if b8
+                              then ok true
+                              else ok false
+                      if is_avg
+                      then
+                        let b6 ←
+                          logical.helpers.is_cast_from_integer graph1 arg_id
+                        if b6
+                        then ok true
+                        else ok false
+                      else ok false
+                    else ok true
+              else ok true
+            else ok true
+    else ok false
+
+/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant_with]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 690:4-695:5 -/
+@[rust_loop_body]
+def logical.helpers.is_aggregate_order_irrelevant_with_loop0_loop0.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (check_float_order : Bool) (ok1 : Bool) (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if ok1
+  then
+    let i1 ← alloc.vec.Vec.len v
+    if i < i1
+    then
+      let ei ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.ExpressionId) v i
+      let b ←
+        logical.helpers.is_order_irrelevant_agg_expr graph1 ei
+          check_float_order
+      let ok2 ← if b
+                  then ok ok1
+                  else ok false
+      let i2 ← i + 1#usize
+      ok (cont (ok2, i2))
+    else ok (done ok1)
+  else ok (done ok1)
+
+/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant_with]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 690:4-695:5 -/
+@[rust_loop]
+def logical.helpers.is_aggregate_order_irrelevant_with_loop0_loop0
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (check_float_order : Bool) (ok1 : Bool) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (ok2, i1) =>
+      logical.helpers.is_aggregate_order_irrelevant_with_loop0_loop0.body
+      graph1 v check_float_order ok2 i1)
+    (ok1, i)
+
+/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant_with]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 682:4-697:1 -/
+@[rust_loop_body]
+def logical.helpers.is_aggregate_order_irrelevant_with_loop0.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
+  (check_float_order : Bool) (g : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i ← alloc.vec.Vec.len agg.grouping
+  if g < i
+  then
+    let ei ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.ExpressionId) agg.grouping g
+    let b ← logical.helpers.expr_is_volatile graph1 ei
+    if b
+    then ok (done false)
+    else let g1 ← g + 1#usize
+         ok (cont g1)
+  else
+    let ok1 ←
+      logical.helpers.is_aggregate_order_irrelevant_with_loop0_loop0 graph1
+        agg.aggregates check_float_order true 0#usize
+    ok (done ok1)
+
+/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant_with]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 682:4-697:1 -/
+@[rust_loop]
+def logical.helpers.is_aggregate_order_irrelevant_with_loop0
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
+  (check_float_order : Bool) (g : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun g1 => logical.helpers.is_aggregate_order_irrelevant_with_loop0.body
+      graph1 agg check_float_order g1)
+    g
+
+/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant_with]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 676:0-697:1 -/
+@[reducible]
+def logical.helpers.is_aggregate_order_irrelevant_with
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
+  (check_float_order : Bool) :
+  RustM Bool
+  := do
+  logical.helpers.is_aggregate_order_irrelevant_with_loop0 graph1 agg
+    check_float_order 0#usize
+
+/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 700:0-702:1 -/
+def logical.helpers.is_aggregate_order_irrelevant
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (agg : sail_plan_core.graph.relation.aggregate.Aggregate) :
+  RustM Bool
+  := do
+  logical.helpers.is_aggregate_order_irrelevant_with graph1 agg true
+
+/-- [sail_plan_optimizer::logical::helpers::is_aggregate_order_irrelevant_physical]:
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 706:0-708:1 -/
+def logical.helpers.is_aggregate_order_irrelevant_physical
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (agg : sail_plan_core.graph.relation.aggregate.Aggregate) :
+  RustM Bool
+  := do
+  logical.helpers.is_aggregate_order_irrelevant_with graph1 agg false
+
 /-- [sail_plan_optimizer::logical::helpers::all_attrs_in_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 581:4-588:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 761:4-768:1 -/
 @[rust_loop_body]
 def logical.helpers.all_attrs_in_schema_loop.body
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -2012,7 +4215,7 @@ def logical.helpers.all_attrs_in_schema_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::helpers::all_attrs_in_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 581:4-588:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 761:4-768:1 -/
 @[rust_loop]
 def logical.helpers.all_attrs_in_schema_loop
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -2024,7 +4227,7 @@ def logical.helpers.all_attrs_in_schema_loop
     i
 
 /-- [sail_plan_optimizer::logical::helpers::all_attrs_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 579:0-588:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 759:0-768:1 -/
 @[reducible]
 def logical.helpers.all_attrs_in_schema
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -2034,7 +4237,7 @@ def logical.helpers.all_attrs_in_schema
   logical.helpers.all_attrs_in_schema_loop attrs schema 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::any_attr_in_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 593:4-600:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 773:4-780:1 -/
 @[rust_loop_body]
 def logical.helpers.any_attr_in_schema_loop.body
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -2055,7 +4258,7 @@ def logical.helpers.any_attr_in_schema_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::helpers::any_attr_in_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 593:4-600:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 773:4-780:1 -/
 @[rust_loop]
 def logical.helpers.any_attr_in_schema_loop
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -2067,7 +4270,7 @@ def logical.helpers.any_attr_in_schema_loop
     i
 
 /-- [sail_plan_optimizer::logical::helpers::any_attr_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 591:0-600:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 771:0-780:1 -/
 @[reducible]
 def logical.helpers.any_attr_in_schema
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -2077,7 +4280,7 @@ def logical.helpers.any_attr_in_schema
   logical.helpers.any_attr_in_schema_loop attrs schema 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::AttributeSubstitutionRewriter<'_0>}::rewrite]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 629:16-635:17
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 809:16-815:17
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -2102,7 +4305,7 @@ def
   else ok (done replaced)
 
 /-- [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::AttributeSubstitutionRewriter<'_0>}::rewrite]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 629:16-635:17
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 809:16-815:17
     Visibility: public -/
 @[rust_loop]
 def
@@ -2120,7 +4323,7 @@ def
     i
 
 /-- [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::AttributeSubstitutionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 617:4-645:5
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 797:4-825:5
     Visibility: public -/
 def
   logical.helpers.AttributeSubstitutionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -2290,7 +4493,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::AttributeSubstitutionRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 616:0-646:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 796:0-826:1 -/
 @[reducible]
 def
   logical.helpers.AttributeSubstitutionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -2301,7 +4504,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::helpers::substitute_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 603:0-610:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 783:0-790:1 -/
 def logical.helpers.substitute_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -2317,7 +4520,7 @@ def logical.helpers.substitute_attributes
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::AttributeExprSubstitutionRewriter<'_0>}::rewrite]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 674:16-680:17
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 854:16-860:17
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -2351,7 +4554,7 @@ def
   else ok (done found)
 
 /-- [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::AttributeExprSubstitutionRewriter<'_0>}::rewrite]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 674:16-680:17
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 854:16-860:17
     Visibility: public -/
 @[rust_loop]
 def
@@ -2370,7 +4573,7 @@ def
     (found, i)
 
 /-- [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::AttributeExprSubstitutionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 663:4-688:5
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 843:4-868:5
     Visibility: public -/
 def
   logical.helpers.AttributeExprSubstitutionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -2536,7 +4739,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::AttributeExprSubstitutionRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 662:0-689:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 842:0-869:1 -/
 @[reducible]
 def
   logical.helpers.AttributeExprSubstitutionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -2547,7 +4750,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::helpers::substitute_attribute_expressions]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 649:0-656:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 829:0-836:1 -/
 def logical.helpers.substitute_attribute_expressions
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -2563,7 +4766,7 @@ def logical.helpers.substitute_attribute_expressions
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::helpers::subtree_has_side_effects]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 695:4-712:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 875:4-892:1 -/
 @[rust_loop_body]
 def logical.helpers.subtree_has_side_effects_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2851,7 +5054,7 @@ def logical.helpers.subtree_has_side_effects_loop.body
             ok (cont (stack2, visited1))
 
 /-- [sail_plan_optimizer::logical::helpers::subtree_has_side_effects]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 695:4-712:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 875:4-892:1 -/
 @[rust_loop]
 def logical.helpers.subtree_has_side_effects_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -2865,7 +5068,7 @@ def logical.helpers.subtree_has_side_effects_loop
     (stack, visited)
 
 /-- [sail_plan_optimizer::logical::helpers::subtree_has_side_effects]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 692:0-712:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 872:0-892:1 -/
 def logical.helpers.subtree_has_side_effects
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId) :
@@ -2882,7 +5085,7 @@ def logical.helpers.subtree_has_side_effects
   logical.helpers.subtree_has_side_effects_loop ret graph1 visited
 
 /-- [sail_plan_optimizer::logical::helpers::append_schema_nullability]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 722:4-725:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 902:4-905:5 -/
 @[rust_loop_body]
 def logical.helpers.append_schema_nullability_loop.body
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2905,7 +5108,7 @@ def logical.helpers.append_schema_nullability_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::helpers::append_schema_nullability]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 722:4-725:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 902:4-905:5 -/
 @[rust_loop]
 def logical.helpers.append_schema_nullability_loop
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2919,7 +5122,7 @@ def logical.helpers.append_schema_nullability_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::helpers::append_schema_nullability]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 720:0-726:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 900:0-906:1 -/
 @[reducible]
 def logical.helpers.append_schema_nullability
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2929,7 +5132,7 @@ def logical.helpers.append_schema_nullability
   logical.helpers.append_schema_nullability_loop schema out 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::{sail_plan_optimizer::logical::helpers::ColumnNullabilityAligner}::find_nullable]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 750:8-757:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 930:8-937:5 -/
 @[rust_loop_body]
 def logical.helpers.ColumnNullabilityAligner.find_nullable_loop.body
   (self : logical.helpers.ColumnNullabilityAligner)
@@ -2953,7 +5156,7 @@ def logical.helpers.ColumnNullabilityAligner.find_nullable_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::helpers::{sail_plan_optimizer::logical::helpers::ColumnNullabilityAligner}::find_nullable]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 750:8-757:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 930:8-937:5 -/
 @[rust_loop]
 def logical.helpers.ColumnNullabilityAligner.find_nullable_loop
   (self : logical.helpers.ColumnNullabilityAligner)
@@ -2966,7 +5169,7 @@ def logical.helpers.ColumnNullabilityAligner.find_nullable_loop
     i
 
 /-- [sail_plan_optimizer::logical::helpers::{sail_plan_optimizer::logical::helpers::ColumnNullabilityAligner}::find_nullable]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 748:4-757:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 928:4-937:5 -/
 @[reducible]
 def logical.helpers.ColumnNullabilityAligner.find_nullable
   (self : logical.helpers.ColumnNullabilityAligner)
@@ -2977,7 +5180,7 @@ def logical.helpers.ColumnNullabilityAligner.find_nullable
     0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::ColumnNullabilityAligner}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 761:4-812:5
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 941:4-992:5
     Visibility: public -/
 def
   logical.helpers.ColumnNullabilityAligner.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -3214,7 +5417,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::helpers::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::helpers::ColumnNullabilityAligner}]
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 760:0-813:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 940:0-993:1 -/
 @[reducible]
 def
   logical.helpers.ColumnNullabilityAligner.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -3225,7 +5428,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::helpers::align_expression_column_nullability]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 728:0-741:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 908:0-921:1 -/
 def logical.helpers.align_expression_column_nullability
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -3252,7 +5455,7 @@ def logical.helpers.align_expression_column_nullability
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::helpers::find_attr_nullable_in_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 817:4-824:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 997:4-1004:1 -/
 @[rust_loop_body]
 def logical.helpers.find_attr_nullable_in_schema_loop.body
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -3276,7 +5479,7 @@ def logical.helpers.find_attr_nullable_in_schema_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::helpers::find_attr_nullable_in_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 817:4-824:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 997:4-1004:1 -/
 @[rust_loop]
 def logical.helpers.find_attr_nullable_in_schema_loop
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -3289,7 +5492,7 @@ def logical.helpers.find_attr_nullable_in_schema_loop
     i
 
 /-- [sail_plan_optimizer::logical::helpers::find_attr_nullable_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 815:0-824:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 995:0-1004:1 -/
 @[reducible]
 def logical.helpers.find_attr_nullable_in_schema
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -3299,7 +5502,7 @@ def logical.helpers.find_attr_nullable_in_schema
   logical.helpers.find_attr_nullable_in_schema_loop schema id 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::all_join_attrs_match_children]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 832:4-845:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1012:4-1025:1 -/
 @[rust_loop_body]
 def logical.helpers.all_join_attrs_match_children_loop.body
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -3330,7 +5533,7 @@ def logical.helpers.all_join_attrs_match_children_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::helpers::all_join_attrs_match_children]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 832:4-845:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1012:4-1025:1 -/
 @[rust_loop]
 def logical.helpers.all_join_attrs_match_children_loop
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -3345,7 +5548,7 @@ def logical.helpers.all_join_attrs_match_children_loop
     i
 
 /-- [sail_plan_optimizer::logical::helpers::all_join_attrs_match_children]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 826:0-845:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1006:0-1025:1 -/
 @[reducible]
 def logical.helpers.all_join_attrs_match_children
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -3357,7 +5560,7 @@ def logical.helpers.all_join_attrs_match_children
     right_schema 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::join_schema_matches_children]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 849:0-864:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1029:0-1044:1 -/
 def logical.helpers.join_schema_matches_children
   (graph1 : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.relation.Relation)
@@ -3382,7 +5585,7 @@ def logical.helpers.join_schema_matches_children
           right_schema
 
 /-- [sail_plan_optimizer::logical::helpers::find_u32_position]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 906:4-913:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1088:4-1095:1 -/
 @[rust_loop_body]
 def logical.helpers.find_u32_position_loop.body
   (slice : Slice Std.U32) (needle : Std.U32) (i : Std.Usize) :
@@ -3399,7 +5602,7 @@ def logical.helpers.find_u32_position_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::helpers::find_u32_position]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 906:4-913:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1088:4-1095:1 -/
 @[rust_loop]
 def logical.helpers.find_u32_position_loop
   (slice : Slice Std.U32) (needle : Std.U32) (i : Std.Usize) :
@@ -3410,7 +5613,7 @@ def logical.helpers.find_u32_position_loop
     i
 
 /-- [sail_plan_optimizer::logical::helpers::find_u32_position]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 904:0-913:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1086:0-1095:1 -/
 @[reducible]
 def logical.helpers.find_u32_position
   (slice : Slice Std.U32) (needle : Std.U32) :
@@ -3419,7 +5622,7 @@ def logical.helpers.find_u32_position
   logical.helpers.find_u32_position_loop slice needle 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::scan_unique_key_set]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 885:4-900:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1065:4-1082:5 -/
 @[rust_loop_body]
 def logical.helpers.scan_unique_key_set_loop.body
   (v : alloc.vec.Vec Std.U32) (projection : core.option.Option (Slice Std.U32))
@@ -3461,8 +5664,10 @@ def logical.helpers.scan_unique_key_set_loop.body
                   (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                   sail_plan_core.graph.data_type.Attribute) schema.attributes
                   pos
-              let keys2 ← alloc.vec.Vec.push keys a.id
-              ok (keys2, ok1)
+              if a.field.nullable
+              then ok (keys, false)
+              else let keys2 ← alloc.vec.Vec.push keys a.id
+                   ok (keys2, ok1)
             else ok (keys, false)
           ok (schema, v1, b)
       let i2 ← i + 1#usize
@@ -3471,7 +5676,7 @@ def logical.helpers.scan_unique_key_set_loop.body
   else ok (done (keys, ok1))
 
 /-- [sail_plan_optimizer::logical::helpers::scan_unique_key_set]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 885:4-900:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1065:4-1082:5 -/
 @[rust_loop]
 def logical.helpers.scan_unique_key_set_loop
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -3487,7 +5692,7 @@ def logical.helpers.scan_unique_key_set_loop
     (schema, keys, ok1, i)
 
 /-- [sail_plan_optimizer::logical::helpers::scan_unique_key_set]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 866:0-902:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1046:0-1084:1 -/
 def logical.helpers.scan_unique_key_set
   (graph1 : sail_plan_core.graph.PlanGraph)
   (scan : sail_plan_core.graph.relation.scan.Scan)
@@ -3531,7 +5736,7 @@ def logical.helpers.scan_unique_key_set
         (alloc.vec.Vec sail_plan_core.graph.id.AttributeId) residual
 
 /-- [sail_plan_optimizer::logical::helpers::project_direct_source_attr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 915:0-924:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1097:0-1106:1 -/
 def logical.helpers.project_direct_source_attr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem) :
@@ -3627,7 +5832,7 @@ def logical.helpers.project_direct_source_attr
     ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::helpers::find_projected_attr_for_source]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 933:4-940:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1115:4-1122:1 -/
 @[rust_loop_body]
 def logical.helpers.find_projected_attr_for_source_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3665,7 +5870,7 @@ def logical.helpers.find_projected_attr_for_source_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::logical::helpers::find_projected_attr_for_source]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 933:4-940:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1115:4-1122:1 -/
 @[rust_loop]
 def logical.helpers.find_projected_attr_for_source_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3680,7 +5885,7 @@ def logical.helpers.find_projected_attr_for_source_loop
     i
 
 /-- [sail_plan_optimizer::logical::helpers::find_projected_attr_for_source]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 926:0-940:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1108:0-1122:1 -/
 @[reducible]
 def logical.helpers.find_projected_attr_for_source
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3693,7 +5898,7 @@ def logical.helpers.find_projected_attr_for_source
     source_attr 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::map_unique_key_set_through_project]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 950:4-956:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1132:4-1138:1 -/
 @[rust_loop_body]
 def logical.helpers.map_unique_key_set_through_project_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3726,7 +5931,7 @@ def logical.helpers.map_unique_key_set_through_project_loop.body
   else ok (done (core.option.Option.Some mapped))
 
 /-- [sail_plan_optimizer::logical::helpers::map_unique_key_set_through_project]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 950:4-956:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1132:4-1138:1 -/
 @[rust_loop]
 def logical.helpers.map_unique_key_set_through_project_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3745,7 +5950,7 @@ def logical.helpers.map_unique_key_set_through_project_loop
     (mapped, i)
 
 /-- [sail_plan_optimizer::logical::helpers::map_unique_key_set_through_project]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 942:0-956:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1124:0-1138:1 -/
 def logical.helpers.map_unique_key_set_through_project
   (graph1 : sail_plan_core.graph.PlanGraph)
   (project : sail_plan_core.graph.relation.project.Project)
@@ -3761,7 +5966,7 @@ def logical.helpers.map_unique_key_set_through_project
     key_set mapped 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::agg_has_no_grouping_sets_helper]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 960:4-969:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1142:4-1151:1 -/
 @[rust_loop_body]
 def logical.helpers.agg_has_no_grouping_sets_helper_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3841,7 +6046,7 @@ def logical.helpers.agg_has_no_grouping_sets_helper_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::helpers::agg_has_no_grouping_sets_helper]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 960:4-969:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1142:4-1151:1 -/
 @[rust_loop]
 def logical.helpers.agg_has_no_grouping_sets_helper_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3854,7 +6059,7 @@ def logical.helpers.agg_has_no_grouping_sets_helper_loop
     i
 
 /-- [sail_plan_optimizer::logical::helpers::agg_has_no_grouping_sets_helper]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 958:0-969:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1140:0-1151:1 -/
 @[reducible]
 def logical.helpers.agg_has_no_grouping_sets_helper
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3864,7 +6069,7 @@ def logical.helpers.agg_has_no_grouping_sets_helper
   logical.helpers.agg_has_no_grouping_sets_helper_loop graph1 grouping 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::aggregate_unique_key_sets]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1036:4-1039:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1218:4-1221:5 -/
 @[rust_loop_body]
 def logical.helpers.aggregate_unique_key_sets_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -3886,7 +6091,7 @@ def logical.helpers.aggregate_unique_key_sets_loop.body
   else ok (done keys)
 
 /-- [sail_plan_optimizer::logical::helpers::aggregate_unique_key_sets]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1036:4-1039:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1218:4-1221:5 -/
 @[rust_loop]
 def logical.helpers.aggregate_unique_key_sets_loop
   (v : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -3900,7 +6105,7 @@ def logical.helpers.aggregate_unique_key_sets_loop
     (keys, i)
 
 /-- [sail_plan_optimizer::logical::helpers::aggregate_unique_key_sets]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1020:0-1041:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1202:0-1223:1 -/
 def logical.helpers.aggregate_unique_key_sets
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -3942,7 +6147,7 @@ def logical.helpers.aggregate_unique_key_sets
   else alloc.vec.Vec.new (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
 
 /-- [sail_plan_optimizer::logical::helpers::distinct_unique_key_sets]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 990:8-993:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1172:8-1175:9 -/
 @[rust_loop_body]
 def logical.helpers.distinct_unique_key_sets_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -3963,7 +6168,7 @@ def logical.helpers.distinct_unique_key_sets_loop.body
   else ok (done all)
 
 /-- [sail_plan_optimizer::logical::helpers::distinct_unique_key_sets]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 990:8-993:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1172:8-1175:9 -/
 @[rust_loop]
 def logical.helpers.distinct_unique_key_sets_loop
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -3976,7 +6181,7 @@ def logical.helpers.distinct_unique_key_sets_loop
     (all, i)
 
 /-- [sail_plan_optimizer::logical::helpers::project_unique_key_sets]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1009:4-1016:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1191:4-1198:5 -/
 @[rust_loop_body]
 def logical.helpers.project_unique_key_sets_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4011,7 +6216,7 @@ def logical.helpers.project_unique_key_sets_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::helpers::project_unique_key_sets]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1009:4-1016:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1191:4-1198:5 -/
 @[rust_loop]
 def logical.helpers.project_unique_key_sets_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4032,7 +6237,7 @@ def logical.helpers.project_unique_key_sets_loop
 mutual
 
 /-- [sail_plan_optimizer::logical::helpers::distinct_unique_key_sets]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 981:0-998:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1163:0-1180:1 -/
 def logical.helpers.distinct_unique_key_sets
   (graph1 : sail_plan_core.graph.PlanGraph)
   (d : sail_plan_core.graph.relation.aggregate.Distinct)
@@ -4056,7 +6261,7 @@ def logical.helpers.distinct_unique_key_sets
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::helpers::project_unique_key_sets]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1000:0-1018:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1182:0-1200:1 -/
 def logical.helpers.project_unique_key_sets
   (graph1 : sail_plan_core.graph.PlanGraph)
   (project : sail_plan_core.graph.relation.project.Project)
@@ -4072,7 +6277,7 @@ def logical.helpers.project_unique_key_sets
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::helpers::join_unique_key_sets]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1043:0-1057:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1225:0-1239:1 -/
 def logical.helpers.join_unique_key_sets
   (graph1 : sail_plan_core.graph.PlanGraph)
   (join : sail_plan_core.graph.relation.join.Join) (fuel : Std.Usize) :
@@ -4104,7 +6309,7 @@ def logical.helpers.join_unique_key_sets
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::helpers::relation_unique_key_sets_rec]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1059:0-1094:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1241:0-1276:1 -/
 def logical.helpers.relation_unique_key_sets_rec
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId) (fuel : Std.Usize) :
@@ -4221,7 +6426,7 @@ partial_fixpoint
 end
 
 /-- [sail_plan_optimizer::logical::helpers::relation_unique_key_sets]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 974:0-979:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1156:0-1161:1 -/
 def logical.helpers.relation_unique_key_sets
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId) :
@@ -4230,7 +6435,7 @@ def logical.helpers.relation_unique_key_sets
   logical.helpers.relation_unique_key_sets_rec graph1 rel_id 64#usize
 
 /-- [sail_plan_optimizer::logical::helpers::attr_slice_contains_id]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1098:4-1105:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1280:4-1287:1 -/
 @[rust_loop_body]
 def logical.helpers.attr_slice_contains_id_loop.body
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -4248,7 +6453,7 @@ def logical.helpers.attr_slice_contains_id_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::helpers::attr_slice_contains_id]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1098:4-1105:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1280:4-1287:1 -/
 @[rust_loop]
 def logical.helpers.attr_slice_contains_id_loop
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -4261,7 +6466,7 @@ def logical.helpers.attr_slice_contains_id_loop
     (target, i)
 
 /-- [sail_plan_optimizer::logical::helpers::attr_slice_contains_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1096:0-1105:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1278:0-1287:1 -/
 @[reducible]
 def logical.helpers.attr_slice_contains_id
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -4271,7 +6476,7 @@ def logical.helpers.attr_slice_contains_id
   logical.helpers.attr_slice_contains_id_loop attrs target 0#usize
 
 /-- [sail_plan_optimizer::logical::helpers::attr_set_covers_unique_key]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1118:8-1123:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1300:8-1305:9 -/
 @[rust_loop_body]
 def logical.helpers.attr_set_covers_unique_key_loop0_loop0.body
   (available : Slice sail_plan_core.graph.id.AttributeId)
@@ -4295,7 +6500,7 @@ def logical.helpers.attr_set_covers_unique_key_loop0_loop0.body
   else ok (done all_present)
 
 /-- [sail_plan_optimizer::logical::helpers::attr_set_covers_unique_key]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1118:8-1123:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1300:8-1305:9 -/
 @[rust_loop]
 def logical.helpers.attr_set_covers_unique_key_loop0_loop0
   (available : Slice sail_plan_core.graph.id.AttributeId)
@@ -4310,7 +6515,7 @@ def logical.helpers.attr_set_covers_unique_key_loop0_loop0
     (all_present, k)
 
 /-- [sail_plan_optimizer::logical::helpers::attr_set_covers_unique_key]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1114:4-1130:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1296:4-1312:1 -/
 @[rust_loop_body]
 def logical.helpers.attr_set_covers_unique_key_loop0.body
   (available : Slice sail_plan_core.graph.id.AttributeId)
@@ -4333,7 +6538,7 @@ def logical.helpers.attr_set_covers_unique_key_loop0.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::helpers::attr_set_covers_unique_key]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1114:4-1130:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1296:4-1312:1 -/
 @[rust_loop]
 def logical.helpers.attr_set_covers_unique_key_loop0
   (available : Slice sail_plan_core.graph.id.AttributeId)
@@ -4347,7 +6552,7 @@ def logical.helpers.attr_set_covers_unique_key_loop0
     s
 
 /-- [sail_plan_optimizer::logical::helpers::attr_set_covers_unique_key]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1109:0-1130:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 1291:0-1312:1 -/
 @[reducible]
 def logical.helpers.attr_set_covers_unique_key
   (available : Slice sail_plan_core.graph.id.AttributeId)
@@ -4358,7 +6563,7 @@ def logical.helpers.attr_set_covers_unique_key
     0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2
     Visibility: public -/
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.requires
@@ -4391,7 +6596,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2
     Visibility: public -/
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.preserves
@@ -4411,7 +6616,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2
     Visibility: public -/
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.ensures
@@ -4444,7 +6649,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::optimize_projections::attr_list_contains]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1015:4-1020:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1193:4-1198:5 -/
 @[rust_loop_body]
 def logical.optimize_projections.attr_list_contains_loop.body
   (list : Slice sail_plan_core.graph.id.AttributeId)
@@ -4470,7 +6675,7 @@ def logical.optimize_projections.attr_list_contains_loop.body
     else ok (done found)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::attr_list_contains]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1015:4-1020:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1193:4-1198:5 -/
 @[rust_loop]
 def logical.optimize_projections.attr_list_contains_loop
   (list : Slice sail_plan_core.graph.id.AttributeId)
@@ -4485,7 +6690,7 @@ def logical.optimize_projections.attr_list_contains_loop
     (found, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::attr_list_contains]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1012:0-1022:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1190:0-1200:1 -/
 @[reducible]
 def logical.optimize_projections.attr_list_contains
   (list : Slice sail_plan_core.graph.id.AttributeId)
@@ -4496,7 +6701,7 @@ def logical.optimize_projections.attr_list_contains
     0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::is_demanded_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1064:0-1069:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1242:0-1247:1 -/
 def logical.optimize_projections.is_demanded_id
   (current : Slice sail_plan_core.graph.id.AttributeId)
   (attr_id : sail_plan_core.graph.id.AttributeId) :
@@ -4508,7 +6713,7 @@ def logical.optimize_projections.is_demanded_id
   else logical.optimize_projections.attr_list_contains current attr_id
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_demanded_schema_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1077:4-1085:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1255:4-1263:5 -/
 @[rust_loop_body]
 def logical.optimize_projections.collect_demanded_schema_attrs_loop.body
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4537,7 +6742,7 @@ def logical.optimize_projections.collect_demanded_schema_attrs_loop.body
   else ok (done target)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_demanded_schema_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1077:4-1085:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1255:4-1263:5 -/
 @[rust_loop]
 def logical.optimize_projections.collect_demanded_schema_attrs_loop
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4553,7 +6758,7 @@ def logical.optimize_projections.collect_demanded_schema_attrs_loop
     (target, c)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_demanded_schema_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1071:0-1086:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1249:0-1264:1 -/
 @[reducible]
 def logical.optimize_projections.collect_demanded_schema_attrs
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4565,7 +6770,7 @@ def logical.optimize_projections.collect_demanded_schema_attrs
     current target 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::is_attr_demanded]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1024:0-1039:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1202:0-1217:1 -/
 def logical.optimize_projections.is_attr_demanded
   (schema : core.option.Option sail_plan_core.graph.data_type.RelationSchema)
   (index : Std.Usize) (current : Slice sail_plan_core.graph.id.AttributeId) :
@@ -4589,7 +6794,7 @@ def logical.optimize_projections.is_attr_demanded
       else ok true
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_window_demand]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1101:4-1111:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1279:4-1289:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.collect_window_demand_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4636,7 +6841,7 @@ def logical.optimize_projections.collect_window_demand_loop.body
   else ok (done (core.result.Result.Ok needed))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_window_demand]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1101:4-1111:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1279:4-1289:1 -/
 @[rust_loop]
 def logical.optimize_projections.collect_window_demand_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4655,7 +6860,7 @@ def logical.optimize_projections.collect_window_demand_loop
     (needed, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_window_demand]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1088:0-1111:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1266:0-1289:1 -/
 def logical.optimize_projections.collect_window_demand
   (graph1 : sail_plan_core.graph.PlanGraph)
   (window : sail_plan_core.graph.relation.window.WindowRelation)
@@ -4681,7 +6886,7 @@ def logical.optimize_projections.collect_window_demand
     schema current child_len needed1 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_project_demand]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1049:4-1062:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1227:4-1240:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.collect_project_demand_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4784,7 +6989,7 @@ def logical.optimize_projections.collect_project_demand_loop.body
   else ok (done (core.result.Result.Ok needed))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_project_demand]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1049:4-1062:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1227:4-1240:1 -/
 @[rust_loop]
 def logical.optimize_projections.collect_project_demand_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4803,7 +7008,7 @@ def logical.optimize_projections.collect_project_demand_loop
     (needed, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_project_demand]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1041:0-1062:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1219:0-1240:1 -/
 def logical.optimize_projections.collect_project_demand
   (graph1 : sail_plan_core.graph.PlanGraph)
   (project : sail_plan_core.graph.relation.project.Project)
@@ -4817,7 +7022,7 @@ def logical.optimize_projections.collect_project_demand
     schema current needed 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_sort_orders_demand]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1004:4-1010:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1182:4-1188:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.collect_sort_orders_demand_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4852,7 +7057,7 @@ def logical.optimize_projections.collect_sort_orders_demand_loop.body
   else ok (done (core.result.Result.Ok (), target))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_sort_orders_demand]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1004:4-1010:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1182:4-1188:1 -/
 @[rust_loop]
 def logical.optimize_projections.collect_sort_orders_demand_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4869,7 +7074,7 @@ def logical.optimize_projections.collect_sort_orders_demand_loop
     (target, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_sort_orders_demand]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 998:0-1010:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1176:0-1188:1 -/
 @[reducible]
 def logical.optimize_projections.collect_sort_orders_demand
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4882,7 +7087,7 @@ def logical.optimize_projections.collect_sort_orders_demand
     target 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_join_equi_keys_demand]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 988:4-996:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1166:4-1174:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.collect_join_equi_keys_demand_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4932,7 +7137,7 @@ def logical.optimize_projections.collect_join_equi_keys_demand_loop.body
   else ok (done (core.result.Result.Ok (), target))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_join_equi_keys_demand]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 988:4-996:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1166:4-1174:1 -/
 @[rust_loop]
 def logical.optimize_projections.collect_join_equi_keys_demand_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4949,7 +7154,7 @@ def logical.optimize_projections.collect_join_equi_keys_demand_loop
     (target, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_join_equi_keys_demand]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 982:0-996:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1160:0-1174:1 -/
 @[reducible]
 def logical.optimize_projections.collect_join_equi_keys_demand
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4962,7 +7167,7 @@ def logical.optimize_projections.collect_join_equi_keys_demand
     target 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_exprs_demand]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 974:4-980:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1152:4-1158:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.collect_exprs_demand_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4996,7 +7201,7 @@ def logical.optimize_projections.collect_exprs_demand_loop.body
   else ok (done (core.result.Result.Ok (), target))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_exprs_demand]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 974:4-980:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1152:4-1158:1 -/
 @[rust_loop]
 def logical.optimize_projections.collect_exprs_demand_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5013,7 +7218,7 @@ def logical.optimize_projections.collect_exprs_demand_loop
     (target, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_exprs_demand]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 968:0-980:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1146:0-1158:1 -/
 @[reducible]
 def logical.optimize_projections.collect_exprs_demand
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5026,7 +7231,7 @@ def logical.optimize_projections.collect_exprs_demand
     0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_relation_all_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 928:8-930:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1106:8-1108:9 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_relation_all_attrs_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -5045,7 +7250,7 @@ def logical.optimize_projections.seed_relation_all_attrs_loop.body
     ok (cont (iter1, all1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_relation_all_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 928:8-930:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1106:8-1108:9 -/
 @[rust_loop]
 def logical.optimize_projections.seed_relation_all_attrs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -5059,7 +7264,7 @@ def logical.optimize_projections.seed_relation_all_attrs_loop
     (iter, all)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_relation_all_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 922:0-933:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1100:0-1111:1 -/
 def logical.optimize_projections.seed_relation_all_attrs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
@@ -5089,7 +7294,7 @@ def logical.optimize_projections.seed_relation_all_attrs
   else ok demanded
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5114,7 +7319,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop0.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5129,7 +7334,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop0
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5154,7 +7359,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop1.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop1
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5169,7 +7374,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop1
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop2.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5194,7 +7399,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop2.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop2
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5209,7 +7414,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop2
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop3.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5234,7 +7439,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop3.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop3
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5249,7 +7454,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop3
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop4.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5274,7 +7479,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop4.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop4
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5289,7 +7494,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop4
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop5.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5314,7 +7519,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop5.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop5
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5329,47 +7534,72 @@ def logical.optimize_projections.propagate_one_relation_demand_loop5
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1418:16-1424:17 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop6.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  (k : Std.Usize) :
-  RustM (ControlFlow ((Slice (alloc.vec.Vec
-    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
+  (current : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (v1 : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (v2 : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (left_needed : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (right_needed : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (p : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.AttributeId) ×
+    (alloc.vec.Vec sail_plan_core.graph.id.AttributeId) × Std.Usize)
+    ((alloc.vec.Vec sail_plan_core.graph.id.AttributeId) × (alloc.vec.Vec
     sail_plan_core.graph.id.AttributeId)))
   := do
-  let i ← alloc.vec.Vec.len inputs
-  if k < i
+  let i ← alloc.vec.Vec.len v
+  if p < i
   then
-    let ri ←
+    let s ← alloc.vec.Vec.as_slice current
+    let a ←
       alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
         (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        sail_plan_core.graph.id.RelationId) inputs k
-    let demanded1 ←
-      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
-    let k1 ← k + 1#usize
-    ok (cont (demanded1, k1))
-  else ok (done demanded)
+        sail_plan_core.graph.data_type.Attribute) v p
+    let b ← logical.optimize_projections.attr_list_contains s a.id
+    let (left_needed1, right_needed1) ←
+      if b
+      then
+        do
+        let a1 ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+            sail_plan_core.graph.data_type.Attribute) v1 p
+        let left_needed2 ← alloc.vec.Vec.push left_needed a1.id
+        let a2 ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+            sail_plan_core.graph.data_type.Attribute) v2 p
+        let right_needed2 ← alloc.vec.Vec.push right_needed a2.id
+        ok (left_needed2, right_needed2)
+      else ok (left_needed, right_needed)
+    let p1 ← p + 1#usize
+    ok (cont (left_needed1, right_needed1, p1))
+  else ok (done (left_needed, right_needed))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1418:16-1424:17 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop6
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
-  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (current : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (v1 : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (v2 : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (left_needed : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (right_needed : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (p : Std.Usize) :
+  RustM ((alloc.vec.Vec sail_plan_core.graph.id.AttributeId) × (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId))
   := do
   loop
-    (fun (demanded1, k1) =>
+    (fun (left_needed1, right_needed1, p1) =>
       logical.optimize_projections.propagate_one_relation_demand_loop6.body
-      graph1 inputs demanded1 k1)
-    (demanded, k)
+      current v v1 v2 left_needed1 right_needed1 p1)
+    (left_needed, right_needed, p)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop7.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5394,7 +7624,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop7.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop7
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5409,7 +7639,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop7
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop8.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5434,7 +7664,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop8.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop8
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5449,7 +7679,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop8
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop9.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5474,7 +7704,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop9.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop9
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5489,7 +7719,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop9
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop10.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5514,7 +7744,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop10.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop10
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5529,7 +7759,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop10
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop11.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5554,7 +7784,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop11.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop11
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5569,7 +7799,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop11
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop12.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5594,7 +7824,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop12.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop12
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5609,7 +7839,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop12
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop13.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5634,7 +7864,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop13.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop13
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5649,7 +7879,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop13
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 14:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop14.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5674,7 +7904,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop14.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 14:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop14
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5689,7 +7919,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop14
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 15:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop15.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5714,7 +7944,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop15.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 15:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop15
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5729,7 +7959,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop15
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 16:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop16.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5754,7 +7984,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop16.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 16:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop16
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5769,7 +7999,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop16
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 17:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop17.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5794,7 +8024,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop17.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 17:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop17
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5809,9 +8039,129 @@ def logical.optimize_projections.propagate_one_relation_demand_loop17
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 18:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1215:20-1268:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop18.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (k : Std.Usize) :
+  RustM (ControlFlow ((Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)))
+  := do
+  let i ← alloc.vec.Vec.len inputs
+  if k < i
+  then
+    let ri ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.RelationId) inputs k
+    let demanded1 ←
+      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
+    let k1 ← k + 1#usize
+    ok (cont (demanded1, k1))
+  else ok (done demanded)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 18:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop]
+def logical.optimize_projections.propagate_one_relation_demand_loop18
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
+  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  := do
+  loop
+    (fun (demanded1, k1) =>
+      logical.optimize_projections.propagate_one_relation_demand_loop18.body
+      graph1 inputs demanded1 k1)
+    (demanded, k)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 19:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop_body]
+def logical.optimize_projections.propagate_one_relation_demand_loop19.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (k : Std.Usize) :
+  RustM (ControlFlow ((Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)))
+  := do
+  let i ← alloc.vec.Vec.len inputs
+  if k < i
+  then
+    let ri ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.RelationId) inputs k
+    let demanded1 ←
+      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
+    let k1 ← k + 1#usize
+    ok (cont (demanded1, k1))
+  else ok (done demanded)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 19:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop]
+def logical.optimize_projections.propagate_one_relation_demand_loop19
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
+  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  := do
+  loop
+    (fun (demanded1, k1) =>
+      logical.optimize_projections.propagate_one_relation_demand_loop19.body
+      graph1 inputs demanded1 k1)
+    (demanded, k)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 20:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop_body]
+def logical.optimize_projections.propagate_one_relation_demand_loop20.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (k : Std.Usize) :
+  RustM (ControlFlow ((Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)))
+  := do
+  let i ← alloc.vec.Vec.len inputs
+  if k < i
+  then
+    let ri ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.RelationId) inputs k
+    let demanded1 ←
+      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
+    let k1 ← k + 1#usize
+    ok (cont (demanded1, k1))
+  else ok (done demanded)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 20:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop]
+def logical.optimize_projections.propagate_one_relation_demand_loop20
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
+  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  := do
+  loop
+    (fun (demanded1, k1) =>
+      logical.optimize_projections.propagate_one_relation_demand_loop20.body
+      graph1 inputs demanded1 k1)
+    (demanded, k)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 21:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1393:20-1484:1 -/
+@[rust_loop_body]
+def logical.optimize_projections.propagate_one_relation_demand_loop21.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
   (v : alloc.vec.Vec sail_plan_core.graph.relation.misc.SeededRandomColumn)
@@ -5893,10 +8243,10 @@ def logical.optimize_projections.propagate_one_relation_demand_loop18.body
            ok (cont (demanded, i2))
   else ok (done (core.result.Result.Ok (), demanded))
 
-/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 18:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1215:20-1268:1 -/
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 21:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1393:20-1484:1 -/
 @[rust_loop]
-def logical.optimize_projections.propagate_one_relation_demand_loop18
+def logical.optimize_projections.propagate_one_relation_demand_loop21
   (graph1 : sail_plan_core.graph.PlanGraph)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   (current : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
@@ -5909,132 +8259,12 @@ def logical.optimize_projections.propagate_one_relation_demand_loop18
   := do
   loop
     (fun (demanded1, i1) =>
-      logical.optimize_projections.propagate_one_relation_demand_loop18.body
+      logical.optimize_projections.propagate_one_relation_demand_loop21.body
       graph1 current v input_idx v1 appended prefix_len demanded1 i1)
     (demanded, i)
 
-/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 19:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
-@[rust_loop_body]
-def logical.optimize_projections.propagate_one_relation_demand_loop19.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  (k : Std.Usize) :
-  RustM (ControlFlow ((Slice (alloc.vec.Vec
-    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
-    sail_plan_core.graph.id.AttributeId)))
-  := do
-  let i ← alloc.vec.Vec.len inputs
-  if k < i
-  then
-    let ri ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        sail_plan_core.graph.id.RelationId) inputs k
-    let demanded1 ←
-      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
-    let k1 ← k + 1#usize
-    ok (cont (demanded1, k1))
-  else ok (done demanded)
-
-/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 19:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
-@[rust_loop]
-def logical.optimize_projections.propagate_one_relation_demand_loop19
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
-  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  := do
-  loop
-    (fun (demanded1, k1) =>
-      logical.optimize_projections.propagate_one_relation_demand_loop19.body
-      graph1 inputs demanded1 k1)
-    (demanded, k)
-
-/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 20:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
-@[rust_loop_body]
-def logical.optimize_projections.propagate_one_relation_demand_loop20.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  (k : Std.Usize) :
-  RustM (ControlFlow ((Slice (alloc.vec.Vec
-    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
-    sail_plan_core.graph.id.AttributeId)))
-  := do
-  let i ← alloc.vec.Vec.len inputs
-  if k < i
-  then
-    let ri ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        sail_plan_core.graph.id.RelationId) inputs k
-    let demanded1 ←
-      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
-    let k1 ← k + 1#usize
-    ok (cont (demanded1, k1))
-  else ok (done demanded)
-
-/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 20:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
-@[rust_loop]
-def logical.optimize_projections.propagate_one_relation_demand_loop20
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
-  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  := do
-  loop
-    (fun (demanded1, k1) =>
-      logical.optimize_projections.propagate_one_relation_demand_loop20.body
-      graph1 inputs demanded1 k1)
-    (demanded, k)
-
-/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 21:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
-@[rust_loop_body]
-def logical.optimize_projections.propagate_one_relation_demand_loop21.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  (k : Std.Usize) :
-  RustM (ControlFlow ((Slice (alloc.vec.Vec
-    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
-    sail_plan_core.graph.id.AttributeId)))
-  := do
-  let i ← alloc.vec.Vec.len inputs
-  if k < i
-  then
-    let ri ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        sail_plan_core.graph.id.RelationId) inputs k
-    let demanded1 ←
-      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
-    let k1 ← k + 1#usize
-    ok (cont (demanded1, k1))
-  else ok (done demanded)
-
-/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 21:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
-@[rust_loop]
-def logical.optimize_projections.propagate_one_relation_demand_loop21
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
-  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
-  := do
-  loop
-    (fun (demanded1, k1) =>
-      logical.optimize_projections.propagate_one_relation_demand_loop21.body
-      graph1 inputs demanded1 k1)
-    (demanded, k)
-
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 22:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop22.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6059,7 +8289,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop22.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 22:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop22
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6074,7 +8304,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop22
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 23:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop23.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6099,7 +8329,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop23.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 23:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop23
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6114,7 +8344,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop23
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 24:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop24.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6139,7 +8369,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop24.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 24:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop24
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6154,7 +8384,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop24
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 25:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop25.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6179,7 +8409,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop25.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 25:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop25
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6194,7 +8424,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop25
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 26:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop26.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6219,7 +8449,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop26.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 26:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop26
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6234,7 +8464,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop26
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 27:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop27.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6259,7 +8489,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop27.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 27:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop27
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6274,7 +8504,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop27
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 28:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop28.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6299,7 +8529,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop28.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 28:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop28
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6314,7 +8544,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop28
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 29:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop29.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6339,7 +8569,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop29.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 29:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop29
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6354,7 +8584,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop29
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 30:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop30.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6379,7 +8609,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop30.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 30:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop30
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6394,7 +8624,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop30
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 31:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop31.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6419,7 +8649,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop31.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 31:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop31
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6434,7 +8664,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop31
     (demanded, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 32:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop_body]
 def logical.optimize_projections.propagate_one_relation_demand_loop32.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6459,7 +8689,7 @@ def logical.optimize_projections.propagate_one_relation_demand_loop32.body
   else ok (done demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 32:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1261:12-1264:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
 @[rust_loop]
 def logical.optimize_projections.propagate_one_relation_demand_loop32
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6473,8 +8703,128 @@ def logical.optimize_projections.propagate_one_relation_demand_loop32
       graph1 inputs demanded1 k1)
     (demanded, k)
 
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 33:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop_body]
+def logical.optimize_projections.propagate_one_relation_demand_loop33.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (k : Std.Usize) :
+  RustM (ControlFlow ((Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)))
+  := do
+  let i ← alloc.vec.Vec.len inputs
+  if k < i
+  then
+    let ri ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.RelationId) inputs k
+    let demanded1 ←
+      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
+    let k1 ← k + 1#usize
+    ok (cont (demanded1, k1))
+  else ok (done demanded)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 33:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop]
+def logical.optimize_projections.propagate_one_relation_demand_loop33
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
+  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  := do
+  loop
+    (fun (demanded1, k1) =>
+      logical.optimize_projections.propagate_one_relation_demand_loop33.body
+      graph1 inputs demanded1 k1)
+    (demanded, k)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 34:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop_body]
+def logical.optimize_projections.propagate_one_relation_demand_loop34.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (k : Std.Usize) :
+  RustM (ControlFlow ((Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)))
+  := do
+  let i ← alloc.vec.Vec.len inputs
+  if k < i
+  then
+    let ri ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.RelationId) inputs k
+    let demanded1 ←
+      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
+    let k1 ← k + 1#usize
+    ok (cont (demanded1, k1))
+  else ok (done demanded)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 34:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop]
+def logical.optimize_projections.propagate_one_relation_demand_loop34
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
+  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  := do
+  loop
+    (fun (demanded1, k1) =>
+      logical.optimize_projections.propagate_one_relation_demand_loop34.body
+      graph1 inputs demanded1 k1)
+    (demanded, k)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop body 35:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop_body]
+def logical.optimize_projections.propagate_one_relation_demand_loop35.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (k : Std.Usize) :
+  RustM (ControlFlow ((Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)) × Std.Usize) (Slice (alloc.vec.Vec
+    sail_plan_core.graph.id.AttributeId)))
+  := do
+  let i ← alloc.vec.Vec.len inputs
+  if k < i
+  then
+    let ri ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.RelationId) inputs k
+    let demanded1 ←
+      logical.optimize_projections.seed_relation_all_attrs graph1 ri demanded
+    let k1 ← k + 1#usize
+    ok (cont (demanded1, k1))
+  else ok (done demanded)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]: loop 35:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1477:12-1480:13 -/
+@[rust_loop]
+def logical.optimize_projections.propagate_one_relation_demand_loop35
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  (inputs : alloc.vec.Vec sail_plan_core.graph.id.RelationId) (k : Std.Usize) :
+  RustM (Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
+  := do
+  loop
+    (fun (demanded1, k1) =>
+      logical.optimize_projections.propagate_one_relation_demand_loop35.body
+      graph1 inputs demanded1 k1)
+    (demanded, k)
+
 /-- [sail_plan_optimizer::logical::optimize_projections::propagate_one_relation_demand]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1113:0-1268:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1291:0-1484:1 -/
 def logical.optimize_projections.propagate_one_relation_demand
   (graph1 : sail_plan_core.graph.PlanGraph) (rel_idx : Std.Usize)
   (demanded : Slice (alloc.vec.Vec sail_plan_core.graph.id.AttributeId)) :
@@ -6978,43 +9328,181 @@ def logical.optimize_projections.propagate_one_relation_demand
         logical.optimize_projections.propagate_one_relation_demand_loop4 graph1
           demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
-    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
-      let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
-      let inputs1 ←
-        sail_plan_core.graph.relation.ops.RelationKind.push_inputs
-          relation.kind inputs
-      let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop5 graph1
-          demanded inputs1 0#usize
-      ok (core.result.Result.Ok (), demanded1)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation op =>
+      let (sok, b) ←
+        match op.kind with
+        | sail_plan_core.graph.relation.set.SetOpKind.Union =>
+          ok (sail_plan_core.graph.relation.set.SetOpKind.Union, true)
+        | sail_plan_core.graph.relation.set.SetOpKind.Intersect =>
+          ok (sail_plan_core.graph.relation.set.SetOpKind.Intersect, false)
+        | sail_plan_core.graph.relation.set.SetOpKind.Except =>
+          ok (sail_plan_core.graph.relation.set.SetOpKind.Except, false)
+      if b
+      then
+        if op.is_all
+        then
+          if op.by_name
+          then
+            let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
+            let inputs1 ←
+              sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+                (sail_plan_core.graph.relation.RelationKind.SetOperation
+                { op with kind := sok }) inputs
+            let demanded1 ←
+              logical.optimize_projections.propagate_one_relation_demand_loop5
+                graph1 demanded inputs1 0#usize
+            ok (core.result.Result.Ok (), demanded1)
+          else
+            let o1 ←
+              sail_plan_core.graph.deferred.Deferred.as_ready relation.schema
+            match o1 with
+            | core.option.Option.None =>
+              let demanded1 ←
+                logical.optimize_projections.seed_relation_all_attrs graph1
+                  op.left demanded
+              let demanded2 ←
+                logical.optimize_projections.seed_relation_all_attrs graph1
+                  op.right demanded1
+              ok (core.result.Result.Ok (), demanded2)
+            | core.option.Option.Some rel_schema =>
+              let b1 ← alloc.vec.Vec.is_empty current
+              if b1
+              then
+                let demanded1 ←
+                  logical.optimize_projections.seed_relation_all_attrs graph1
+                    op.left demanded
+                let demanded2 ←
+                  logical.optimize_projections.seed_relation_all_attrs graph1
+                    op.right demanded1
+                ok (core.result.Result.Ok (), demanded2)
+              else
+                let o2 ←
+                  sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+                    op.left
+                match o2 with
+                | core.option.Option.None =>
+                  let demanded1 ←
+                    logical.optimize_projections.seed_relation_all_attrs graph1
+                      op.left demanded
+                  let demanded2 ←
+                    logical.optimize_projections.seed_relation_all_attrs graph1
+                      op.right demanded1
+                  ok (core.result.Result.Ok (), demanded2)
+                | core.option.Option.Some left_schema =>
+                  let o3 ←
+                    sail_plan_core.graph.access.PlanGraph.relation_schema
+                      graph1 op.right
+                  match o3 with
+                  | core.option.Option.None =>
+                    let demanded1 ←
+                      logical.optimize_projections.seed_relation_all_attrs
+                        graph1 op.left demanded
+                    let demanded2 ←
+                      logical.optimize_projections.seed_relation_all_attrs
+                        graph1 op.right demanded1
+                    ok (core.result.Result.Ok (), demanded2)
+                  | core.option.Option.Some right_schema =>
+                    let i1 ← alloc.vec.Vec.len left_schema.attributes
+                    let i2 ← alloc.vec.Vec.len rel_schema.attributes
+                    if i1 = i2
+                    then
+                      let i3 ← alloc.vec.Vec.len right_schema.attributes
+                      if i3 = i2
+                      then
+                        let left_needed ←
+                          alloc.vec.Vec.new sail_plan_core.graph.id.AttributeId
+                        let (left_needed1, right_needed) ←
+                          logical.optimize_projections.propagate_one_relation_demand_loop6
+                            current rel_schema.attributes
+                            left_schema.attributes right_schema.attributes
+                            left_needed left_needed 0#usize
+                        let b2 ← alloc.vec.Vec.is_empty left_needed1
+                        if b2
+                        then
+                          let demanded1 ←
+                            logical.optimize_projections.seed_relation_all_attrs
+                              graph1 op.left demanded
+                          let demanded2 ←
+                            logical.optimize_projections.seed_relation_all_attrs
+                              graph1 op.right demanded1
+                          ok (core.result.Result.Ok (), demanded2)
+                        else
+                          let left_idx ← lift (UScalar.cast .Usize op.left)
+                          let i4 ← core.slice.Slice.len demanded
+                          if left_idx < i4
+                          then
+                            let (v1, index_mut_back) ←
+                              Slice.index_mut_usize demanded left_idx
+                            let s ← alloc.vec.Vec.as_slice left_needed1
+                            let v2 ←
+                              sail_plan_core.rewrite.expression.push_unique_attributes
+                                v1 s
+                            let right_idx ←
+                              lift (UScalar.cast .Usize op.right)
+                            let demanded1 := index_mut_back v2
+                            let i5 ← core.slice.Slice.len demanded1
+                            if right_idx < i5
+                            then
+                              let (v3, index_mut_back1) ←
+                                Slice.index_mut_usize demanded1 right_idx
+                              let s1 ← alloc.vec.Vec.as_slice right_needed
+                              let v4 ←
+                                sail_plan_core.rewrite.expression.push_unique_attributes
+                                  v3 s1
+                              let demanded2 := index_mut_back1 v4
+                              ok (core.result.Result.Ok (), demanded2)
+                            else ok (core.result.Result.Ok (), demanded1)
+                          else
+                            let right_idx ←
+                              lift (UScalar.cast .Usize op.right)
+                            if right_idx < i4
+                            then
+                              let (v1, index_mut_back) ←
+                                Slice.index_mut_usize demanded right_idx
+                              let s ← alloc.vec.Vec.as_slice right_needed
+                              let v2 ←
+                                sail_plan_core.rewrite.expression.push_unique_attributes
+                                  v1 s
+                              let demanded1 := index_mut_back v2
+                              ok (core.result.Result.Ok (), demanded1)
+                            else ok (core.result.Result.Ok (), demanded)
+                      else
+                        let demanded1 ←
+                          logical.optimize_projections.seed_relation_all_attrs
+                            graph1 op.left demanded
+                        let demanded2 ←
+                          logical.optimize_projections.seed_relation_all_attrs
+                            graph1 op.right demanded1
+                        ok (core.result.Result.Ok (), demanded2)
+                    else
+                      let demanded1 ←
+                        logical.optimize_projections.seed_relation_all_attrs
+                          graph1 op.left demanded
+                      let demanded2 ←
+                        logical.optimize_projections.seed_relation_all_attrs
+                          graph1 op.right demanded1
+                      ok (core.result.Result.Ok (), demanded2)
+        else
+          let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
+          let inputs1 ←
+            sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+              (sail_plan_core.graph.relation.RelationKind.SetOperation
+              { op with kind := sok }) inputs
+          let demanded1 ←
+            logical.optimize_projections.propagate_one_relation_demand_loop7
+              graph1 demanded inputs1 0#usize
+          ok (core.result.Result.Ok (), demanded1)
+      else
+        let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
+        let inputs1 ←
+          sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+            (sail_plan_core.graph.relation.RelationKind.SetOperation
+            { op with kind := sok }) inputs
+        let demanded1 ←
+          logical.optimize_projections.propagate_one_relation_demand_loop8
+            graph1 demanded inputs1 0#usize
+        ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.Values _ =>
-      let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
-      let inputs1 ←
-        sail_plan_core.graph.relation.ops.RelationKind.push_inputs
-          relation.kind inputs
-      let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop6 graph1
-          demanded inputs1 0#usize
-      ok (core.result.Result.Ok (), demanded1)
-    | sail_plan_core.graph.relation.RelationKind.Range _ =>
-      let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
-      let inputs1 ←
-        sail_plan_core.graph.relation.ops.RelationKind.push_inputs
-          relation.kind inputs
-      let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop7 graph1
-          demanded inputs1 0#usize
-      ok (core.result.Result.Ok (), demanded1)
-    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
-      let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
-      let inputs1 ←
-        sail_plan_core.graph.relation.ops.RelationKind.push_inputs
-          relation.kind inputs
-      let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop8 graph1
-          demanded inputs1 0#usize
-      ok (core.result.Result.Ok (), demanded1)
-    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
       let inputs1 ←
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
@@ -7023,7 +9511,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         logical.optimize_projections.propagate_one_relation_demand_loop9 graph1
           demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
-    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
       let inputs1 ←
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
@@ -7032,13 +9520,40 @@ def logical.optimize_projections.propagate_one_relation_demand
         logical.optimize_projections.propagate_one_relation_demand_loop10
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
-    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
       let inputs1 ←
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
         logical.optimize_projections.propagate_one_relation_demand_loop11
+          graph1 demanded inputs1 0#usize
+      ok (core.result.Result.Ok (), demanded1)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
+      let inputs1 ←
+        sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+          relation.kind inputs
+      let demanded1 ←
+        logical.optimize_projections.propagate_one_relation_demand_loop12
+          graph1 demanded inputs1 0#usize
+      ok (core.result.Result.Ok (), demanded1)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
+      let inputs1 ←
+        sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+          relation.kind inputs
+      let demanded1 ←
+        logical.optimize_projections.propagate_one_relation_demand_loop13
+          graph1 demanded inputs1 0#usize
+      ok (core.result.Result.Ok (), demanded1)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
+      let inputs1 ←
+        sail_plan_core.graph.relation.ops.RelationKind.push_inputs
+          relation.kind inputs
+      let demanded1 ←
+        logical.optimize_projections.propagate_one_relation_demand_loop14
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.Repartition rep =>
@@ -7128,7 +9643,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop12
+        logical.optimize_projections.propagate_one_relation_demand_loop15
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.Cooperative _ =>
@@ -7137,7 +9652,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop13
+        logical.optimize_projections.propagate_one_relation_demand_loop16
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.OutputRequirement _ =>
@@ -7146,7 +9661,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop14
+        logical.optimize_projections.propagate_one_relation_demand_loop17
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.Sample sample =>
@@ -7168,7 +9683,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop15
+        logical.optimize_projections.propagate_one_relation_demand_loop18
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
@@ -7177,7 +9692,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop16
+        logical.optimize_projections.propagate_one_relation_demand_loop19
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
@@ -7186,7 +9701,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop17
+        logical.optimize_projections.propagate_one_relation_demand_loop20
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.SeededRandom node =>
@@ -7217,7 +9732,7 @@ def logical.optimize_projections.propagate_one_relation_demand
             let i3 ← alloc.vec.Vec.len rel_schema.attributes
             let prefix_len ← core.num.Usize.saturating_sub i3 appended
             let s1 := index_mut_back v2
-            logical.optimize_projections.propagate_one_relation_demand_loop18
+            logical.optimize_projections.propagate_one_relation_demand_loop21
               graph1 s1 current node.columns input_idx rel_schema.attributes
               appended prefix_len 0#usize
       else ok (core.result.Result.Ok (), demanded)
@@ -7227,7 +9742,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop19
+        logical.optimize_projections.propagate_one_relation_demand_loop22
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.Extension _ =>
@@ -7236,7 +9751,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop20
+        logical.optimize_projections.propagate_one_relation_demand_loop23
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.SharedCteRef _ =>
@@ -7245,7 +9760,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop21
+        logical.optimize_projections.propagate_one_relation_demand_loop24
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
@@ -7254,7 +9769,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop22
+        logical.optimize_projections.propagate_one_relation_demand_loop25
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
@@ -7263,7 +9778,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop23
+        logical.optimize_projections.propagate_one_relation_demand_loop26
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
@@ -7272,7 +9787,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop24
+        logical.optimize_projections.propagate_one_relation_demand_loop27
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
@@ -7281,7 +9796,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop25
+        logical.optimize_projections.propagate_one_relation_demand_loop28
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
@@ -7290,7 +9805,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop26
+        logical.optimize_projections.propagate_one_relation_demand_loop29
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
@@ -7299,7 +9814,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop27
+        logical.optimize_projections.propagate_one_relation_demand_loop30
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
@@ -7308,7 +9823,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop28
+        logical.optimize_projections.propagate_one_relation_demand_loop31
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
@@ -7317,7 +9832,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop29
+        logical.optimize_projections.propagate_one_relation_demand_loop32
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
@@ -7326,7 +9841,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop30
+        logical.optimize_projections.propagate_one_relation_demand_loop33
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.Hint _ =>
@@ -7335,7 +9850,7 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop31
+        logical.optimize_projections.propagate_one_relation_demand_loop34
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
@@ -7344,12 +9859,12 @@ def logical.optimize_projections.propagate_one_relation_demand
         sail_plan_core.graph.relation.ops.RelationKind.push_inputs
           relation.kind inputs
       let demanded1 ←
-        logical.optimize_projections.propagate_one_relation_demand_loop32
+        logical.optimize_projections.propagate_one_relation_demand_loop35
           graph1 demanded inputs1 0#usize
       ok (core.result.Result.Ok (), demanded1)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7371,7 +9886,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop0.body
     ok (cont (iter1, demanded1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0_loop0
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -7386,7 +9901,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop0
     (iter, demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7408,7 +9923,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop1.body
     ok (cont (iter1, demanded1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0_loop1
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -7423,7 +9938,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop1
     (iter, demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0_loop2.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7445,7 +9960,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop2.body
     ok (cont (iter1, demanded1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0_loop2
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -7460,7 +9975,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop2
     (iter, demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0_loop3.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7482,7 +9997,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop3.body
     ok (cont (iter1, demanded1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0_loop3
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -7497,7 +10012,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop3
     (iter, demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0_loop4.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7519,7 +10034,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop4.body
     ok (cont (iter1, demanded1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0_loop4
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -7534,7 +10049,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop4
     (iter, demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0_loop5.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7556,7 +10071,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop5.body
     ok (cont (iter1, demanded1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0_loop5
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -7571,7 +10086,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop5
     (iter, demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0_loop6.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7593,7 +10108,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop6.body
     ok (cont (iter1, demanded1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0_loop6
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -7608,7 +10123,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop6
     (iter, demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0_loop7.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7630,7 +10145,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop7.body
     ok (cont (iter1, demanded1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0_loop7
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -7645,7 +10160,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop7
     (iter, demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0_loop8.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7667,7 +10182,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop8.body
     ok (cont (iter1, demanded1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 958:20-960:21 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1136:20-1138:21 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0_loop8
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -7682,7 +10197,7 @@ def logical.optimize_projections.seed_root_demand_loop0_loop8
     (iter, demanded)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 938:4-965:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1116:4-1143:5 -/
 @[rust_loop_body]
 def logical.optimize_projections.seed_root_demand_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7834,7 +10349,7 @@ def logical.optimize_projections.seed_root_demand_loop0.body
             ok (done demanded1)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 938:4-965:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1116:4-1143:5 -/
 @[rust_loop]
 def logical.optimize_projections.seed_root_demand_loop0
   (current : sail_plan_core.graph.PlanRoot)
@@ -7850,7 +10365,7 @@ def logical.optimize_projections.seed_root_demand_loop0
     (current, visited_commands)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::seed_root_demand]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 935:0-966:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1113:0-1144:1 -/
 def logical.optimize_projections.seed_root_demand
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.PlanRoot)
@@ -7865,7 +10380,7 @@ def logical.optimize_projections.seed_root_demand
     visited_commands
 
 /-- [sail_plan_optimizer::logical::optimize_projections::compute_demanded_attributes]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 912:4-920:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1090:4-1098:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.compute_demanded_attributes_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (relation_count : Std.Usize)
@@ -7913,7 +10428,7 @@ def logical.optimize_projections.compute_demanded_attributes_loop.body
   else ok (done (core.result.Result.Ok demanded))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::compute_demanded_attributes]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 912:4-920:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1090:4-1098:1 -/
 @[rust_loop]
 def logical.optimize_projections.compute_demanded_attributes_loop
   (graph1 : sail_plan_core.graph.PlanGraph) (relation_count : Std.Usize)
@@ -7930,7 +10445,7 @@ def logical.optimize_projections.compute_demanded_attributes_loop
     (demanded, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::compute_demanded_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 904:0-920:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1082:0-1098:1 -/
 def logical.optimize_projections.compute_demanded_attributes
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result (alloc.vec.Vec (alloc.vec.Vec
@@ -7954,7 +10469,7 @@ def logical.optimize_projections.compute_demanded_attributes
     relation_count reachable demanded1 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::is_identity_item]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1302:0-1323:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1518:0-1539:1 -/
 def logical.optimize_projections.is_identity_item
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -8055,7 +10570,7 @@ def logical.optimize_projections.is_identity_item
   | sail_plan_core.graph.expression.SelectItem.Regex _ _ => ok false
 
 /-- [sail_plan_optimizer::logical::optimize_projections::is_identity_projection]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1294:4-1300:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1510:4-1516:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.is_identity_projection_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8083,7 +10598,7 @@ def logical.optimize_projections.is_identity_projection_loop.body
     else ok (done false)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::is_identity_projection]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1294:4-1300:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1510:4-1516:1 -/
 @[rust_loop]
 def logical.optimize_projections.is_identity_projection_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -8098,7 +10613,7 @@ def logical.optimize_projections.is_identity_projection_loop
     iter
 
 /-- [sail_plan_optimizer::logical::optimize_projections::is_identity_projection]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1285:0-1300:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1501:0-1516:1 -/
 def logical.optimize_projections.is_identity_projection
   (graph1 : sail_plan_core.graph.PlanGraph)
   (project : sail_plan_core.graph.relation.project.Project)
@@ -8128,7 +10643,7 @@ def logical.optimize_projections.is_identity_projection
         input_schema.attributes
 
 /-- [sail_plan_optimizer::logical::optimize_projections::is_identity_project_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1270:0-1283:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1486:0-1499:1 -/
 def logical.optimize_projections.is_identity_project_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (project : sail_plan_core.graph.relation.project.Project)
@@ -8149,7 +10664,7 @@ def logical.optimize_projections.is_identity_project_relation
         output_schema1 input_schema1
 
 /-- [sail_plan_optimizer::logical::optimize_projections::select_item_expression_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 813:0-818:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 991:0-996:1 -/
 def logical.optimize_projections.select_item_expression_id
   (item : sail_plan_core.graph.expression.SelectItem) :
   RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -8163,7 +10678,7 @@ def logical.optimize_projections.select_item_expression_id
     ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::optimize_projections::count_attribute_occurrences_in_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 635:4-665:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 813:4-843:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.count_attribute_occurrences_in_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8369,7 +10884,7 @@ def logical.optimize_projections.count_attribute_occurrences_in_expr_loop.body
           ok (cont (stack2, ref_counts, steps1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::count_attribute_occurrences_in_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 635:4-665:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 813:4-843:1 -/
 @[rust_loop]
 def logical.optimize_projections.count_attribute_occurrences_in_expr_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -8385,7 +10900,7 @@ def logical.optimize_projections.count_attribute_occurrences_in_expr_loop
     (stack, ref_counts, steps)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::count_attribute_occurrences_in_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 622:0-665:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 800:0-843:1 -/
 def logical.optimize_projections.count_attribute_occurrences_in_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -8408,7 +10923,7 @@ def logical.optimize_projections.count_attribute_occurrences_in_expr
   ok (core.result.Result.Ok b, ref_counts1)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::count_outer_project_inner_refs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 828:4-849:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1006:4-1027:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.count_outer_project_inner_refs_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8453,7 +10968,7 @@ def logical.optimize_projections.count_outer_project_inner_refs_loop.body
   else ok (done (core.result.Result.Ok ok1, ref_counts))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::count_outer_project_inner_refs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 828:4-849:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1006:4-1027:1 -/
 @[rust_loop]
 def logical.optimize_projections.count_outer_project_inner_refs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8470,7 +10985,7 @@ def logical.optimize_projections.count_outer_project_inner_refs_loop
     (ref_counts, ok1, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::count_outer_project_inner_refs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 820:0-849:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 998:0-1027:1 -/
 @[reducible]
 def logical.optimize_projections.count_outer_project_inner_refs
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8484,7 +10999,7 @@ def logical.optimize_projections.count_outer_project_inner_refs
     inner_schema ref_counts true 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::all_u32_zero]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 804:4-811:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 982:4-989:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.all_u32_zero_loop.body
   (counts : Slice Std.U32) (k : Std.Usize) :
@@ -8501,7 +11016,7 @@ def logical.optimize_projections.all_u32_zero_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::all_u32_zero]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 804:4-811:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 982:4-989:1 -/
 @[rust_loop]
 def logical.optimize_projections.all_u32_zero_loop
   (counts : Slice Std.U32) (k : Std.Usize) : RustM Bool := do
@@ -8510,14 +11025,14 @@ def logical.optimize_projections.all_u32_zero_loop
     k
 
 /-- [sail_plan_optimizer::logical::optimize_projections::all_u32_zero]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 802:0-811:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 980:0-989:1 -/
 @[reducible]
 def logical.optimize_projections.all_u32_zero
   (counts : Slice Std.U32) : RustM Bool := do
   logical.optimize_projections.all_u32_zero_loop counts 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::outer_project_has_no_inner_refs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 851:0-866:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1029:0-1044:1 -/
 def logical.optimize_projections.outer_project_has_no_inner_refs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (outer : sail_plan_core.graph.relation.project.Project)
@@ -8547,7 +11062,7 @@ def logical.optimize_projections.outer_project_has_no_inner_refs
       Bool (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::optimize_projections::apply_merge_subst]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 779:4-800:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 957:4-978:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.apply_merge_subst_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
@@ -8618,7 +11133,7 @@ def logical.optimize_projections.apply_merge_subst_loop.body
     else ok (done (core.result.Result.Ok core.option.Option.None, graph1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::apply_merge_subst]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 779:4-800:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 957:4-978:1 -/
 @[rust_loop]
 def logical.optimize_projections.apply_merge_subst_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8638,7 +11153,7 @@ def logical.optimize_projections.apply_merge_subst_loop
     (graph1, merged, ok1, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::apply_merge_subst]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 771:0-800:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 949:0-978:1 -/
 def logical.optimize_projections.apply_merge_subst
   (graph1 : sail_plan_core.graph.PlanGraph)
   (outer : sail_plan_core.graph.relation.project.Project)
@@ -8655,7 +11170,7 @@ def logical.optimize_projections.apply_merge_subst
     merged true 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::clone_expr_with_field_name]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 705:0-730:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 883:0-908:1 -/
 def logical.optimize_projections.clone_expr_with_field_name
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -8690,7 +11205,7 @@ def logical.optimize_projections.clone_expr_with_field_name
           }
 
 /-- [sail_plan_optimizer::logical::optimize_projections::is_trivial_column_or_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 695:0-703:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 873:0-881:1 -/
 def logical.optimize_projections.is_trivial_column_or_literal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -8748,7 +11263,7 @@ def logical.optimize_projections.is_trivial_column_or_literal
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::optimize_projections::build_merge_subst]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 742:4-769:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 920:4-947:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.build_merge_subst_loop.body
   (inner : sail_plan_core.graph.relation.project.Project)
@@ -8855,7 +11370,7 @@ def logical.optimize_projections.build_merge_subst_loop.body
     else ok (done (core.result.Result.Ok core.option.Option.None, graph1))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::build_merge_subst]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 742:4-769:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 920:4-947:1 -/
 @[rust_loop]
 def logical.optimize_projections.build_merge_subst_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8876,7 +11391,7 @@ def logical.optimize_projections.build_merge_subst_loop
     (graph1, subst, ok1, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::build_merge_subst]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 732:0-769:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 910:0-947:1 -/
 def logical.optimize_projections.build_merge_subst
   (graph1 : sail_plan_core.graph.PlanGraph)
   (inner : sail_plan_core.graph.relation.project.Project)
@@ -8895,7 +11410,7 @@ def logical.optimize_projections.build_merge_subst
     inner_schema.attributes ref_counts subst true 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::count_outer_project_refs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 675:4-693:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 853:4-871:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.count_outer_project_refs_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8964,7 +11479,7 @@ def logical.optimize_projections.count_outer_project_refs_loop.body
     else ok (done (core.result.Result.Ok core.option.Option.None))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::count_outer_project_refs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 675:4-693:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 853:4-871:1 -/
 @[rust_loop]
 def logical.optimize_projections.count_outer_project_refs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8982,7 +11497,7 @@ def logical.optimize_projections.count_outer_project_refs_loop
     (ref_counts, ok1, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::count_outer_project_refs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 667:0-693:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 845:0-871:1 -/
 def logical.optimize_projections.count_outer_project_refs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (outer : sail_plan_core.graph.relation.project.Project)
@@ -8997,7 +11512,7 @@ def logical.optimize_projections.count_outer_project_refs
     inner_schema.attributes inner_schema.metadata ref_counts true 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::try_merge_consecutive_projects]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 868:0-902:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 1046:0-1080:1 -/
 def logical.optimize_projections.try_merge_consecutive_projects
   (graph1 : sail_plan_core.graph.PlanGraph)
   (child_id : sail_plan_core.graph.id.RelationId)
@@ -9212,7 +11727,7 @@ def logical.optimize_projections.try_merge_consecutive_projects
       ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::should_keep_unrequired_project_item]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 470:0-481:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 648:0-659:1 -/
 def logical.optimize_projections.should_keep_unrequired_project_item
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem) :
@@ -9233,7 +11748,7 @@ def logical.optimize_projections.should_keep_unrequired_project_item
     ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::optimize_projections::attr_id_in_slice]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 432:4-439:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 610:4-617:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.attr_id_in_slice_loop.body
   (slice : Slice sail_plan_core.graph.id.AttributeId)
@@ -9251,7 +11766,7 @@ def logical.optimize_projections.attr_id_in_slice_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::attr_id_in_slice]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 432:4-439:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 610:4-617:1 -/
 @[rust_loop]
 def logical.optimize_projections.attr_id_in_slice_loop
   (slice : Slice sail_plan_core.graph.id.AttributeId)
@@ -9264,7 +11779,7 @@ def logical.optimize_projections.attr_id_in_slice_loop
     (target, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::attr_id_in_slice]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 430:0-439:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 608:0-617:1 -/
 @[reducible]
 def logical.optimize_projections.attr_id_in_slice
   (slice : Slice sail_plan_core.graph.id.AttributeId)
@@ -9274,7 +11789,7 @@ def logical.optimize_projections.attr_id_in_slice
   logical.optimize_projections.attr_id_in_slice_loop slice target 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::prune_project_items_by_required]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 493:4-511:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 671:4-689:5 -/
 @[rust_loop_body]
 def logical.optimize_projections.prune_project_items_by_required_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -9337,7 +11852,7 @@ def logical.optimize_projections.prune_project_items_by_required_loop.body
   else ok (done (new_items, new_attrs, can_prune))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::prune_project_items_by_required]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 493:4-511:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 671:4-689:5 -/
 @[rust_loop]
 def logical.optimize_projections.prune_project_items_by_required_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -9357,7 +11872,7 @@ def logical.optimize_projections.prune_project_items_by_required_loop
     (new_items, new_attrs, can_prune, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::prune_project_items_by_required]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 483:0-517:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 661:0-695:1 -/
 def logical.optimize_projections.prune_project_items_by_required
   (graph1 : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -9387,7 +11902,7 @@ def logical.optimize_projections.prune_project_items_by_required
   else ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::optimize_projections::prune_seeded_random_columns]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 454:4-466:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 632:4-644:5 -/
 @[rust_loop_body]
 def logical.optimize_projections.prune_seeded_random_columns_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -9440,7 +11955,7 @@ def logical.optimize_projections.prune_seeded_random_columns_loop.body
   else ok (done (kept_columns, kept_attrs))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::prune_seeded_random_columns]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 454:4-466:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 632:4-644:5 -/
 @[rust_loop]
 def logical.optimize_projections.prune_seeded_random_columns_loop
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -9462,7 +11977,7 @@ def logical.optimize_projections.prune_seeded_random_columns_loop
     (kept_columns, kept_attrs, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::prune_seeded_random_columns]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 441:0-468:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 619:0-646:1 -/
 def logical.optimize_projections.prune_seeded_random_columns
   (schema : sail_plan_core.graph.data_type.RelationSchema)
   (columns : Slice sail_plan_core.graph.relation.misc.SeededRandomColumn)
@@ -9484,7 +11999,7 @@ def logical.optimize_projections.prune_seeded_random_columns
     kept_columns kept_attrs 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::find_old_attr_nullable]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 521:4-528:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 699:4-706:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.find_old_attr_nullable_loop.body
   (old_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -9508,7 +12023,7 @@ def logical.optimize_projections.find_old_attr_nullable_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::find_old_attr_nullable]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 521:4-528:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 699:4-706:1 -/
 @[rust_loop]
 def logical.optimize_projections.find_old_attr_nullable_loop
   (old_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -9521,7 +12036,7 @@ def logical.optimize_projections.find_old_attr_nullable_loop
     i
 
 /-- [sail_plan_optimizer::logical::optimize_projections::find_old_attr_nullable]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 519:0-528:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 697:0-706:1 -/
 @[reducible]
 def logical.optimize_projections.find_old_attr_nullable
   (old_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -9532,7 +12047,7 @@ def logical.optimize_projections.find_old_attr_nullable
     0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::append_join_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 537:4-550:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 715:4-728:5 -/
 @[rust_loop_body]
 def logical.optimize_projections.append_join_attrs_loop.body
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -9588,7 +12103,7 @@ def logical.optimize_projections.append_join_attrs_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::append_join_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 537:4-550:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 715:4-728:5 -/
 @[rust_loop]
 def logical.optimize_projections.append_join_attrs_loop
   (out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -9604,7 +12119,7 @@ def logical.optimize_projections.append_join_attrs_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::append_join_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 530:0-551:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 708:0-729:1 -/
 @[reducible]
 def logical.optimize_projections.append_join_attrs
   (out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -9617,7 +12132,7 @@ def logical.optimize_projections.append_join_attrs
     old_schema 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::rebuild_join_schema_after_prune]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 553:0-620:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 731:0-798:1 -/
 def logical.optimize_projections.rebuild_join_schema_after_prune
   (kind : sail_plan_core.graph.relation.join.JoinKind)
   (left_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -9744,7 +12259,7 @@ def logical.optimize_projections.rebuild_join_schema_after_prune
   ok { attributes := attrs1, metadata := m }
 
 /-- [sail_plan_optimizer::logical::optimize_projections::sync_passthrough_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 384:0-428:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 562:0-606:1 -/
 def logical.optimize_projections.sync_passthrough_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.relation.Relation)
@@ -10041,7 +12556,7 @@ def logical.optimize_projections.sync_passthrough_schema
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_bare_equi_key_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 278:4-292:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 456:4-470:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.collect_bare_equi_key_attrs_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10151,7 +12666,7 @@ def logical.optimize_projections.collect_bare_equi_key_attrs_loop.body
   else ok (done (core.option.Option.Some attrs))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_bare_equi_key_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 278:4-292:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 456:4-470:1 -/
 @[rust_loop]
 def logical.optimize_projections.collect_bare_equi_key_attrs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10168,7 +12683,7 @@ def logical.optimize_projections.collect_bare_equi_key_attrs_loop
     (attrs, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::collect_bare_equi_key_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 271:0-292:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 449:0-470:1 -/
 def logical.optimize_projections.collect_bare_equi_key_attrs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (equi_keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -10183,7 +12698,7 @@ def logical.optimize_projections.collect_bare_equi_key_attrs
     equi_keys take_right attrs 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::schema_has_any_demanded_attr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 262:4-269:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 440:4-447:1 -/
 @[rust_loop_body]
 def logical.optimize_projections.schema_has_any_demanded_attr_loop.body
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -10205,7 +12720,7 @@ def logical.optimize_projections.schema_has_any_demanded_attr_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::schema_has_any_demanded_attr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 262:4-269:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 440:4-447:1 -/
 @[rust_loop]
 def logical.optimize_projections.schema_has_any_demanded_attr_loop
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -10219,7 +12734,7 @@ def logical.optimize_projections.schema_has_any_demanded_attr_loop
     i
 
 /-- [sail_plan_optimizer::logical::optimize_projections::schema_has_any_demanded_attr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 260:0-269:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 438:0-447:1 -/
 @[reducible]
 def logical.optimize_projections.schema_has_any_demanded_attr
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -10230,7 +12745,7 @@ def logical.optimize_projections.schema_has_any_demanded_attr
     required 0#usize
 
 /-- [sail_plan_optimizer::logical::optimize_projections::try_eliminate_unique_side_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 294:0-382:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 472:0-560:1 -/
 def logical.optimize_projections.try_eliminate_unique_side_join
   (graph1 : sail_plan_core.graph.PlanGraph)
   (join : sail_plan_core.graph.relation.join.Join)
@@ -10743,8 +13258,612 @@ def logical.optimize_projections.try_eliminate_unique_side_join
                 residual
             ok (r1, graph1)
 
+/-- [sail_plan_optimizer::logical::optimize_projections::build_union_all_branch_project]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 350:4-372:1 -/
+@[rust_loop_body]
+def logical.optimize_projections.build_union_all_branch_project_loop.body
+  (mapped_branch : sail_plan_core.graph.id.RelationId)
+  (attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
+  (j : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem) × Std.Usize)
+    ((core.result.Result sail_plan_core.graph.id.RelationId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let i ← alloc.vec.Vec.len attrs
+  if j < i
+  then
+    let a ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.data_type.Attribute) attrs j
+    let f ←
+      sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone a.field
+    let ep ← sail_plan_core.graph.expression.ExpressionProperties.pure_total
+    let (r, graph2) ←
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+        {
+          kind :=
+            (sail_plan_core.graph.expression.ExpressionKind.Column
+              (sail_plan_core.graph.expression.ColumnReference.Resolved
+              a.id)),
+          field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+          properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+          origin
+        }
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let items1 ←
+        alloc.vec.Vec.push items
+          (sail_plan_core.graph.expression.SelectItem.Expression val
+          (core.option.Option.Some a.field.name) core.option.Option.None)
+      let j1 ← j + 1#usize
+      ok (cont (graph2, items1, j1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph2))
+  else
+    let rs ← sail_plan_core.graph.data_type.RelationSchema.new attrs
+    let (r, graph2) ←
+      sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph1
+        {
+          kind :=
+            (sail_plan_core.graph.relation.RelationKind.Project
+              { input := mapped_branch, items }),
+          schema := (sail_plan_core.graph.deferred.Deferred.Ready rs),
+          origin
+        }
+    ok (done (r, graph2))
+
+/-- [sail_plan_optimizer::logical::optimize_projections::build_union_all_branch_project]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 350:4-372:1 -/
+@[rust_loop]
+def logical.optimize_projections.build_union_all_branch_project_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (mapped_branch : sail_plan_core.graph.id.RelationId)
+  (attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
+  (j : Std.Usize) :
+  RustM ((core.result.Result sail_plan_core.graph.id.RelationId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (graph2, items1, j1) =>
+      logical.optimize_projections.build_union_all_branch_project_loop.body
+      mapped_branch attrs origin graph2 items1 j1)
+    (graph1, items, j)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::build_union_all_branch_project]:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 342:0-372:1 -/
+def logical.optimize_projections.build_union_all_branch_project
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (mapped_branch : sail_plan_core.graph.id.RelationId)
+  (attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.id.RelationId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← alloc.vec.Vec.len attrs
+  let items ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.SelectItem i
+  logical.optimize_projections.build_union_all_branch_project_loop graph1
+    mapped_branch attrs origin items 0#usize
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all_branch]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 300:4-308:5 -/
+@[rust_loop_body]
+def logical.optimize_projections.try_prune_union_all_branch_loop0.body
+  (kept_positions : Slice Std.Usize)
+  (orig_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (expected_ids : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (valid_positions : Bool) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.AttributeId) ×
+    Bool × Std.Usize) ((alloc.vec.Vec sail_plan_core.graph.id.AttributeId) ×
+    Bool))
+  := do
+  if valid_positions
+  then
+    let i1 ← core.slice.Slice.len kept_positions
+    if i < i1
+    then
+      let pos ← Slice.index_usize kept_positions i
+      let i2 ← alloc.vec.Vec.len orig_schema.attributes
+      let (expected_ids1, valid_positions1) ←
+        if pos >= i2
+        then ok (expected_ids, false)
+        else
+          do
+          let a ←
+            alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+              sail_plan_core.graph.data_type.Attribute) orig_schema.attributes
+              pos
+          let expected_ids2 ← alloc.vec.Vec.push expected_ids a.id
+          ok (expected_ids2, valid_positions)
+      let i3 ← i + 1#usize
+      ok (cont (expected_ids1, valid_positions1, i3))
+    else ok (done (expected_ids, valid_positions))
+  else ok (done (expected_ids, valid_positions))
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all_branch]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 300:4-308:5 -/
+@[rust_loop]
+def logical.optimize_projections.try_prune_union_all_branch_loop0
+  (kept_positions : Slice Std.Usize)
+  (orig_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (expected_ids : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (valid_positions : Bool) (i : Std.Usize) :
+  RustM ((alloc.vec.Vec sail_plan_core.graph.id.AttributeId) × Bool)
+  := do
+  loop
+    (fun (expected_ids1, valid_positions1, i1) =>
+      logical.optimize_projections.try_prune_union_all_branch_loop0.body
+      kept_positions orig_schema expected_ids1 valid_positions1 i1)
+    (expected_ids, valid_positions, i)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all_branch]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 315:8-320:9 -/
+@[rust_loop_body]
+def logical.optimize_projections.try_prune_union_all_branch_loop1.body
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (expected_ids : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (all_match : Bool) (k : Std.Usize) :
+  RustM (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if all_match
+  then
+    let i ← alloc.vec.Vec.len expected_ids
+    if k < i
+    then
+      let a ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.data_type.Attribute) v k
+      let ai ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.AttributeId) expected_ids k
+      let b ←
+        core.cmp.PartialEq.ne.default
+          sail_plan_core.graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId
+          a.id ai
+      let all_match1 ← if b
+                         then ok false
+                         else ok all_match
+      let k1 ← k + 1#usize
+      ok (cont (all_match1, k1))
+    else ok (done all_match)
+  else ok (done all_match)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all_branch]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 315:8-320:9 -/
+@[rust_loop]
+def logical.optimize_projections.try_prune_union_all_branch_loop1
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (expected_ids : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (all_match : Bool) (k : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (all_match1, k1) =>
+      logical.optimize_projections.try_prune_union_all_branch_loop1.body v
+      expected_ids all_match1 k1)
+    (all_match, k)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all_branch]: loop body 2:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 328:4-334:5 -/
+@[rust_loop_body]
+def logical.optimize_projections.try_prune_union_all_branch_loop2.body
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (m : sail_plan_core.graph.metadata.Metadata)
+  (expected_ids : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (found_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (all_found : Bool) (j : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+    × Bool × Std.Usize) ((alloc.vec.Vec
+    sail_plan_core.graph.data_type.Attribute) × Bool))
+  := do
+  if all_found
+  then
+    let i ← alloc.vec.Vec.len expected_ids
+    if j < i
+    then
+      let ai ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.AttributeId) expected_ids j
+      let o ←
+        sail_plan_core.graph.data_type.RelationSchema.find_attribute
+          { attributes := v, metadata := m } ai
+      let o1 ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone o
+      let (found_attrs1, all_found1) ←
+        match o1 with
+        | core.option.Option.None => ok (found_attrs, false)
+        | core.option.Option.Some attr =>
+          do
+          let found_attrs2 ← alloc.vec.Vec.push found_attrs attr
+          ok (found_attrs2, all_found)
+      let j1 ← j + 1#usize
+      ok (cont (found_attrs1, all_found1, j1))
+    else ok (done (found_attrs, all_found))
+  else ok (done (found_attrs, all_found))
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all_branch]: loop 2:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 328:4-334:5 -/
+@[rust_loop]
+def logical.optimize_projections.try_prune_union_all_branch_loop2
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (m : sail_plan_core.graph.metadata.Metadata)
+  (expected_ids : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (found_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (all_found : Bool) (j : Std.Usize) :
+  RustM ((alloc.vec.Vec sail_plan_core.graph.data_type.Attribute) × Bool)
+  := do
+  loop
+    (fun (found_attrs1, all_found1, j1) =>
+      logical.optimize_projections.try_prune_union_all_branch_loop2.body v m
+      expected_ids found_attrs1 all_found1 j1)
+    (found_attrs, all_found, j)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all_branch]: loop body 3:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 328:4-334:5 -/
+@[rust_loop_body]
+def logical.optimize_projections.try_prune_union_all_branch_loop3.body
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (m : sail_plan_core.graph.metadata.Metadata)
+  (expected_ids : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (found_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (all_found : Bool) (j : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+    × Bool × Std.Usize) ((alloc.vec.Vec
+    sail_plan_core.graph.data_type.Attribute) × Bool))
+  := do
+  if all_found
+  then
+    let i ← alloc.vec.Vec.len expected_ids
+    if j < i
+    then
+      let ai ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.id.AttributeId) expected_ids j
+      let o ←
+        sail_plan_core.graph.data_type.RelationSchema.find_attribute
+          { attributes := v, metadata := m } ai
+      let o1 ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone o
+      let (found_attrs1, all_found1) ←
+        match o1 with
+        | core.option.Option.None => ok (found_attrs, false)
+        | core.option.Option.Some attr =>
+          do
+          let found_attrs2 ← alloc.vec.Vec.push found_attrs attr
+          ok (found_attrs2, all_found)
+      let j1 ← j + 1#usize
+      ok (cont (found_attrs1, all_found1, j1))
+    else ok (done (found_attrs, all_found))
+  else ok (done (found_attrs, all_found))
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all_branch]: loop 3:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 328:4-334:5 -/
+@[rust_loop]
+def logical.optimize_projections.try_prune_union_all_branch_loop3
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (m : sail_plan_core.graph.metadata.Metadata)
+  (expected_ids : alloc.vec.Vec sail_plan_core.graph.id.AttributeId)
+  (found_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (all_found : Bool) (j : Std.Usize) :
+  RustM ((alloc.vec.Vec sail_plan_core.graph.data_type.Attribute) × Bool)
+  := do
+  loop
+    (fun (found_attrs1, all_found1, j1) =>
+      logical.optimize_projections.try_prune_union_all_branch_loop3.body v m
+      expected_ids found_attrs1 all_found1 j1)
+    (found_attrs, all_found, j)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all_branch]:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 282:0-340:1 -/
+def logical.optimize_projections.try_prune_union_all_branch
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (orig_branch : sail_plan_core.graph.id.RelationId)
+  (mapped_branch : sail_plan_core.graph.id.RelationId)
+  (kept_positions : Slice Std.Usize)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.RelationId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let o ←
+    sail_plan_core.graph.access.PlanGraph.relation_schema graph1 orig_branch
+  let o1 ←
+    core.option.OptionShared0T.cloned
+      sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone o
+  match o1 with
+  | core.option.Option.None =>
+    ok (core.result.Result.Ok core.option.Option.None, graph1)
+  | core.option.Option.Some s =>
+    let o2 ←
+      sail_plan_core.graph.access.PlanGraph.relation_schema graph1
+        mapped_branch
+    let o3 ←
+      core.option.OptionShared0T.cloned
+        sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone o2
+    match o3 with
+    | core.option.Option.None =>
+      ok (core.result.Result.Ok core.option.Option.None, graph1)
+    | core.option.Option.Some s1 =>
+      let i ← core.slice.Slice.len kept_positions
+      let expected_ids ←
+        alloc.vec.Vec.with_capacity sail_plan_core.graph.id.AttributeId i
+      let (expected_ids1, valid_positions) ←
+        logical.optimize_projections.try_prune_union_all_branch_loop0
+          kept_positions s expected_ids true 0#usize
+      if valid_positions
+      then
+        let i1 ← alloc.vec.Vec.len s1.attributes
+        let i2 ← alloc.vec.Vec.len expected_ids1
+        if i1 = i2
+        then
+          let all_match ←
+            logical.optimize_projections.try_prune_union_all_branch_loop1
+              s1.attributes expected_ids1 true 0#usize
+          if all_match
+          then
+            ok (core.result.Result.Ok (core.option.Option.Some mapped_branch),
+              graph1)
+          else
+            let i3 ← alloc.vec.Vec.len expected_ids1
+            let found_attrs ←
+              alloc.vec.Vec.with_capacity
+                sail_plan_core.graph.data_type.Attribute i3
+            let (found_attrs1, all_found) ←
+              logical.optimize_projections.try_prune_union_all_branch_loop2
+                s1.attributes s1.metadata expected_ids1 found_attrs true
+                0#usize
+            if all_found
+            then
+              let (r, graph2) ←
+                logical.optimize_projections.build_union_all_branch_project
+                  graph1 mapped_branch found_attrs1 origin
+              let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                ok (core.result.Result.Ok (core.option.Option.Some val),
+                  graph2)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r1 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (core.option.Option sail_plan_core.graph.id.RelationId)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r1, graph2)
+            else ok (core.result.Result.Ok core.option.Option.None, graph1)
+        else
+          let found_attrs ←
+            alloc.vec.Vec.with_capacity
+              sail_plan_core.graph.data_type.Attribute i2
+          let (found_attrs1, all_found) ←
+            logical.optimize_projections.try_prune_union_all_branch_loop3
+              s1.attributes s1.metadata expected_ids1 found_attrs true 0#usize
+          if all_found
+          then
+            let (r, graph2) ←
+              logical.optimize_projections.build_union_all_branch_project
+                graph1 mapped_branch found_attrs1 origin
+            let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+            match cf with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              ok (core.result.Result.Ok (core.option.Option.Some val), graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r1 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (core.option.Option sail_plan_core.graph.id.RelationId)
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r1, graph2)
+          else ok (core.result.Result.Ok core.option.Option.None, graph1)
+      else ok (core.result.Result.Ok core.option.Option.None, graph1)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 391:4-397:5 -/
+@[rust_loop_body]
+def logical.optimize_projections.try_prune_union_all_loop.body
+  (required : Slice sail_plan_core.graph.id.AttributeId)
+  (orig_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (kept_positions : alloc.vec.Vec Std.Usize)
+  (kept_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.Usize) × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Attribute) × Std.Usize) ((alloc.vec.Vec
+    sail_plan_core.graph.data_type.Attribute) × (alloc.vec.Vec Std.Usize) ×
+    (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)))
+  := do
+  let i1 ← alloc.vec.Vec.len orig_schema.attributes
+  if i < i1
+  then
+    let a ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.data_type.Attribute) orig_schema.attributes i
+    let b ← logical.optimize_projections.attr_list_contains required a.id
+    let (kept_positions1, kept_attrs1) ←
+      if b
+      then
+        do
+        let kept_positions2 ← alloc.vec.Vec.push kept_positions i
+        let a1 ←
+          sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone.clone a
+        let kept_attrs2 ← alloc.vec.Vec.push kept_attrs a1
+        ok (kept_positions2, kept_attrs2)
+      else ok (kept_positions, kept_attrs)
+    let i2 ← i + 1#usize
+    ok (cont (kept_positions1, kept_attrs1, i2))
+  else ok (done (orig_schema.attributes, kept_positions, kept_attrs))
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 391:4-397:5 -/
+@[rust_loop]
+def logical.optimize_projections.try_prune_union_all_loop
+  (required : Slice sail_plan_core.graph.id.AttributeId)
+  (orig_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (kept_positions : alloc.vec.Vec Std.Usize)
+  (kept_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (i : Std.Usize) :
+  RustM ((alloc.vec.Vec sail_plan_core.graph.data_type.Attribute) ×
+    (alloc.vec.Vec Std.Usize) × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Attribute))
+  := do
+  loop
+    (fun (kept_positions1, kept_attrs1, i1) =>
+      logical.optimize_projections.try_prune_union_all_loop.body required
+      orig_schema kept_positions1 kept_attrs1 i1)
+    (kept_positions, kept_attrs, i)
+
+/-- [sail_plan_optimizer::logical::optimize_projections::try_prune_union_all]:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 374:0-436:1 -/
+def logical.optimize_projections.try_prune_union_all
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (op : sail_plan_core.graph.relation.set.SetOperation)
+  (schema : sail_plan_core.graph.deferred.Deferred
+  sail_plan_core.graph.data_type.RelationSchema Unit)
+  (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
+  (required : Slice sail_plan_core.graph.id.AttributeId)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.RelationId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let b ← core.slice.Slice.is_empty required
+  if b
+  then ok (core.result.Result.Ok core.option.Option.None, graph1)
+  else
+    let o ← sail_plan_core.graph.deferred.Deferred.as_ready schema
+    match o with
+    | core.option.Option.None =>
+      ok (core.result.Result.Ok core.option.Option.None, graph1)
+    | core.option.Option.Some orig_schema =>
+      let kept_positions ← alloc.vec.Vec.new Std.Usize
+      let kept_attrs ←
+        alloc.vec.Vec.new sail_plan_core.graph.data_type.Attribute
+      let (v, kept_positions1, kept_attrs1) ←
+        logical.optimize_projections.try_prune_union_all_loop required
+          orig_schema kept_positions kept_attrs 0#usize
+      let b1 ← alloc.vec.Vec.is_empty kept_positions1
+      if b1
+      then ok (core.result.Result.Ok core.option.Option.None, graph1)
+      else
+        let i ← alloc.vec.Vec.len kept_positions1
+        let i1 ← alloc.vec.Vec.len v
+        if i >= i1
+        then ok (core.result.Result.Ok core.option.Option.None, graph1)
+        else
+          let r ←
+            sail_plan_core.rewrite.relation.require_mapped_relation mapped
+              op.left origin
+          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            let r1 ←
+              sail_plan_core.rewrite.relation.require_mapped_relation mapped
+                op.right origin
+            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+            match cf1 with
+            | core.ops.control_flow.ControlFlow.Continue val1 =>
+              let s ← alloc.vec.Vec.as_slice kept_positions1
+              let (r2, graph2) ←
+                logical.optimize_projections.try_prune_union_all_branch graph1
+                  op.left val s origin
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                match val2 with
+                | core.option.Option.None =>
+                  ok (core.result.Result.Ok core.option.Option.None, graph2)
+                | core.option.Option.Some new_left =>
+                  let (r3, graph3) ←
+                    logical.optimize_projections.try_prune_union_all_branch
+                      graph2 op.right val1 s origin
+                  let cf3 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                  match cf3 with
+                  | core.ops.control_flow.ControlFlow.Continue val3 =>
+                    match val3 with
+                    | core.option.Option.None =>
+                      ok (core.result.Result.Ok core.option.Option.None,
+                        graph3)
+                    | core.option.Option.Some new_right =>
+                      let rs ←
+                        sail_plan_core.graph.data_type.RelationSchema.new
+                          kept_attrs1
+                      let (r4, graph4) ←
+                        sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                          graph3
+                          {
+                            kind :=
+                              (sail_plan_core.graph.relation.RelationKind.SetOperation
+                                { op with left := new_left, right := new_right
+                                }),
+                            schema :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready rs),
+                            origin
+                          }
+                      let cf4 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+                      match cf4 with
+                      | core.ops.control_flow.ControlFlow.Continue val4 =>
+                        ok (core.result.Result.Ok (core.option.Option.Some
+                          val4), graph4)
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r5 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            (core.option.Option
+                            sail_plan_core.graph.id.RelationId)
+                            (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        ok (r5, graph4)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        (core.option.Option sail_plan_core.graph.id.RelationId)
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r4, graph3)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (core.option.Option sail_plan_core.graph.id.RelationId)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r3, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r2 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (core.option.Option sail_plan_core.graph.id.RelationId)
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r2, graph1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r1 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.RelationId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r1, graph1)
+
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter}::rewrite]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 147:20-155:21
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 148:20-156:21
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -10808,7 +13927,7 @@ def
   else ok (done (kept_items, new_attrs))
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter}::rewrite]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 147:20-155:21
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 148:20-156:21
     Visibility: public -/
 @[rust_loop]
 def
@@ -10830,7 +13949,7 @@ def
     (kept_items, new_attrs, i)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter}::rewrite]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 201:24-204:25
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 202:24-205:25
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -10856,7 +13975,7 @@ def
   else ok (done new_attrs)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter}::rewrite]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 201:24-204:25
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 202:24-205:25
     Visibility: public -/
 @[rust_loop]
 def
@@ -10873,7 +13992,7 @@ def
     (new_attrs, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter}::rewrite]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 201:24-204:25
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 202:24-205:25
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -10899,7 +14018,7 @@ def
   else ok (done new_attrs)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter}::rewrite]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 201:24-204:25
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 202:24-205:25
     Visibility: public -/
 @[rust_loop]
 def
@@ -10916,7 +14035,7 @@ def
     (new_attrs, k)
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 69:4-257:5
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 70:4-279:5
     Visibility: public -/
 def
   logical.optimize_projections.OptimizeProjectionsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -11361,22 +14480,128 @@ def
           sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
           sail_plan_core.error.PlanError) residual
       ok (r1, self, graph1)
-  | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
-    let r ←
-      logical.optimize_projections.sync_passthrough_schema graph1 relation
-        mapped relation.origin
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let (r1, graph2) ←
-        logical.helpers.remap_relation_children graph1 id val mapped
-      ok (r1, self, graph2)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (r1, self, graph1)
+  | sail_plan_core.graph.relation.RelationKind.SetOperation op =>
+    let (sok, b) ←
+      match op.kind with
+      | sail_plan_core.graph.relation.set.SetOpKind.Union =>
+        ok (sail_plan_core.graph.relation.set.SetOpKind.Union, true)
+      | sail_plan_core.graph.relation.set.SetOpKind.Intersect =>
+        ok (sail_plan_core.graph.relation.set.SetOpKind.Intersect, false)
+      | sail_plan_core.graph.relation.set.SetOpKind.Except =>
+        ok (sail_plan_core.graph.relation.set.SetOpKind.Except, false)
+    if b
+    then
+      if op.is_all
+      then
+        if op.by_name
+        then
+          let r ←
+            logical.optimize_projections.sync_passthrough_schema graph1
+              {
+                relation
+                  with
+                  kind :=
+                    (sail_plan_core.graph.relation.RelationKind.SetOperation
+                      { op with kind := sok })
+              } mapped relation.origin
+          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            let (r1, graph2) ←
+              logical.helpers.remap_relation_children graph1 id val mapped
+            ok (r1, self, graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r1 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r1, self, graph1)
+        else
+          let (r, graph2) ←
+            logical.optimize_projections.try_prune_union_all graph1
+              { op with kind := sok } relation.schema mapped required
+              relation.origin
+          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            match val with
+            | core.option.Option.None =>
+              let r1 ←
+                logical.optimize_projections.sync_passthrough_schema graph2
+                  {
+                    relation
+                      with
+                      kind :=
+                        (sail_plan_core.graph.relation.RelationKind.SetOperation
+                          { op with kind := sok })
+                  } mapped relation.origin
+              let cf1 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+              match cf1 with
+              | core.ops.control_flow.ControlFlow.Continue val1 =>
+                let (r2, graph3) ←
+                  logical.helpers.remap_relation_children graph2 id val1 mapped
+                ok (r2, self, graph3)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r2 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    sail_plan_core.graph.id.RelationId
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r2, self, graph2)
+            | core.option.Option.Some pruned =>
+              ok (core.result.Result.Ok pruned, { self with changed := true },
+                graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r1 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r1, self, graph2)
+      else
+        let r ←
+          logical.optimize_projections.sync_passthrough_schema graph1
+            {
+              relation
+                with
+                kind :=
+                  (sail_plan_core.graph.relation.RelationKind.SetOperation
+                    { op with kind := sok })
+            } mapped relation.origin
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let (r1, graph2) ←
+            logical.helpers.remap_relation_children graph1 id val mapped
+          ok (r1, self, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r1, self, graph1)
+    else
+      let r ←
+        logical.optimize_projections.sync_passthrough_schema graph1
+          {
+            relation
+              with
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.SetOperation
+                  { op with kind := sok })
+          } mapped relation.origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let (r1, graph2) ←
+          logical.helpers.remap_relation_children graph1 id val mapped
+        ok (r1, self, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r1, self, graph1)
   | sail_plan_core.graph.relation.RelationKind.Values _ =>
     let r ←
       logical.optimize_projections.sync_passthrough_schema graph1 relation
@@ -12027,7 +15252,7 @@ def
       ok (r1, self, graph1)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRelationRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 68:0-258:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 69:0-280:1 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjectionsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -12038,7 +15263,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::run_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 46:4-54:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 47:4-55:5 -/
 def logical.optimize_projections.OptimizeProjections.run_tracked
   (self : logical.optimize_projections.OptimizeProjections)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -12067,7 +15292,7 @@ def logical.optimize_projections.OptimizeProjections.run_tracked
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::run]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 41:4-44:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 42:4-45:5 -/
 def logical.optimize_projections.OptimizeProjections.run
   (self : logical.optimize_projections.OptimizeProjections)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -12087,7 +15312,7 @@ def logical.optimize_projections.OptimizeProjections.run
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2
     Visibility: public -/
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.apply
@@ -12099,7 +15324,7 @@ def
   logical.optimize_projections.OptimizeProjections.run self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule
@@ -12116,7 +15341,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleApplicable
@@ -12139,7 +15364,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -12153,7 +15378,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDecorrelated
@@ -12167,7 +15392,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -12181,7 +15406,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
@@ -12197,7 +15422,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
@@ -12213,7 +15438,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -12227,7 +15452,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 33:0-38:2 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMWellTyped
@@ -12241,7 +15466,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::apply_tracked]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 58:4-60:5
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 59:4-61:5
     Visibility: public -/
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleTrackedRule.apply_tracked
@@ -12253,7 +15478,7 @@ def
   logical.optimize_projections.OptimizeProjections.run_tracked self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 57:0-61:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 58:0-62:1 -/
 @[reducible]
 def
   logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleTrackedRule
@@ -12352,7 +15577,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::push_down_filter::try_extract_join_equi_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1653:0-1701:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1651:0-1699:1 -/
 def logical.push_down_filter.try_extract_join_equi_pair
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -12784,7 +16009,7 @@ def logical.push_down_filter.try_extract_join_equi_pair
       sail_plan_core.graph.relation.join.JoinKeyPair residual
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_one_join_conjunct]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1719:0-1778:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1717:0-1776:1 -/
 def logical.push_down_filter.classify_one_join_conjunct
   (graph1 : sail_plan_core.graph.PlanGraph)
   (c : sail_plan_core.graph.id.ExpressionId)
@@ -13282,7 +16507,7 @@ def logical.push_down_filter.classify_one_join_conjunct
         target_null_safe))
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_join_filter_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1796:4-1825:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1794:4-1823:1 -/
 @[rust_loop_body]
 def logical.push_down_filter.classify_join_filter_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -13354,7 +16579,7 @@ def logical.push_down_filter.classify_join_filter_conjuncts_loop.body
       { left_only, right_only, equi_keys, join_residuals, top_residuals }))
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_join_filter_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1796:4-1825:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1794:4-1823:1 -/
 @[rust_loop]
 def logical.push_down_filter.classify_join_filter_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -13383,7 +16608,7 @@ def logical.push_down_filter.classify_join_filter_conjuncts_loop
       top_residuals, i)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_join_filter_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1780:0-1825:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1778:0-1823:1 -/
 def logical.push_down_filter.classify_join_filter_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (conjuncts : Slice sail_plan_core.graph.id.ExpressionId)
@@ -15439,7 +18664,7 @@ def
             ok (r, self, graph2)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::build_positional_attr_map]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1641:4-1651:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1641:4-1649:1 -/
 @[rust_loop_body]
 def logical.push_down_filter.build_positional_attr_map_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -15469,16 +18694,13 @@ def logical.push_down_filter.build_positional_attr_map_loop.body
     if b
     then ok (done core.option.Option.None)
     else
-      if a.field.nullable != a1.field.nullable
-      then ok (done core.option.Option.None)
-      else
-        let map1 ← alloc.vec.Vec.push map (a.id, a1.id)
-        let i2 ← i + 1#usize
-        ok (cont (map1, i2))
+      let map1 ← alloc.vec.Vec.push map (a.id, a1.id)
+      let i2 ← i + 1#usize
+      ok (cont (map1, i2))
   else ok (done (core.option.Option.Some map))
 
 /-- [sail_plan_optimizer::logical::push_down_filter::build_positional_attr_map]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1641:4-1651:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1641:4-1649:1 -/
 @[rust_loop]
 def logical.push_down_filter.build_positional_attr_map_loop
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -15495,7 +18717,7 @@ def logical.push_down_filter.build_positional_attr_map_loop
     (map, i)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::build_positional_attr_map]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1632:0-1651:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 1632:0-1649:1 -/
 def logical.push_down_filter.build_positional_attr_map
   («from» : sail_plan_core.graph.data_type.RelationSchema)
   («to» : sail_plan_core.graph.data_type.RelationSchema) :
@@ -19808,7 +23030,7 @@ def
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::recompute_binary_properties]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2002:0-2040:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2012:0-2050:1 -/
 def logical.simplify_predicates.recompute_binary_properties
   (graph1 : sail_plan_core.graph.PlanGraph)
   (operator : sail_plan_core.graph.expression.BinaryOperator)
@@ -19871,7 +23093,7 @@ def logical.simplify_predicates.recompute_binary_properties
   else ok fallback
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::fold_checked_integer_binary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2042:0-2137:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2052:0-2147:1 -/
 def logical.simplify_predicates.fold_checked_integer_binary
   (dt : sail_plan_core.graph.data_type.DataType)
   (operator : sail_plan_core.graph.expression.BinaryOperator) (l : Std.I64)
@@ -20625,7 +23847,7 @@ def logical.simplify_predicates.fold_checked_integer_binary
     ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::try_simplify_integer_arithmetic]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1629:0-1718:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1639:0-1728:1 -/
 def logical.simplify_predicates.try_simplify_integer_arithmetic
   (graph1 : sail_plan_core.graph.PlanGraph)
   (operator : sail_plan_core.graph.expression.BinaryOperator)
@@ -21074,7 +24296,7 @@ def logical.simplify_predicates.try_simplify_integer_arithmetic
     else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::fold_literal_comparison]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1548:0-1583:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1558:0-1593:1 -/
 def logical.simplify_predicates.fold_literal_comparison
   (graph1 : sail_plan_core.graph.PlanGraph)
   (operator : sail_plan_core.graph.expression.BinaryOperator)
@@ -21266,7 +24488,7 @@ def logical.simplify_predicates.fold_literal_comparison
         ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::fold_reflexive_comparison]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1516:0-1546:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1526:0-1556:1 -/
 def logical.simplify_predicates.fold_reflexive_comparison
   (graph1 : sail_plan_core.graph.PlanGraph)
   (operator : sail_plan_core.graph.expression.BinaryOperator)
@@ -21452,7 +24674,7 @@ def logical.simplify_predicates.fold_reflexive_comparison
   else ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::exact_f64_bits_to_f32_bits]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1478:0-1498:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1478:0-1508:1 -/
 def logical.simplify_predicates.exact_f64_bits_to_f32_bits
   (bits : Std.U64) : RustM (core.option.Option Std.U32) := do
   let i ← bits >>> 63#i32
@@ -21493,7 +24715,30 @@ def logical.simplify_predicates.exact_f64_bits_to_f32_bits
             let i11 ← lift (sign ||| i10)
             let i12 ← lift (i11 ||| frac32)
             ok (core.option.Option.Some i12)
-        else ok core.option.Option.None
+        else
+          let ri1 ← core.ops.range.RangeInclusive.new (-22)#i32 0#i32
+          let b1 ←
+            core.ops.range.RangeInclusive.contains
+              core.I32.Insts.CoreCmpPartialOrdI32
+              core.I32.Insts.CoreCmpPartialOrdI32
+              core.I32.Insts.CoreCmpPartialOrdI32 ri1 exp32
+          if b1
+          then
+            let i5 ← 30#i32 - exp32
+            let shift ← lift (IScalar.hcast .U32 i5)
+            let i6 ← 1#u64 <<< 52#i32
+            let full_sig ← lift (i6 ||| frac64)
+            let i7 ← 1#u64 <<< shift
+            let i8 ← i7 - 1#u64
+            let i9 ← lift (full_sig &&& i8)
+            if i9 != 0#u64
+            then ok core.option.Option.None
+            else
+              let i10 ← full_sig >>> shift
+              let frac32 ← lift (UScalar.cast .U32 i10)
+              let i11 ← lift (sign ||| frac32)
+              ok (core.option.Option.Some i11)
+          else ok core.option.Option.None
     else
       let i4 ← exp64 - 1023#i32
       let exp32 ← i4 + 127#i32
@@ -21518,7 +24763,30 @@ def logical.simplify_predicates.exact_f64_bits_to_f32_bits
           let i11 ← lift (sign ||| i10)
           let i12 ← lift (i11 ||| frac32)
           ok (core.option.Option.Some i12)
-      else ok core.option.Option.None
+      else
+        let ri1 ← core.ops.range.RangeInclusive.new (-22)#i32 0#i32
+        let b1 ←
+          core.ops.range.RangeInclusive.contains
+            core.I32.Insts.CoreCmpPartialOrdI32
+            core.I32.Insts.CoreCmpPartialOrdI32
+            core.I32.Insts.CoreCmpPartialOrdI32 ri1 exp32
+        if b1
+        then
+          let i5 ← 30#i32 - exp32
+          let shift ← lift (IScalar.hcast .U32 i5)
+          let i6 ← 1#u64 <<< 52#i32
+          let full_sig ← lift (i6 ||| frac64)
+          let i7 ← 1#u64 <<< shift
+          let i8 ← i7 - 1#u64
+          let i9 ← lift (full_sig &&& i8)
+          if i9 != 0#u64
+          then ok core.option.Option.None
+          else
+            let i10 ← full_sig >>> shift
+            let frac32 ← lift (UScalar.cast .U32 i10)
+            let i11 ← lift (sign ||| frac32)
+            ok (core.option.Option.Some i11)
+        else ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::exact_f64_bits_to_i64]:
     Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1451:0-1475:1 -/
@@ -27437,7 +30705,7 @@ def logical.simplify_predicates.try_unwrap_widening_float_comparison
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_non_null_pure_total]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1742:0-1747:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1752:0-1757:1 -/
 def logical.simplify_predicates.is_non_null_pure_total
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -27452,7 +30720,7 @@ def logical.simplify_predicates.is_non_null_pure_total
     else sail_plan_core.rewrite.predicate.is_pure_total_expression graph1 id
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::inner_negate_child]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1731:0-1740:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1741:0-1750:1 -/
 def logical.simplify_predicates.inner_negate_child
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -27556,7 +30824,7 @@ def logical.simplify_predicates.inner_negate_child
       sail_plan_core.graph.id.ExpressionId residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::inner_not_child]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1720:0-1729:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1730:0-1739:1 -/
 def logical.simplify_predicates.inner_not_child
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -28372,7 +31640,7 @@ def
     ok (r1, self, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::all_branches_pure]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1938:4-1943:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1948:4-1953:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.all_branches_pure_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28397,7 +31665,7 @@ def logical.simplify_predicates.all_branches_pure_loop.body
   else ok (done all_pure)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::all_branches_pure]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1938:4-1943:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1948:4-1953:5 -/
 @[rust_loop]
 def logical.simplify_predicates.all_branches_pure_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28412,7 +31680,7 @@ def logical.simplify_predicates.all_branches_pure_loop
     (all_pure, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::all_branches_pure]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1935:0-1945:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1945:0-1955:1 -/
 @[reducible]
 def logical.simplify_predicates.all_branches_pure
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28423,7 +31691,7 @@ def logical.simplify_predicates.all_branches_pure
     0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::extract_commutative_binary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1980:0-2000:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1990:0-2010:1 -/
 def logical.simplify_predicates.extract_commutative_binary
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -28563,7 +31831,7 @@ def logical.simplify_predicates.extract_commutative_binary
       sail_plan_core.graph.id.ExpressionId) residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::expressions_structurally_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1963:0-1978:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1973:0-1988:1 -/
 def logical.simplify_predicates.expressions_structurally_equal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_root : sail_plan_core.graph.id.ExpressionId)
@@ -28605,7 +31873,7 @@ def logical.simplify_predicates.expressions_structurally_equal
         else ok false
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1954:4-1959:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1964:4-1969:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.contains_equivalent_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28632,7 +31900,7 @@ def logical.simplify_predicates.contains_equivalent_expr_loop.body
     else ok (done found)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1954:4-1959:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1964:4-1969:5 -/
 @[rust_loop]
 def logical.simplify_predicates.contains_equivalent_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28648,7 +31916,7 @@ def logical.simplify_predicates.contains_equivalent_expr_loop
     (found, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1947:0-1961:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1957:0-1971:1 -/
 @[reducible]
 def logical.simplify_predicates.contains_equivalent_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28660,7 +31928,7 @@ def logical.simplify_predicates.contains_equivalent_expr
     needle false 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_non_common_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1900:4-1906:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1910:4-1916:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.filter_non_common_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28685,7 +31953,7 @@ def logical.simplify_predicates.filter_non_common_conjuncts_loop.body
   else ok (done kept)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_non_common_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1900:4-1906:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1910:4-1916:5 -/
 @[rust_loop]
 def logical.simplify_predicates.filter_non_common_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28701,7 +31969,7 @@ def logical.simplify_predicates.filter_non_common_conjuncts_loop
     (kept, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_non_common_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1893:0-1908:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1903:0-1918:1 -/
 def logical.simplify_predicates.filter_non_common_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch : Slice sail_plan_core.graph.id.ExpressionId)
@@ -28713,7 +31981,7 @@ def logical.simplify_predicates.filter_non_common_conjuncts
     common kept 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::build_remaining_branches]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1921:4-1933:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1931:4-1943:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.build_remaining_branches_loop.body
   (branch_conjuncts : Slice (alloc.vec.Vec
@@ -28766,7 +32034,7 @@ def logical.simplify_predicates.build_remaining_branches_loop.body
       graph1))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::build_remaining_branches]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1921:4-1933:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1931:4-1943:1 -/
 @[rust_loop]
 def logical.simplify_predicates.build_remaining_branches_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28790,7 +32058,7 @@ def logical.simplify_predicates.build_remaining_branches_loop
     (graph1, remaining_branches, has_true_branch, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::build_remaining_branches]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1910:0-1933:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1920:0-1943:1 -/
 def logical.simplify_predicates.build_remaining_branches
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch_conjuncts : Slice (alloc.vec.Vec
@@ -28811,7 +32079,7 @@ def logical.simplify_predicates.build_remaining_branches
     false 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_in_all_branches]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1860:4-1865:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1870:4-1875:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.is_in_all_branches_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28838,7 +32106,7 @@ def logical.simplify_predicates.is_in_all_branches_loop.body
   else ok (done found_all)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_in_all_branches]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1860:4-1865:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1870:4-1875:5 -/
 @[rust_loop]
 def logical.simplify_predicates.is_in_all_branches_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28854,7 +32122,7 @@ def logical.simplify_predicates.is_in_all_branches_loop
     (found_all, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_in_all_branches]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1853:0-1867:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1863:0-1877:1 -/
 @[reducible]
 def logical.simplify_predicates.is_in_all_branches
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28866,7 +32134,7 @@ def logical.simplify_predicates.is_in_all_branches
     true 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::find_common_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1880:4-1889:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1890:4-1899:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.find_common_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28907,7 +32175,7 @@ def logical.simplify_predicates.find_common_conjuncts_loop.body
   else ok (done common)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::find_common_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1880:4-1889:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1890:4-1899:5 -/
 @[rust_loop]
 def logical.simplify_predicates.find_common_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28924,7 +32192,7 @@ def logical.simplify_predicates.find_common_conjuncts_loop
     (common, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::find_common_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1869:0-1891:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1879:0-1901:1 -/
 def logical.simplify_predicates.find_common_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch_conjuncts : Slice (alloc.vec.Vec
@@ -28947,7 +32215,7 @@ def logical.simplify_predicates.find_common_conjuncts
       rest 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::collect_branch_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1846:4-1851:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1856:4-1861:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.collect_branch_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28979,7 +32247,7 @@ def logical.simplify_predicates.collect_branch_conjuncts_loop.body
   else ok (done (core.result.Result.Ok branch_conjuncts))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::collect_branch_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1846:4-1851:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1856:4-1861:1 -/
 @[rust_loop]
 def logical.simplify_predicates.collect_branch_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28996,7 +32264,7 @@ def logical.simplify_predicates.collect_branch_conjuncts_loop
     (branch_conjuncts, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::collect_branch_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1840:0-1851:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1850:0-1861:1 -/
 def logical.simplify_predicates.collect_branch_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (disjuncts : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -29011,7 +32279,7 @@ def logical.simplify_predicates.collect_branch_conjuncts
     branch_conjuncts 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_or]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1793:0-1821:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1803:0-1831:1 -/
 def logical.simplify_predicates.combine_or
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -29086,7 +32354,7 @@ def logical.simplify_predicates.combine_or
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_disjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1834:4-1838:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1844:4-1848:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.combine_disjuncts_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -29123,7 +32391,7 @@ def logical.simplify_predicates.combine_disjuncts_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_disjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1834:4-1838:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1844:4-1848:1 -/
 @[rust_loop]
 def logical.simplify_predicates.combine_disjuncts_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -29143,7 +32411,7 @@ def logical.simplify_predicates.combine_disjuncts_loop
     (iter, graph1, combined)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_disjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1823:0-1838:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1833:0-1848:1 -/
 def logical.simplify_predicates.combine_disjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (disjuncts : Slice sail_plan_core.graph.id.ExpressionId)
@@ -29170,7 +32438,7 @@ def logical.simplify_predicates.combine_disjuncts
       «name» origin combined
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::split_disjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1759:4-1791:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1769:4-1801:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.split_disjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -29423,7 +32691,7 @@ def logical.simplify_predicates.split_disjuncts_loop.body
           ok (done r1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::split_disjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1759:4-1791:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1769:4-1801:1 -/
 @[rust_loop]
 def logical.simplify_predicates.split_disjuncts_loop
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
@@ -29440,7 +32708,7 @@ def logical.simplify_predicates.split_disjuncts_loop
     (stack, disjuncts, active)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::split_disjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1749:0-1791:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1759:0-1801:1 -/
 def logical.simplify_predicates.split_disjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -29600,7 +32868,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_complement_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1500:0-1514:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1510:0-1524:1 -/
 def logical.simplify_predicates.is_complement_pair
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -30647,7 +33915,7 @@ def
       ok (r, self, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_case_when_then]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2271:4-2283:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2281:4-2293:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.filter_case_when_then_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -30701,7 +33969,7 @@ def logical.simplify_predicates.filter_case_when_then_loop.body
     else ok (done (kept, resolved_else, modified))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_case_when_then]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2271:4-2283:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2281:4-2293:5 -/
 @[rust_loop]
 def logical.simplify_predicates.filter_case_when_then_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -30722,7 +33990,7 @@ def logical.simplify_predicates.filter_case_when_then_loop
     (kept, resolved_else, modified, done1, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_case_when_then]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2261:0-2285:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2271:0-2295:1 -/
 def logical.simplify_predicates.filter_case_when_then
   (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -30913,7 +34181,7 @@ def
     ok (r, self, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::eq_ascii_bytes_ci]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2161:4-2176:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2171:4-2186:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.eq_ascii_bytes_ci_loop.body
   (a : Slice Std.U8) (b : Slice Std.U8) (i : Std.Usize) :
@@ -30943,7 +34211,7 @@ def logical.simplify_predicates.eq_ascii_bytes_ci_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::eq_ascii_bytes_ci]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2161:4-2176:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2171:4-2186:1 -/
 @[rust_loop]
 def logical.simplify_predicates.eq_ascii_bytes_ci_loop
   (a : Slice Std.U8) (b : Slice Std.U8) (i : Std.Usize) : RustM Bool := do
@@ -30952,7 +34220,7 @@ def logical.simplify_predicates.eq_ascii_bytes_ci_loop
     i
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::eq_ascii_bytes_ci]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2156:0-2176:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2166:0-2186:1 -/
 def logical.simplify_predicates.eq_ascii_bytes_ci
   (a : Slice Std.U8) (b : Slice Std.U8) : RustM Bool := do
   let i ← core.slice.Slice.len a
@@ -30962,7 +34230,7 @@ def logical.simplify_predicates.eq_ascii_bytes_ci
   else logical.simplify_predicates.eq_ascii_bytes_ci_loop a b 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_ascii_ws_byte]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2139:0-2141:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2149:0-2151:1 -/
 def logical.simplify_predicates.is_ascii_ws_byte
   (b : Std.U8) : RustM Bool := do
   if b = 32#u8
@@ -30978,7 +34246,7 @@ def logical.simplify_predicates.is_ascii_ws_byte
            else ok (b = 12#u8)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::trim_ascii_bytes]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2145:4-2147:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2155:4-2157:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.trim_ascii_bytes_loop0.body
   (bytes : Slice Std.U8) (start : Std.Usize) :
@@ -30996,7 +34264,7 @@ def logical.simplify_predicates.trim_ascii_bytes_loop0.body
   else ok (done start)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::trim_ascii_bytes]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2145:4-2147:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2155:4-2157:5 -/
 @[rust_loop]
 def logical.simplify_predicates.trim_ascii_bytes_loop0
   (bytes : Slice Std.U8) (start : Std.Usize) : RustM Std.Usize := do
@@ -31006,7 +34274,7 @@ def logical.simplify_predicates.trim_ascii_bytes_loop0
     start
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::trim_ascii_bytes]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2149:4-2151:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2159:4-2161:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.trim_ascii_bytes_loop1.body
   (bytes : Slice Std.U8) (start : Std.Usize) («end» : Std.Usize) :
@@ -31023,7 +34291,7 @@ def logical.simplify_predicates.trim_ascii_bytes_loop1.body
   else ok (done «end»)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::trim_ascii_bytes]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2149:4-2151:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2159:4-2161:5 -/
 @[rust_loop]
 def logical.simplify_predicates.trim_ascii_bytes_loop1
   (bytes : Slice Std.U8) (start : Std.Usize) («end» : Std.Usize) :
@@ -31035,7 +34303,7 @@ def logical.simplify_predicates.trim_ascii_bytes_loop1
     «end»
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::trim_ascii_bytes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2143:0-2153:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2153:0-2163:1 -/
 def logical.simplify_predicates.trim_ascii_bytes
   (bytes : Slice Std.U8) : RustM (Slice Std.U8) := do
   let start ←
@@ -31048,7 +34316,7 @@ def logical.simplify_predicates.trim_ascii_bytes
     bytes { start, «end» := end1 }
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::parse_special_float_cast]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2178:0-2206:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2188:0-2216:1 -/
 def logical.simplify_predicates.parse_special_float_cast
   (text : Str) (target_dt : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option sail_plan_core.graph.value.Value)
@@ -31660,7 +34928,7 @@ def logical.simplify_predicates.parse_special_float_cast
               else ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::cast_i64_to_int_value]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1613:0-1627:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1623:0-1637:1 -/
 def logical.simplify_predicates.cast_i64_to_int_value
   (val : Std.I64) (target_dt : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option sail_plan_core.graph.value.Value)
@@ -31768,7 +35036,7 @@ def logical.simplify_predicates.cast_i64_to_int_value
     ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::try_fold_cast_value]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2232:0-2253:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2242:0-2263:1 -/
 def logical.simplify_predicates.try_fold_cast_value
   (graph1 : sail_plan_core.graph.PlanGraph)
   (child : sail_plan_core.graph.id.ExpressionId)
@@ -32112,7 +35380,7 @@ def logical.simplify_predicates.try_fold_cast_value
       sail_plan_core.graph.value.Value residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_forbidden_null_cast]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1585:0-1611:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 1595:0-1621:1 -/
 def logical.simplify_predicates.is_forbidden_null_cast
   (graph1 : sail_plan_core.graph.PlanGraph)
   («from» : sail_plan_core.graph.id.DataTypeId)
@@ -32214,7 +35482,7 @@ def logical.simplify_predicates.is_forbidden_null_cast
       else ok false
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_foldable_null_cast]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2222:0-2230:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2232:0-2240:1 -/
 def logical.simplify_predicates.is_foldable_null_cast
   (graph1 : sail_plan_core.graph.PlanGraph)
   (child : sail_plan_core.graph.id.ExpressionId)
@@ -32281,7 +35549,7 @@ def logical.simplify_predicates.is_foldable_null_cast
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_identity_cast]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2208:0-2220:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 2218:0-2230:1 -/
 def logical.simplify_predicates.is_identity_cast
   (graph1 : sail_plan_core.graph.PlanGraph)
   (child : sail_plan_core.graph.id.ExpressionId)

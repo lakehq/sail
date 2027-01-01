@@ -15,6 +15,7 @@ use datafusion_expr::{Expr, TableProviderFilterPushDown, TableSource};
 use sail_common_datafusion::catalog::CatalogTableConstraint;
 use sail_common_datafusion::datasource::{DataSource, DataSourceRegistry};
 use sail_common_datafusion::streaming::source::{StreamSource, StreamSourceTableProvider};
+use sail_data_source::listing::ListingPhysicalPlanner;
 use sail_physical_plan::streaming::source_unwrap::StreamSourceUnwrapExec;
 use sail_plan_analyzer::analysis::ExternalSourceDescription;
 use sail_plan_backend::arrow::schema_from_arrow;
@@ -33,6 +34,7 @@ const HIDDEN_METADATA_FIELD_KEY: &str = "__sail_hidden_metadata";
 pub(in crate::services::source) struct DataSourceScanAdapter {
     data_source: Arc<dyn DataSource>,
     table_source: Arc<dyn TableSource>,
+    listing_planner: Arc<ListingPhysicalPlanner>,
     cached_statistics: Option<Statistics>,
     cached_partition_count: Option<usize>,
 }
@@ -42,6 +44,7 @@ impl DataSourceScanAdapter {
         state: &SessionState,
         data_source: Arc<dyn DataSource>,
         table_source: Arc<dyn TableSource>,
+        listing_planner: Arc<ListingPhysicalPlanner>,
     ) -> Arc<dyn PinnedScanProvider> {
         if let Ok(provider) = source_as_provider(&table_source) {
             if let Some(stream_provider) = provider.downcast_ref::<StreamSourceTableProvider>() {
@@ -56,24 +59,36 @@ impl DataSourceScanAdapter {
             // Lake sources (Delta, Iceberg) perform log or manifest I/O inside
             // create_physical_scan. Do not invoke it eagerly with empty filters during source
             // resolution.
-            if Arc::clone(&data_source).as_lake_source().is_none()
-                && let Ok(exec) = data_source
-                    .create_physical_scan(state, Arc::clone(&table_source), None, &[], None)
+            if Arc::clone(&data_source).as_lake_source().is_none() {
+                let exec = match listing_planner
+                    .plan_scan(state, &table_source, None, &[], None, None)
                     .await
-            {
-                let stats_ctx = match state.statistics_registry() {
-                    Some(reg) => StatisticsContext::new_with_registry(reg.clone()),
-                    None => StatisticsContext::new(),
+                {
+                    Ok(Some(plan)) => Ok(plan),
+                    Ok(None) => {
+                        data_source
+                            .create_physical_scan(state, Arc::clone(&table_source), None, &[], None)
+                            .await
+                    }
+                    Err(err) => Err(err),
                 };
-                cached_statistics = stats_ctx
-                    .compute(exec.as_ref(), &StatisticsArgs::new())
-                    .ok()
-                    .map(|s| (*s).clone());
-                cached_partition_count = Some(exec.output_partitioning().partition_count().max(1));
+                if let Ok(exec) = exec {
+                    let stats_ctx = match state.statistics_registry() {
+                        Some(reg) => StatisticsContext::new_with_registry(reg.clone()),
+                        None => StatisticsContext::new(),
+                    };
+                    cached_statistics = stats_ctx
+                        .compute(exec.as_ref(), &StatisticsArgs::new())
+                        .ok()
+                        .map(|s| (*s).clone());
+                    cached_partition_count =
+                        Some(exec.output_partitioning().partition_count().max(1));
+                }
             }
             Arc::new(Self {
                 data_source,
                 table_source,
+                listing_planner,
                 cached_statistics,
                 cached_partition_count,
             })
@@ -183,6 +198,13 @@ impl PinnedScanProvider for DataSourceScanAdapter {
         } else {
             Arc::clone(&self.table_source)
         };
+        if let Some(plan) = self
+            .listing_planner
+            .plan_scan(state, &effective_source, projection, filters, limit, None)
+            .await?
+        {
+            return Ok(plan);
+        }
         let plan = self
             .data_source
             .create_physical_scan(state, effective_source, projection, filters, limit)
@@ -235,6 +257,7 @@ pub(in crate::services::source) fn resolve_catalog_table_constraints(
 
 pub(in crate::services::source) struct RegisteredTableScanAdapter {
     pub table_source: Arc<dyn TableSource>,
+    pub listing_planner: Arc<ListingPhysicalPlanner>,
 }
 
 #[async_trait]
@@ -285,15 +308,10 @@ impl PinnedScanProvider for RegisteredTableScanAdapter {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-        let Some(plan) = sail_data_source::listing::plan_listing_table_scan(
-            state,
-            &self.table_source,
-            projection,
-            filters,
-            limit,
-            None,
-        )
-        .await?
+        let Some(plan) = self
+            .listing_planner
+            .plan_scan(state, &self.table_source, projection, filters, limit, None)
+            .await?
         else {
             return Err(PlanBackendError::DataFusion(DataFusionError::Internal(
                 "failed to plan registered partition table scan".to_string(),

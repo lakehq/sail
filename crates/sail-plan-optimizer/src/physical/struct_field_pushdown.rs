@@ -154,7 +154,6 @@ fn is_collection_or_struct_extract(graph: &PlanGraph, expr_id: ExpressionId) -> 
                 && (prim == "spark.fn.array_struct_field"
                     || prim == "spark.fn.reverse"
                     || prim == "spark.fn.spark_reverse"
-                    || prim == "spark.fn.shuffle"
                     || prim == "spark.fn.slice"
                     || prim == "spark.fn.array_slice"
                     || prim == "spark.fn.map_keys"
@@ -415,6 +414,19 @@ fn try_push_struct_field_access(
         RelationKind::Repartition(rep)
             if matches!(rep.kind, RepartitionKind::OptimizerRoundRobin) =>
         {
+            let mut has_volatile = false;
+            let mut vi = 0usize;
+            while !has_volatile && vi < project.items.len() {
+                if let SelectItem::Expression { expression, .. } = project.items[vi]
+                    && crate::logical::helpers::expr_is_volatile(graph, expression)
+                {
+                    has_volatile = true;
+                }
+                vi += 1;
+            }
+            if has_volatile {
+                return Ok(None);
+            }
             let pushed = graph.add_relation_detached(Relation {
                 kind: RelationKind::Project(Project {
                     input: rep.input,

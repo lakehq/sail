@@ -51,6 +51,9 @@ pub(crate) async fn resolve_row_level_target(
 ) -> PlanServiceResult<ResolvedWriteTarget> {
     let registry = context.extension::<DataSourceRegistry>()?;
     let manager = context.extension::<CatalogManager>()?;
+    let snapshot_pins = catalog_state
+        .as_deref()
+        .and_then(|s| s.existing_lake_snapshot_pins());
     let fqn_result = manager.resolve_fully_qualified_object_name(table_parts);
     let primary_lookup = match fqn_result {
         Ok(fqn_vec) => {
@@ -115,7 +118,7 @@ pub(crate) async fn resolve_row_level_target(
                 sort_order: vec![],
                 options: vec![],
                 read_case_sensitive: config.case_sensitive,
-                snapshot_pins: None,
+                snapshot_pins: snapshot_pins.clone(),
             };
             let metadata = lake_source
                 .infer_metadata(&context.state(), probe_info)
@@ -136,7 +139,7 @@ pub(crate) async fn resolve_row_level_target(
                     items: metadata.properties.clone(),
                 }],
                 read_case_sensitive: config.case_sensitive,
-                snapshot_pins: None,
+                snapshot_pins: snapshot_pins.clone(),
             };
             let target = RowLevelTarget {
                 table_name: table_parts.to_vec(),
@@ -268,7 +271,7 @@ pub(crate) async fn resolve_row_level_target(
         sort_order: vec![],
         options: options.clone(),
         read_case_sensitive: config.case_sensitive,
-        snapshot_pins: None,
+        snapshot_pins: snapshot_pins.clone(),
     };
     let (schema, live_properties, effective_partition_cols) = match lake_source
         .infer_metadata(&context.state(), probe_info)
@@ -299,7 +302,7 @@ pub(crate) async fn resolve_row_level_target(
         sort_order: sort_by.into_iter().map(Into::into).collect(),
         options: options.clone(),
         read_case_sensitive: config.case_sensitive,
-        snapshot_pins: None,
+        snapshot_pins,
     };
     let target = RowLevelTarget {
         table_name: effective_fqn,

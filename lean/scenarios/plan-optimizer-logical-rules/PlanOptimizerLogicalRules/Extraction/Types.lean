@@ -96,13 +96,13 @@ structure logical.eliminate_cross_join.EliminateCrossJoinRewriter where
   changed : Bool
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExpr]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 26:0-26:35
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 27:0-27:35
     Visibility: public -/
 @[reducible]
 def logical.eliminate_duplicated_expr.EliminateDuplicatedExpr := Unit
 
 /-- [sail_plan_optimizer::logical::eliminate_duplicated_expr::EliminateDuplicatedExprRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 47:0-49:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/eliminate_duplicated_expr.rs', lines 48:0-50:1 -/
 structure logical.eliminate_duplicated_expr.EliminateDuplicatedExprRewriter
   where
   changed : Bool
@@ -302,13 +302,13 @@ structure logical.replace_distinct.ReplaceDistinctRewriter where
   changed : Bool
 
 /-- [sail_plan_optimizer::logical::shared_cte::SplitSharedCteProjections]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 39:0-39:37
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 40:0-40:37
     Visibility: public -/
 @[reducible]
 def logical.shared_cte.SplitSharedCteProjections := Unit
 
 /-- [sail_plan_optimizer::logical::shared_cte::SplitCtePlan]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 68:0-78:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 69:0-79:1 -/
 structure logical.shared_cte.SplitCtePlan where
   cte_id : sail_plan_core.graph.id.CteId
   trimmed_items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem
@@ -323,19 +323,19 @@ structure logical.shared_cte.SplitCtePlan where
   built_trimmed_body : core.option.Option sail_plan_core.graph.id.RelationId
 
 /-- [sail_plan_optimizer::logical::shared_cte::SplitSharedCteRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 355:0-358:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 369:0-372:1 -/
 structure logical.shared_cte.SplitSharedCteRewriter where
   plans : alloc.vec.Vec logical.shared_cte.SplitCtePlan
   changed : Bool
 
 /-- [sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtes]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 578:0-578:30
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 592:0-592:30
     Visibility: public -/
 @[reducible]
 def logical.shared_cte.OptimizeSharedCtes := Unit
 
 /-- [sail_plan_optimizer::logical::shared_cte::OptimizeSharedCtesRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1404:0-1410:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1588:0-1594:1 -/
 structure logical.shared_cte.OptimizeSharedCtesRewriter where
   inline_refs : alloc.vec.Vec sail_plan_core.graph.id.RelationId
   pushed_body_filters : alloc.vec.Vec (sail_plan_core.graph.id.CteId ×
@@ -346,7 +346,7 @@ structure logical.shared_cte.OptimizeSharedCtesRewriter where
   changed : Bool
 
 /-- [sail_plan_optimizer::logical::shared_cte::CteConsumerContext]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 614:0-620:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 628:0-634:1 -/
 structure logical.shared_cte.CteConsumerContext where
   «partial» : Bool
   distinct : Bool
@@ -356,7 +356,7 @@ structure logical.shared_cte.CteConsumerContext where
     sail_plan_core.graph.id.ExpressionId)
 
 /-- [sail_plan_optimizer::logical::shared_cte::SharedCteSite]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 635:0-642:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 649:0-656:1 -/
 structure logical.shared_cte.SharedCteSite where
   ref_rel_id : sail_plan_core.graph.id.RelationId
   cte_id : sail_plan_core.graph.id.CteId
@@ -365,8 +365,13 @@ structure logical.shared_cte.SharedCteSite where
   from_view : Bool
   ctx : logical.shared_cte.CteConsumerContext
 
+/-- [sail_plan_optimizer::logical::shared_cte::combine_or_disjuncts::{closure}]
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1363:36-1363:48 -/
+@[reducible]
+def logical.shared_cte.combine_or_disjuncts.closure := Unit
+
 /-- [sail_plan_optimizer::logical::shared_cte::CteSiteDecisions]
-    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1145:0-1149:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/shared_cte.rs', lines 1128:0-1132:1 -/
 structure logical.shared_cte.CteSiteDecisions where
   inline_refs : alloc.vec.Vec sail_plan_core.graph.id.RelationId
   pushed_body_filters : alloc.vec.Vec (sail_plan_core.graph.id.CteId ×

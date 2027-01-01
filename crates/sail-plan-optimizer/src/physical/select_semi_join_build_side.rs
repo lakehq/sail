@@ -46,7 +46,7 @@ pub struct SelectSemiJoinBuildSide;
 
 impl SelectSemiJoinBuildSide {
     fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
-        if !graph.context().planning.enable_join_reorder {
+        if !graph.context().planning.enable_join_swap {
             return Ok(graph);
         }
         let mut rewriter = SelectSemiJoinBuildSideRewriter;

@@ -262,6 +262,7 @@ impl ScalarSubqueryExtractor<'_> {
             return Ok(col_expr);
         }
         let effective_sub = effective_subquery_after_top_sort(subquery, &top);
+        let has_filter_above_agg = subquery_has_filter_above_aggregate(graph, effective_sub);
         if let Some((next_current, col_expr)) = try_rewrite_inequality_scalar_aggregate(
             graph,
             self.current,
@@ -383,7 +384,10 @@ impl ScalarSubqueryExtractor<'_> {
         } else {
             col_expr
         };
-        if !is_uncorrelated && is_zero_on_empty_count_subquery(graph, clean_sub) {
+        if !is_uncorrelated
+            && !has_filter_above_agg
+            && is_zero_on_empty_count_subquery(graph, clean_sub, first_attr.id)
+        {
             wrap_zero_on_null_i64(
                 graph,
                 col_expr,
@@ -468,7 +472,34 @@ impl ExpressionRewriter for ScalarSubqueryExtractor<'_> {
     }
 }
 
-fn is_zero_on_empty_count_subquery(graph: &PlanGraph, relation_id: RelationId) -> bool {
+fn subquery_has_filter_above_aggregate(graph: &PlanGraph, relation_id: RelationId) -> bool {
+    let mut cur = relation_id;
+    let mut visited = vec![false; graph.relations().len()];
+    loop {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return false;
+        }
+        visited[idx] = true;
+        let Some(relation) = graph.relation(cur) else {
+            return false;
+        };
+        match &relation.kind {
+            RelationKind::Filter(_) => return true,
+            RelationKind::Aggregate(agg) => return agg.having.is_some(),
+            RelationKind::Project(proj) => cur = proj.input,
+            RelationKind::SubqueryAlias(alias) => cur = alias.input,
+            RelationKind::Sort(sort) if sort.fetch.is_none() => cur = sort.input,
+            _ => return false,
+        }
+    }
+}
+
+fn is_zero_on_empty_count_subquery(
+    graph: &PlanGraph,
+    relation_id: RelationId,
+    mut target_attr: AttributeId,
+) -> bool {
     let mut cur = relation_id;
     let mut visited = vec![false; graph.relations().len()];
     loop {
@@ -482,10 +513,45 @@ fn is_zero_on_empty_count_subquery(graph: &PlanGraph, relation_id: RelationId) -
         };
         match &relation.kind {
             RelationKind::Aggregate(agg) => {
-                return agg.aggregates.len() == 1
-                    && is_count_aggregate_expr(graph, agg.aggregates[0]);
+                if agg.having.is_some() {
+                    return false;
+                }
+                let Deferred::Ready(schema) = &relation.schema else {
+                    return false;
+                };
+                let Some(pos) = schema.find_position(target_attr) else {
+                    return false;
+                };
+                let pos = pos as usize;
+                if pos < agg.grouping.len() {
+                    return false;
+                }
+                let agg_idx = pos - agg.grouping.len();
+                return agg_idx < agg.aggregates.len()
+                    && is_count_aggregate_expr(graph, agg.aggregates[agg_idx]);
             }
             RelationKind::Project(proj) => {
+                // Only look through a bare passthrough projection for `target_attr`. Computed
+                // expressions like `count(*) + 10` or `count(*) > 0` do NOT evaluate to 0 on
+                // an empty group. Extra correlation-key columns alongside `target_attr` are fine.
+                let Deferred::Ready(schema) = &relation.schema else {
+                    return false;
+                };
+                let Some(pos) = schema.find_position(target_attr) else {
+                    return false;
+                };
+                let Some(SelectItem::Expression { expression, .. }) = proj.items.get(pos as usize)
+                else {
+                    return false;
+                };
+                let Some(expr) = graph.expression(*expression) else {
+                    return false;
+                };
+                let ExpressionKind::Column(ColumnReference::Resolved(inner_attr)) = expr.kind
+                else {
+                    return false;
+                };
+                target_attr = inner_attr;
                 cur = proj.input;
             }
             RelationKind::SubqueryAlias(alias) => {
@@ -670,7 +736,7 @@ fn skip_subquery_alias_and_sort(graph: &PlanGraph, start: RelationId) -> Relatio
             RelationKind::SubqueryAlias(alias) => {
                 cur = alias.input;
             }
-            RelationKind::Sort(sort) => {
+            RelationKind::Sort(sort) if sort.fetch.is_none() => {
                 cur = sort.input;
             }
             _ => break,
@@ -1465,6 +1531,14 @@ fn is_shareable_uncorrelated_scalar_subquery(graph: &PlanGraph, root: RelationId
             continue;
         };
         if matches!(rel.kind, RelationKind::Extension(_)) {
+            ok = false;
+            continue;
+        }
+        if let RelationKind::Scan(scan) = &rel.kind
+            && let Deferred::Ready(source_id) = scan.source
+            && let Some(source) = graph.resources().source(source_id)
+            && !source.capabilities.is_reusable
+        {
             ok = false;
             continue;
         }

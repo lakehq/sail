@@ -59,12 +59,41 @@ impl RewriteExplicitRepartition {
         {
             return Ok(graph);
         }
-        let mut rewriter = RewriteExplicitRepartitionRewriter;
+        let in_cte_body = collect_shared_cte_body_relations(&graph);
+        let mut rewriter = RewriteExplicitRepartitionRewriter { in_cte_body };
         rewrite_relations(graph, &mut rewriter)
     }
 }
 
-struct RewriteExplicitRepartitionRewriter;
+fn collect_shared_cte_body_relations(graph: &PlanGraph) -> alloc::vec::Vec<bool> {
+    let n = graph.relations().len();
+    let mut marked = alloc::vec![false; n];
+    let mut stack = alloc::vec::Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if let Some(rel) = graph.relation(RelationId(i as u32))
+            && let RelationKind::SharedCteRef(cte) = &rel.kind
+        {
+            stack.push(cte.body);
+        }
+        i += 1;
+    }
+    while let Some(rel_id) = stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx >= n || marked[idx] {
+            continue;
+        }
+        marked[idx] = true;
+        if let Some(rel) = graph.relation(rel_id) {
+            rel.kind.push_inputs(&mut stack);
+        }
+    }
+    marked
+}
+
+struct RewriteExplicitRepartitionRewriter {
+    in_cte_body: alloc::vec::Vec<bool>,
+}
 
 impl RelationRewriter for RewriteExplicitRepartitionRewriter {
     fn rewrite(
@@ -75,7 +104,9 @@ impl RelationRewriter for RewriteExplicitRepartitionRewriter {
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
         let origin = relation.origin;
-        if let RelationKind::Repartition(rep) = &relation.kind {
+        let idx = id.0 as usize;
+        let inside_cte = idx < self.in_cte_body.len() && self.in_cte_body[idx];
+        if !inside_cte && let RelationKind::Repartition(rep) = &relation.kind {
             let mapped_input = require_mapped_relation(mapped, rep.input, origin)?;
             match &rep.kind {
                 RepartitionKind::Coalesce => {

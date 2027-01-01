@@ -448,12 +448,17 @@ pub(crate) async fn execute_table_publication(
             if existing_table.is_none() && explicit_location.is_none() && is_iceberg_rest {
                 stage_options.location = None;
             }
+            let allow_none = !definition.mode.is_replace()
+                || (is_iceberg_rest
+                    && existing_table.is_none()
+                    && definition.mode == CreateTableMode::CreateOrReplace);
             let staged_result = stage_iceberg_table_replacement(
                 context,
                 manager.as_ref(),
                 &table_parts,
                 stage_options,
                 definition.mode.is_replace(),
+                allow_none,
             )
             .await;
             let staged_opt = match staged_result {
@@ -599,6 +604,7 @@ pub(crate) async fn execute_table_publication(
                     manager.as_ref(),
                     &table_parts,
                     stage_options,
+                    true,
                     true,
                 )
                 .await?
@@ -950,6 +956,14 @@ pub(crate) async fn execute_table_publication(
     }
 
     let mut create_options = create_options;
+    let mut create_or_replace_new_iceberg = false;
+    if is_iceberg
+        && existing_table.is_none()
+        && create_options.mode == CreateTableMode::CreateOrReplace
+    {
+        create_options.mode = CreateTableMode::Create;
+        create_or_replace_new_iceberg = true;
+    }
     let out_path = if let Some((_, ref create_plan)) = planned_create
         && let Some(planned_loc) = create_plan.table.status.location.clone()
         && create_options.location.as_deref() != Some(planned_loc.as_str())
@@ -981,7 +995,9 @@ pub(crate) async fn execute_table_publication(
         None
     };
     let out_caps = lake_write_capabilities(context, &out_format);
-    let sink_mode = if out_caps.in_place_table_replace
+    let sink_mode = if create_or_replace_new_iceberg {
+        SinkMode::ErrorIfExists
+    } else if out_caps.in_place_table_replace
         && (definition.mode.is_replace() || definition.comment.is_some())
     {
         SinkMode::ReplaceTableDefinition(Box::new(TableDefinitionReplace {
@@ -1154,13 +1170,19 @@ async fn stage_iceberg_table_replacement(
     table_parts: &[String],
     create_options: CreateTableOptions,
     is_replace: bool,
+    allow_none: bool,
 ) -> DataFusionResult<Option<StagedReplacementResult>> {
     let fqn = manager
         .resolve_fully_qualified_object_name(table_parts)
         .map_err(|e| plan_datafusion_err!("{e}"))?;
     let mut staged = match manager.stage_table_replacement(&fqn, create_options).await {
         Ok(Some(staged)) => staged,
-        Ok(None) => return Ok(None),
+        Ok(None) if allow_none => return Ok(None),
+        Ok(None) => {
+            return Err(DataFusionError::External(Box::new(
+                CatalogError::UnsupportedCapability("atomic Iceberg table replacement".to_string()),
+            )));
+        }
         Err(CatalogError::UnsupportedCapability(_)) if !is_replace => return Ok(None),
         Err(err) => return Err(DataFusionError::External(Box::new(err))),
     };

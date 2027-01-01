@@ -13,9 +13,9 @@ use sail_plan_macro::rule;
 
 use crate::logical::helpers::{bytes_starts_with, remap_relation_children};
 
-const CORRELATION_KEY_PREFIX: &str = "__sail_corr_key";
+const CORRELATION_KEY_PREFIX: &str = "__sail_correlation_key";
 
-/// Specializes correlation-key UTC timestamp casts (`__sail_corr_key_*`) by rewriting
+/// Specializes correlation-key UTC timestamp casts (`__sail_correlation_key_*`) by rewriting
 /// `CAST(col AS Timestamp(unit, UTC))` from `Date32` or `Timestamp(_, None)` into a direct
 /// unit-preserving cast without redundant timezone parsing.
 #[rule(
@@ -177,7 +177,10 @@ fn try_optimize_correlation_cast_expr(
     let Some(z) = graph.symbols().get(zone_sym) else {
         return Ok(None);
     };
-    let is_utc = matches!(z, "UTC" | "Z" | "+00:00" | "-00:00" | "Etc/UTC" | "GMT");
+    let is_utc = matches!(
+        z,
+        "UTC" | "Z" | "+00:00" | "-00:00" | "Etc/UTC" | "GMT" | "UT"
+    );
     if !is_utc {
         return Ok(None);
     }
@@ -191,28 +194,28 @@ fn try_optimize_correlation_cast_expr(
     ) {
         return Ok(None);
     }
-    if from_ty
+    let bridge_ty = if from_ty
         == (DataType::Timestamp {
             unit,
             zone: TimestampZone::None,
-        })
-    {
-        return Ok(None);
-    }
-    let naive_ty = graph.add_data_type(DataType::Timestamp {
-        unit,
-        zone: TimestampZone::None,
-    })?;
+        }) {
+        graph.add_data_type(DataType::Int64)?
+    } else {
+        graph.add_data_type(DataType::Timestamp {
+            unit,
+            zone: TimestampZone::None,
+        })?
+    };
     let scaled_expr = graph.add_expression(Expression {
         kind: ExpressionKind::Cast(CastExpression {
             expression: cast.expression,
-            target_type: naive_ty,
+            target_type: bridge_ty,
             is_try: false,
             naming: CastNaming::Cast,
         }),
         field: Deferred::Ready(Field {
             name: inner_field.name,
-            data_type: naive_ty,
+            data_type: bridge_ty,
             nullable: inner_field.nullable,
             metadata: Metadata::default(),
         }),

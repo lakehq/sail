@@ -323,7 +323,11 @@ fn is_expr_null_rejecting_for_side(
                 && is_expr_null_rejecting_for_side(graph, *right, null_side)
         }
         ExpressionKind::InList(in_list) => {
-            is_null_propagating_from_side(graph, in_list.expression, null_side)
+            if in_list.negated && in_list.list.is_empty() {
+                false
+            } else {
+                is_null_propagating_from_side(graph, in_list.expression, null_side)
+            }
         }
         ExpressionKind::Like(like) => {
             is_null_propagating_from_side(graph, like.expression, null_side)

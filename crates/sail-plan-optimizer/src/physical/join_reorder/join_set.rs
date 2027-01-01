@@ -14,10 +14,6 @@ impl JoinSet {
         Self { bits: 0 }
     }
 
-    pub const fn from_bits(bits: u64) -> Self {
-        Self { bits }
-    }
-
     pub const fn singleton(index: usize) -> Option<Self> {
         if index >= Self::MAX_RELATIONS {
             None
@@ -47,12 +43,6 @@ impl JoinSet {
     pub const fn union(self, other: Self) -> Self {
         Self {
             bits: self.bits | other.bits,
-        }
-    }
-
-    pub const fn intersect(self, other: Self) -> Self {
-        Self {
-            bits: self.bits & other.bits,
         }
     }
 
