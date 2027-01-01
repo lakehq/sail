@@ -232,6 +232,8 @@ use sail_function::scalar::explode::{Explode, MapExplodeEntry, explode_name_to_k
 use sail_function::scalar::geo::st_asbinary::StAsBinary;
 use sail_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
 use sail_function::scalar::geo::st_geomfromwkb::StGeomFromWKB;
+use sail_function::scalar::geo::st_setsrid::StSetSrid;
+use sail_function::scalar::geo::st_srid::StSrid;
 use sail_function::scalar::hash::murmur3_hash::Murmur3Hash;
 use sail_function::scalar::json::{
     FromJson, JsonAsText, JsonLength, JsonObjectKeys, SchemaOfJson, ToJson,
@@ -5175,6 +5177,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "st_asbinary" => Ok(Arc::new(ScalarUDF::from(StAsBinary::new()))),
             "st_geomfromwkb" => Ok(Arc::new(ScalarUDF::from(StGeomFromWKB::new()))),
             "st_geogfromwkb" => Ok(Arc::new(ScalarUDF::from(StGeogFromWKB::new()))),
+            "st_srid" => Ok(Arc::new(ScalarUDF::from(StSrid::new()))),
+            "st_setsrid" => Ok(Arc::new(ScalarUDF::from(StSetSrid::new()))),
             "spark_array" | "spark_make_array" | "array" => {
                 Ok(Arc::new(ScalarUDF::from(ArrayFromValues::new())))
             }
@@ -5384,6 +5388,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<StAsBinary>()
             || node_inner.is::<StGeomFromWKB>()
             || node_inner.is::<StGeogFromWKB>()
+            || node_inner.is::<StSrid>()
+            || node_inner.is::<StSetSrid>()
             || node_inner.is::<MakeValidUtf8>()
             || node_inner.is::<SparkLengthFunc>()
             || node_inner.is::<BitLength>()

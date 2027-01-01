@@ -107,7 +107,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: st_srid"
+        "failure": "error in DataFusion: Error during planning: [DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The first parameter of `st_srid` requires the (\"GEOGRAPHY\" or \"GEOMETRY\") type, however the argument has the type \"Null\"."
       }
     },
     {
@@ -129,7 +129,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: st_srid"
+        "success": "ok"
       }
     },
     {
@@ -151,7 +151,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: st_srid"
+        "success": "ok"
       }
     },
     {
@@ -195,7 +195,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: st_setsrid"
+        "success": "ok"
       }
     },
     {
@@ -217,7 +217,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: st_setsrid"
+        "success": "ok"
       }
     }
   ]
