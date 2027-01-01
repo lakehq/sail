@@ -10,10 +10,12 @@ use sail_catalog::provider::{
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableColumnStatus, TableKind, TableStatus};
+use sail_common_datafusion::catalog::{
+    DatabaseStatus, TableColumnStatus, TableKind, TableStatus, TemporaryViewPlan,
+};
 use sail_system_store::catalog::{SystemCatalog, SystemDatabase, SystemTable};
 
-use crate::table_source::SystemTableSource;
+use crate::table_source::{SystemTableProvider, SystemTableSource};
 
 pub const SYSTEM_CATALOG_NAME: &str = "system";
 
@@ -60,21 +62,24 @@ impl SystemCatalogProvider {
             database: database.clone().into(),
             name: table.to_string(),
             kind: TableKind::TemporaryView {
-                plan: Arc::new(LogicalPlan::TableScan(TableScan {
-                    table_name: TableReference::Full {
-                        catalog: Arc::from(SYSTEM_CATALOG_NAME),
-                        // The tail of the namespace is always empty for system databases.
-                        schema: database.head.clone(),
-                        table: Arc::from(t.name()),
-                    },
-                    source: Arc::new(SystemTableSource::new(t)),
-                    projection: None,
-                    projected_schema: Arc::new(DFSchema::try_from(t.schema())?),
-                    filters: vec![],
-                    fetch: None,
-                    skip: None,
-                    statistics_requests: Default::default(),
-                })),
+                plan: TemporaryViewPlan::TableProvider {
+                    logical: Arc::new(LogicalPlan::TableScan(TableScan {
+                        table_name: TableReference::Full {
+                            catalog: Arc::from(SYSTEM_CATALOG_NAME),
+                            // The tail of the namespace is always empty for system databases.
+                            schema: database.head.clone(),
+                            table: Arc::from(t.name()),
+                        },
+                        source: Arc::new(SystemTableSource::new(t)),
+                        projection: None,
+                        projected_schema: Arc::new(DFSchema::try_from(t.schema())?),
+                        filters: vec![],
+                        fetch: None,
+                        skip: None,
+                        statistics_requests: Default::default(),
+                    })),
+                    provider: Arc::new(SystemTableProvider::new(t)),
+                },
                 columns,
                 comment: Some(t.description().to_string()),
                 properties: vec![],

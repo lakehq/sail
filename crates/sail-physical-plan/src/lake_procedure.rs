@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{Distribution, PhysicalExpr};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
@@ -115,6 +115,17 @@ impl ExecutionPlan for LakeProcedureExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
+    }
+
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        match self.root_placement {
+            LakeProcedureRootPlacement::Coordinator => {
+                vec![Distribution::SinglePartition]
+            }
+            LakeProcedureRootPlacement::Distributed => {
+                vec![Distribution::UnspecifiedDistribution]
+            }
+        }
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {

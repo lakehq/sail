@@ -88,7 +88,9 @@ impl Fixture {
             .ok_or("missing temporary view")?;
         match status.kind {
             TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
-                Ok(plan)
+                plan.as_logical()
+                    .cloned()
+                    .ok_or_else(|| "temporary view is not a logical plan".into())
             }
             _ => Err("not a temporary view".into()),
         }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sail_common_datafusion::lakeprocedure::{
-    LakeProcedure, LakeProcedureAccess, LakeProcedureDataType, LakeProcedureField,
-    LakeProcedureParameter, LakeProcedureTarget,
+    LakeProcedure, LakeProcedureAccess, LakeProcedureDataType, LakeProcedureEffects,
+    LakeProcedureField, LakeProcedureParameter, LakeProcedureTarget,
 };
 
 /// Procedures in the Iceberg catalog's `system` namespace.
@@ -503,23 +503,30 @@ impl IcebergProcedureType {
                 LakeProcedureAccess::MetadataCommit,
             ),
         };
+        let target = if matches!(
+            self,
+            Self::Migrate
+                | Self::Snapshot
+                | Self::RegisterTable
+                | Self::RegisterView
+                | Self::UnregisterTable
+        ) {
+            LakeProcedureTarget::Catalog
+        } else {
+            LakeProcedureTarget::table("table")
+        };
+        let effects = if matches!(self, Self::CreateChangelogView) {
+            LakeProcedureEffects::session_only()
+        } else {
+            LakeProcedureEffects::from_access_and_target(access, &target)
+        };
         Some(LakeProcedure {
             name: self.name().to_string(),
             parameters,
             output,
             access,
-            target: if matches!(
-                self,
-                Self::Migrate
-                    | Self::Snapshot
-                    | Self::RegisterTable
-                    | Self::RegisterView
-                    | Self::UnregisterTable
-            ) {
-                LakeProcedureTarget::Catalog
-            } else {
-                LakeProcedureTarget::table("table")
-            },
+            target,
+            effects,
         })
     }
 

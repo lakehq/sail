@@ -9,7 +9,8 @@ use crate::graph::id::SymbolId;
 use crate::graph::origin::Origin;
 
 /// Arena of UTF-8 strings owned by a `PlanGraph`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SymbolTable {
     entries: Vec<String>,
 }

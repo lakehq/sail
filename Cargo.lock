@@ -3092,9 +3092,9 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+checksum = "1996b6de38a7c9efb92dddfc0f5da1a909aa1bee8a91641da1372caa861157b7"
 dependencies = [
  "bit-set",
  "regex-automata 0.4.19",
@@ -3190,14 +3190,12 @@ dependencies = [
 
 [[package]]
 name = "figment"
-version = "0.10.19"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cb01cd46b0cf372153850f4c6c272d9cbea2da513e07538405148f95bd789f3"
+checksum = "acd7e94bbc527871834d0e5a2554ad3b781f9257c5fd4c2adeab76fc324771cb"
 dependencies = [
  "atomic",
- "pear",
  "serde",
- "toml 0.8.23",
  "uncased",
  "version_check",
 ]
@@ -3215,7 +3213,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0febbeb1118a9ecdee6e4520ead6b54882e843dd0592ad233247dbee84c53db8"
 dependencies = [
  "displaydoc",
- "smallvec",
+ "smallvec 1.16.7",
  "writeable 0.5.5",
 ]
 
@@ -3536,7 +3534,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05f05586d4d4df3d47123207826c40b252728b438a1a07bad3c01ee6bea401df"
 dependencies = [
  "arraydeque",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -3836,7 +3834,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.7",
  "tokio",
  "want",
 ]
@@ -4039,7 +4037,7 @@ dependencies = [
  "icu_normalizer 1.5.0",
  "icu_properties 1.5.1",
  "icu_provider 1.5.0",
- "smallvec",
+ "smallvec 1.16.7",
  "utf16_iter",
  "utf8_iter",
  "zerovec 0.10.4",
@@ -4095,7 +4093,7 @@ dependencies = [
  "icu_plurals",
  "icu_provider 1.5.0",
  "icu_timezone",
- "smallvec",
+ "smallvec 1.16.7",
  "tinystr 0.7.6",
  "writeable 0.5.5",
  "zerovec 0.10.4",
@@ -4149,7 +4147,7 @@ dependencies = [
  "num-bigint 0.4.8",
  "num-rational",
  "num-traits",
- "smallvec",
+ "smallvec 1.16.7",
  "tinystr 0.7.6",
  "writeable 0.5.5",
  "zerofrom",
@@ -4241,7 +4239,7 @@ dependencies = [
  "icu_normalizer_data 1.5.1",
  "icu_properties 1.5.1",
  "icu_provider 1.5.0",
- "smallvec",
+ "smallvec 1.16.7",
  "utf16_iter",
  "utf8_iter",
  "write16",
@@ -4258,7 +4256,7 @@ dependencies = [
  "icu_normalizer_data 2.3.0",
  "icu_properties 2.3.0",
  "icu_provider 2.3.1",
- "smallvec",
+ "smallvec 1.16.7",
  "zerovec 0.11.8",
 ]
 
@@ -4463,7 +4461,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.7",
  "utf8_iter",
 ]
 
@@ -4523,12 +4521,6 @@ dependencies = [
  "unit-prefix",
  "web-time",
 ]
-
-[[package]]
-name = "inlinable_string"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8fae54786f62fb2918dcfae3d568594e50eb9b5c25bf04371af6fe7516452fb"
 
 [[package]]
 name = "inout"
@@ -4699,7 +4691,7 @@ checksum = "2560a0d5eb67ad11753d328045336583f42b40c55b57e8119bfeeb1dd2b364f9"
 dependencies = [
  "lexical-parse-float",
  "num-traits",
- "smallvec",
+ "smallvec 1.16.7",
  "zmij",
 ]
 
@@ -5128,6 +5120,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "marrow"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5216,7 +5217,7 @@ dependencies = [
  "futures-util",
  "parking_lot 0.12.5",
  "portable-atomic",
- "smallvec",
+ "smallvec 1.16.7",
  "tagptr",
  "uuid",
 ]
@@ -5706,7 +5707,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -5718,7 +5719,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -5843,29 +5844,6 @@ dependencies = [
  "prost",
  "prost-build",
  "serde",
-]
-
-[[package]]
-name = "pear"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdeeaa00ce488657faba8ebf44ab9361f9365a97bd39ffb8a60663f57ff4b467"
-dependencies = [
- "inlinable_string",
- "pear_codegen",
- "yansi",
-]
-
-[[package]]
-name = "pear_codegen"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bab5b985dc082b345f812b7df84e1bef27e7207b39e448439ba8bd69c93f147"
-dependencies = [
- "proc-macro2",
- "proc-macro2-diagnostics",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -6127,7 +6105,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit 0.25.13+spec-1.1.0",
+ "toml_edit",
 ]
 
 [[package]]
@@ -6216,7 +6194,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "log",
  "multimap",
  "petgraph",
@@ -6237,7 +6215,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -6358,9 +6336,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.42.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
 ]
@@ -7198,7 +7176,7 @@ dependencies = [
  "crc32fast",
  "futures",
  "log",
- "lz4_flex 0.14.2",
+ "lz4_flex 1.0.1",
  "num_enum",
  "prost",
  "readonly",
@@ -7261,7 +7239,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "toml 1.2.3+spec-1.1.0",
+ "toml",
  "tonic",
  "tonic-health",
  "tonic-reflection",
@@ -7285,6 +7263,7 @@ dependencies = [
  "datafusion-expr-common",
  "datafusion-functions-aggregate-common",
  "datafusion-physical-expr",
+ "educe",
  "either",
  "fancy-regex",
  "futures",
@@ -7491,7 +7470,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "toml 1.2.3+spec-1.1.0",
+ "toml",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -7518,6 +7497,7 @@ dependencies = [
  "sail-common-datafusion",
  "sail-execution",
  "sail-plan",
+ "sail-plan-service",
  "sail-session",
  "sail-sql-analyzer",
  "sail-sql-parser",
@@ -7576,7 +7556,7 @@ dependencies = [
  "parquet-variant-json",
  "percent-encoding",
  "postcard",
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "rand 0.10.5",
  "rand_distr",
  "regex",
@@ -7848,6 +7828,7 @@ dependencies = [
 name = "sail-plan-analyzer"
 version = "0.8.0"
 dependencies = [
+ "sail-build-scripts",
  "sail-plan-core",
  "sail-plan-macro",
 ]
@@ -7863,18 +7844,33 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
+ "educe",
+ "futures",
+ "half",
+ "sail-common",
+ "sail-common-datafusion",
+ "sail-function",
+ "sail-logical-plan",
+ "sail-physical-plan",
  "sail-plan-core",
+ "sail-plan-engine",
+ "sail-python-udf",
  "thiserror",
 ]
 
 [[package]]
 name = "sail-plan-core"
 version = "0.8.0"
+dependencies = [
+ "sail-build-scripts",
+]
 
 [[package]]
 name = "sail-plan-engine"
 version = "0.8.0"
 dependencies = [
+ "sail-build-scripts",
  "sail-plan-analyzer",
  "sail-plan-core",
  "sail-plan-optimizer",
@@ -7884,12 +7880,38 @@ dependencies = [
 name = "sail-plan-function"
 version = "0.8.0"
 dependencies = [
+ "arrow",
  "arrow-schema",
+ "chrono",
+ "chumsky 0.14.2",
  "datafusion",
+ "datafusion-common",
  "datafusion-expr",
+ "datafusion-expr-common",
+ "datafusion-functions",
+ "datafusion-functions-nested",
  "datafusion-physical-expr",
+ "datafusion-spark",
+ "educe",
+ "either",
+ "half",
+ "lazy_static",
+ "parquet-variant-compute",
+ "regex",
+ "regex-syntax 0.8.12",
+ "sail-catalog",
+ "sail-common",
+ "sail-common-datafusion",
+ "sail-function",
+ "sail-physical-plan",
  "sail-plan-backend",
  "sail-plan-core",
+ "sail-python-udf",
+ "sail-sql-analyzer",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "url",
 ]
 
 [[package]]
@@ -7905,6 +7927,7 @@ dependencies = [
 name = "sail-plan-optimizer"
 version = "0.8.0"
 dependencies = [
+ "sail-build-scripts",
  "sail-plan-core",
  "sail-plan-macro",
 ]
@@ -7916,26 +7939,36 @@ dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
+ "chrono",
  "datafusion",
  "datafusion-common",
  "datafusion-expr",
+ "educe",
  "futures",
  "parquet",
+ "sail-cache",
  "sail-catalog",
  "sail-catalog-memory",
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",
+ "sail-function",
+ "sail-logical-plan",
+ "sail-physical-optimizer",
+ "sail-physical-plan",
  "sail-plan-analyzer",
  "sail-plan-backend",
  "sail-plan-core",
  "sail-plan-engine",
  "sail-plan-function",
  "sail-plan-optimizer",
+ "sail-python-udf",
  "sail-sql-analyzer",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -8024,6 +8057,7 @@ dependencies = [
  "sail-physical-plan",
  "sail-plan",
  "sail-plan-backend",
+ "sail-plan-core",
  "sail-plan-function",
  "sail-plan-service",
  "sail-python-udf",
@@ -8062,12 +8096,15 @@ dependencies = [
  "quote",
  "regex",
  "sail-cache",
+ "sail-catalog",
  "sail-common",
  "sail-common-datafusion",
  "sail-common-spark",
  "sail-data-source",
  "sail-execution",
  "sail-plan",
+ "sail-plan-backend",
+ "sail-plan-service",
  "sail-python-udf",
  "sail-session",
  "sail-sql-analyzer",
@@ -8147,7 +8184,7 @@ dependencies = [
  "sail-common-datafusion",
  "serde",
  "serde_yaml",
- "smallvec",
+ "smallvec 2.0.0",
  "syn 3.0.14",
  "tempfile",
  "thiserror",
@@ -8307,7 +8344,7 @@ dependencies = [
  "nohash-hasher",
  "num-traits",
  "serde_core",
- "smallvec",
+ "smallvec 1.16.7",
  "zmij",
 ]
 
@@ -8390,15 +8427,6 @@ dependencies = [
  "itoa",
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "serde_spanned"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -8556,8 +8584,14 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -8805,7 +8839,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -8985,38 +9019,17 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "0.8.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
-dependencies = [
- "serde",
- "serde_spanned 0.6.9",
- "toml_datetime 0.6.11",
- "toml_edit 0.22.27",
-]
-
-[[package]]
-name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap",
  "serde_core",
- "serde_spanned 1.1.3",
- "toml_datetime 1.1.3+spec-1.1.0",
+ "serde_spanned",
+ "toml_datetime",
  "toml_parser",
  "toml_writer",
- "winnow 1.0.4",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-dependencies = [
- "serde",
+ "winnow",
 ]
 
 [[package]]
@@ -9030,28 +9043,14 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.22.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
-dependencies = [
- "indexmap",
- "serde",
- "serde_spanned 0.6.9",
- "toml_datetime 0.6.11",
- "toml_write",
- "winnow 0.7.15",
-]
-
-[[package]]
-name = "toml_edit"
 version = "0.25.13+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6975367e4d2ef766d86af01ffad14b622fecc8d4357a998fbc4deb6e9bacaf9b"
 dependencies = [
  "indexmap",
- "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_datetime",
  "toml_parser",
- "winnow 1.0.4",
+ "winnow",
 ]
 
 [[package]]
@@ -9060,14 +9059,8 @@ version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
- "winnow 1.0.4",
+ "winnow",
 ]
-
-[[package]]
-name = "toml_write"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "toml_writer"
@@ -9300,7 +9293,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.9.5",
+ "rand 0.10.5",
 ]
 
 [[package]]
@@ -9852,15 +9845,6 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
-
-[[package]]
-name = "winnow"
-version = "0.7.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "winnow"

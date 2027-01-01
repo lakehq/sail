@@ -8,14 +8,14 @@ use datafusion_common::internal_err;
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::spec;
+use sail_common::udf::PySparkUdfType;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PySparkUnresolvedUDF {
     signature: Signature,
     name: String,
     python_version: String,
-    eval_type: spec::PySparkUdfType,
+    eval_type: PySparkUdfType,
     command: Vec<u8>,
     /// The output field of the UDF (including logical-type metadata). `None` for UDTFs that use
     /// an `analyze` static method to determine the return type dynamically at query analysis time.
@@ -27,7 +27,7 @@ impl PySparkUnresolvedUDF {
     pub fn new(
         name: String,
         python_version: String,
-        eval_type: spec::PySparkUdfType,
+        eval_type: PySparkUdfType,
         command: Vec<u8>,
         output_field: Option<FieldRef>,
         deterministic: bool,
@@ -50,7 +50,7 @@ impl PySparkUnresolvedUDF {
         &self.python_version
     }
 
-    pub fn eval_type(&self) -> spec::PySparkUdfType {
+    pub fn eval_type(&self) -> PySparkUdfType {
         self.eval_type
     }
 

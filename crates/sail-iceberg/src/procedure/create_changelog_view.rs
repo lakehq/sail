@@ -225,7 +225,7 @@ pub(super) async fn execute(
         .create_temporary_view(
             &view_name,
             CreateTemporaryViewOptions {
-                input: Arc::new(view_plan),
+                input: Arc::new(view_plan).into(),
                 columns: vec![],
                 if_not_exists: false,
                 replace: true,

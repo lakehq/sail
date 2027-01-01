@@ -4,6 +4,5 @@
 
 extern crate alloc;
 
-mod computation;
 pub mod runtime;
 pub mod schedule;

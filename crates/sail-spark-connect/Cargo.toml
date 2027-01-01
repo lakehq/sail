@@ -15,10 +15,13 @@ workspace = true
 [dependencies]
 sail-common-spark = { path = "../sail-common-spark" }
 sail-cache = { path = "../sail-cache" }
+sail-catalog = { path = "../sail-catalog" }
 sail-common = { path = "../sail-common" }
 sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-data-source = { path = "../sail-data-source" }
 sail-plan = { path = "../sail-plan" }
+sail-plan-backend = { path = "../sail-plan-backend" }
+sail-plan-service = { path = "../sail-plan-service" }
 sail-python-udf = { path = "../sail-python-udf" }
 sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 sail-execution = { path = "../sail-execution" }

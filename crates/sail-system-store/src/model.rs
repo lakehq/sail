@@ -86,7 +86,7 @@ pub struct MetricPointValue<T> {
 }
 
 /// A metric sample value as a list of observations at the same timestamp, in insertion order.
-pub type MetricPointValues<T> = SmallVec<[T; 1]>;
+pub type MetricPointValues<T> = SmallVec<T, 1>;
 
 /// Durable metadata for a metric series. A series is identified by its name, attributes, and
 /// logical kind. Metric points live independently out of the metadata.

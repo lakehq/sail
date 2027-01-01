@@ -6,7 +6,8 @@ use crate::graph::expression::SelectItem;
 use crate::graph::id::RelationId;
 
 /// Projection operator over one child relation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Project {
     pub input: RelationId,
     pub items: Vec<SelectItem>,

@@ -32,6 +32,7 @@ percent-encoding = { workspace = true }
 url = { workspace = true }
 arrow-schema = { workspace = true }
 thiserror = { workspace = true }
+educe = { workspace = true }
 either = { workspace = true }
 lexical-core = { workspace = true }
 num-bigint = { workspace = true }

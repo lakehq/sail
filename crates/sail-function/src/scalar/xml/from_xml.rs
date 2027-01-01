@@ -659,7 +659,7 @@ fn read_xml_element<'a>(
             fields, children, ..
         } => read_xml_fields(xot, node, fields, children, options).map(XmlFieldValue::Struct),
         XmlFieldBuilder::String(_) => {
-            element_markup(xot, node).map(|text| XmlFieldValue::Text(Cow::Owned(text)))
+            Ok(XmlFieldValue::Text(Cow::Owned(element_markup(xot, node))))
         }
         XmlFieldBuilder::List { .. } | XmlFieldBuilder::Unsupported { .. } => {
             Ok(XmlFieldValue::Null)
@@ -901,38 +901,36 @@ fn boolean_option(map: &MapArray, key: &str, default: bool) -> Result<bool> {
 
 // StAX returns the inner markup for STRING fields, with expanded empty tags and
 // decoded text and attributes. Keep lexical names even with ignoreNamespace.
-fn element_markup(xot: &xot::Xot, node: xot::Node) -> Result<String> {
-    use quick_xml::events::attributes::Attribute;
-    use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
-    use quick_xml::name::QName;
+fn element_markup(xot: &xot::Xot, node: xot::Node) -> String {
     use xot::NodeEdge;
 
-    let mut writer = quick_xml::Writer::new(Vec::new());
+    let mut out = String::new();
     for edge in xot.traverse(node).filter(|edge| edge.node() != node) {
         match (edge, xot.value(edge.node())) {
             (NodeEdge::Start(child), xot::Value::Element(element)) => {
-                let name = xot.local_name_str(element.name());
-                let mut start = BytesStart::new(name);
+                out.push('<');
+                out.push_str(xot.local_name_str(element.name()));
                 for (key, value) in xot.attributes(child).iter() {
-                    start.push_attribute(Attribute {
-                        key: QName(xot.local_name_str(key)),
-                        value: Cow::Borrowed(value),
-                    });
+                    out.push(' ');
+                    out.push_str(xot.local_name_str(key));
+                    out.push_str("=\"");
+                    out.push_str(value);
+                    out.push('"');
                 }
-                writer.write_event(Event::Start(start))?;
+                out.push('>');
             }
             (NodeEdge::End(_), xot::Value::Element(element)) => {
-                let name = xot.local_name_str(element.name());
-                writer.write_event(Event::End(BytesEnd::new(name)))?;
+                out.push_str("</");
+                out.push_str(xot.local_name_str(element.name()));
+                out.push('>');
             }
             (NodeEdge::Start(_), xot::Value::Text(text)) => {
-                writer.write_event(Event::Text(BytesText::from_escaped(text.get())))?;
+                out.push_str(text.get());
             }
             _ => {}
         }
     }
-
-    String::from_utf8(writer.into_inner()).map_err(|e| DataFusionError::Execution(e.to_string()))
+    out
 }
 
 fn find_key_value(map: &MapArray, key: &str) -> Option<String> {

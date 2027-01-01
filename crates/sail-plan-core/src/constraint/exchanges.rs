@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::graph::{ExchangeDistribution, ExchangeInputMode, PlanGraph, Relation, RelationKind};
+use alloc::vec::Vec;
+
+use crate::graph::{
+    ExchangeDistribution, ExchangeInputMode, PlanGraph, Relation, RelationId, RelationKind,
+};
 use crate::rule::Constraint;
 
 /// Exchange endpoints agree on routing, placement, sharing, blocking, and limits.
@@ -31,7 +35,7 @@ fn is_relation_exchange_valid(graph: &PlanGraph, relation: &Relation) -> bool {
     match &relation.kind {
         RelationKind::ExchangeWrite(write) => {
             if let Some(child) = graph.relation(write.input)
-                && matches!(child.kind, RelationKind::ExchangeWrite(_))
+                && child.kind.is_exchange_write()
             {
                 return false;
             }
@@ -47,7 +51,7 @@ fn is_relation_exchange_valid(graph: &PlanGraph, relation: &Relation) -> bool {
             let Some(producer) = graph.relation(read.producer) else {
                 return false;
             };
-            if !matches!(producer.kind, RelationKind::ExchangeWrite(_)) {
+            if !producer.kind.is_exchange_write() {
                 return false;
             }
             if let ExchangeInputMode::Rescale { partitions } = read.mode
@@ -57,18 +61,24 @@ fn is_relation_exchange_valid(graph: &PlanGraph, relation: &Relation) -> bool {
             }
             true
         }
-        RelationKind::Project(project) => match graph.relation(project.input) {
-            Some(child) => !matches!(child.kind, RelationKind::ExchangeWrite(_)),
-            None => false,
-        },
-        RelationKind::Filter(filter) => match graph.relation(filter.input) {
-            Some(child) => !matches!(child.kind, RelationKind::ExchangeWrite(_)),
-            None => false,
-        },
-        RelationKind::SubqueryAlias(alias) => match graph.relation(alias.input) {
-            Some(child) => !matches!(child.kind, RelationKind::ExchangeWrite(_)),
-            None => false,
-        },
-        RelationKind::Scan(_) | RelationKind::Empty(_) | RelationKind::FragmentInput(_) => true,
+        _ => {
+            let mut inputs = Vec::new();
+            relation.kind.push_inputs(&mut inputs);
+            are_non_exchange_inputs_valid(graph, inputs.as_slice())
+        }
     }
+}
+
+fn are_non_exchange_inputs_valid(graph: &PlanGraph, inputs: &[RelationId]) -> bool {
+    for &input in inputs {
+        match graph.relation(input) {
+            Some(child) => {
+                if child.kind.is_exchange_write() {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
 }

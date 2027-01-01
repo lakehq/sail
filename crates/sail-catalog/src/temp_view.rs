@@ -3,10 +3,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use datafusion_expr::LogicalPlan;
 use lazy_static::lazy_static;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::catalog::{TableColumnStatus, TemporaryViewSource};
+use sail_common_datafusion::catalog::{TableColumnStatus, TemporaryViewPlan, TemporaryViewSource};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::provider::{CreateTemporaryViewColumnOptions, CreateTemporaryViewOptions};
@@ -19,7 +18,7 @@ lazy_static! {
 
 #[derive(Debug, Clone)]
 pub struct TemporaryView {
-    plan: Arc<LogicalPlan>,
+    plan: TemporaryViewPlan,
     columns: Vec<TableColumnStatus>,
     comment: Option<String>,
     properties: Vec<(String, String)>,
@@ -32,7 +31,7 @@ pub struct TemporaryViewColumn {
 }
 
 impl TemporaryView {
-    pub fn plan(&self) -> &Arc<LogicalPlan> {
+    pub fn plan(&self) -> &TemporaryViewPlan {
         &self.plan
     }
 
@@ -108,9 +107,10 @@ impl TemporaryViewManager {
                 ));
             }
         }
+        let input_schema = input.schema();
         let comments = if columns.is_empty() {
-            vec![None; input.schema().fields().len()]
-        } else if input.schema().fields().len() != columns.len() {
+            vec![None; input_schema.fields().len()]
+        } else if input_schema.fields().len() != columns.len() {
             return Err(CatalogError::InvalidArgument(
                 "temporary view column count do not match input schema".to_string(),
             ));
@@ -123,8 +123,7 @@ impl TemporaryViewManager {
                 })
                 .collect()
         };
-        let columns = input
-            .schema()
+        let columns = input_schema
             .fields()
             .iter()
             .zip(comments)

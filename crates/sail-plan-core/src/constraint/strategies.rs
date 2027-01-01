@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec::Vec;
+
 use crate::constraint::typing::are_pushed_filters_boolean;
 use crate::graph::{Deferred, PlanGraph, Relation, RelationId, RelationKind, Scan};
 use crate::properties::{
@@ -169,19 +171,24 @@ fn is_relation_domain_consistent(graph: &PlanGraph, id: RelationId, relation: &R
 fn is_relation_strategy_selected(relation: &Relation) -> bool {
     match &relation.kind {
         RelationKind::Scan(scan) => scan.read.is_ready(),
+        RelationKind::Join(join) => join.strategy.is_ready(),
         _ => true,
     }
 }
 
 fn are_relation_requirements_met(graph: &PlanGraph, id: RelationId, relation: &Relation) -> bool {
-    let Some(child_id) = relation.kind.single_input() else {
-        return true;
-    };
-    match provided_properties(graph, child_id) {
-        Some(provided) => {
-            let required = required_properties(graph, id, 0);
-            is_requirement_satisfied(&provided, &required)
+    let mut inputs = Vec::new();
+    relation.kind.push_inputs(&mut inputs);
+    for (idx, child_id) in inputs.into_iter().enumerate() {
+        match provided_properties(graph, child_id) {
+            Some(provided) => {
+                let required = required_properties(graph, id, idx as u32);
+                if !is_requirement_satisfied(&provided, &required) {
+                    return false;
+                }
+            }
+            None => return false,
         }
-        None => false,
     }
+    true
 }

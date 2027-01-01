@@ -1756,7 +1756,7 @@ impl CatalogCommand {
             } => {
                 let input = manager.get_tracked_logical_plan(options.input)?;
                 let options = CreateTemporaryViewOptions {
-                    input,
+                    input: input.into(),
                     columns: options.columns,
                     if_not_exists: options.if_not_exists,
                     replace: options.replace,

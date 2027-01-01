@@ -7,7 +7,8 @@ use crate::graph::id::{DataTypeId, SymbolId, ValueId};
 use crate::graph::origin::Origin;
 
 /// Value stored in `ValueStore`. Floating-point values keep their exact IEEE bit pattern.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum Value {
     Boolean(bool),
     Int8(i8),
@@ -22,25 +23,44 @@ pub enum Value {
     Float32Bits(u32),
     Float64Bits(u64),
     Decimal128(i128),
+    Decimal256(Vec<u8>),
     Utf8(SymbolId),
     Binary(Vec<u8>),
     Date32(i32),
     Date64(i64),
+    Time32(i32),
+    Time64(i64),
     Timestamp(i64),
     Duration(i64),
+    IntervalYearMonth(i32),
+    IntervalDayTime {
+        days: i32,
+        milliseconds: i32,
+    },
+    IntervalMonthDayNano {
+        months: i32,
+        days: i32,
+        nanoseconds: i64,
+    },
     List(Vec<Option<ValueId>>),
     Struct(Vec<Option<ValueId>>),
+    Map {
+        keys: Vec<Option<ValueId>>,
+        values: Vec<Option<ValueId>>,
+    },
 }
 
 /// Typed literal value distinguishing a typed null (`value: None`) from an omitted argument.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct TypedValue {
     pub data_type: DataTypeId,
     pub value: Option<ValueId>,
 }
 
 /// Arena storing literal values with child values placed before parents.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ValueStore {
     values: Vec<Value>,
 }
