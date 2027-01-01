@@ -2,25 +2,36 @@
 
 use crate::extension::SessionExtension;
 
+/// Where the physical plan retains rows for CTE references.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum SharedCteExecution {
+    #[default]
+    Local,
+    Workers,
+    Driver,
+}
+
 /// Whether the references to a CTE definition can share one evaluation of it.
 #[derive(Debug)]
 pub struct SharedCteConfig {
     enabled: bool,
-    spills_kept_rows: bool,
+    execution: SharedCteExecution,
 }
 
 impl SharedCteConfig {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            spills_kept_rows: true,
+            execution: SharedCteExecution::Local,
         }
     }
 
-    /// Sets whether the rows that a shared CTE keeps for its references can be written
-    /// to temporary files. They cannot in cluster mode, where the task streams keep them.
-    pub fn with_spills_kept_rows(mut self, spills_kept_rows: bool) -> Self {
-        self.spills_kept_rows = spills_kept_rows;
+    pub fn with_cluster_mode(mut self, cluster_mode: bool) -> Self {
+        self.execution = if cluster_mode {
+            SharedCteExecution::Workers
+        } else {
+            SharedCteExecution::Local
+        };
         self
     }
 
@@ -28,8 +39,15 @@ impl SharedCteConfig {
         self.enabled
     }
 
-    pub fn spills_kept_rows(&self) -> bool {
-        self.spills_kept_rows
+    pub fn execution(&self) -> SharedCteExecution {
+        self.execution
+    }
+
+    pub fn for_driver(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            execution: SharedCteExecution::Driver,
+        }
     }
 }
 

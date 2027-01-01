@@ -20,10 +20,18 @@ use crate::id::{JobId, TaskKey};
 use crate::task_runner::registry::TaskRegistry;
 use crate::worker::WorkerStorageState;
 
+#[derive(Default)]
+struct JobTasks {
+    /// Sending the stop signal requests cancellation. Only a terminal report
+    /// from the monitor confirms that execution has exited.
+    signals: HashMap<TaskKey, Option<oneshot::Sender<()>>>,
+    drained: Vec<oneshot::Sender<()>>,
+}
+
 pub struct TaskRunnerActor {
     session_id: String,
     runtime: RuntimeHandle,
-    signals: HashMap<TaskKey, oneshot::Sender<()>>,
+    running: HashMap<JobId, JobTasks>,
     /// Pipelined tasks whose initial `Running` status report is held until their
     /// local streams are created.
     deferred_running: HashSet<TaskKey>,

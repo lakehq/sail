@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
+
 use secrecy::SecretString;
+use serde::ser::SerializeMap;
 
 use super::AppConfig;
 use crate::error::{CommonError, CommonResult};
@@ -65,4 +68,15 @@ where
     // Only called when Some (combined with skip_serializing_if = "Option::is_none")
     let _ = v;
     s.serialize_str("[REDACTED]")
+}
+
+pub fn serialize_secret_map<S>(v: &BTreeMap<String, SecretString>, s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut map = s.serialize_map(Some(v.len()))?;
+    for key in v.keys() {
+        map.serialize_entry(key, "[REDACTED]")?;
+    }
+    map.end()
 }

@@ -188,6 +188,10 @@ def test_rest_table_rename_then_read(spark, reference_catalog, same_namespace):
         spark.sql(f"INSERT INTO {source}.t VALUES (1)")
         assert [r.id for r in spark.table(f"{source}.t").collect()] == [1]
         before = reference_catalog.load_table(f"{source}.t")
+        if not same_namespace:
+            with pytest.raises(Exception, match="Namespace not found: rest_rename_missing"):
+                spark.sql(f"ALTER TABLE {source}.t RENAME TO rest_rename_missing.renamed").collect()
+            assert reference_catalog.load_table(f"{source}.t").metadata_location == before.metadata_location
         spark.sql(f"ALTER TABLE {source}.t RENAME TO {destination}.renamed")
         assert not reference_catalog.table_exists(f"{source}.t")
         after = reference_catalog.load_table(f"{destination}.renamed")

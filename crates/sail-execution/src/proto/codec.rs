@@ -106,7 +106,7 @@ use datafusion_spark::function::url::try_url_decode::TryUrlDecode;
 use datafusion_spark::function::url::url_decode::UrlDecode;
 use datafusion_spark::function::url::url_encode::UrlEncode;
 use prost::Message;
-use sail_cache::scope::ScopedParquetFileReaderFactory;
+use sail_cache::scope::{PageIndexCacheMode, ScopedParquetFileReaderFactory};
 use sail_catalog_system::physical_plan::SystemTableExec;
 use sail_common::spec::SparkIntervalMetadata;
 use sail_common_datafusion::array::record_batch::{read_record_batches, write_record_batches};
@@ -150,8 +150,8 @@ use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
     DeltaCommitContext, DeltaCommitExec, DeltaDecodePath, DeltaDiscoveryExec, DeltaLogReplayExec,
     DeltaLogReplayMode, DeltaMetadataStatsExec, DeltaPathKey, DeltaRemoveActionsExec,
-    DeltaScanByAddsExec, DeltaSnapshotContext, DeltaStagedCreate, DeltaWriteContext,
-    DeltaWriterExec,
+    DeltaScanByAddsExec, DeltaSnapshotContext, DeltaStagedCreate, DeltaVariantStatBound,
+    DeltaWriteContext, DeltaWriterExec,
 };
 use sail_delta_lake::schema::PhysicalPartitionColumn;
 use sail_delta_lake::spec::{
@@ -192,6 +192,7 @@ use sail_function::scalar::array::array_position::ArrayPosition;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::Sequence;
 use sail_function::scalar::array::shuffle::Shuffle;
+use sail_function::scalar::avro::{AvroParseMode, FromAvro, FromAvroOptions};
 use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::CollectionElement;
 use sail_function::scalar::collection::reverse::Reverse;
@@ -897,7 +898,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         ctx,
                         metadata_cache,
                     )
-                    .with_immutable_files(immutable_files),
+                    .with_immutable_files(immutable_files)
+                    .with_page_index_mode(PageIndexCacheMode::for_scan(
+                        options.global.enable_page_index,
+                        predicate.is_some(),
+                    )),
                 );
                 let reader_factory: Arc<dyn ParquetFileReaderFactory> =
                     if cast_mode == SchemaEvolutionCastMode::Parquet {
@@ -4991,6 +4996,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = FromJson::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
+            UdfKind::SparkFromAvro(r#gen::SparkFromAvroUdf {
+                session_timezone,
+                writer_schema,
+                mode,
+            }) => {
+                let mode = Self::try_decode_avro_parse_mode(mode)?;
+                let options = FromAvroOptions { mode };
+                let udf = FromAvro::try_new(Arc::from(session_timezone), writer_schema, options)?;
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
             UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf { safe, timezone }) => {
                 let timezone = timezone.as_deref().unwrap_or("UTC").into();
                 return Ok(Arc::new(ScalarUDF::from(VariantGet::new(safe, timezone))));
@@ -5309,6 +5324,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "url_encode" => Ok(Arc::new(ScalarUDF::from(UrlEncode::new()))),
             "delta_decode_path" => Ok(Arc::new(ScalarUDF::from(DeltaDecodePath::default()))),
             "delta_path_key" => Ok(Arc::new(ScalarUDF::from(DeltaPathKey::default()))),
+            "delta_variant_stat_bound" => {
+                Ok(Arc::new(ScalarUDF::from(DeltaVariantStatBound::default())))
+            }
             _ => plan_err!("could not find scalar function: {name}"),
         }
     }
@@ -5323,6 +5341,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<MapExplodeEntry>()
             || node_inner.is::<DeltaDecodePath>()
             || node_inner.is::<DeltaPathKey>()
+            || node_inner.is::<DeltaVariantStatBound>()
             || node_inner.is::<MapExtract>()
             || node_inner.is::<ArrayItemWithPosition>()
             || node_inner.is::<ArrayStructField>()
@@ -5673,6 +5692,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<FromJson>() {
             let session_timezone = func.session_timezone().to_string();
             UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf { session_timezone })
+        } else if let Some(func) = node.inner().downcast_ref::<FromAvro>() {
+            let session_timezone = func.session_timezone().to_string();
+            let writer_schema = func.writer_schema().to_string();
+            let FromAvroOptions { mode } = func.options();
+            UdfKind::SparkFromAvro(r#gen::SparkFromAvroUdf {
+                session_timezone,
+                writer_schema,
+                mode: Self::try_encode_avro_parse_mode(mode),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<NextDay>() {
             let ansi_mode = func.ansi_mode();
             UdfKind::SparkNextDay(r#gen::SparkNextDayUdf { ansi_mode })
@@ -6529,6 +6557,22 @@ impl RemoteExecutionCodec {
             SchemaEvolutionCastMode::RelaxedTimezone => {
                 r#gen::SchemaEvolutionCastMode::RelaxedTimezone
             }
+        }) as i32
+    }
+
+    fn try_decode_avro_parse_mode(mode: i32) -> Result<AvroParseMode> {
+        match r#gen::AvroParseMode::try_from(mode)
+            .map_err(|_| plan_datafusion_err!("invalid Avro parse mode: {mode}"))?
+        {
+            r#gen::AvroParseMode::FailFast => Ok(AvroParseMode::FailFast),
+            r#gen::AvroParseMode::Permissive => Ok(AvroParseMode::Permissive),
+        }
+    }
+
+    fn try_encode_avro_parse_mode(mode: AvroParseMode) -> i32 {
+        (match mode {
+            AvroParseMode::FailFast => r#gen::AvroParseMode::FailFast,
+            AvroParseMode::Permissive => r#gen::AvroParseMode::Permissive,
         }) as i32
     }
 
@@ -11249,6 +11293,14 @@ mod tests {
     }
 
     #[test]
+    fn test_round_trip_delta_variant_stat_bound_udf() -> Result<()> {
+        let decoded = round_trip_udf(ScalarUDF::from(DeltaVariantStatBound::default()))?;
+        downcast_udf::<DeltaVariantStatBound>(&decoded, "DeltaVariantStatBound")?;
+        assert_eq!(decoded.name(), "delta_variant_stat_bound");
+        Ok(())
+    }
+
+    #[test]
     fn test_round_trip_correlation_cast_udf() -> Result<()> {
         let decoded = round_trip_udf(ScalarUDF::from(CorrelationCast::new()))?;
         downcast_udf::<CorrelationCast>(&decoded, "CorrelationCast")?;
@@ -14069,6 +14121,27 @@ mod tests {
             .ok_or_else(|| plan_datafusion_err!("decoded plan is not StreamSourceUnwrapExec"))?;
         assert_eq!(decoded_unwrap.schema(), schema);
         assert!(decoded_unwrap.input().is::<StreamSourceAdapterExec>());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_spark_from_avro_udf() -> Result<()> {
+        let writer_schema =
+            r#"{"type":"record","name":"R","fields":[{"name":"id","type":"int"}]}"#.to_string();
+        let options = FromAvroOptions {
+            mode: AvroParseMode::Permissive,
+        };
+        let udf = FromAvro::try_new(
+            Arc::from("America/New_York"),
+            writer_schema.clone(),
+            options,
+        )?;
+        let decoded = round_trip_udf(ScalarUDF::from(udf))?;
+        let decoded = downcast_udf::<FromAvro>(&decoded, "FromAvro")?;
+        assert_eq!(decoded.session_timezone(), "America/New_York");
+        assert_eq!(decoded.writer_schema(), writer_schema);
+        assert_eq!(decoded.options(), options);
+        assert!(RemoteExecutionCodec::try_decode_avro_parse_mode(i32::MAX).is_err());
         Ok(())
     }
 }

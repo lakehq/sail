@@ -184,7 +184,7 @@ impl VendedObjectStores {
     }
 
     /// Returns whether a prefix-routing object store with active routes is installed for
-    /// `url`'s canonical scheme and verbatim authority in this session.
+    /// `url`'s canonical scheme and authority in this session.
     pub fn has_routing_store(&self, url: &Url) -> bool {
         if self.routes_version() == 0 {
             return false;

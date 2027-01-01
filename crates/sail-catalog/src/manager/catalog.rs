@@ -30,13 +30,16 @@ impl CatalogManager {
     pub fn set_default_catalog(&self, catalog: impl Into<Arc<str>>) -> CatalogResult<()> {
         let catalog = catalog.into();
         let mut state = self.state()?;
-        if !state.catalogs.contains_key(&catalog) {
+        let Some(provider) = state.catalogs.get(&catalog).cloned() else {
             return Err(CatalogError::NotFound(
                 CatalogObject::Catalog,
                 catalog.to_string(),
             ));
+        };
+        if state.default_catalog != catalog {
+            state.default_catalog = catalog;
+            state.default_database = provider.default_namespace();
         }
-        state.default_catalog = catalog;
         Ok(())
     }
 

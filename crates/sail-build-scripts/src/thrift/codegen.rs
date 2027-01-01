@@ -409,6 +409,16 @@ impl Emitter<'_> {
                 impl std::error::Error for #rust_name {}
             }
         });
+        let read_field = if readers.is_empty() {
+            quote!(p.skip(field.field_type)?;)
+        } else {
+            quote! {
+                match (field.id, field.field_type) {
+                    #(#readers)*
+                    _ => p.skip(field.field_type)?,
+                }
+            }
+        };
         Ok(quote! {
             #[derive(Debug, Clone, PartialEq #default_derive)]
             pub struct #rust_name {
@@ -424,10 +434,7 @@ impl Emitter<'_> {
                     loop {
                         let field = p.read_field_begin()?;
                         if field.field_type == TType::Stop { break; }
-                        match (field.id, field.field_type) {
-                            #(#readers)*
-                            _ => p.skip(field.field_type)?,
-                        }
+                        #read_field
 
                         p.read_field_end()?;
                     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion::prelude::SessionContext;
+use sail_common::actor::ActorTimer;
 use sail_execution::DriverId;
 use tokio::sync::oneshot;
 
@@ -30,6 +31,7 @@ pub enum ServerSessionState {
     },
     Running {
         context: SessionContext,
+        idle_timer: ActorTimer,
         driver_id: Option<DriverId>,
     },
     Deleted,

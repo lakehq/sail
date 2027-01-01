@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result};
 use url::Url;
 
@@ -299,6 +300,23 @@ pub async fn bootstrap_new_table_with_style(
     commit_info: &IcebergCommitInfo,
     metadata_style: NewTableMetadataStyle,
 ) -> Result<BootstrapResult> {
+    bootstrap_new_table_with_style_and_context(
+        None,
+        table_url,
+        store_ctx,
+        commit_info,
+        metadata_style,
+    )
+    .await
+}
+
+pub(crate) async fn bootstrap_new_table_with_style_and_context(
+    ctx: Option<&TaskContext>,
+    table_url: &Url,
+    store_ctx: &StoreContext,
+    commit_info: &IcebergCommitInfo,
+    metadata_style: NewTableMetadataStyle,
+) -> Result<BootstrapResult> {
     let iceberg_schema: IcebergSchema = commit_info
         .schema
         .clone()
@@ -364,7 +382,7 @@ pub async fn bootstrap_new_table_with_style(
     .with_write_path_mode(WritePathMode::Absolute)
     .with_commit_target(commit_info.commit_target.clone(), None);
 
-    let prepared_snapshot = snapshot_producer
+    let mut prepared_snapshot = snapshot_producer
         .prepare(commit_info.snapshot_update_kind)
         .await
         .map_err(DataFusionError::Execution)?;
@@ -400,6 +418,37 @@ pub async fn bootstrap_new_table_with_style(
     ) {
         prepared_snapshot.cleanup().await;
         return Err(error);
+    }
+    if let Some(min_rows) = commit_info.write_statistics_min_rows
+        && !commit_info.write_table_sketches.is_empty()
+        && let Some(new_snapshot) =
+            prepared_snapshot
+                .action_commit()
+                .updates()
+                .iter()
+                .find_map(|update| match update {
+                    crate::spec::TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
+                    _ => None,
+                })
+        && let Some(crate::spec::TableUpdate::SetStatistics { statistics }) =
+            crate::procedure::stats::table::stage_write_statistics(
+                ctx,
+                store_ctx,
+                table_url,
+                &table_metadata,
+                &new_snapshot,
+                crate::procedure::stats::table::WriteStatisticsCommitMode::Replace,
+                &commit_info.write_table_sketches,
+                commit_info.row_count,
+                min_rows,
+                &mut prepared_snapshot,
+            )
+            .await
+    {
+        table_metadata
+            .statistics
+            .retain(|file| file.snapshot_id != statistics.snapshot_id);
+        table_metadata.statistics.push(statistics);
     }
     table_metadata.last_updated_ms = table_metadata
         .snapshot_log
@@ -936,6 +985,8 @@ mod tests {
                 commit_target: Default::default(),
                 schema: Some(schema),
                 partition_spec: Some(PartitionSpec::builder().with_spec_id(1).build()),
+                write_statistics_min_rows: None,
+                write_table_sketches: Default::default(),
             };
 
             let result = bootstrap_new_table_with_style(
@@ -1030,6 +1081,8 @@ mod tests {
                     commit_target: Default::default(),
                     schema: None,
                     partition_spec: None,
+                    write_statistics_min_rows: None,
+                    write_table_sketches: Default::default(),
                 };
                 store.metadata_puts.store(0, Ordering::SeqCst);
                 store.disabled.store(false, Ordering::SeqCst);
@@ -1158,6 +1211,8 @@ mod tests {
                 commit_target: Default::default(),
                 schema: Some(schema),
                 partition_spec: Some(PartitionSpec::builder().with_spec_id(1).build()),
+                write_statistics_min_rows: None,
+                write_table_sketches: Default::default(),
             };
 
             let error = bootstrap_new_table_with_style(

@@ -64,6 +64,8 @@ pub enum SparkError {
 pub enum InvalidHandle {
     #[error("Handle must be an UUID string of the format '00112233-4455-6677-8899-aabbccddeeff'")]
     Format,
+    #[error("Operation not found.")]
+    OperationNotFound,
     #[error("The existing Spark server driver instance has restarted. Please reconnect.")]
     SessionChanged,
     #[error("Session was closed.")]
@@ -379,12 +381,16 @@ impl SparkErrorClass {
         SparkErrorClass {
             name: match sub_class {
                 InvalidHandle::Format => "INVALID_HANDLE.FORMAT",
+                InvalidHandle::OperationNotFound => "INVALID_HANDLE.OPERATION_NOT_FOUND",
                 InvalidHandle::SessionChanged => "INVALID_HANDLE.SESSION_CHANGED",
                 InvalidHandle::SessionClosed => "INVALID_HANDLE.SESSION_CLOSED",
                 InvalidHandle::SessionNotFound => "INVALID_HANDLE.SESSION_NOT_FOUND",
             },
             message_parameters: HashMap::from([("handle", handle.to_string())]),
-            sql_state: "HY000",
+            sql_state: match sub_class {
+                InvalidHandle::SessionNotFound => "08003",
+                _ => "HY000",
+            },
         }
     }
 

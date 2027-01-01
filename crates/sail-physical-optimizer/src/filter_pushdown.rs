@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use datafusion::common::Result;
-use datafusion::common::tree_node::TreeNode;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_plan::ExecutionPlan;
@@ -35,7 +36,17 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
             config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
         }
         let plan = FilterPushdown::new_post_optimization().optimize(plan, &config)?;
-        crate::mixed_numeric::specialize(plan, &config)
+        let config = Arc::new(config);
+        plan.transform_up(|plan| {
+            if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
+                return Ok(match crate::parquet_page_index::configure(scan)? {
+                    Some(scan) => Transformed::yes(Arc::new(scan) as Arc<dyn ExecutionPlan>),
+                    None => Transformed::no(plan),
+                });
+            }
+            crate::mixed_numeric::specialize(plan, &config)
+        })
+        .map(|result| result.data)
     }
 
     fn name(&self) -> &str {
@@ -51,7 +62,6 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
 mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
-    use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::logical_expr::AggregateUDF;
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;

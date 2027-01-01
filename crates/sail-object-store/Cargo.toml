@@ -49,3 +49,6 @@ fastrace-futures = { workspace = true }
 [features]
 hdfs = ["dep:hdfs-native-object-store"]
 default = ["hdfs"]
+
+[dev-dependencies]
+axum = { workspace = true }

@@ -96,7 +96,7 @@ impl PhysicalOptimizerRule for SelectSemiJoinBuildSide {
 /// Follow only direct column lineage to a completed ordinary aggregate whose
 /// grouping columns are exactly the join keys. Windows append columns: a join on
 /// a window result must not be mistaken for a join on an input grouping column.
-fn grouped_on_keys(plan: &Arc<dyn ExecutionPlan>, keys: &[usize]) -> bool {
+pub(super) fn grouped_on_keys(plan: &Arc<dyn ExecutionPlan>, keys: &[usize]) -> bool {
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
         let grouping = aggregate.group_expr();
         return matches!(

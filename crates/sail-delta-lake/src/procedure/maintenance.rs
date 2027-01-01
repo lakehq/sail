@@ -293,11 +293,18 @@ async fn execute(
         .with_scalar_functions(context.scalar_functions().values().cloned().collect())
         .build();
     let table_url = DeltaLakeSource::parse_table_url(&session, info.paths).await?;
-    let read_options = resolve_maintenance_read_options(
+    let mut read_options = resolve_maintenance_read_options(
         &session,
         info.options,
         optimize.as_ref().map(|plan| plan.version),
     )?;
+    if optimize
+        .as_ref()
+        .is_some_and(|plan| plan.removed.is_empty())
+    {
+        // No-op OPTIMIZE / REORG commits nothing and does not need active Add actions.
+        read_options.metadata_as_data_read = true;
+    }
     if let Some(plan) = &optimize
         && table_url.as_str() != plan.table_url
     {
