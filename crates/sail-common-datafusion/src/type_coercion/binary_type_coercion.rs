@@ -775,7 +775,7 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
                 // TODO: Add binary view, list view with tests
                 Some(DataType::Utf8View) => Some(DataType::Utf8View),
                 Some(new_value_type)
-                    if crate::metadata::data_type_contains_time(&new_value_type)
+                    if crate::metadata::data_type_contains_unpackable_time(&new_value_type)
                         && (value_type.as_ref() != &new_value_type
                             || other_type != &new_value_type) =>
                 {
@@ -790,7 +790,7 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
         }
         (DataType::RunEndEncoded(lhs_run, lhs_val), DataType::RunEndEncoded(rhs_run, rhs_val)) => {
             let new_val = type_union_resolution_coercion(lhs_val.data_type(), rhs_val.data_type())?;
-            if crate::metadata::data_type_contains_time(&new_val) {
+            if crate::metadata::data_type_contains_unpackable_time(&new_val) {
                 return Some(new_val);
             }
             let new_run = type_union_resolution_coercion(lhs_run.data_type(), rhs_run.data_type())?;
@@ -801,7 +801,7 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
         }
         (DataType::RunEndEncoded(run, val), other) | (other, DataType::RunEndEncoded(run, val)) => {
             let new_val = type_union_resolution_coercion(val.data_type(), other)?;
-            if crate::metadata::data_type_contains_time(&new_val) {
+            if crate::metadata::data_type_contains_unpackable_time(&new_val) {
                 return Some(new_val);
             }
             Some(DataType::RunEndEncoded(
@@ -983,6 +983,7 @@ pub fn set_operation_coercion(
     };
     if let Some((string, other)) = string_other {
         match other {
+            UInt64 if ansi_mode => return Some(UInt64),
             _ if ansi_mode && other.is_integer() => return Some(Int64),
             _ if ansi_mode && other.is_numeric() => return Some(Float64),
             Boolean if ansi_mode => return Some(Boolean),
@@ -1741,12 +1742,36 @@ where
     }
 }
 
+/// Widens a `Time32`/`Time64` target type against any `Time32`/`Time64` variant inside
+/// `data_type` (recursing through `Dictionary`, `RunEndEncoded`, and nested `Union` layers) so
+/// coercing a `Union` with a narrower `TIME` type never truncates higher-precision `TIME`
+/// variants.
+pub fn widen_time_with_union_variants(target: &DataType, data_type: &DataType) -> Option<DataType> {
+    match crate::data_type::unwrap_dictionary_and_ree(data_type) {
+        leaf @ (DataType::Time32(_) | DataType::Time64(_)) => time_coercion(target, leaf),
+        DataType::Union(fields, _) => {
+            let mut widened = target.clone();
+            for (_, variant) in fields.iter() {
+                let leaf = crate::data_type::unwrap_dictionary_and_ree(variant.data_type());
+                if matches!(
+                    leaf,
+                    DataType::Time32(_) | DataType::Time64(_) | DataType::Union(_, _)
+                ) {
+                    widened = widen_time_with_union_variants(&widened, leaf)?;
+                }
+            }
+            Some(widened)
+        }
+        _ => Some(target.clone()),
+    }
+}
+
 /// Coerce a Union and an "opaque" (non-Union) type for comparison.
 ///
-/// the resulting type is the opaque scalar type whenever any union variant
-/// can be cast to it. at execution time, arrow's `cast(Union -> T)` extracts
-/// values from the matching variant; rows whose active variant cannot be
-/// cast to `T` become NULL.
+/// the resulting type is the opaque scalar type (widened across `Time32`/`Time64` union
+/// variants when `opaque` is a `TIME` type) whenever any union variant can be cast to it. at
+/// execution time, arrow's `cast(Union -> T)` extracts values from the matching variant; rows
+/// whose active variant cannot be cast to `T` become NULL.
 ///
 /// Identical union types are already handled by the `equals_datatype` fast path
 /// in [`comparison_coercion`]; coercing between two different union types is not
@@ -1755,10 +1780,17 @@ fn union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> 
     use arrow::datatypes::DataType::*;
 
     match (lhs_type, rhs_type) {
-        (Union(fields, _), opaque) | (opaque, Union(fields, _)) => fields
-            .iter()
-            .any(|(_, f)| can_cast_types(f.data_type(), opaque))
-            .then(|| opaque.clone()),
+        (union_dt @ Union(fields, _), opaque) | (opaque, union_dt @ Union(fields, _)) => {
+            if matches!(opaque, Time32(_) | Time64(_)) {
+                let target = widen_time_with_union_variants(opaque, union_dt)?;
+                return (can_cast_types(union_dt, &target) && can_cast_types(opaque, &target))
+                    .then_some(target);
+            }
+            fields
+                .iter()
+                .any(|(_, f)| can_cast_types(f.data_type(), opaque))
+                .then(|| opaque.clone())
+        }
         _ => None,
     }
 }

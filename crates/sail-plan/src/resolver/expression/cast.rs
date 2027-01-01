@@ -200,6 +200,9 @@ impl PlanResolver<'_> {
         let (expr, expr_field, expr_type) = if matches!(
             expr_type,
             DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+        ) && !matches!(
+            sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type),
+            DataType::Union(_, _)
         ) {
             let unpacked_dt =
                 sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type).clone();
@@ -424,7 +427,13 @@ impl PlanResolver<'_> {
                 ToUtf8View::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
             )
             .call(spark_string_cast_arguments(expr, schema)?),
-            (from, to, _) if !all_nested_structs_aligned_and_unique(&from, &to) => {
+            (from, to, _)
+                if !all_nested_structs_aligned_and_unique(&from, &to)
+                    && !matches!(
+                        sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&from),
+                        DataType::Union(_, _)
+                    ) =>
+            {
                 cast_struct_positionally(expr, &from, &to, is_try)
             }
             (DataType::Float32 | DataType::Float64, DataType::Decimal128(precision, scale), _) => {

@@ -320,7 +320,17 @@ fn all_nested_structs_native_castable(
                     )
             }
         }
-        (DataType::Union(a, am), DataType::Union(b, bm)) => am == bm && a == b,
+        (DataType::Union(a, am), DataType::Union(b, bm)) => {
+            am == bm
+                && a == b
+                && a.iter().all(|(_, f)| {
+                    all_nested_structs_native_castable(
+                        f.data_type(),
+                        f.data_type(),
+                        allow_reorder_by_name,
+                    )
+                })
+        }
         _ => true,
     }
 }

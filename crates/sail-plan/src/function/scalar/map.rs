@@ -135,7 +135,9 @@ fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
     }
     if left.is_string() != right.is_string() {
         let atomic = if left.is_string() { right } else { left };
-        return if atomic.is_integer() {
+        return if matches!(atomic, DataType::UInt64) {
+            Some(DataType::UInt64)
+        } else if atomic.is_integer() {
             Some(DataType::Int64)
         } else if atomic.is_numeric() {
             Some(DataType::Float64)

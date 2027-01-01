@@ -6530,3 +6530,303 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
         ]
     finally:
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers duplicate struct fields inside Union, Union TIME precision comparisons/nullif, ANSI UInt64+STRING, and REE(Union)",
+)
+def test_union_dup_struct_time_precision_uint64_and_ree_union_coercion(spark, tmp_path):
+    import pyarrow.ipc as pa_ipc
+
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        base_us = 12 * 3_600 * 1_000_000
+        base_ns = base_us * 1_000
+
+        # 1. Duplicate-field Struct inside DenseUnion (with TIME(2)/TIME(3) and without TIME).
+        dup_s_p2_ty = pa.struct(
+            [
+                pa.field("d", pa.int32()),
+                pa.field("d", pa.time64("us"), metadata={b"SPARK::time::precision": b"2"}),
+            ]
+        )
+        dup_s_p3_ty = pa.struct(
+            [
+                pa.field("d", pa.int32()),
+                pa.field("d", pa.time64("us"), metadata={b"SPARK::time::precision": b"3"}),
+            ]
+        )
+        dup_s_p2 = pa.StructArray.from_arrays(
+            [pa.array([1], type=pa.int32()), pa.array([base_us + 120_000], type=pa.time64("us"))],
+            fields=list(dup_s_p2_ty),
+        )
+        dup_s_p3 = pa.StructArray.from_arrays(
+            [pa.array([3], type=pa.int32()), pa.array([base_us + 123_000], type=pa.time64("us"))],
+            fields=list(dup_s_p3_ty),
+        )
+        du_dup_p2 = pa.UnionArray.from_dense(
+            pa.array([0, 1], type=pa.int8()),
+            pa.array([0, 0], type=pa.int32()),
+            [dup_s_p2, pa.array([10], type=pa.int32())],
+            field_names=["s", "i"],
+        )
+        du_dup_p3 = pa.UnionArray.from_dense(
+            pa.array([0, 1], type=pa.int8()),
+            pa.array([0, 0], type=pa.int32()),
+            [dup_s_p3, pa.array([20], type=pa.int32())],
+            field_names=["s", "i"],
+        )
+        st_inner_dup_1 = pa.StructArray.from_arrays(
+            [du_dup_p2, pa.array([1, 2], type=pa.int32())],
+            names=["u", "k"],
+        )
+        st_inner_dup_2 = pa.StructArray.from_arrays(
+            [pa.array([10, 20], type=pa.int64()), du_dup_p3],
+            names=["k", "u"],
+        )
+
+        dup_notime_s_ty = pa.struct([pa.field("d", pa.int32()), pa.field("d", pa.int32())])
+        dup_notime_s = pa.StructArray.from_arrays(
+            [pa.array([1], type=pa.int32()), pa.array([999], type=pa.int32())],
+            fields=list(dup_notime_s_ty),
+        )
+        du_dup_notime = pa.UnionArray.from_dense(
+            pa.array([0, 1], type=pa.int8()),
+            pa.array([0, 0], type=pa.int32()),
+            [dup_notime_s, pa.array([5], type=pa.int32())],
+            field_names=["s", "i"],
+        )
+        st_dup_notime_1 = pa.StructArray.from_arrays(
+            [du_dup_notime, pa.array([1, 2], type=pa.int32())],
+            names=["u", "k"],
+        )
+        st_dup_notime_2 = pa.StructArray.from_arrays(
+            [pa.array([10, 20], type=pa.int64()), du_dup_notime],
+            names=["k", "u"],
+        )
+
+        # 2. Union<TIME(4)/TIME(9), INT> close to scalar TIME(2)/TIME(0) values.
+        close_types_buf = pa.array([0, 0], type=pa.int8()).buffers()[1]
+        close_offsets_buf = pa.array([0, 1], type=pa.int32()).buffers()[1]
+        du_p4_close = pa.Array.from_buffers(
+            pa.dense_union(
+                [
+                    pa.field("t", pa.time64("us"), metadata={b"SPARK::time::precision": b"4"}),
+                    pa.field("i", pa.int32()),
+                ],
+                type_codes=[0, 1],
+            ),
+            2,
+            [None, close_types_buf, close_offsets_buf],
+            children=[
+                pa.array([base_us + 120_400, base_us + 400], type=pa.time64("us")),
+                pa.array([1], type=pa.int32()),
+            ],
+        )
+        du_p9_close = pa.UnionArray.from_dense(
+            pa.array([0, 0], type=pa.int8()),
+            pa.array([0, 1], type=pa.int32()),
+            [
+                pa.array([base_ns + 120_000_001, base_ns + 1], type=pa.time64("ns")),
+                pa.array([1], type=pa.int32()),
+            ],
+            field_names=["t", "i"],
+        )
+        t2_col = pa.array([base_us + 120_000, base_us], type=pa.time64("us"))
+        t0_col = pa.array([base_us, base_us], type=pa.time64("us"))
+        t0_s_col = pa.array([12 * 3_600, 12 * 3_600], type=pa.time32("s"))
+
+        # 3. UInt64 > i64::MAX for ANSI UInt64 + STRING coercion.
+        u64_big = pa.array([2**63, 2**63 + 1], type=pa.uint64())
+
+        # 4. RunEndEncoded wrapping DenseUnion (with and without TIME), plus List/Struct containers.
+        du_ree_time_val = pa.UnionArray.from_dense(
+            pa.array([0], type=pa.int8()),
+            pa.array([0], type=pa.int32()),
+            [pa.array([base_us + 120_000], type=pa.time64("us")), pa.array([7], type=pa.int32())],
+            field_names=["t", "i"],
+        )
+        ree_time = pa.RunEndEncodedArray.from_arrays(pa.array([2], type=pa.int32()), du_ree_time_val)
+        du_ree_notime_val = pa.UnionArray.from_dense(
+            pa.array([0], type=pa.int8()),
+            pa.array([0], type=pa.int32()),
+            [pa.array([100], type=pa.int64()), pa.array([7], type=pa.int32())],
+            field_names=["l", "i"],
+        )
+        ree_notime = pa.RunEndEncodedArray.from_arrays(pa.array([2], type=pa.int32()), du_ree_notime_val)
+        list_ree_time = pa.ListArray.from_arrays(pa.array([0, 1, 2], type=pa.int32()), ree_time)
+        struct_ree_time = pa.StructArray.from_arrays([ree_time], names=["u"])
+        dict_union_val = pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), du_ree_time_val)
+        ree_dict_time = pa.RunEndEncodedArray.from_arrays(pa.array([2], type=pa.int32()), dict_union_val)
+
+        tbl = pa.table(
+            {
+                "id": pa.array([0, 1], type=pa.int32()),
+                "st_inner_dup_1": st_inner_dup_1,
+                "st_inner_dup_2": st_inner_dup_2,
+                "st_dup_notime_1": st_dup_notime_1,
+                "st_dup_notime_2": st_dup_notime_2,
+                "du_p4_close": du_p4_close,
+                "du_p9_close": du_p9_close,
+                "t2_col": t2_col,
+                "t0_col": t0_col,
+                "t0_s_col": t0_s_col,
+                "u64_big": u64_big,
+                "ree_time": ree_time,
+                "ree_notime": ree_notime,
+                "list_ree_time": list_ree_time,
+                "struct_ree_time": struct_ree_time,
+                "ree_dict_time": ree_dict_time,
+            },
+            schema=pa.schema(
+                [
+                    pa.field("id", pa.int32()),
+                    pa.field("st_inner_dup_1", st_inner_dup_1.type),
+                    pa.field("st_inner_dup_2", st_inner_dup_2.type),
+                    pa.field("st_dup_notime_1", st_dup_notime_1.type),
+                    pa.field("st_dup_notime_2", st_dup_notime_2.type),
+                    pa.field("du_p4_close", du_p4_close.type),
+                    pa.field("du_p9_close", du_p9_close.type),
+                    pa.field("t2_col", pa.time64("us"), metadata={b"SPARK::time::precision": b"2"}),
+                    pa.field("t0_col", pa.time64("us"), metadata={b"SPARK::time::precision": b"0"}),
+                    pa.field("t0_s_col", pa.time32("s")),
+                    pa.field("u64_big", pa.uint64()),
+                    pa.field("ree_time", ree_time.type),
+                    pa.field("ree_notime", ree_notime.type),
+                    pa.field("list_ree_time", list_ree_time.type),
+                    pa.field("struct_ree_time", struct_ree_time.type),
+                    pa.field("ree_dict_time", ree_dict_time.type),
+                ]
+            ),
+        )
+        arrow_path = tmp_path / "union_8j.arrow"
+        with pa_ipc.new_file(arrow_path, tbl.schema) as writer:
+            writer.write_table(tbl)
+
+        df = spark.read.format("arrow").load(str(arrow_path))
+        df.createOrReplaceTempView("v_8j")
+
+        for ansi in ("false", "true"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+
+            # Fix 1: duplicate-field Struct inside Union in both argument orders and without TIME.
+            dup_rows = spark.sql(
+                "SELECT id, "
+                "CAST(array(st_inner_dup_1, st_inner_dup_2) AS STRING) AS a12, "
+                "CAST(array(st_inner_dup_2, st_inner_dup_1) AS STRING) AS a21, "
+                "CAST(map_concat(map(1, st_dup_notime_1), map(2, st_dup_notime_2)) AS STRING) AS mc_notime "
+                "FROM v_8j ORDER BY id"
+            ).collect()
+            assert (dup_rows[0].a12, dup_rows[0].a21, dup_rows[0].mc_notime) == (
+                "[{{s={1, 12:00:00.12}}, 1}, {{s={3, 12:00:00.123}}, 10}]",
+                "[{10, {s={3, 12:00:00.123}}}, {1, {s={1, 12:00:00.12}}}]",
+                "{1 -> {{s={1, 999}}, 1}, 2 -> {{s={1, 999}}, 10}}",
+            )
+            assert (dup_rows[1].a12, dup_rows[1].a21, dup_rows[1].mc_notime) == (
+                "[{{i=10}, 2}, {{i=20}, 20}]",
+                "[{20, {i=20}}, {2, {i=10}}]",
+                "{1 -> {{i=5}, 2}, 2 -> {{i=5}, 20}}",
+            )
+
+            # Fix 2: Union<TIME(4)/TIME(9), INT> vs TIME(2)/TIME(0) comparisons, IN, JOIN, nullif, struct.
+            cmp_rows = spark.sql(
+                "SELECT id, "
+                "CAST(nullif(du_p4_close, t2_col) AS STRING) AS nif_p4, "
+                "(du_p4_close = t2_col) AS eq_p4, "
+                "(du_p4_close > t2_col) AS gt_p4, "
+                "(du_p4_close <=> t2_col) AS nseq_p4, "
+                "(du_p4_close = t0_col) AS eq_p4_t0, "
+                "(du_p4_close = t0_s_col) AS eq_p4_t0s, "
+                "CAST(nullif(du_p9_close, t2_col) AS STRING) AS nif_p9, "
+                "(du_p9_close = t2_col) AS eq_p9, "
+                "(du_p9_close > t2_col) AS gt_p9, "
+                "(du_p9_close IN (t2_col)) AS in_p9, "
+                "(named_struct('x', du_p4_close) = named_struct('x', t2_col)) AS seq_p4, "
+                "(named_struct('x', du_p9_close) = named_struct('x', t2_col)) AS seq_p9 "
+                "FROM v_8j ORDER BY id"
+            ).collect()
+            assert tuple(cmp_rows[0]) == (
+                0,
+                "{t=12:00:00.1204}",
+                False,
+                True,
+                False,
+                False,
+                False,
+                "{t=12:00:00.120000001}",
+                False,
+                True,
+                False,
+                False,
+                False,
+            )
+            assert (cmp_rows[1].eq_p4_t0, cmp_rows[1].eq_p4_t0s, cmp_rows[1].eq_p9, cmp_rows[1].in_p9) == (
+                False,
+                False,
+                False,
+                False,
+            )
+            assert spark.sql("SELECT a.id FROM v_8j a JOIN v_8j b ON a.du_p9_close = b.t2_col").collect() == []
+
+            # Fix 4: RunEndEncoded wrapping DenseUnion across array, map, map_concat, =, and CAST.
+            ree_rows = spark.sql(
+                "SELECT id, "
+                "CAST(array(ree_time) AS STRING) AS a_rt, "
+                "CAST(map(1, ree_time) AS STRING) AS m_vr, "
+                "CAST(map(ree_time, 1) AS STRING) AS m_kr, "
+                "CAST(map_concat(map(1, ree_time), map(2, ree_time)) AS STRING) AS mc_rt, "
+                "CAST(array(list_ree_time) AS STRING) AS a_lrt, "
+                "CAST(array(struct_ree_time) AS STRING) AS a_srt, "
+                "CAST(array(ree_dict_time) AS STRING) AS a_rdt, "
+                "(ree_time = ree_time) AS eq_rt, "
+                "CAST(ree_notime AS BIGINT) AS c_i64, "
+                "CAST(ree_notime AS STRING) AS c_str "
+                "FROM v_8j ORDER BY id"
+            ).collect()
+            for idx, r in enumerate(ree_rows):
+                assert tuple(r) == (
+                    idx,
+                    "[{t=12:00:00.12}]",
+                    "{1 -> {t=12:00:00.12}}",
+                    "{{t=12:00:00.12} -> 1}",
+                    "{1 -> {t=12:00:00.12}, 2 -> {t=12:00:00.12}}",
+                    "[[{t=12:00:00.12}]]",
+                    "[{{t=12:00:00.12}}]",
+                    "[{t=12:00:00.12}]",
+                    True,
+                    100,
+                    "100",
+                )
+
+        # Fix 3: ANSI UInt64 (> i64::MAX) + STRING across map_concat, map, array(struct), UNION ALL.
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        u64_row = spark.sql(
+            "SELECT "
+            "typeof(map_concat(map(1, u64_big), map(2, '2'))) AS mc_ty, "
+            "CAST(map_concat(map(1, u64_big), map(2, '2')) AS STRING) AS mc_val, "
+            "typeof(map(1, u64_big, 2, '2')) AS m_ty, "
+            "CAST(map(1, u64_big, 2, '2') AS STRING) AS m_val, "
+            "typeof(array(named_struct('t', t2_col, 'u', u64_big), named_struct('t', '12:00:00', 'u', '2'))) AS a_ty, "
+            "CAST(array(named_struct('t', t2_col, 'u', u64_big), named_struct('t', '12:00:00', 'u', '2')) AS STRING) AS a_val "
+            "FROM v_8j WHERE id = 0"
+        ).collect()[0]
+        assert tuple(u64_row) == (
+            "map<int,unsigned bigint>",
+            "{1 -> 9223372036854775808, 2 -> 2}",
+            "map<int,unsigned bigint>",
+            "{1 -> 9223372036854775808, 2 -> 2}",
+            "array<struct<t:time(2),u:unsigned bigint>>",
+            "[{12:00:00.12, 9223372036854775808}, {12:00:00, 2}]",
+        )
+        union_u64_rows = spark.sql(
+            "SELECT typeof(x) AS ty, CAST(x AS STRING) AS s FROM ("
+            "SELECT u64_big AS x FROM v_8j WHERE id = 0 UNION ALL SELECT '2' AS x"
+            ")"
+        ).collect()
+        assert {(r.ty, r.s) for r in union_u64_rows} == {
+            ("unsigned bigint", "9223372036854775808"),
+            ("unsigned bigint", "2"),
+        }
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)

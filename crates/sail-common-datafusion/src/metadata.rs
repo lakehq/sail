@@ -253,11 +253,33 @@ fn map_key_must_preserve_encoding(map_dt: &DataType, sorted: bool) -> bool {
     sorted || datafusion_common::nested_struct::requires_nested_struct_cast(map_dt, map_dt)
 }
 
+/// Returns `true` if `data_type` or any nested descendant contains a `Time32`/`Time64` outside of
+/// `DataType::Union` variants (whose inner encodings Arrow's `Expr::Cast` cannot rewrite, and
+/// whose enclosing `RunEndEncoded` layer Arrow cannot cast to `Union`).
+pub fn data_type_contains_unpackable_time(data_type: &DataType) -> bool {
+    match crate::data_type::unwrap_dictionary_and_ree(data_type) {
+        DataType::Time32(_) | DataType::Time64(_) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => data_type_contains_unpackable_time(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_unpackable_time(f.data_type())),
+        DataType::Union(_, _) => false,
+        _ => false,
+    }
+}
+
 /// Returns `true` if `data_type` or any nested descendant contains a `RunEndEncoded`
 /// whose value type is or contains `Time32`/`Time64` in a position that `Expr::Cast` can unpack.
 pub fn data_type_contains_ree_time(data_type: &DataType) -> bool {
     match data_type {
-        DataType::RunEndEncoded(_, values) => data_type_contains_time(values.data_type()),
+        DataType::RunEndEncoded(_, values) => {
+            data_type_contains_unpackable_time(values.data_type())
+        }
         DataType::Dictionary(_, inner) => data_type_contains_ree_time(inner),
         DataType::List(f)
         | DataType::LargeList(f)
@@ -289,7 +311,7 @@ fn unwrap_field_time_encodings(field: &FieldRef) -> FieldRef {
 }
 
 fn unwrap_field_time_encodings_inner(field: &FieldRef, promote_nullable: bool) -> FieldRef {
-    if !data_type_contains_time(field.data_type()) {
+    if !data_type_contains_unpackable_time(field.data_type()) {
         return Arc::clone(field);
     }
     let src_p = field_time_precision(field.as_ref());
@@ -311,7 +333,7 @@ fn unwrap_field_time_encodings_inner(field: &FieldRef, promote_nullable: bool) -
 /// inside nested containers), stamping any inner `RunEndEncoded` `"SPARK::time::precision"`
 /// metadata onto the enclosing container [`Field`].
 pub fn unwrap_time_encodings(dt: &DataType) -> DataType {
-    if !data_type_contains_time(dt) {
+    if !data_type_contains_unpackable_time(dt) {
         return dt.clone();
     }
     match dt {
@@ -742,12 +764,11 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
     let widest_time_precision = time_precision_for_data_type(
         crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
     )
-    .and_then(|target_max_p| {
+    .and_then(|_| {
         sources
             .iter()
             .copied()
             .filter_map(field_widest_time_precision)
-            .map(|p| p.min(target_max_p))
             .max()
     });
     if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) == Some(UUID_EXTENSION_NAME)

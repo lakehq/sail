@@ -24,7 +24,7 @@ use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     binary_numeric_coercion, comparison_coercion_with_session_timezone, pure_binary_coercion,
-    string_coercion, time_coercion, values_temporal_coercion,
+    string_coercion, time_coercion, values_temporal_coercion, widen_time_with_union_variants,
 };
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::datetime::timestamp_cast::{
@@ -1164,26 +1164,6 @@ fn field_cast_may_produce_null(
     string_mode == TimeStringCoercion::PromoteToTime && is_nullable_string_key_promotion(src, dst)
 }
 
-fn widen_time_with_union_variants(target: &DataType, data_type: &DataType) -> Option<DataType> {
-    match unwrap_dictionary_and_ree(data_type) {
-        leaf @ (DataType::Time32(_) | DataType::Time64(_)) => time_coercion(target, leaf),
-        DataType::Union(fields, _) => {
-            let mut widened = target.clone();
-            for (_, variant) in fields.iter() {
-                let leaf = unwrap_dictionary_and_ree(variant.data_type());
-                if matches!(
-                    leaf,
-                    DataType::Time32(_) | DataType::Time64(_) | DataType::Union(_, _)
-                ) {
-                    widened = widen_time_with_union_variants(&widened, leaf)?;
-                }
-            }
-            Some(widened)
-        }
-        _ => Some(target.clone()),
-    }
-}
-
 fn widen_common_leaf_pair(
     left: &DataType,
     right: &DataType,
@@ -1224,6 +1204,7 @@ fn widen_common_leaf_pair(
             _ => None,
         },
         TimeStringCoercion::PromoteToTime => match other {
+            DataType::UInt64 => Some(DataType::UInt64),
             _ if other.is_integer() => Some(DataType::Int64),
             _ if other.is_numeric() => Some(DataType::Float64),
             DataType::Boolean => Some(DataType::Boolean),
@@ -1275,10 +1256,22 @@ pub(crate) fn widen_common_type(
     if types.is_empty() {
         return None;
     }
-    let non_null: Vec<&DataType> = types
+    let raw_non_null: Vec<&DataType> = types
+        .iter()
+        .copied()
+        .filter(|dt| !unwrap_dictionary_and_ree(dt).is_null())
+        .collect();
+    let Some((raw_first, raw_rest)) = raw_non_null.split_first() else {
+        return Some(DataType::Null);
+    };
+    if matches!(unwrap_dictionary_and_ree(raw_first), DataType::Union(_, _))
+        && raw_rest.iter().all(|dt| dt == raw_first)
+    {
+        return Some((*raw_first).clone());
+    }
+    let non_null: Vec<&DataType> = raw_non_null
         .iter()
         .map(|dt| unwrap_dictionary_and_ree(dt))
-        .filter(|dt| !dt.is_null())
         .collect();
     let Some((first, rest)) = non_null.split_first() else {
         return Some(DataType::Null);
