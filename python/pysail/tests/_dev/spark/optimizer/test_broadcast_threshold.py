@@ -19,8 +19,8 @@ def join_modes(spark, query):
     return re.findall(r"HashJoinExec: mode=(\w+)", plan)
 
 
-def stage_input_modes(spark):
-    plan = spark.sql(f"EXPLAIN CODEGEN {QUERY}").first()[0]
+def stage_input_modes(spark, query=QUERY):
+    plan = spark.sql(f"EXPLAIN CODEGEN {query}").first()[0]
     distributed = plan.split("== Distributed Plan ==")[1]
     return re.findall(r"StageInput\(stage=\d+, mode=(\w+)", distributed)
 
@@ -73,6 +73,15 @@ def test_collect_left_with_multi_partition_probe(parallelism, repartition):
             spark.conf.set(KEY, value)
             assert set(stage_input_modes(spark)) == {"Shuffle", mode}
             assert spark.sql(QUERY).first()[0] == 10
+
+        # A broadcast hint overrides the threshold even when the planner would
+        # otherwise coalesce all four probe partitions into a single task.
+        hinted = QUERY.replace("SELECT", "SELECT /*+ BROADCAST(b) */")
+        assert set(stage_input_modes(spark, hinted)) == {"Broadcast", "Shuffle"}
+        assert spark.sql(hinted).first()[0] == 10
+        spark.conf.set("spark.sql.optimizer.disableHints", "true")
+        assert set(stage_input_modes(spark, hinted)) == {"Rescale", "Shuffle"}
+        assert spark.sql(hinted).first()[0] == 10
 
 
 def test_default_broadcast_threshold(remote):

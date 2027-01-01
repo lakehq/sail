@@ -20,6 +20,7 @@ use sail_function::scalar::math::randn::Randn;
 use sail_function::scalar::math::random::Random;
 use sail_function::scalar::math::uniform::Uniform;
 use sail_function::scalar::string::randstr::Randstr;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::map_partitions::MapPartitionsNode;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::range::{Range, RangeNode};
@@ -254,6 +255,9 @@ fn has_outer_only_filters(plan: &LogicalPlan) -> bool {
             !p.expr.iter().any(Expr::contains_outer) && has_outer_only_filters(&p.input)
         }
         LogicalPlan::SubqueryAlias(a) => has_outer_only_filters(&a.input),
+        plan if let Some(hint) = JoinHintNode::from_plan(plan) => {
+            has_outer_only_filters(&hint.input)
+        }
         // An outer-only filter keeps every row or removes them all, so it can
         // move above DISTINCT without introducing an inner binding.
         LogicalPlan::Distinct(Distinct::All(input)) => has_outer_only_filters(input),
@@ -593,6 +597,7 @@ fn is_deterministic_extension(node: &dyn UserDefinedLogicalNode) -> bool {
         || node.is::<RequiredSortNode>()
         || node.is::<SortWithinPartitionsNode>()
         || node.is::<ExplicitRepartitionNode>()
+        || node.is::<JoinHintNode>()
 }
 
 /// Returns whether calls to the volatile scalar function compute the same result for the

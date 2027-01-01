@@ -19,6 +19,7 @@ use sail_function::aggregate::average::Avg;
 use sail_function::aggregate::bit_and_or_xor::BitwiseOperation;
 use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
 use sail_function::aggregate::try_avg::TryAvg;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 
@@ -187,12 +188,18 @@ pub fn push_down_left_semi_anti_join(join: Join) -> Result<Transformed<LogicalPl
     if computed {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
-    let input = Arc::new(lowest.inputs()[0].clone());
+    let left_hint = path
+        .iter()
+        .find_map(|node| JoinHintNode::from_plan(node).map(|hint| hint.strategy));
+    let mut input = lowest.inputs()[0].clone();
     if is_ambiguous(&on, filter.as_ref(), input.schema(), right_schema) {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
+    if let Some(strategy) = left_hint {
+        input = JoinHintNode::wrap(input, strategy);
+    }
     let mut plan = LogicalPlan::Join(Join::try_new(
-        input,
+        Arc::new(input),
         Arc::clone(&join.right),
         on,
         filter,
@@ -202,6 +209,9 @@ pub fn push_down_left_semi_anti_join(join: Join) -> Result<Transformed<LogicalPl
         join.null_aware,
     )?);
     for node in path.into_iter().rev() {
+        if JoinHintNode::from_plan(node).is_some() {
+            continue;
+        }
         plan = node.with_new_exprs(node.expressions(), vec![plan])?;
     }
     Ok(Transformed::yes(plan))
@@ -271,7 +281,7 @@ fn semi_join_pass_through(plan: &LogicalPlan) -> Option<bool> {
             } else if let Some(sort) = node.downcast_ref::<RequiredSortNode>() {
                 sort.fetch().is_none().then_some(true)
             } else {
-                node.is::<ExplicitRepartitionNode>().then_some(false)
+                (node.is::<ExplicitRepartitionNode>() || node.is::<JoinHintNode>()).then_some(false)
             }
         }
         _ => None,
@@ -308,9 +318,12 @@ fn remove_sorts(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             {
                 let input = sort.input().as_ref().clone();
                 Ok(Transformed::yes(remove_sorts(input)?.data))
-            } else if node
-                .downcast_ref::<ExplicitRepartitionNode>()
-                .is_some_and(|repartition| !repartition.expressions().iter().any(Expr::is_volatile))
+            } else if node.is::<JoinHintNode>()
+                || node
+                    .downcast_ref::<ExplicitRepartitionNode>()
+                    .is_some_and(|repartition| {
+                        !repartition.expressions().iter().any(Expr::is_volatile)
+                    })
             {
                 plan.map_children(remove_sorts)
             } else {
@@ -377,15 +390,19 @@ fn remove_top_level_sort(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> 
             Ok(Transformed::yes(Arc::unwrap_or_clone(sort.input)))
         }
         LogicalPlan::Extension(ref extension) => {
-            match extension
-                .node
-                .as_any()
-                .downcast_ref::<SortWithinPartitionsNode>()
-            {
-                Some(sort) if sort.fetch().is_none() => {
-                    Ok(Transformed::yes(sort.input().as_ref().clone()))
+            if extension.node.as_any().is::<JoinHintNode>() {
+                plan.map_children(remove_top_level_sort)
+            } else {
+                match extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<SortWithinPartitionsNode>()
+                {
+                    Some(sort) if sort.fetch().is_none() => {
+                        Ok(Transformed::yes(sort.input().as_ref().clone()))
+                    }
+                    _ => Ok(Transformed::no(plan)),
                 }
-                _ => Ok(Transformed::no(plan)),
             }
         }
         LogicalPlan::Projection(ref projection)

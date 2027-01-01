@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use async_recursion::async_recursion;
 use datafusion::arrow::datatypes::Schema;
+use datafusion_common::DFSchemaRef;
 use datafusion_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder};
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::remote_checkpoint::RemoteCheckpointRelationNode;
 
 use crate::error::{PlanError, PlanResult};
@@ -21,6 +23,7 @@ mod column_op;
 mod cte;
 mod dedup;
 mod filter;
+mod hint;
 mod join;
 mod lateral;
 mod lateral_join;
@@ -55,6 +58,22 @@ pub(super) use missing_input::{MissingInputBoundaries, MissingInputResolution};
 pub(super) use temp_view::{CatalogTableOrigin, LakePathOrigin, TableOrigin};
 
 impl PlanResolver<'_> {
+    pub(super) async fn resolve_subquery_plan(
+        &self,
+        plan: spec::QueryPlan,
+        outer_schema: DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let mut scope = state.enter_query_scope(outer_schema);
+        let plan = self.resolve_query_plan(plan, scope.state()).await?;
+        if self.config.pull_hints_into_subqueries {
+            Ok(plan)
+        } else {
+            // Keep hints on joins inside the subquery.
+            Ok(JoinHintNode::take_from_input(plan)?.0)
+        }
+    }
+
     /// Resolve query plan.
     /// No hidden fields are kept in the resolved plan.
     #[async_recursion]
@@ -66,6 +85,11 @@ impl PlanResolver<'_> {
         let plan = self
             .resolve_query_plan_with_hidden_fields(plan, state)
             .await?;
+        let plan = if state.has_subqueries {
+            JoinHintNode::lift_over_subqueries(plan)?
+        } else {
+            plan
+        };
         let plan = self.remove_hidden_fields(plan, state, false)?;
         if state.has_metadata_distinct {
             self.resolve_distinct_metadata(plan, state)

@@ -51,8 +51,14 @@ impl PlanResolver<'_> {
         let input = self
             .resolve_query_plan_with_hidden_fields(input, state)
             .await?;
-        self.resolve_repartition_by_expression(input, partition_expressions, num_partitions, state)
-            .await
+        self.resolve_repartition_by_expression(
+            input,
+            partition_expressions,
+            num_partitions,
+            true,
+            state,
+        )
+        .await
     }
 
     /// Plans range repartitioning when every expression is a sort order,
@@ -62,6 +68,7 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         partition_expressions: Vec<spec::Expr>,
         num_partitions: Option<usize>,
+        recover_missing_inputs: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let num_sort_orders = partition_expressions
@@ -91,10 +98,17 @@ impl PlanResolver<'_> {
             })
             .unzip();
         let output_schema = Arc::clone(input.schema());
-        // Like a filter, Spark recovers partitioning attributes removed by the input.
-        let (expr, input) = self
-            .resolve_expressions_with_missing_inputs(partition_expressions, input, state)
-            .await?;
+        // Like a filter, Spark recovers partitioning attributes removed by the input
+        // for REPARTITION / REPARTITION_BY_RANGE, but not for REBALANCE.
+        let (expr, input) = if recover_missing_inputs {
+            self.resolve_expressions_with_missing_inputs(partition_expressions, input, state)
+                .await?
+        } else {
+            let expr = self
+                .resolve_expressions(partition_expressions, input.schema(), state)
+                .await?;
+            (expr, input)
+        };
         let (input, expr) = self.rewrite_partition_expressions(input, expr, state)?;
         let (input, expr) =
             self.rewrite_seeded_random_expressions(input, expr, SeededRandomScope::Call, state)?;

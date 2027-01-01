@@ -7,6 +7,8 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, Tre
 use datafusion_expr::logical_plan::{Filter, Projection};
 use datafusion_expr::{Expr, LogicalPlan, expr_fn};
 use sail_common::spec;
+use sail_logical_optimizer::prepare_scalar_subquery;
+use sail_logical_plan::join_hint::JoinHintNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -26,8 +28,9 @@ impl PlanResolver<'_> {
     ) -> PlanResult<NamedExpr> {
         let mut expr = self.resolve_expression(expr, schema, state).await?;
         let mut subquery = {
-            let mut scope = state.enter_query_scope(Arc::clone(schema));
-            let plan = self.resolve_query_plan(subquery, scope.state()).await?;
+            let plan = self
+                .resolve_subquery_plan(subquery, Arc::clone(schema), state)
+                .await?;
             // Wrap in a Projection so that DataFusion's head_output_expr() works
             // for plans without a top-level Projection (e.g. bare Extension nodes
             // like RangeNode from Spark Connect). SQL subqueries already have a
@@ -90,13 +93,19 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let subquery = {
-            let mut scope = state.enter_query_scope(Arc::clone(schema));
-            self.resolve_query_plan(subquery, scope.state()).await?
-        };
+        let subquery = self
+            .resolve_subquery_plan(subquery, Arc::clone(schema), state)
+            .await?;
+        let subquery = prepare_scalar_subquery(subquery)?;
         let mut root = &subquery;
-        while let LogicalPlan::Projection(projection) = root {
-            root = &projection.input;
+        loop {
+            if let LogicalPlan::Projection(projection) = root {
+                root = &projection.input;
+            } else if let Some(hint) = JoinHintNode::from_plan(root) {
+                root = &hint.input;
+            } else {
+                break;
+            }
         }
         if !subquery.all_out_ref_exprs().is_empty()
             && let LogicalPlan::Aggregate(aggregate) = root
@@ -138,22 +147,31 @@ impl PlanResolver<'_> {
         }
         // A FROM-less scalar reference returns exactly one value per
         // outer row. No scalar join or cardinality check is necessary.
-        if let LogicalPlan::Projection(projection) = &query
-            && let LogicalPlan::EmptyRelation(empty) = projection.input.as_ref()
-            && empty.produce_one_row
-            && let [expr] = projection.expr.as_slice()
-        {
-            // Field extraction from an outer struct preserves cardinality.
-            let value = expr.clone().unalias();
-            let mut root = &value;
-            while let Expr::ScalarFunction(function) = root
-                && function.func.name() == "get_field"
-                && matches!(function.args.as_slice(), [_, Expr::Literal(_, _)])
-            {
-                root = &function.args[0];
+        let mut unwrapped = &query;
+        while let Some(hint) = JoinHintNode::from_plan(unwrapped) {
+            unwrapped = hint.input.as_ref();
+        }
+        if let LogicalPlan::Projection(projection) = unwrapped {
+            let mut input = projection.input.as_ref();
+            while let Some(hint) = JoinHintNode::from_plan(input) {
+                input = hint.input.as_ref();
             }
-            if matches!(root, Expr::OuterReferenceColumn(..)) {
-                return Ok(datafusion_expr::expr_rewriter::strip_outer_reference(value));
+            if let LogicalPlan::EmptyRelation(empty) = input
+                && empty.produce_one_row
+                && let [expr] = projection.expr.as_slice()
+            {
+                // Field extraction from an outer struct preserves cardinality.
+                let value = expr.clone().unalias();
+                let mut root = &value;
+                while let Expr::ScalarFunction(function) = root
+                    && function.func.name() == "get_field"
+                    && matches!(function.args.as_slice(), [_, Expr::Literal(_, _)])
+                {
+                    root = &function.args[0];
+                }
+                if matches!(root, Expr::OuterReferenceColumn(..)) {
+                    return Ok(datafusion_expr::expr_rewriter::strip_outer_reference(value));
+                }
             }
         }
         if exists_in_plan_or_cte_definitions(&query, &mut |plan| {
@@ -209,7 +227,8 @@ impl PlanResolver<'_> {
                         LogicalPlan::Projection(_)
                             | LogicalPlan::SubqueryAlias(_)
                             | LogicalPlan::Filter(_)
-                    ) {
+                    ) || JoinHintNode::from_plan(&plan).is_some()
+                    {
                         TreeNodeRecursion::Continue
                     } else {
                         // Do not change the schema below DISTINCT or other operators
@@ -260,6 +279,9 @@ impl PlanResolver<'_> {
                         | LogicalPlan::Filter(_)
                         | LogicalPlan::Distinct(datafusion_expr::Distinct::All(_))
                         | LogicalPlan::Sort(_) => TreeNodeRecursion::Continue,
+                        _ if JoinHintNode::from_plan(&plan).is_some() => {
+                            TreeNodeRecursion::Continue
+                        }
                         _ => TreeNodeRecursion::Jump,
                     };
                     Ok(Transformed::new(plan, false, recursion))
@@ -312,10 +334,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let subquery = {
-            let mut scope = state.enter_query_scope(Arc::clone(schema));
-            self.resolve_query_plan(subquery, scope.state()).await?
-        };
+        let subquery = self
+            .resolve_subquery_plan(subquery, Arc::clone(schema), state)
+            .await?;
         let exists = if !negated {
             expr_fn::exists(Arc::new(subquery))
         } else {
@@ -356,10 +377,9 @@ impl PlanResolver<'_> {
                 .data()?;
             outer_refs.push(outer_ref);
         }
-        let subquery_plan = {
-            let mut scope = state.enter_query_scope(Arc::clone(schema));
-            self.resolve_query_plan(subquery, scope.state()).await?
-        };
+        let subquery_plan = self
+            .resolve_subquery_plan(subquery, Arc::clone(schema), state)
+            .await?;
         let subquery_cols = subquery_plan.schema().columns();
         if subquery_cols.len() != outer_refs.len() {
             return Err(PlanError::invalid(format!(

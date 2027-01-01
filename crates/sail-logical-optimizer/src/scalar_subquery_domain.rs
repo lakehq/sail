@@ -11,6 +11,7 @@ use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_logical_plan::join_hint::{JoinHintNode, JoinStrategy};
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
 use crate::scalar_subquery_keys::normalize_user_window_keys;
@@ -38,6 +39,10 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
         let input = match &plan {
             LogicalPlan::Projection(projection) => Arc::clone(&projection.input),
             LogicalPlan::Filter(filter) => Arc::clone(&filter.input),
+            // An embedded predicate sharing a conjunct with an outer reference
+            // can only be crossed once predicate decorrelation emits a mark
+            // join. Lift its left strategy before building any domain joins.
+            LogicalPlan::Join(_) => return JoinHintNode::lift_over_subquery(plan),
             _ => return Ok(Transformed::no(plan)),
         };
         let names = NamePreserver::new(&plan);
@@ -184,7 +189,8 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                         normalize_user_window_keys(Arc::unwrap_or_clone(query.subquery))?.data,
                     );
                 }
-                let domain = LogicalPlanBuilder::from(Arc::clone(&input))
+                let domain_input = JoinHintNode::strip_all(input.as_ref().clone())?;
+                let domain = LogicalPlanBuilder::from(domain_input)
                     .project(
                         bindings
                             .iter()
@@ -211,13 +217,20 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                 })?;
                 let mut attached = false;
                 let mut grouped = None;
+                let mut deferred_hint: Option<JoinStrategy> = None;
                 let rewritten = Arc::unwrap_or_clone(query.subquery)
                     .transform_up(|node| {
                         let was_attached = attached;
                         let node = if let LogicalPlan::Filter(mut filter) = node {
                             if filter.predicate.contains_outer() {
+                                let (filter_input, hint) = JoinHintNode::take_from_input(
+                                    Arc::unwrap_or_clone(filter.input),
+                                )?;
+                                if let Some(strategy) = hint {
+                                    deferred_hint = Some(strategy);
+                                }
                                 filter.input = Arc::new(
-                                    LogicalPlanBuilder::from(filter.input)
+                                    LogicalPlanBuilder::from(filter_input)
                                         .cross_join(domain.clone())?
                                         .build()?,
                                 );
@@ -321,7 +334,14 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                             }
                             LogicalPlan::Aggregate(mut aggregate) => {
                                 aggregate.group_expr.extend(keys());
-                                let aggregate = LogicalPlanBuilder::from(aggregate.input)
+                                let agg_input = match deferred_hint.take() {
+                                    Some(strategy) => JoinHintNode::wrap(
+                                        Arc::unwrap_or_clone(aggregate.input),
+                                        strategy,
+                                    ),
+                                    None => Arc::unwrap_or_clone(aggregate.input),
+                                };
+                                let aggregate = LogicalPlanBuilder::from(agg_input)
                                     .aggregate(aggregate.group_expr, aggregate.aggr_expr)?
                                     .filter(correlation.clone())?
                                     .build()?;
@@ -391,6 +411,7 @@ fn literal_rows(plan: &LogicalPlan) -> Result<Option<Vec<Vec<Expr>>>> {
             Ok(Some(vec![vec![]]))
         }
         LogicalPlan::SubqueryAlias(alias) => literal_rows(&alias.input),
+        plan if let Some(hint) = JoinHintNode::from_plan(plan) => literal_rows(&hint.input),
         LogicalPlan::Projection(project) => {
             let Some(rows) = literal_rows(&project.input)? else {
                 return Ok(None);
@@ -557,6 +578,7 @@ fn scalar_aggregate_value(plan: &LogicalPlan, empty: bool) -> Result<Expr> {
                 Ok((input, predicate))
             }
             LogicalPlan::SubqueryAlias(alias) => values(&alias.input, empty),
+            plan if let Some(hint) = JoinHintNode::from_plan(plan) => values(&hint.input, empty),
             LogicalPlan::Sort(sort) if sort.fetch.is_none() => values(&sort.input, empty),
             _ => datafusion_common::not_impl_err!("empty result of scalar correlation"),
         }

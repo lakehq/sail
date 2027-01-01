@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef, Fields, Schema};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
+use datafusion_common::{
+    DFSchema, DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference,
+};
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use sail_catalog::lakehouse::{LakehouseResolvedTable, catalog_table_id};
 use sail_common::spec;
@@ -20,6 +22,53 @@ use crate::resolver::query::{
     MissingInputResolution, TableOrigin,
 };
 use crate::shared_cte::CteDefinition;
+
+type SchemaKey = Vec<(Option<TableReference>, String)>;
+
+type HintBoundaryKey = (
+    std::mem::Discriminant<LogicalPlan>,
+    SchemaKey,
+    Option<SchemaKey>,
+);
+
+fn hint_boundary_key(plan: &LogicalPlan) -> HintBoundaryKey {
+    (
+        std::mem::discriminant(plan),
+        schema_key(plan.schema()),
+        plan.inputs()
+            .first()
+            .map(|input| schema_key(input.schema())),
+    )
+}
+
+/// Scope visible to a named join hint after lowering SQL relations.
+#[derive(Debug, Clone)]
+pub enum HintBoundary {
+    Relation(TableReference),
+    With,
+}
+
+/// Inputs hidden from outer named hints when a set operation or LATERAL
+/// subquery has already been lowered to a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinHintBarrier {
+    pub left: bool,
+    pub right: bool,
+}
+
+fn schema_key(schema: &DFSchema) -> SchemaKey {
+    schema
+        .iter()
+        .map(|(qualifier, field)| (qualifier.cloned(), field.name().clone()))
+        .collect()
+}
+
+fn join_key(join: &datafusion_expr::Join) -> (SchemaKey, SchemaKey) {
+    (
+        schema_key(join.left.schema()),
+        schema_key(join.right.schema()),
+    )
+}
 
 /// Identifies what a catalog table read scans.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -336,11 +385,16 @@ pub(super) struct PlanResolverState {
     next_lateral_id: usize,
     pub metadata_references: Vec<spec::ObjectName>,
     pub has_metadata_distinct: bool,
+    /// Whether this statement has entered a subquery scope, even after returning to its parent.
+    pub has_subqueries: bool,
     /// Metadata fields already referenced by a resolved child operator.
     pub bound_metadata: HashSet<String>,
     next_origin: usize,
     /// Multipart relation names represented by opaque DataFusion qualifiers.
     relation_names: HashMap<TableReference, Vec<String>>,
+    hint_boundaries: HashMap<HintBoundaryKey, HintBoundary>,
+    /// Joins lowered from INTERSECT, EXCEPT, or LATERAL:
+    synthetic_joins: HashMap<(SchemaKey, SchemaKey), JoinHintBarrier>,
     /// A map from the generated opaque field ID to field information.
     fields: HashMap<String, FieldInfo>,
     /// An output schema of each DataFrame plan ID, for checking references against it.
@@ -415,9 +469,12 @@ impl PlanResolverState {
             next_lateral_id: 0,
             metadata_references: vec![],
             has_metadata_distinct: false,
+            has_subqueries: false,
             bound_metadata: HashSet::new(),
             next_origin: 0,
             relation_names: HashMap::new(),
+            hint_boundaries: HashMap::new(),
+            synthetic_joins: HashMap::new(),
             fields: HashMap::new(),
             plan_schemas: HashMap::new(),
             outer_query_schema: None,
@@ -450,6 +507,50 @@ impl PlanResolverState {
         let reference = TableReference::bare(format!("#relation:{}", uuid::Uuid::new_v4()));
         self.relation_names.insert(reference.clone(), name);
         reference
+    }
+
+    pub fn register_hint_relation(&mut self, plan: &LogicalPlan, name: TableReference) {
+        self.register_hint_boundary(plan, HintBoundary::Relation(name));
+    }
+
+    pub fn register_hint_boundary(&mut self, plan: &LogicalPlan, boundary: HintBoundary) {
+        self.hint_boundaries
+            .insert(hint_boundary_key(plan), boundary);
+    }
+
+    pub fn hint_boundary(&self, plan: &LogicalPlan) -> Option<HintBoundary> {
+        if !self.hint_boundaries.is_empty()
+            && let Some(boundary) = self.hint_boundaries.get(&hint_boundary_key(plan))
+        {
+            return Some(boundary.clone());
+        }
+        match plan {
+            LogicalPlan::SubqueryAlias(alias) => Some(HintBoundary::Relation(alias.alias.clone())),
+            LogicalPlan::TableScan(scan) => Some(HintBoundary::Relation(scan.table_name.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn register_synthetic_join(&mut self, plan: &LogicalPlan, barrier: JoinHintBarrier) {
+        if let LogicalPlan::Join(join) = plan {
+            self.synthetic_joins.insert(join_key(join), barrier);
+        }
+    }
+
+    pub fn join_hint_barrier(&self, join: &datafusion_expr::Join) -> Option<JoinHintBarrier> {
+        if self.synthetic_joins.is_empty() {
+            return None;
+        }
+        self.synthetic_joins.get(&join_key(join)).copied()
+    }
+
+    pub fn block_join_hints(&mut self, join: &datafusion_expr::Join) {
+        if let Some(barrier) = self.synthetic_joins.get_mut(&join_key(join)) {
+            *barrier = JoinHintBarrier {
+                left: true,
+                right: true,
+            };
+        }
     }
 
     pub fn relation_name<'a>(&'a self, reference: &'a TableReference) -> Vec<&'a str> {
@@ -715,6 +816,7 @@ impl PlanResolverState {
     }
 
     pub fn enter_query_scope(&mut self, schema: DFSchemaRef) -> QueryScope<'_> {
+        self.has_subqueries = true;
         QueryScope::new(self, schema)
     }
 

@@ -10,10 +10,11 @@ use datafusion_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Projection, Subquery, SubqueryAlias, build_join_schema,
 };
 use sail_common::spec;
+use sail_logical_plan::join_hint::JoinHintNode;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{JoinHintBarrier, PlanResolverState};
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_query_lateral_join(
@@ -40,8 +41,7 @@ impl PlanResolver<'_> {
             } else {
                 left.schema().clone()
             };
-            let mut scope = state.enter_query_scope(schema);
-            self.resolve_query_plan(right, scope.state()).await?
+            self.resolve_subquery_plan(right, schema, state).await?
         };
 
         // FROM LATERAL (...) without a preceding relation has a one-row,
@@ -52,6 +52,13 @@ impl PlanResolver<'_> {
         {
             return Ok(right);
         }
+        // Spark's LateralJoin is unary. Its right side is a subquery expression,
+        // and a hint on the left belongs to the next enclosing join.
+        let barrier = JoinHintBarrier {
+            left: super::hint::blocks_left_hint(&left, state),
+            right: true,
+        };
+        let (left, left_hint) = JoinHintNode::take_from_input(left)?;
         let outer_ref_columns = right.all_out_ref_exprs();
 
         // If the right plan contains outer references deeper than the top-level
@@ -116,6 +123,12 @@ impl PlanResolver<'_> {
                     )?
                     .build()?
             };
+
+        state.register_synthetic_join(&plan, barrier);
+        let plan = match left_hint {
+            Some(strategy) => JoinHintNode::wrap(plan, strategy),
+            None => plan,
+        };
 
         // When the right side is a Subquery, add an explicit Projection to expose
         // all join output columns. This ensures the Subquery's internal schema

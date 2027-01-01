@@ -60,9 +60,11 @@ impl PlanResolver<'_> {
                 Ok((info.is_hidden() && !info.is_metadata(), qualifier.cloned()))
             })
             .collect::<PlanResult<Vec<_>>>()?;
+        let table_reference =
+            self.resolve_table_reference(&spec::ObjectName::from(qualifier).child(alias))?;
         let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
             Arc::new(input),
-            self.resolve_table_reference(&spec::ObjectName::from(qualifier).child(alias))?,
+            table_reference.clone(),
         )?);
         if !hidden.iter().any(|(hidden, _)| *hidden) {
             return Ok(plan);
@@ -82,10 +84,9 @@ impl PlanResolver<'_> {
                 }
             })
             .collect();
-        Ok(LogicalPlan::Projection(Projection::try_new(
-            exprs,
-            Arc::new(plan),
-        )?))
+        let plan = LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(plan))?);
+        state.register_hint_relation(&plan, table_reference);
+        Ok(plan)
     }
 
     pub(super) async fn resolve_query_table_alias(
@@ -191,6 +192,7 @@ impl PlanResolver<'_> {
             let plan =
                 LogicalPlan::Projection(Projection::try_new_with_schema(expr, input, schema)?);
             state.register_missing_input_boundary(&plan);
+            state.register_hint_relation(&plan, alias);
             return Ok(plan);
         }
         Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(

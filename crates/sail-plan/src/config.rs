@@ -84,6 +84,13 @@ pub struct PlanConfig {
     pub pivot_max_values: usize,
     /// Default partition count for partitioning hints (`spark.sql.shuffle.partitions`).
     pub shuffle_partitions: usize,
+    /// Whether to ignore all query hints (`spark.sql.optimizer.disableHints`).
+    pub disable_hints: bool,
+    /// Apply a subquery's output hint to the join introduced by decorrelation.
+    pub pull_hints_into_subqueries: bool,
+    /// Whether to resolve REBALANCE hints (`spark.sql.adaptive.enabled`).
+    /// This does not enable Spark's adaptive execution engine.
+    pub adaptive_enabled: bool,
     /// Rows sampled for each output partition to pick range repartitioning split points
     /// (`spark.sql.execution.rangeExchange.sampleSizePerPartition`). Spark checks that it
     /// is positive only when it samples, so it is kept as set here.
@@ -157,6 +164,9 @@ impl Default for PlanConfig {
             property_redaction: Default::default(),
             pivot_max_values: 10000,
             shuffle_partitions: 200,
+            disable_hints: false,
+            pull_hints_into_subqueries: true,
+            adaptive_enabled: true,
             range_exchange_sample_size_per_partition: 100,
             tvf_allow_multiple_table_arguments: false,
             legacy_allow_parameterless_count: false,

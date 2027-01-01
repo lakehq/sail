@@ -6,6 +6,7 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::Result;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder};
+use sail_logical_plan::join_hint::{JoinHintNode, JoinStrategy};
 
 #[derive(Debug, Default)]
 pub struct DecorrelateLateralProjection;
@@ -38,14 +39,20 @@ impl OptimizerRule for DecorrelateLateralProjection {
             return Ok(Transformed::no(plan));
         }
 
-        // Unwrap: Join.right -> (Subquery ->) (SubqueryAlias ->) Projection
-        let right_ref = join.right.as_ref();
+        // Unwrap: Join.right -> (JoinHint ->) (Subquery ->) (JoinHint ->) (SubqueryAlias ->) (Projection | JoinHint)*
+        let mut right_ref = join.right.as_ref();
+        while let Some(hint) = JoinHintNode::from_plan(right_ref) {
+            right_ref = hint.input.as_ref();
+        }
 
         // Peel off optional Subquery wrapper
-        let after_subquery = match right_ref {
+        let mut after_subquery = match right_ref {
             LogicalPlan::Subquery(sq) => sq.subquery.as_ref(),
             other => other,
         };
+        while let Some(hint) = JoinHintNode::from_plan(after_subquery) {
+            after_subquery = hint.input.as_ref();
+        }
 
         // Peel off optional SubqueryAlias
         let (subquery_alias, after_alias) = match after_subquery {
@@ -57,9 +64,15 @@ impl OptimizerRule for DecorrelateLateralProjection {
         // correlation beneath this projection chain needs general decorrelation.
         let mut right_base = after_alias;
         let mut has_outer_ref = false;
-        while let LogicalPlan::Projection(projection) = right_base {
-            has_outer_ref |= projection.expr.iter().any(contains_outer_ref);
-            right_base = projection.input.as_ref();
+        loop {
+            if let Some(hint) = JoinHintNode::from_plan(right_base) {
+                right_base = hint.input.as_ref();
+            } else if let LogicalPlan::Projection(projection) = right_base {
+                has_outer_ref |= projection.expr.iter().any(contains_outer_ref);
+                right_base = projection.input.as_ref();
+            } else {
+                break;
+            }
         }
         if !has_outer_ref || !right_base.all_out_ref_exprs().is_empty() {
             return Ok(Transformed::no(plan));
@@ -75,11 +88,22 @@ impl OptimizerRule for DecorrelateLateralProjection {
         let left: LogicalPlan = Arc::unwrap_or_clone(join.left);
         let left_schema = Arc::clone(left.schema());
 
-        // Unwrap right: (Subquery ->) (SubqueryAlias ->) Projection
-        let right_unwrapped = match Arc::unwrap_or_clone(join.right) {
+        // Unwrap right: (JoinHint ->) (Subquery ->) (JoinHint ->) (SubqueryAlias ->) (Projection | JoinHint)*
+        let mut outer_hint: Option<JoinStrategy> = None;
+        let mut peel_hints = |mut plan: LogicalPlan| -> LogicalPlan {
+            while let Some(hint) = JoinHintNode::from_plan(&plan) {
+                outer_hint.get_or_insert(hint.strategy);
+                plan = hint.input.as_ref().clone();
+            }
+            plan
+        };
+
+        let right_unwrapped = peel_hints(Arc::unwrap_or_clone(join.right));
+        let right_unwrapped = match right_unwrapped {
             LogicalPlan::Subquery(sq) => Arc::unwrap_or_clone(sq.subquery),
             other => other,
         };
+        let right_unwrapped = peel_hints(right_unwrapped);
         let right_inner = match right_unwrapped {
             LogicalPlan::SubqueryAlias(sa) => Arc::unwrap_or_clone(sa.input),
             other => other,
@@ -87,9 +111,19 @@ impl OptimizerRule for DecorrelateLateralProjection {
 
         let mut projections = vec![];
         let mut right_base = right_inner;
-        while let LogicalPlan::Projection(projection) = right_base {
-            projections.push(projection.expr);
-            right_base = Arc::unwrap_or_clone(projection.input);
+        loop {
+            if let Some(hint) = JoinHintNode::from_plan(&right_base) {
+                outer_hint.get_or_insert(hint.strategy);
+                right_base = hint.input.as_ref().clone();
+            } else if let LogicalPlan::Projection(projection) = right_base {
+                projections.push(projection.expr);
+                right_base = Arc::unwrap_or_clone(projection.input);
+            } else {
+                break;
+            }
+        }
+        if let Some(strategy) = outer_hint {
+            right_base = JoinHintNode::wrap(right_base, strategy);
         }
 
         let mut projected = LogicalPlanBuilder::from(left)

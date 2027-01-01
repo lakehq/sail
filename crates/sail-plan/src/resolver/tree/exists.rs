@@ -17,7 +17,10 @@ use datafusion_expr::{
 };
 use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_logical_optimizer::{exists_by_count, pull_up_correlated_filters_in_predicate_subquery};
+use sail_logical_optimizer::{
+    exists_by_count, prepare_scalar_subquery, pull_up_correlated_filters_in_predicate_subquery,
+};
+use sail_logical_plan::join_hint::JoinHintNode;
 
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::{PlanRewriter, empty_logical_plan};
@@ -97,16 +100,17 @@ impl TreeNodeRewriter for ExistsRewriter<'_> {
                     result
                 }));
             }
-            if Self::scalar_aggregate_has_filter(&inner) == Some(false) {
-                // A global aggregate produces exactly one row even when its
-                // correlated input is empty. Let scalar decorrelation preserve
-                // that row before applying the membership comparison.
-                let equal = (*query.expr).eq(expr_fn::scalar_subquery(inner));
-                return Ok(Transformed::yes(ScalarUDF::from(CoalesceFunc::new()).call(
-                    vec![if query.negated { !equal } else { equal }, lit(false)],
-                )));
-            }
-            if Self::scalar_aggregate_has_filter(&inner) == Some(true) {
+            if let Some(filtered) = Self::scalar_aggregate_has_filter(&inner) {
+                let inner = prepare_scalar_subquery(Arc::unwrap_or_clone(inner))?;
+                if !filtered {
+                    // A global aggregate produces exactly one row even when its
+                    // correlated input is empty. Let scalar decorrelation preserve
+                    // that row before applying the membership comparison.
+                    let equal = (*query.expr).eq(expr_fn::scalar_subquery(Arc::new(inner)));
+                    return Ok(Transformed::yes(ScalarUDF::from(CoalesceFunc::new()).call(
+                        vec![if query.negated { !equal } else { equal }, lit(false)],
+                    )));
+                }
                 // A scalar subquery uses NULL both for a missing row and for
                 // a null value. A singleton array distinguishes HAVING's rejected
                 // rows (NULL) from retained null values ([NULL]). Use DataFusion's
@@ -198,6 +202,7 @@ impl ExistsRewriter<'_> {
             LogicalPlan::Projection(projection) => Self::stops_in(&projection.input),
             LogicalPlan::SubqueryAlias(alias) => Self::stops_in(&alias.input),
             LogicalPlan::Sort(sort) => Self::stops_in(&sort.input),
+            plan if let Some(hint) = JoinHintNode::from_plan(plan) => Self::stops_in(&hint.input),
             LogicalPlan::Aggregate(aggregate) => !aggregate.group_expr.is_empty(),
             LogicalPlan::Limit(limit) => {
                 if matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0)))) {
@@ -242,6 +247,9 @@ impl ExistsRewriter<'_> {
     }
 
     fn correlated_exists(&mut self, query: LogicalPlan) -> Result<Expr> {
+        // The subquery output becomes the right input of the mark join. Keep its
+        // strategy there while correlated predicates move out of the subquery.
+        let (query, strategy) = JoinHintNode::take_from_input(query)?;
         let mut query =
             Self::literal_limits(pull_up_correlated_filters_in_predicate_subquery(query)?.data)?;
         let query = loop {
@@ -249,6 +257,9 @@ impl ExistsRewriter<'_> {
                 LogicalPlan::Projection(projection) => Arc::unwrap_or_clone(projection.input),
                 LogicalPlan::SubqueryAlias(alias) => Arc::unwrap_or_clone(alias.input),
                 LogicalPlan::Sort(sort) => Arc::unwrap_or_clone(sort.input),
+                ref plan if let Some(hint) = JoinHintNode::from_plan(plan) => {
+                    hint.input.as_ref().clone()
+                }
                 LogicalPlan::Aggregate(ref aggregate) if aggregate.group_expr.is_empty() => {
                     return Ok(lit(true));
                 }
@@ -271,7 +282,14 @@ impl ExistsRewriter<'_> {
                                     "projected correlated EXISTS with OFFSET over nested scalar aggregation"
                                 );
                             }
-                            return self.count_rows(Arc::unwrap_or_clone(limit.input), skip);
+                            let input = match strategy {
+                                Some(strategy) => prepare_scalar_subquery(JoinHintNode::wrap(
+                                    Arc::unwrap_or_clone(limit.input),
+                                    strategy,
+                                ))?,
+                                None => Arc::unwrap_or_clone(limit.input),
+                            };
+                            return self.count_rows(input, skip);
                         }
                         _ => {
                             return not_impl_err!(
@@ -338,6 +356,10 @@ impl ExistsRewriter<'_> {
         let query = LogicalPlanBuilder::from(query)
             .alias(alias.clone())?
             .build()?;
+        let query = match strategy {
+            Some(strategy) => JoinHintNode::wrap(query, strategy),
+            None => query,
+        };
         self.mark_join(query, predicate, alias)
     }
 
@@ -407,6 +429,8 @@ impl ExistsRewriter<'_> {
                 Self::scalar_aggregate_has_filter(&filter.input).map(|_| true)
             }
             LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty().then_some(false),
+            LogicalPlan::Extension(_) => JoinHintNode::from_plan(query)
+                .and_then(|hint| Self::scalar_aggregate_has_filter(&hint.input)),
             _ => None,
         }
     }
