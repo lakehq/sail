@@ -1149,48 +1149,31 @@ pub(crate) fn contains_nullable_map_key_promotion(
     }
 }
 
-/// Returns `true` when `data_type` is or contains any `Utf8` / `LargeUtf8` / `Utf8View` leaf.
-pub(crate) fn data_type_contains_string(data_type: &DataType) -> bool {
-    match unwrap_dictionary_and_ree(data_type) {
-        dt if dt.is_string() => true,
-        dt if let Some(elem) = list_element_field(dt) => {
-            data_type_contains_string(elem.data_type())
-        }
-        DataType::Map(entries, _) => data_type_contains_string(entries.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|field| data_type_contains_string(field.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, field)| data_type_contains_string(field.data_type())),
-        _ => false,
+fn field_cast_may_produce_null(
+    src: &DataType,
+    dst: &DataType,
+    string_mode: TimeStringCoercion,
+) -> bool {
+    if !matches!(dst, DataType::Dictionary(..) | DataType::RunEndEncoded(..))
+        && sail_common_datafusion::data_type::unpacked_values_nullable(src)
+    {
+        return true;
     }
+    string_mode == TimeStringCoercion::PromoteToTime && is_nullable_string_key_promotion(src, dst)
 }
 
-/// Widens two data types across `TIME(0..9)` precisions and matching container structures
-/// (`List`/`LargeList`/`FixedSizeList`/`ListView`/`LargeListView`, `Struct`, `Map`, `Null`) under
-/// `string_mode`.
-pub(crate) fn widen_time_types(
+fn widen_common_leaf_pair(
     left: &DataType,
     right: &DataType,
     string_mode: TimeStringCoercion,
     session_timezone: Option<&str>,
 ) -> Option<DataType> {
-    let l = unwrap_dictionary_and_ree(left);
-    let r = unwrap_dictionary_and_ree(right);
-    if l == r {
-        return Some(l.clone());
+    if left == right {
+        return Some(left.clone());
     }
-    if l.is_null() {
-        return Some(r.clone());
-    }
-    if r.is_null() {
-        return Some(l.clone());
-    }
-    let promote_to_time = string_mode == TimeStringCoercion::PromoteToTime;
-    match (l, r) {
+    match (left, right) {
         (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
-            time_coercion(l, r)
+            time_coercion(left, right)
         }
         (s, t @ (DataType::Time32(_) | DataType::Time64(_)))
         | (t @ (DataType::Time32(_) | DataType::Time64(_)), s)
@@ -1202,128 +1185,12 @@ pub(crate) fn widen_time_types(
                 TimeStringCoercion::PromoteToTime => Some(t.clone()),
             }
         }
-        (l_list, r_list)
-            if let (Some(lf), Some(rf)) =
-                (list_element_field(l_list), list_element_field(r_list)) =>
-        {
-            if let (DataType::FixedSizeList(_, ls), DataType::FixedSizeList(_, rs)) =
-                (l_list, r_list)
-                && ls != rs
-            {
-                return None;
-            }
-            let elem = widen_time_types(
-                lf.data_type(),
-                rf.data_type(),
-                string_mode,
-                session_timezone,
-            )?;
-            let force_null = promote_to_time
-                && (unwrap_dictionary_and_ree(lf.data_type()).is_string()
-                    != unwrap_dictionary_and_ree(rf.data_type()).is_string());
-            let field = Arc::new(Field::new(
-                lf.name(),
-                elem,
-                lf.is_nullable() || rf.is_nullable() || force_null,
-            ));
-            Some(match (l_list, r_list) {
-                (DataType::LargeList(_), _) | (_, DataType::LargeList(_)) => {
-                    DataType::LargeList(field)
-                }
-                (DataType::LargeListView(_), _) | (_, DataType::LargeListView(_)) => {
-                    DataType::LargeListView(field)
-                }
-                (DataType::ListView(_), DataType::ListView(_)) => DataType::ListView(field),
-                (DataType::FixedSizeList(_, sz), DataType::FixedSizeList(_, _)) => {
-                    DataType::FixedSizeList(field, *sz)
-                }
-                _ => DataType::List(field),
-            })
-        }
-        (DataType::Struct(lf), DataType::Struct(rf))
-            if lf.len() == rf.len()
-                && (has_aligned_field_names(lf, rf) || struct_names_same_unique_set(lf, rf)) =>
-        {
-            let aligned = has_aligned_field_names(lf, rf);
-            let fields = lf
-                .iter()
-                .enumerate()
-                .map(|(i, l_child)| {
-                    let r_child = if aligned {
-                        rf.get(i)?
-                    } else {
-                        rf.iter().find(|r| r.name() == l_child.name())?
-                    };
-                    let dt = widen_time_types(
-                        l_child.data_type(),
-                        r_child.data_type(),
-                        string_mode,
-                        session_timezone,
-                    )?;
-                    let force_null = promote_to_time
-                        && (unwrap_dictionary_and_ree(l_child.data_type()).is_string()
-                            != unwrap_dictionary_and_ree(r_child.data_type()).is_string());
-                    Some(Arc::new(Field::new(
-                        l_child.name(),
-                        dt,
-                        l_child.is_nullable() || r_child.is_nullable() || force_null,
-                    )))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            Some(DataType::Struct(fields.into()))
-        }
-        (DataType::Map(le, l_sorted), DataType::Map(re, r_sorted)) => {
-            let (DataType::Struct(lkv), DataType::Struct(rkv)) = (le.data_type(), re.data_type())
-            else {
-                return None;
-            };
-            let ([lk, lv], [rk, rv]) = (lkv.as_ref(), rkv.as_ref()) else {
-                return None;
-            };
-            let k = widen_time_types(
-                lk.data_type(),
-                rk.data_type(),
-                string_mode,
-                session_timezone,
-            )?;
-            if promote_to_time
-                && (is_nullable_string_key_promotion(lk.data_type(), &k)
-                    || is_nullable_string_key_promotion(rk.data_type(), &k))
-            {
-                return None;
-            }
-            let v = widen_time_types(
-                lv.data_type(),
-                rv.data_type(),
-                string_mode,
-                session_timezone,
-            )?;
-            let val_force_null = promote_to_time
-                && (unwrap_dictionary_and_ree(lv.data_type()).is_string()
-                    != unwrap_dictionary_and_ree(rv.data_type()).is_string());
-            let entries = Field::new(
-                le.name(),
-                DataType::Struct(
-                    vec![
-                        Arc::new(Field::new(lk.name(), k, false)),
-                        Arc::new(Field::new(
-                            lv.name(),
-                            v,
-                            lv.is_nullable() || rv.is_nullable() || val_force_null,
-                        )),
-                    ]
-                    .into(),
-                ),
-                false,
-            );
-            Some(DataType::Map(Arc::new(entries), *l_sorted && *r_sorted))
-        }
-        _ if !data_type_contains_time(l) && !data_type_contains_time(r) => {
-            if let Some(s) = string_coercion(l, r) {
+        _ if !data_type_contains_time(left) && !data_type_contains_time(right) => {
+            if let Some(s) = string_coercion(left, right) {
                 return Some(s);
             }
             if let (DataType::Date32 | DataType::Date64, DataType::Timestamp(u, tz))
-            | (DataType::Timestamp(u, tz), DataType::Date32 | DataType::Date64) = (l, r)
+            | (DataType::Timestamp(u, tz), DataType::Date32 | DataType::Date64) = (left, right)
             {
                 let unit = match u {
                     TimeUnit::Nanosecond => TimeUnit::Nanosecond,
@@ -1337,12 +1204,18 @@ pub(crate) fn widen_time_types(
                 return Some(DataType::Timestamp(unit, target_tz));
             }
             match string_mode {
-                TimeStringCoercion::RejectString => (!l.is_string() && !r.is_string())
-                    .then(|| comparison_coercion_with_session_timezone(l, r, session_timezone))
+                TimeStringCoercion::RejectString => (!left.is_string() && !right.is_string())
+                    .then(|| {
+                        comparison_coercion_with_session_timezone(left, right, session_timezone)
+                    })
                     .flatten(),
                 TimeStringCoercion::PromoteToString => {
-                    if l.is_string() || r.is_string() {
-                        let (string_dt, other) = if l.is_string() { (l, r) } else { (r, l) };
+                    if left.is_string() || right.is_string() {
+                        let (string_dt, other) = if left.is_string() {
+                            (left, right)
+                        } else {
+                            (right, left)
+                        };
                         (!other.is_nested()
                             && !matches!(
                                 other,
@@ -1356,25 +1229,262 @@ pub(crate) fn widen_time_types(
                             ))
                         .then(|| string_dt.clone())
                     } else {
-                        comparison_coercion_with_session_timezone(l, r, session_timezone)
+                        comparison_coercion_with_session_timezone(left, right, session_timezone)
                     }
                 }
                 TimeStringCoercion::PromoteToTime => {
                     if let Some(tz) = session_timezone {
-                        set_operation_coercion(l, r, true, tz)
+                        set_operation_coercion(left, right, true, tz)
                     } else if matches!(
-                        (l, r),
+                        (left, right),
                         (DataType::Boolean, s) | (s, DataType::Boolean) if s.is_string()
                     ) {
                         Some(DataType::Boolean)
                     } else {
-                        comparison_coercion_with_session_timezone(l, r, session_timezone)
+                        comparison_coercion_with_session_timezone(left, right, session_timezone)
                     }
                 }
             }
         }
         _ => None,
     }
+}
+
+/// Widens a slice of data types recursively across `TIME(0..9)` precisions and matching container
+/// structures (`List`/`LargeList`/`FixedSizeList`/`ListView`/`LargeListView`, `Struct`, `Map`,
+/// `Union`, `Null`) under `string_mode`.
+///
+/// `DataType::Null` inputs are ignored (returning `Some(DataType::Null)` if all non-empty inputs
+/// are `Null`, or `None` for an empty slice). Matching `Struct` inputs always preserve the first
+/// non-null struct's field order, aligning remaining structs positionally (including duplicate-name
+/// structs) or by unique field name. In non-ANSI (`PromoteToString`) mode, string-first ordering is
+/// applied only at non-container leaves so non-associative combinations like `TIME + DATE + STRING`
+/// widen cleanly without perturbing outer struct field order.
+pub(crate) fn widen_common_type(
+    types: &[&DataType],
+    string_mode: TimeStringCoercion,
+    session_timezone: Option<&str>,
+) -> Option<DataType> {
+    if types.is_empty() {
+        return None;
+    }
+    let non_null: Vec<&DataType> = types
+        .iter()
+        .map(|dt| unwrap_dictionary_and_ree(dt))
+        .filter(|dt| !dt.is_null())
+        .collect();
+    let Some((first, rest)) = non_null.split_first() else {
+        return Some(DataType::Null);
+    };
+    if rest.iter().all(|dt| dt == first) {
+        return Some((*first).clone());
+    }
+
+    // Matching list containers: recurse n-ary on element fields.
+    if non_null.iter().all(|dt| list_element_field(dt).is_some()) {
+        let elem_fields: Vec<&FieldRef> = non_null
+            .iter()
+            .map(|dt| list_element_field(dt))
+            .collect::<Option<Vec<_>>>()?;
+        let first_elem = elem_fields.first()?;
+        let elem_types: Vec<&DataType> = elem_fields.iter().map(|f| f.data_type()).collect();
+        let elem = widen_common_type(&elem_types, string_mode, session_timezone)?;
+        let nullable = elem_fields.iter().any(|f| {
+            f.is_nullable() || field_cast_may_produce_null(f.data_type(), &elem, string_mode)
+        });
+        let field = Arc::new(Field::new(first_elem.name(), elem, nullable));
+        return Some(
+            if non_null
+                .iter()
+                .any(|dt| matches!(dt, DataType::LargeList(_)))
+            {
+                DataType::LargeList(field)
+            } else if non_null
+                .iter()
+                .any(|dt| matches!(dt, DataType::LargeListView(_)))
+            {
+                DataType::LargeListView(field)
+            } else if non_null
+                .iter()
+                .all(|dt| matches!(dt, DataType::ListView(_)))
+            {
+                DataType::ListView(field)
+            } else if let DataType::FixedSizeList(_, sz) = first
+                && rest
+                    .iter()
+                    .all(|dt| matches!(dt, DataType::FixedSizeList(_, s) if s == sz))
+            {
+                DataType::FixedSizeList(field, *sz)
+            } else {
+                DataType::List(field)
+            },
+        );
+    }
+
+    // Matching structs: preserve the first non-null struct's field order and recurse per field.
+    if let DataType::Struct(first_fields) = first
+        && rest.iter().all(|dt| matches!(dt, DataType::Struct(_)))
+    {
+        let first_unique = has_unique_field_names(first_fields);
+        let mut struct_inputs: Vec<(&Fields, Option<BTreeMap<&str, &FieldRef>>)> =
+            Vec::with_capacity(non_null.len());
+        struct_inputs.push((first_fields, None));
+        for dt in rest {
+            let DataType::Struct(other_fields) = dt else {
+                return None;
+            };
+            if other_fields.len() != first_fields.len() {
+                return None;
+            }
+            if has_aligned_field_names(first_fields, other_fields) {
+                struct_inputs.push((other_fields, None));
+            } else {
+                let by_name = struct_fields_by_name(first_fields, other_fields, first_unique)?;
+                struct_inputs.push((other_fields, Some(by_name)));
+            }
+        }
+        let fields = first_fields
+            .iter()
+            .enumerate()
+            .map(|(i, first_child)| {
+                let child_fields: Vec<&Field> = struct_inputs
+                    .iter()
+                    .map(|(other_fields, by_name)| {
+                        by_name
+                            .as_ref()
+                            .map_or_else(
+                                || other_fields.get(i),
+                                |map| map.get(first_child.name().as_str()).copied(),
+                            )
+                            .map(AsRef::as_ref)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let child_types: Vec<&DataType> =
+                    child_fields.iter().map(|f| f.data_type()).collect();
+                let dt = widen_common_type(&child_types, string_mode, session_timezone)?;
+                let nullable = child_fields.iter().any(|f| {
+                    f.is_nullable() || field_cast_may_produce_null(f.data_type(), &dt, string_mode)
+                });
+                Some(Arc::new(Field::new(first_child.name(), dt, nullable)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return Some(DataType::Struct(fields.into()));
+    }
+
+    // Matching maps: recurse n-ary on key and value fields.
+    if let DataType::Map(first_entries, first_sorted) = first
+        && rest.iter().all(|dt| matches!(dt, DataType::Map(_, _)))
+    {
+        let mut all_sorted = *first_sorted;
+        let mut key_fields: Vec<&Field> = Vec::with_capacity(non_null.len());
+        let mut val_fields: Vec<&Field> = Vec::with_capacity(non_null.len());
+        for dt in &non_null {
+            let DataType::Map(entries, sorted) = dt else {
+                return None;
+            };
+            let DataType::Struct(kv) = entries.data_type() else {
+                return None;
+            };
+            let [k, v] = kv.as_ref() else {
+                return None;
+            };
+            all_sorted &= *sorted;
+            key_fields.push(k.as_ref());
+            val_fields.push(v.as_ref());
+        }
+        let first_k = key_fields.first()?;
+        let first_v = val_fields.first()?;
+        let key_types: Vec<&DataType> = key_fields.iter().map(|f| f.data_type()).collect();
+        let val_types: Vec<&DataType> = val_fields.iter().map(|f| f.data_type()).collect();
+        let k = widen_common_type(&key_types, string_mode, session_timezone)?;
+        if string_mode == TimeStringCoercion::PromoteToTime
+            && key_fields
+                .iter()
+                .any(|f| is_nullable_string_key_promotion(f.data_type(), &k))
+        {
+            return None;
+        }
+        let v = widen_common_type(&val_types, string_mode, session_timezone)?;
+        let val_nullable = val_fields.iter().any(|f| {
+            f.is_nullable() || field_cast_may_produce_null(f.data_type(), &v, string_mode)
+        });
+        let entries = Field::new(
+            first_entries.name(),
+            DataType::Struct(
+                vec![
+                    Arc::new(Field::new(first_k.name(), k, false)),
+                    Arc::new(Field::new(first_v.name(), v, val_nullable)),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        return Some(DataType::Map(Arc::new(entries), all_sorted));
+    }
+
+    // Matching unions: recurse n-ary per variant when mode and type IDs match.
+    if let DataType::Union(first_fields, first_mode) = first
+        && rest.iter().all(|dt| {
+            matches!(
+                dt,
+                DataType::Union(other_fields, other_mode)
+                    if other_mode == first_mode
+                        && other_fields.len() == first_fields.len()
+                        && other_fields
+                            .iter()
+                            .zip(first_fields.iter())
+                            .all(|((oid, _), (fid, _))| oid == fid)
+            )
+        })
+    {
+        let mut ids = Vec::with_capacity(first_fields.len());
+        let mut fields = Vec::with_capacity(first_fields.len());
+        for (i, (type_id, first_child)) in first_fields.iter().enumerate() {
+            let child_fields: Vec<&Field> = non_null
+                .iter()
+                .map(|dt| match dt {
+                    DataType::Union(uf, _) => uf.iter().nth(i).map(|(_, f)| f.as_ref()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let child_types: Vec<&DataType> = child_fields.iter().map(|f| f.data_type()).collect();
+            let dt = widen_common_type(&child_types, string_mode, session_timezone)?;
+            let nullable = child_fields.iter().any(|f| {
+                f.is_nullable() || field_cast_may_produce_null(f.data_type(), &dt, string_mode)
+            });
+            ids.push(type_id);
+            fields.push(Arc::new(Field::new(first_child.name(), dt, nullable)));
+        }
+        let union_fields = UnionFields::try_new(ids, fields).ok()?;
+        return Some(DataType::Union(union_fields, *first_mode));
+    }
+
+    // Non-container leaves: in non-ANSI mode, order string leaves before non-string leaves so
+    // non-associative combinations like `TIME + DATE + STRING` widen cleanly to the widest string.
+    let ordered: Vec<&DataType> =
+        if string_mode == TimeStringCoercion::PromoteToString && non_null.len() > 2 {
+            let (strings, non_strings): (Vec<&DataType>, Vec<&DataType>) =
+                non_null.iter().copied().partition(|dt| dt.is_string());
+            strings.into_iter().chain(non_strings).collect()
+        } else {
+            non_null
+        };
+    let (fold_first, fold_rest) = ordered.split_first()?;
+    fold_rest.iter().try_fold((*fold_first).clone(), |acc, dt| {
+        widen_common_leaf_pair(&acc, dt, string_mode, session_timezone)
+    })
+}
+
+/// Widens two data types across `TIME(0..9)` precisions and matching container structures
+/// (`List`/`LargeList`/`FixedSizeList`/`ListView`/`LargeListView`, `Struct`, `Map`, `Union`,
+/// `Null`) under `string_mode`.
+pub(crate) fn widen_time_types(
+    left: &DataType,
+    right: &DataType,
+    string_mode: TimeStringCoercion,
+    session_timezone: Option<&str>,
+) -> Option<DataType> {
+    widen_common_type(&[left, right], string_mode, session_timezone)
 }
 
 /// Casts `expr` to `target_type`, routing any struct-bearing conversion through
@@ -1438,24 +1548,8 @@ pub(crate) fn coerce_time_values(
     } else {
         TimeStringCoercion::PromoteToString
     };
-    let ordered: Vec<&Field> = if !ansi_mode && non_null.len() > 2 {
-        let (strings, non_strings): (Vec<&Field>, Vec<&Field>) = non_null
-            .iter()
-            .copied()
-            .partition(|f| data_type_contains_string(f.data_type()));
-        strings.into_iter().chain(non_strings).collect()
-    } else {
-        non_null.clone()
-    };
-    let Some((fold_first, fold_rest)) = ordered.split_first() else {
-        return Ok(arguments);
-    };
-    let Some(common_dt) = fold_rest
-        .iter()
-        .try_fold(fold_first.data_type().clone(), |acc, f| {
-            widen_time_types(&acc, f.data_type(), string_mode, session_timezone)
-        })
-    else {
+    let non_null_types: Vec<&DataType> = non_null.iter().map(|f| f.data_type()).collect();
+    let Some(common_dt) = widen_common_type(&non_null_types, string_mode, session_timezone) else {
         return Err(PlanError::analysis(
             "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input expressions should all be the same type.",
         ));

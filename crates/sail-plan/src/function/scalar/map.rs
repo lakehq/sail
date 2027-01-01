@@ -13,9 +13,7 @@ use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerced_type_field,
     data_type_contains_time, fields_have_same_logical_type, widen_mixed_time_arguments,
 };
-use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    comparison_coercion, set_operation_coercion,
-};
+use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::collection::concat::Concat;
@@ -32,7 +30,7 @@ use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     TimeStringCoercion, cast_expr_preserving_structs, coerce_time_values,
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
-    contains_nullable_map_key_promotion, data_type_contains_string, widen_time_types,
+    contains_nullable_map_key_promotion, widen_common_type,
 };
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -235,29 +233,8 @@ fn concat_map_lists_preserving_metadata(
         } else {
             TimeStringCoercion::PromoteToString
         };
-        let ordered_elems: Vec<&Field> = if !ansi_mode && elem_fields.len() > 2 {
-            let (strings, non_strings): (Vec<&Field>, Vec<&Field>) = elem_fields
-                .iter()
-                .copied()
-                .partition(|f| data_type_contains_string(f.data_type()));
-            strings.into_iter().chain(non_strings).collect()
-        } else {
-            elem_fields.clone()
-        };
-        let common_elem_dt = ordered_elems
-            .iter()
-            .try_fold(None::<DataType>, |acc, f| match acc {
-                None => Some(Some(f.data_type().clone())),
-                Some(prev) if any_time => {
-                    widen_time_types(&prev, f.data_type(), string_mode, Some(session_timezone))
-                        .map(Some)
-                }
-                Some(prev) => {
-                    set_operation_coercion(&prev, f.data_type(), ansi_mode, session_timezone)
-                        .map(Some)
-                }
-            })
-            .flatten()
+        let elem_types: Vec<&DataType> = elem_fields.iter().map(|f| f.data_type()).collect();
+        let common_elem_dt = widen_common_type(&elem_types, string_mode, Some(session_timezone))
             .ok_or_else(map_concat_diff_types_err)?;
         // Spark's `MapType` widening rejects any key promotion where `Cast.forceNullable` is true
         // (including all `STRING -> non-STRING/non-BINARY` ANSI map keys).

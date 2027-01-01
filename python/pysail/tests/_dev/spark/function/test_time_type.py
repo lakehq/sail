@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import itertools
 from decimal import Decimal
 
 import pyarrow as pa
@@ -10,6 +11,7 @@ import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 import pytest
 from pyspark.errors import AnalysisException
+from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql import types as T  # noqa: N812
 
@@ -5946,3 +5948,157 @@ def test_ree_and_dict_time_null_in_conditionals_and_concat(spark, tmp_path):
             spark.conf.set("spark.sql.session.timeZone", orig_tz)
     finally:
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail name-based reordered struct widening and leaf-level non-ANSI string promotion",
+)
+def test_recursive_n_ary_struct_and_leaf_widening_preserves_order(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+
+        # 1. Prepending empty map() must preserve the first non-null struct's field order (a, b).
+        df1 = spark.sql(
+            "SELECT map_concat("
+            "map(), "
+            "map(1, named_struct('a', 1, 'b', 2)), "
+            "map(2, named_struct('b', 'x', 'a', 'y'))"
+            ") AS m"
+        )
+        assert df1.schema.simpleString() == "struct<m:map<int,struct<a:string,b:string>>>"
+        assert df1.first()[0] == {1: Row(a="1", b="2"), 2: Row(a="y", b="x")}
+
+        # 2. 3-way map_concat with TIME + reordered STRING struct preserves (a, b) field order.
+        row2 = spark.sql(
+            "SELECT CAST(map_concat("
+            "map(1, named_struct('a', TIME '12:00:00', 'b', 1)), "
+            "map(2, named_struct('a', TIME '13:00:00', 'b', 2)), "
+            "map(3, named_struct('b', 'x', 'a', 'y'))"
+            ") AS STRING)"
+        ).first()[0]
+        assert row2 == "{1 -> {12:00:00, 1}, 2 -> {13:00:00, 2}, 3 -> {y, x}}"
+
+        # 3. 3-way array with TIME + reordered STRING struct preserves (a, b) field order.
+        df3 = spark.sql(
+            "SELECT array("
+            "named_struct('a', TIME '12:00:00', 'b', 1), "
+            "named_struct('a', TIME '13:00:00', 'b', 2), "
+            "named_struct('b', 'x', 'a', 'y')"
+            ") AS arr"
+        )
+        assert df3.schema.simpleString() == "struct<arr:array<struct<a:string,b:string>>>"
+        assert df3.first()[0] == [
+            Row(a="12:00:00", b="1"),
+            Row(a="13:00:00", b="2"),
+            Row(a="y", b="x"),
+        ]
+
+        # 4. 3-way coalesce with TIME + reordered STRING struct preserves (a, b) field order.
+        df4 = spark.sql(
+            "SELECT coalesce("
+            "named_struct('a', TIME '12:00:00', 'b', 1), "
+            "named_struct('a', TIME '13:00:00', 'b', 2), "
+            "named_struct('b', 'x', 'a', 'y')"
+            ") AS s"
+        )
+        assert df4.schema.simpleString() == "struct<s:struct<a:string,b:string>>"
+        assert df4.first()[0] == Row(a="12:00:00", b="1")
+
+        # 5. Aligned structs where an unrelated sibling field already holds STRING still widen
+        #    leaf-level TIME + DATE + STRING cleanly in both array() and map_concat().
+        df5_arr = spark.sql(
+            "SELECT array("
+            "named_struct('a', TIME '12:00:00', 'b', 'x'), "
+            "named_struct('a', DATE '2024-01-02', 'b', 'y'), "
+            "named_struct('a', 'z', 'b', 'w')"
+            ") AS arr"
+        )
+        assert df5_arr.schema.simpleString() == "struct<arr:array<struct<a:string,b:string>>>"
+        assert df5_arr.first()[0] == [
+            Row(a="12:00:00", b="x"),
+            Row(a="2024-01-02", b="y"),
+            Row(a="z", b="w"),
+        ]
+
+        df5_map = spark.sql(
+            "SELECT map_concat("
+            "map(1, named_struct('a', TIME '12:00:00', 'b', 'x')), "
+            "map(2, named_struct('a', DATE '2024-01-02', 'b', 'y')), "
+            "map(3, named_struct('a', 'z', 'b', 'w'))"
+            ") AS m"
+        )
+        assert df5_map.schema.simpleString() == "struct<m:map<int,struct<a:string,b:string>>>"
+        assert df5_map.first()[0] == {
+            1: Row(a="12:00:00", b="x"),
+            2: Row(a="2024-01-02", b="y"),
+            3: Row(a="z", b="w"),
+        }
+
+        # 6. Reordered 3-way array keeps non-string field type (a: int) and widens b: TIME + STRING.
+        df6 = spark.sql(
+            "SELECT array("
+            "named_struct('a', 1, 'b', TIME '01:02:03'), "
+            "named_struct('a', 2, 'b', TIME '04:05:06'), "
+            "named_struct('b', '07:08:09', 'a', 3)"
+            ") AS arr"
+        )
+        assert df6.schema.simpleString() == "struct<arr:array<struct<a:int,b:string>>>"
+        assert df6.first()[0] == [
+            Row(a=1, b="01:02:03"),
+            Row(a=2, b="04:05:06"),
+            Row(a=3, b="07:08:09"),
+        ]
+
+        # 7. All 6 permutations of 3-way non-ANSI TIME(2) + DATE/INT + STRING across array, map, map_concat.
+        for items in (
+            [
+                ("CAST('12:00:00.10' AS TIME(2))", "12:00:00.1"),
+                ("DATE '2024-01-02'", "2024-01-02"),
+                ("'hello'", "hello"),
+            ],
+            [("CAST('12:00:00.10' AS TIME(2))", "12:00:00.1"), ("123", "123"), ("'hello'", "hello")],
+        ):
+            for perm in itertools.permutations(items):
+                sql_vals = [sql_expr for sql_expr, _ in perm]
+                exp_vals = [exp for _, exp in perm]
+                arr_sql = f"SELECT CAST(array({', '.join(sql_vals)}) AS STRING)"
+                assert spark.sql(arr_sql).first()[0] == f"[{', '.join(exp_vals)}]"
+                map_sql = f"SELECT CAST(map({', '.join(f'{i + 1}, {v}' for i, v in enumerate(sql_vals))}) AS STRING)"
+                exp_map = "{" + ", ".join(f"{i + 1} -> {v}" for i, v in enumerate(exp_vals)) + "}"
+                assert spark.sql(map_sql).first()[0] == exp_map
+                mc_sql = (
+                    f"SELECT CAST(map_concat({', '.join(f'map({i + 1}, {v})' for i, v in enumerate(sql_vals))}) "
+                    "AS STRING)"
+                )
+                assert spark.sql(mc_sql).first()[0] == exp_map
+
+        # 8. Nested NULL struct field widens cleanly without false mismatch, and duplicate-field structs
+        #    preserve positional values.
+        df_null_field = spark.sql(
+            "SELECT array(named_struct('a', NULL, 'b', TIME '12:00:00'), named_struct('a', NULL, 'b', 'hello')) AS arr"
+        )
+        assert df_null_field.schema.simpleString() == "struct<arr:array<struct<a:void,b:string>>>"
+        assert df_null_field.first()[0] == [Row(a=None, b="12:00:00"), Row(a=None, b="hello")]
+
+        dup_row = spark.sql(
+            "SELECT "
+            "CAST(array("
+            "named_struct('a', CAST('12:00:00.12' AS TIME(2)), 'a', CAST('12:00:00.123' AS TIME(3))), "
+            "named_struct('a', CAST('13:00:00.45' AS TIME(2)), 'a', CAST('13:00:00.456' AS TIME(3)))"
+            ") AS STRING), "
+            "CAST(array("
+            "named_struct('a', CAST('12:00:00.12' AS TIME(2)), 'a', 1), "
+            "named_struct('a', CAST('13:00:00.456' AS TIME(3)), 'a', 2)"
+            ") AS STRING)"
+        ).first()
+        assert tuple(dup_row) == (
+            "[{12:00:00.12, 12:00:00.123}, {13:00:00.45, 13:00:00.456}]",
+            "[{12:00:00.12, 1}, {13:00:00.456, 2}]",
+        )
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
