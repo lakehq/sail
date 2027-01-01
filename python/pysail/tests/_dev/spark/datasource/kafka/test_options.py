@@ -709,6 +709,117 @@ def test_consumer_config_isolation_level_is_case_sensitive(raw, kafka_client):
         kafka_client.build_consumer_config({"isolation.level": raw})
 
 
+def test_write_options_need_no_subscription(kafka_options):
+    options = kafka_options.parse_write_options(
+        {"Kafka.Bootstrap.Servers": "localhost:9092", "TOPIC": " orders ", "kafka.linger.ms": "20"}
+    )
+    assert options.topic == "orders"
+    assert options.client_config == {"bootstrap.servers": "localhost:9092", "linger.ms": "20"}
+
+
+def test_write_topic_is_trimmed_like_java(kafka_options):
+    # Java's trim keeps the no-break space, so the broker rejects the topic instead of Sail writing to another one.
+    options = kafka_options.parse_write_options(
+        {"kafka.bootstrap.servers": "localhost:9092", "topic": "\t\u00a0orders\u00a0 "}
+    )
+    assert options.topic == "\u00a0orders\u00a0"
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"topic": "t"}, "kafka.bootstrap.servers"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "topic": " "}, "'topic' must not be blank"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.key.serializer": "s"}, "'key.serializer' is not"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.value.serializer": "s"}, "'value.serializer' is not"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.acks": "ALL"}, "Invalid value ALL for configuration"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.retries": "many"}, "'kafka.retries' must be an integer"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.delivery.timeout.ms": "0"}, "must not be 0"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.message.timeout.ms": " 00 "}, "must not be 0"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.topic.message.timeout.ms": "0"}, "must not be 0"),
+        (
+            {"kafka.bootstrap.servers": "localhost:9092", "kafka.acks": "\u00a01"},
+            "Invalid value \u00a01 for configuration",
+        ),
+        # librdkafka would keep only the low 32 bits: no timeout at all, and a single retry or request in flight.
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.delivery.timeout.ms": "4294967296"}, "signed 32-bit"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.retries": "4294967297"}, "signed 32-bit"),
+        ({"kafka.bootstrap.servers": "localhost:9092", "kafka.max.in.flight": "4294967297"}, "signed 32-bit"),
+    ],
+)
+def test_invalid_write_options_are_rejected(options, message, kafka_options):
+    with pytest.raises(ValueError, match=message):
+        kafka_options.parse_write_options(options)
+
+
+@pytest.mark.parametrize(
+    ("client_config", "idempotent"),
+    [
+        ({}, True),
+        ({"acks": "-1", "retries": "3", "max.in.flight": "5"}, True),
+        ({"acks": "1"}, False),
+        ({"request.required.acks": "0"}, False),
+        ({"retries": "0"}, False),
+        ({"message.send.max.retries": "0"}, False),
+        ({"max.in.flight.requests.per.connection": "6"}, False),
+        ({"max.in.flight": "6"}, False),
+    ],
+)
+def test_producer_config_follows_java_client_defaults(client_config, idempotent, kafka_options, kafka_client):
+    from confluent_kafka import Producer
+
+    client_config = kafka_options.parse_producer_config(client_config)
+    config = kafka_client.build_producer_config(client_config)
+    assert config == {"partitioner": "murmur2_random", "enable.idempotence": idempotent, **client_config}
+    # librdkafka refuses to create a producer whose settings contradict enable.idempotence.
+    Producer(config)
+
+
+@pytest.mark.parametrize(
+    ("client_config", "idempotent"),
+    [
+        ({"acks": " -1 "}, True),
+        ({"acks": " all"}, True),
+        ({"retries": "00"}, False),
+        ({"retries": " +0"}, False),
+        ({"max.in.flight.requests.per.connection": " 5 "}, True),
+    ],
+)
+def test_producer_values_are_parsed_like_java(client_config, idempotent, kafka_options, kafka_client):
+    from confluent_kafka import Producer
+
+    config = kafka_client.build_producer_config(kafka_options.parse_producer_config(client_config))
+    assert config["enable.idempotence"] is idempotent
+    Producer(config)
+
+
+@pytest.mark.parametrize(
+    ("client_config", "expected"),
+    [
+        ({"request.required.acks": "0"}, {"acks": "0"}),
+        ({"message.send.max.retries": "3"}, {"retries": "3"}),
+        ({"max.in.flight": "6"}, {"max.in.flight.requests.per.connection": "6"}),
+        ({"message.timeout.ms": "200"}, {"delivery.timeout.ms": "200"}),
+        ({"topic.acks": "0"}, {"acks": "0"}),
+        ({"topic.request.required.acks": "0"}, {"acks": "0"}),
+        ({"topic.delivery.timeout.ms": "200"}, {"delivery.timeout.ms": "200"}),
+        ({"topic.message.timeout.ms": "200"}, {"delivery.timeout.ms": "200"}),
+        # Spark's Java client ignores librdkafka's names, so the Java name wins in either order.
+        ({"acks": "all", "request.required.acks": "0"}, {"acks": "all"}),
+        ({"request.required.acks": "0", "acks": "all"}, {"acks": "all"}),
+        ({"delivery.timeout.ms": "200", "topic.message.timeout.ms": "0"}, {"delivery.timeout.ms": "200"}),
+        ({"topic.message.timeout.ms": "0", "delivery.timeout.ms": "200"}, {"delivery.timeout.ms": "200"}),
+    ],
+)
+def test_producer_config_aliases_become_java_names(client_config, expected, kafka_options):
+    assert kafka_options.parse_producer_config(client_config) == expected
+
+
+def test_producer_config_defaults_can_be_overridden(kafka_client):
+    client_config = {"partitioner": "consistent_random", "enable.idempotence": "false"}
+    assert kafka_client.build_producer_config(client_config) == client_config
+
+
 def test_admin_config_strips_isolation_level(kafka_client):
     # Planning passes the level to list_offsets; the admin handle must not warn about it.
     assert kafka_client.build_admin_config({"isolation.level": "read_committed"}) == {}

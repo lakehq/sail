@@ -9,7 +9,15 @@ from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, TypeVar
 
-from confluent_kafka import Consumer, IsolationLevel, KafkaError, KafkaException, TopicCollection, TopicPartition
+from confluent_kafka import (
+    Consumer,
+    IsolationLevel,
+    KafkaError,
+    KafkaException,
+    Producer,
+    TopicCollection,
+    TopicPartition,
+)
 from confluent_kafka.admin import AdminClient
 
 from pysail.spark.datasource.kafka.models import TopicPartitionKey, Watermarks
@@ -100,6 +108,37 @@ def build_consumer_config(client_config: Mapping[str, str]) -> dict[str, str | b
     }
 
 
+# The most in-flight requests an idempotent producer allows, in the Java client and in librdkafka.
+MAX_IN_FLIGHT_FOR_IDEMPOTENCE = 5
+
+
+def build_producer_config(client_config: Mapping[str, str]) -> dict[str, str | bool]:
+    """Return the effective librdkafka config for a batch-write producer.
+
+    Two defaults follow the Java client that Spark uses instead of librdkafka; ``kafka.*`` options override both.
+    ``murmur2_random`` sends a key to the same partition as Spark does, unlike librdkafka's CRC32 default.
+    """
+    return {
+        "partitioner": "murmur2_random",
+        "enable.idempotence": allows_idempotence(client_config),
+        **client_config,
+    }
+
+
+def allows_idempotence(client_config: Mapping[str, str]) -> bool:
+    """Return whether the properties, as ``options.parse_producer_config`` returns them, allow idempotence.
+
+    The Java client turns its idempotence default off when they do not (``ProducerConfig``'s
+    ``postProcessAndValidateIdempotenceConfigs``), whereas librdkafka refuses to create the producer.
+    """
+    max_in_flight = client_config.get("max.in.flight.requests.per.connection", MAX_IN_FLIGHT_FOR_IDEMPOTENCE)
+    return (
+        client_config.get("acks", "all") in ("all", "-1")
+        and client_config.get("retries") != "0"
+        and int(max_in_flight) <= MAX_IN_FLIGHT_FOR_IDEMPOTENCE
+    )
+
+
 # ----------------------------------------------------------------------------
 # Client lifecycle
 # ----------------------------------------------------------------------------
@@ -134,6 +173,26 @@ def open_consumer(client_config: Mapping[str, str], topic_partition: TopicPartit
             LOGGER.warning("Failed to close Kafka consumer for %s", topic_partition)
             if not read_failed:
                 raise
+
+
+# Discarded records are reported immediately, so this only keeps a failed write from waiting forever.
+DISCARD_TIMEOUT_S = 1.0
+
+
+@contextmanager
+def open_producer(client_config: Mapping[str, str]) -> Iterator[Producer]:
+    """Open a producer and drop its queued records if the write fails.
+
+    librdkafka would otherwise still send them in the background. A queued record can also keep the
+    producer and its threads alive through ``on_delivery``, until ``flush`` has served its report.
+    """
+    producer = Producer(build_producer_config(client_config))
+    try:
+        yield producer
+    except BaseException:
+        producer.purge()
+        producer.flush(DISCARD_TIMEOUT_S)
+        raise
 
 
 # ----------------------------------------------------------------------------

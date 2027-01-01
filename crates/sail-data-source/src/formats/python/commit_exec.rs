@@ -22,7 +22,7 @@ use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
 use futures::StreamExt;
 
 use super::executor::{InProcessExecutor, PythonExecutor};
-use super::write_exec::{COL_COMMIT_MESSAGE, COL_ERROR, COL_PARTITION_ID};
+use super::write_exec::{COL_COMMIT_MESSAGE, COL_ERROR, COL_PARTITION_COUNT, COL_PARTITION_ID};
 
 /// Execution plan for commit/abort in Python datasource write flow.
 #[derive(Debug)]
@@ -31,19 +31,13 @@ pub struct PythonDataSourceWriteCommitExec {
     input: Arc<dyn ExecutionPlan>,
     /// Pickled Python DataSourceWriter instance.
     pickled_writer: Vec<u8>,
-    /// Number of partition results expected from the write stage.
-    expected_partitions: usize,
     /// Execution plan properties.
     properties: Arc<PlanProperties>,
 }
 
 impl PythonDataSourceWriteCommitExec {
     /// Create a new commit execution plan.
-    pub fn new(
-        input: Arc<dyn ExecutionPlan>,
-        pickled_writer: Vec<u8>,
-        expected_partitions: usize,
-    ) -> Self {
+    pub fn new(input: Arc<dyn ExecutionPlan>, pickled_writer: Vec<u8>) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::new(Schema::empty())),
             Partitioning::UnknownPartitioning(1),
@@ -54,7 +48,6 @@ impl PythonDataSourceWriteCommitExec {
         Self {
             input,
             pickled_writer,
-            expected_partitions,
             properties,
         }
     }
@@ -68,20 +61,11 @@ impl PythonDataSourceWriteCommitExec {
     pub fn pickled_writer(&self) -> &[u8] {
         &self.pickled_writer
     }
-
-    /// Get expected partition count.
-    pub fn expected_partitions(&self) -> usize {
-        self.expected_partitions
-    }
 }
 
 impl DisplayAs for PythonDataSourceWriteCommitExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "PythonDataSourceWriteCommitExec: expected_partitions={}",
-            self.expected_partitions
-        )
+        write!(f, "PythonDataSourceWriteCommitExec")
     }
 }
 
@@ -132,7 +116,6 @@ impl ExecutionPlan for PythonDataSourceWriteCommitExec {
         Ok(Arc::new(Self::new(
             children[0].clone(),
             self.pickled_writer.clone(),
-            self.expected_partitions,
         )))
     }
 
@@ -156,12 +139,11 @@ impl ExecutionPlan for PythonDataSourceWriteCommitExec {
 
         let input_stream = self.input.execute(0, context)?;
         let pickled_writer = self.pickled_writer.clone();
-        let expected_partitions = self.expected_partitions;
 
         let stream = futures::stream::once(async move {
             let executor = Arc::new(InProcessExecutor::from_app_config());
-            let mut commit_messages: Vec<Option<Vec<u8>>> = vec![None; expected_partitions];
-            let mut seen_partitions = vec![false; expected_partitions];
+            let mut commit_messages: Vec<Option<Vec<u8>>> = vec![];
+            let mut seen_partitions = vec![];
             let mut first_error: Option<String> = None;
             let mut data = input_stream;
 
@@ -185,6 +167,10 @@ impl ExecutionPlan for PythonDataSourceWriteCommitExec {
                 {
                     first_error = Some(e.to_string());
                 }
+            }
+
+            if seen_partitions.is_empty() && first_error.is_none() {
+                first_error = Some("Missing write results for all partitions".to_string());
             }
 
             for (partition_id, seen) in seen_partitions.iter().enumerate() {
@@ -226,10 +212,14 @@ impl ExecutionPlan for PythonDataSourceWriteCommitExec {
     }
 }
 
+/// Decodes the results of one or more write partitions.
+///
+/// `commit_messages` and `seen_partitions` start empty and grow to the partition count that the
+/// write stage reports.
 fn decode_write_result_batch(
     batch: &RecordBatch,
-    commit_messages: &mut [Option<Vec<u8>>],
-    seen_partitions: &mut [bool],
+    commit_messages: &mut Vec<Option<Vec<u8>>>,
+    seen_partitions: &mut Vec<bool>,
     first_error: &mut Option<String>,
 ) -> Result<()> {
     let partition_ids = batch
@@ -244,6 +234,22 @@ fn decode_write_result_batch(
         .downcast_ref::<UInt64Array>()
         .ok_or_else(|| {
             DataFusionError::Execution(format!("Column '{}' has unexpected type", COL_PARTITION_ID))
+        })?;
+    let partition_counts = batch
+        .column_by_name(COL_PARTITION_COUNT)
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Missing '{}' column in write result batch",
+                COL_PARTITION_COUNT
+            ))
+        })?
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Column '{}' has unexpected type",
+                COL_PARTITION_COUNT
+            ))
         })?;
     let commit_col = batch
         .column_by_name(COL_COMMIT_MESSAGE)
@@ -277,6 +283,11 @@ fn decode_write_result_batch(
 
     for row_idx in 0..batch.num_rows() {
         let partition_id = partition_ids.value(row_idx) as usize;
+        let partition_count = partition_counts.value(row_idx) as usize;
+        if partition_count > commit_messages.len() {
+            commit_messages.resize(partition_count, None);
+            seen_partitions.resize(partition_count, false);
+        }
         if partition_id >= commit_messages.len() {
             if first_error.is_none() {
                 *first_error = Some(format!(
@@ -323,25 +334,19 @@ fn decode_write_result_batch(
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::{DataType, Field};
     use datafusion::physical_plan::execution_plan::{
         ChildrenPropertiesMode, ReplaceChildrenOptions,
     };
 
     use super::*;
-    use crate::formats::python::write_exec::build_write_result_batch;
+    use crate::formats::python::write_exec::{build_write_result_batch, write_result_schema};
 
     #[test]
     fn test_commit_exec_properties() {
-        let write_result_schema = Arc::new(Schema::new(vec![
-            Field::new(COL_PARTITION_ID, DataType::UInt64, false),
-            Field::new(COL_COMMIT_MESSAGE, DataType::Binary, true),
-            Field::new(COL_ERROR, DataType::Utf8, true),
-        ]));
         let input = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
-            write_result_schema,
+            write_result_schema(),
         ));
-        let exec = PythonDataSourceWriteCommitExec::new(input, vec![1, 2], 1);
+        let exec = PythonDataSourceWriteCommitExec::new(input, vec![1, 2]);
 
         assert_eq!(exec.name(), "PythonDataSourceWriteCommitExec");
         assert!(matches!(
@@ -359,18 +364,14 @@ mod tests {
     #[test]
     #[expect(clippy::unwrap_used)]
     fn test_replace_children() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(COL_PARTITION_ID, DataType::UInt64, false),
-            Field::new(COL_COMMIT_MESSAGE, DataType::Binary, true),
-            Field::new(COL_ERROR, DataType::Utf8, true),
-        ]));
+        let schema = write_result_schema();
         let input1 = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
             schema.clone(),
         ));
         let input2 = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
             schema.clone(),
         ));
-        let exec = Arc::new(PythonDataSourceWriteCommitExec::new(input1, vec![], 2));
+        let exec = Arc::new(PythonDataSourceWriteCommitExec::new(input1, vec![]));
 
         let new_exec = exec
             .clone()
@@ -389,22 +390,22 @@ mod tests {
     #[test]
     #[expect(clippy::unwrap_used)]
     fn test_decode_write_result_batch() {
-        let mut commit_messages = vec![None, None];
-        let mut seen = vec![false, false];
+        let mut commit_messages = vec![];
+        let mut seen = vec![];
         let mut first_error = None;
 
-        let batch0 = build_write_result_batch(0, Some(vec![1, 2, 3]), None).unwrap();
+        let batch0 = build_write_result_batch(0, 3, Some(vec![1, 2, 3]), None).unwrap();
         decode_write_result_batch(&batch0, &mut commit_messages, &mut seen, &mut first_error)
             .unwrap();
 
-        let batch1 = build_write_result_batch(1, None, Some("boom".to_string())).unwrap();
+        let batch1 = build_write_result_batch(1, 3, None, Some("boom".to_string())).unwrap();
         decode_write_result_batch(&batch1, &mut commit_messages, &mut seen, &mut first_error)
             .unwrap();
 
         assert_eq!(commit_messages[0], Some(vec![1, 2, 3]));
         assert_eq!(commit_messages[1], None);
-        assert!(seen[0]);
-        assert!(seen[1]);
+        // The third partition is known from the reported count but has not produced a result.
+        assert_eq!(seen, vec![true, true, false]);
         assert!(first_error.is_some());
     }
 }

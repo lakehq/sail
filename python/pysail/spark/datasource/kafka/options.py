@@ -3,7 +3,8 @@
 """Spark option parsing and validation for the Kafka data source.
 
 ``parse_options`` turns the raw, case-insensitive Spark options into one
-``KafkaReadOptions``; the rest of this module are the individual parsers it uses.
+``KafkaReadOptions``, and ``parse_write_options`` turns them into one ``KafkaWriteOptions``;
+the rest of this module are the individual parsers they use.
 """
 
 from __future__ import annotations
@@ -97,7 +98,30 @@ PROTECTED_KAFKA_CONFIGS = {
     "enable.partition.eof": None,
 }
 
-# The one kafka.* property the source also interprets itself. Spark reads it in two places,
+# Producer properties rejected to match Spark's kafkaParamsForProducer: records are always written as bytes.
+SERIALIZER_CONFIGS = ("key.serializer", "value.serializer")
+
+# librdkafka's own names for the producer properties that the source also reads itself, with the Java
+# names they stand for. The Java name wins when both are set, as Spark's Java client ignores the others.
+# librdkafka also accepts its topic-level properties, acks and the timeout, with a "topic." prefix.
+PRODUCER_CONFIG_ALIASES = {
+    "request.required.acks": "acks",
+    "message.send.max.retries": "retries",
+    "max.in.flight": "max.in.flight.requests.per.connection",
+    "message.timeout.ms": "delivery.timeout.ms",
+    "topic.acks": "acks",
+    "topic.request.required.acks": "acks",
+    "topic.delivery.timeout.ms": "delivery.timeout.ms",
+    "topic.message.timeout.ms": "delivery.timeout.ms",
+}
+
+# The only spellings that the Java client's ProducerConfig accepts.
+ACKS_VALUES = ("all", "-1", "0", "1")
+
+# The characters that Java's String.trim removes: everything up to and including the space.
+JAVA_WHITESPACE = "".join(map(chr, range(ord(" ") + 1)))
+
+# The one consumer property the source also interprets itself. Spark reads it in two places,
 # with two rules, and Sail keeps both (hence the raw value in client_config plus the parsed
 # KafkaReadOptions.isolation_level):
 # - Planning parses it in any letter case: Spark 4.1's KafkaOffsetReaderAdmin.isolationLevel
@@ -139,6 +163,31 @@ class KafkaReadOptions:
     fail_on_data_loss: bool
     min_partitions: int | None
     max_records_per_partition: int | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class KafkaWriteOptions:
+    """Validated settings for one Kafka batch write."""
+
+    # Overrides the topic column when set.
+    topic: str | None
+    # Excluded from repr: it may hold SASL/SSL secrets.
+    client_config: Mapping[str, str] = field(repr=False)
+
+
+def parse_write_options(raw_options: Mapping[str, str]) -> KafkaWriteOptions:
+    """Parse and validate the Spark options of a Kafka write (keys are case-insensitive)."""
+    options = CaseInsensitiveDict(raw_options)
+    client_config = parse_producer_config(extract_client_config(options))
+    for config_name in SERIALIZER_CONFIGS:
+        if config_name in client_config:
+            msg = f"Kafka option '{config_name}' is not supported as keys and values are written as bytes"
+            raise ValueError(msg)
+    topic = java_trim(options["topic"]) if "topic" in options else None
+    if topic == "":
+        msg = "Option 'topic' must not be blank"
+        raise ValueError(msg)
+    return KafkaWriteOptions(topic=topic, client_config=client_config)
 
 
 def parse_options(raw_options: Mapping[str, str]) -> KafkaReadOptions:
@@ -200,17 +249,53 @@ def parse_option(
     return parse(opts[option_name], option_name, **parse_kwargs) if option_name in opts else default
 
 
+def extract_client_config(options: CaseInsensitiveDict) -> dict[str, str]:
+    """Return the ``kafka.*`` client properties without their prefix, requiring a broker list."""
+    client_config = {key[len("kafka.") :]: value for key, value in options.items() if key.startswith("kafka.")}
+    if not client_config.get("bootstrap.servers", "").strip():
+        msg = "Option 'kafka.bootstrap.servers' is required and must not be blank for the kafka data source"
+        raise ValueError(msg)
+    return client_config
+
+
+def parse_producer_config(client_config: Mapping[str, str]) -> dict[str, str]:
+    """Validate and normalize the producer properties that the source also reads itself.
+
+    Each ends up under its Java name. As in the Java client, values are trimmed and integers may have
+    a plus sign or leading zeros.
+    """
+    producer_config = dict(client_config)
+    for alias, name in PRODUCER_CONFIG_ALIASES.items():
+        if alias in producer_config:
+            producer_config.setdefault(name, producer_config.pop(alias))
+    if "acks" in producer_config:
+        acks = java_trim(producer_config["acks"])
+        if acks not in ACKS_VALUES:
+            msg = f"Invalid value {acks} for configuration acks: String must be one of: {', '.join(ACKS_VALUES)}"
+            raise ValueError(msg)
+        producer_config["acks"] = acks
+    for name in ("retries", "max.in.flight.requests.per.connection", "delivery.timeout.ms"):
+        if name in producer_config:
+            label = f"'kafka.{name}'"
+            value = parse_strict_int(java_trim(producer_config[name]), label=label)
+            # librdkafka keeps only the low 32 bits of a larger number instead of rejecting it.
+            producer_config[name] = str(check_integer_width(value, bits=32, label=label))
+    if producer_config.get("delivery.timeout.ms") == "0":
+        msg = (
+            "'kafka.delivery.timeout.ms' must not be 0, which would let a write wait forever for an unreachable broker"
+        )
+        raise ValueError(msg)
+    return producer_config
+
+
 def parse_client_config(options: CaseInsensitiveDict) -> dict[str, str]:
-    """Extract and validate the ``kafka.*`` client properties passed to librdkafka unchanged.
+    """Extract and validate the ``kafka.*`` consumer properties passed to librdkafka unchanged.
 
     As in Spark, ``kafka.isolation.level`` stays in: consumers receive the raw value
     (checked by ``client.build_consumer_config``), while planning reads it separately
     with ``parse_isolation_level``.
     """
-    client_config = {key[len("kafka.") :]: value for key, value in options.items() if key.startswith("kafka.")}
-    if not client_config.get("bootstrap.servers", "").strip():
-        msg = "Option 'kafka.bootstrap.servers' is required and must not be blank for the kafka data source"
-        raise ValueError(msg)
+    client_config = extract_client_config(options)
     for config_name, alternative in PROTECTED_KAFKA_CONFIGS.items():
         if config_name in client_config:
             msg = f"Kafka option 'kafka.{config_name}' is not supported"
@@ -479,6 +564,11 @@ def check_integer_width(value: int, *, bits: int, label: str) -> int:
         msg = f"{label} must fit a signed {bits}-bit integer, got: {value}"
         raise ValueError(msg)
     return value
+
+
+def java_trim(option_value: str) -> str:
+    """Trim like Java, which keeps Unicode whitespace that ``str.strip`` removes."""
+    return option_value.strip(JAVA_WHITESPACE)
 
 
 def reject_json_constant(value: str) -> NoReturn:

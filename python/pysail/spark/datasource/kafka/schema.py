@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""The fixed Spark-compatible Kafka schema and the Arrow row buffer that fills it."""
+"""The fixed schema of a Kafka read, the Arrow row buffer that fills it, and the input schema rules of a write."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import pyarrow as pa
 from confluent_kafka import TIMESTAMP_CREATE_TIME, TIMESTAMP_LOG_APPEND_TIME, TIMESTAMP_NOT_AVAILABLE
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from confluent_kafka import Message
 
 
@@ -64,6 +66,73 @@ def build_schema(*, include_headers: bool) -> pa.Schema:
     if include_headers:
         fields.append(pa.field("headers", pa.list_(HEADER_STRUCT), nullable=True))
     return pa.schema(fields)
+
+
+# ----------------------------------------------------------------------------
+# Input schema of a write
+# ----------------------------------------------------------------------------
+
+# These rules match Spark 4.1's KafkaWriter: column names are case-sensitive, other columns are
+# ignored, and nullability does not matter.
+
+# Types are compared by name because PyArrow 15, which PySpark 4.1 still supports, has no view types.
+STRING_TYPES = ("string", "large_string", "string_view")
+BINARY_TYPES = ("binary", "large_binary", "binary_view")
+
+
+def validate_write_schema(schema: pa.Schema, *, topic_option: str | None) -> None:
+    """Check that the input columns can be written; ``topic_option`` replaces the topic column when set."""
+    if topic_option is None:
+        if "topic" not in schema.names:
+            msg = (
+                "topic option required when no 'topic' attribute is present. Use the topic option for setting a topic."
+            )
+            raise ValueError(msg)
+        check_column_type(schema, "topic", is_string, "string")
+    if "value" not in schema.names:
+        msg = "Required attribute 'value' not found"
+        raise ValueError(msg)
+    check_column_type(schema, "key", is_string_or_binary, "string or binary")
+    check_column_type(schema, "value", is_string_or_binary, "string or binary")
+    check_column_type(schema, "headers", is_headers, "array<struct<key:string,value:binary>>")
+    check_column_type(schema, "partition", pa.types.is_int32, "int")
+
+
+def check_column_type(
+    schema: pa.Schema, column_name: str, is_supported: Callable[[pa.DataType], bool], supported_types: str
+) -> None:
+    """Reject the column if it is present with an unsupported type."""
+    if column_name not in schema.names:
+        return
+    data_type = schema.field(schema.names.index(column_name)).type
+    if not is_supported(data_type):
+        msg = f"{column_name} attribute unsupported type {data_type}. {column_name} must be a(n) {supported_types}"
+        raise ValueError(msg)
+
+
+def is_string(data_type: pa.DataType) -> bool:
+    return str(data_type) in STRING_TYPES
+
+
+def is_binary(data_type: pa.DataType) -> bool:
+    return str(data_type) in BINARY_TYPES
+
+
+def is_string_or_binary(data_type: pa.DataType) -> bool:
+    return is_string(data_type) or is_binary(data_type)
+
+
+def is_headers(data_type: pa.DataType) -> bool:
+    """Match ``array<struct<key:string,value:binary>>``, with the struct's field names in any letter case."""
+    if not (pa.types.is_list(data_type) or pa.types.is_large_list(data_type)):
+        return False
+    header_type = data_type.value_type
+    return (
+        pa.types.is_struct(header_type)
+        and [field.name.lower() for field in header_type] == ["key", "value"]
+        and is_string(header_type[0].type)
+        and is_binary(header_type[1].type)
+    )
 
 
 # ----------------------------------------------------------------------------

@@ -2,10 +2,10 @@
 
 """Kafka batch data source for Sail, backed by confluent-kafka (librdkafka).
 
-Exposes ``spark.read.format("kafka")`` with a Spark-compatible schema and
-option surface. Every read resolves to a bounded ``[start, end)`` range per
-partition, with ``earliest``/``latest`` bound per task rather than on the
-driver, as Spark's batch Kafka source does.
+Exposes ``spark.read.format("kafka")`` and ``df.write.format("kafka")`` with a
+Spark-compatible schema and option surface. Every read resolves to a bounded
+``[start, end)`` range per partition, with ``earliest``/``latest`` bound per
+task rather than on the driver, as Spark's batch Kafka source does.
 
 Install the optional dependency before use::
 
@@ -29,9 +29,10 @@ except ImportError as e:
     msg = "PySpark with the DataSource API is required (PySpark >= 4.0)."
     raise ImportError(msg) from e
 
-from pysail.spark.datasource.kafka.options import parse_options
+from pysail.spark.datasource.kafka.options import parse_options, parse_write_options
 from pysail.spark.datasource.kafka.reader import KafkaDataSourceReader
 from pysail.spark.datasource.kafka.schema import build_schema
+from pysail.spark.datasource.kafka.writer import KafkaDataSourceWriter
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -63,9 +64,17 @@ class KafkaDataSource(DataSource):
             .load()
         )
 
+        (
+            df.write.format("kafka")
+            .option("kafka.bootstrap.servers", "localhost:9092")
+            .option("topic", "orders-copy")
+            .mode("append")
+            .save()
+        )
+
     Options are case-insensitive. See the Kafka data source guide for the
     supported options, precedence, resource limits, and compatibility differences.
-    Writes, streaming reads, and filter pushdown are not supported.
+    Streaming and filter pushdown are not supported.
     """
 
     @classmethod
@@ -90,3 +99,11 @@ class KafkaDataSource(DataSource):
             )
             raise ValueError(msg)
         return KafkaDataSourceReader(options=self.read_options)
+
+    def writer(self, schema: pa.Schema, overwrite: bool) -> KafkaDataSourceWriter:  # noqa: FBT001
+        if overwrite:
+            msg = (
+                "Save mode Overwrite not allowed for Kafka. Allowed save modes are Append and ErrorIfExists (default)."
+            )
+            raise ValueError(msg)
+        return KafkaDataSourceWriter(schema, options=parse_write_options(self.options))

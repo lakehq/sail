@@ -29,29 +29,38 @@ use futures::StreamExt;
 use super::executor::{InProcessExecutor, PythonExecutor};
 
 pub(crate) const COL_PARTITION_ID: &str = "partition_id";
+pub(crate) const COL_PARTITION_COUNT: &str = "partition_count";
 pub(crate) const COL_COMMIT_MESSAGE: &str = "commit_message";
 pub(crate) const COL_ERROR: &str = "error";
 
 pub(crate) fn write_result_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new(COL_PARTITION_ID, DataType::UInt64, false),
+        Field::new(COL_PARTITION_COUNT, DataType::UInt64, false),
         Field::new(COL_COMMIT_MESSAGE, DataType::Binary, true),
         Field::new(COL_ERROR, DataType::Utf8, true),
     ]))
 }
 
+/// Builds the single result row of one write partition.
+///
+/// `partition_count` is the number of partitions of the whole write stage. It travels with the
+/// result because the optimizer can still repartition the input after the commit node is planned.
 pub(crate) fn build_write_result_batch(
     partition_id: usize,
+    partition_count: usize,
     commit_message: Option<Vec<u8>>,
     error: Option<String>,
 ) -> Result<RecordBatch> {
     let partition_ids = UInt64Array::from(vec![partition_id as u64]);
+    let partition_counts = UInt64Array::from(vec![partition_count as u64]);
     let commit_messages = BinaryArray::from(vec![commit_message.as_deref()]);
     let errors = StringArray::from(vec![error.as_deref()]);
     Ok(RecordBatch::try_new(
         write_result_schema(),
         vec![
             Arc::new(partition_ids),
+            Arc::new(partition_counts),
             Arc::new(commit_messages),
             Arc::new(errors),
         ],
@@ -173,6 +182,7 @@ impl ExecutionPlan for PythonDataSourceWriteExec {
         let pickled_writer = self.pickled_writer.clone();
         let is_arrow = self.is_arrow;
         let input_schema = input.schema();
+        let partition_count = self.properties.partitioning.partition_count();
         let output_schema = write_result_schema();
 
         let stream = futures::stream::once(async move {
@@ -181,7 +191,12 @@ impl ExecutionPlan for PythonDataSourceWriteExec {
             let input_stream = match input.execute(partition, context) {
                 Ok(stream) => stream,
                 Err(e) => {
-                    return build_write_result_batch(partition, None, Some(e.to_string()));
+                    return build_write_result_batch(
+                        partition,
+                        partition_count,
+                        None,
+                        Some(e.to_string()),
+                    );
                 }
             };
 
@@ -196,10 +211,15 @@ impl ExecutionPlan for PythonDataSourceWriteExec {
                 .execute_write(&pickled_writer, input_schema, is_arrow, Box::pin(stream))
                 .await
             {
-                Ok(write_result) => {
-                    build_write_result_batch(partition, write_result.commit_message, None)
+                Ok(write_result) => build_write_result_batch(
+                    partition,
+                    partition_count,
+                    write_result.commit_message,
+                    None,
+                ),
+                Err(e) => {
+                    build_write_result_batch(partition, partition_count, None, Some(e.to_string()))
                 }
-                Err(e) => build_write_result_batch(partition, None, Some(e.to_string())),
             }
         });
 
@@ -330,13 +350,14 @@ mod tests {
     #[test]
     #[expect(clippy::unwrap_used)]
     fn test_build_write_result_batch() {
-        let batch =
-            build_write_result_batch(2, Some(vec![1, 2, 3]), Some("failed".to_string())).unwrap();
+        let batch = build_write_result_batch(2, 3, Some(vec![1, 2, 3]), Some("failed".to_string()))
+            .unwrap();
 
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(batch.schema().field(0).name(), COL_PARTITION_ID);
-        assert_eq!(batch.schema().field(1).name(), COL_COMMIT_MESSAGE);
-        assert_eq!(batch.schema().field(2).name(), COL_ERROR);
+        assert_eq!(batch.schema().field(1).name(), COL_PARTITION_COUNT);
+        assert_eq!(batch.schema().field(2).name(), COL_COMMIT_MESSAGE);
+        assert_eq!(batch.schema().field(3).name(), COL_ERROR);
 
         let partition_ids = batch
             .column(0)
@@ -345,8 +366,15 @@ mod tests {
             .unwrap();
         assert_eq!(partition_ids.value(0), 2);
 
-        let commit_messages = batch
+        let partition_counts = batch
             .column(1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(partition_counts.value(0), 3);
+
+        let commit_messages = batch
+            .column(2)
             .as_any()
             .downcast_ref::<BinaryArray>()
             .unwrap();
@@ -354,7 +382,7 @@ mod tests {
         assert_eq!(commit_messages.value(0), [1, 2, 3]);
 
         let errors = batch
-            .column(2)
+            .column(3)
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();

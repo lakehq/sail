@@ -3,8 +3,9 @@
 """Integration tests for the Kafka data source using testcontainers.
 
 A single-node Kafka container is started once per module and torn down at
-the end. Messages are seeded via a synchronous producer, then read back
-through Sail's Spark Connect server via ``spark.read.format("kafka")``.
+the end. For reads, messages are seeded via a synchronous producer, then read back
+through Sail's Spark Connect server via ``spark.read.format("kafka")``. Writes go through
+``df.write.format("kafka")`` and are read back the same way.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 
 pytestmark = [
     pytest.mark.integration("kafka"),
@@ -676,3 +679,183 @@ def test_concurrent_queries_share_a_group_without_committing(spark, bootstrap_se
         assert consumer.committed([TopicPartition(TOPIC, 0)], timeout=10)[0].offset == OFFSET_INVALID
     finally:
         consumer.close()
+
+
+@pytest.fixture(scope="module")
+def local_cluster_spark():
+    from pysail.spark.datasource.kafka import KafkaDataSource
+
+    with (
+        spark_connect_server(envs={"SAIL_MODE": "local-cluster"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        session = sessions.create()
+        session.dataSource.register(KafkaDataSource)
+        yield session
+
+
+@pytest.fixture
+def create_topic(bootstrap_servers):
+    """Create a topic for one write test."""
+    from confluent_kafka.admin import AdminClient, NewTopic
+
+    admin = AdminClient({"bootstrap.servers": bootstrap_servers})
+
+    def create(topic, *, num_partitions=1):
+        admin.create_topics([NewTopic(topic, num_partitions, 1)])[topic].result(timeout=30)
+        return topic
+
+    return create
+
+
+@pytest.fixture
+def read_topic(spark, kafka_opts):
+    """Read a topic back with headers, ordered by partition and offset."""
+
+    def read(topic):
+        df = spark.read.format("kafka").options(**kafka_opts, subscribe=topic, includeHeaders="true").load()
+        return df.orderBy("partition", "offset").collect()
+
+    return read
+
+
+def test_write_round_trip(spark, kafka_opts, create_topic, read_topic):
+    topic = create_topic("sail-write-round-trip")
+    df = spark.sql(
+        """
+        SELECT * FROM VALUES
+            (0, 'key', CAST('value' AS BINARY), array(named_struct('key', 'h', 'value', CAST('1' AS BINARY)),
+                                                      named_struct('key', 'h', 'value', CAST(NULL AS BINARY)))),
+            (1, NULL, CAST('' AS BINARY), NULL),
+            (2, '', NULL, array())
+        AS t(id, key, value, headers)
+        """
+    ).coalesce(1)
+    # No save mode: ErrorIfExists is the default, and Kafka accepts it.
+    df.write.format("kafka").options(**kafka_opts, topic=topic).save()
+
+    records = [
+        (row.key, row.value, None if row.headers is None else [(h.key, h.value) for h in row.headers])
+        for row in read_topic(topic)
+    ]
+    assert records == [
+        (b"key", b"value", [("h", b"1"), ("h", None)]),
+        (None, b"", None),
+        (b"", None, None),
+    ]
+
+
+def test_write_topic_column(spark, kafka_opts, create_topic, read_topic):
+    topics = [create_topic("sail-write-topic-a"), create_topic("sail-write-topic-b")]
+    df = spark.createDataFrame([(topic, f"to {topic}") for topic in topics], "topic string, value string")
+    df.write.format("kafka").options(**kafka_opts).mode("append").save()
+    for topic in topics:
+        assert [row.value for row in read_topic(topic)] == [f"to {topic}".encode()]
+
+
+def test_write_topic_option_overrides_the_column(spark, kafka_opts, create_topic, read_topic):
+    topic = create_topic("sail-write-topic-option")
+    df = spark.createDataFrame([("sail-write-unused", "v")], "topic string, value string")
+    df.write.format("kafka").options(**kafka_opts, topic=topic).mode("append").save()
+    assert [row.value for row in read_topic(topic)] == [b"v"]
+
+
+def test_write_explicit_partition(spark, kafka_opts, create_topic, read_topic):
+    topic = create_topic("sail-write-partition", num_partitions=4)
+    df = spark.createDataFrame(
+        [(i % 4, "same key", str(i)) for i in range(8)], "partition int, key string, value string"
+    )
+    df.write.format("kafka").options(**kafka_opts, topic=topic).mode("append").save()
+    assert {int(row.value): row.partition for row in read_topic(topic)} == {i: i % 4 for i in range(8)}
+
+
+def test_write_keys_use_the_java_client_partitions(spark, kafka_opts, create_topic, read_topic):
+    # Reference hashes from UtilsTest.testMurmur2 in Kafka 3.9.1.
+    java_hashes = {
+        "21": -973932308,
+        "foobar": -790332482,
+        "a-little-bit-long-string": -985981536,
+        "a-little-bit-longer-string": -1486304829,
+        "lkjh234lh9fiuh90y23oiuhsafujhadof229phr9h19h89h8": -58897971,
+        "abc": 479470107,
+    }
+    num_partitions = 7
+    topic = create_topic("sail-write-partitioner", num_partitions=num_partitions)
+    df = spark.createDataFrame([(key, "v") for key in java_hashes], "key string, value string")
+    df.write.format("kafka").options(**kafka_opts, topic=topic).mode("append").save()
+    assert {row.key.decode(): row.partition for row in read_topic(topic)} == {
+        # BuiltInPartitioner.partitionForKey: toPositive(murmur2(key)) % partitions
+        key: (java_hash & 0x7FFFFFFF) % num_partitions
+        for key, java_hash in java_hashes.items()
+    }
+
+
+@pytest.mark.parametrize("session_fixture", ["spark", "local_cluster_spark"])
+def test_write_many_input_partitions_through_a_small_queue(
+    request, session_fixture, kafka_opts, create_topic, read_topic
+):
+    session = request.getfixturevalue(session_fixture)
+    topic = create_topic(f"sail-write-many-{session_fixture}", num_partitions=3)
+    row_count = 5000
+    (
+        session.range(row_count)
+        .selectExpr("CAST(id AS STRING) AS key", "CAST(id AS STRING) AS value")
+        .repartition(4)
+        .write.format("kafka")
+        .options(**kafka_opts, **{"topic": topic, "kafka.queue.buffering.max.messages": "100"})
+        .mode("append")
+        .save()
+    )
+    rows = read_topic(topic)
+    assert sorted(int(row.value) for row in rows) == list(range(row_count))
+    assert all(row.key == row.value for row in rows)
+
+
+@pytest.mark.parametrize(
+    ("query", "options", "message"),
+    [
+        ("SELECT 1 AS value", {"topic": TOPIC}, "value must be a"),
+        ("SELECT 'v' AS value", {}, "topic option required"),
+        ("SELECT 'v' AS value, CAST(NULL AS STRING) AS topic", {}, "null topic"),
+        ("SELECT 'v' AS value, 99 AS partition", {"topic": TOPIC}, "Unknown partition"),
+    ],
+)
+def test_invalid_write_fails(query, options, message, spark, kafka_opts):
+    with pytest.raises(Exception, match=message):
+        spark.sql(query).write.format("kafka").options(**kafka_opts, **options).mode("append").save()
+
+
+def test_failed_write_sends_no_records_afterwards(spark, kafka_opts, create_topic, read_topic):
+    topic = create_topic("sail-write-failed")
+    df = spark.sql(
+        f"SELECT 'v' AS value, CASE WHEN id < 99 THEN '{topic}' END AS topic FROM range(0, 100, 1, 1)"  # noqa: S608
+    )
+    # The records are still queued when the last row fails, and would be sent once this time has passed.
+    linger_ms = 1000
+    with pytest.raises(Exception, match="null topic"):
+        df.write.format("kafka").options(**kafka_opts, **{"kafka.linger.ms": str(linger_ms)}).mode("append").save()
+    time.sleep(2 * linger_ms / 1000)
+    assert read_topic(topic) == []
+
+
+@pytest.mark.parametrize(("session_fixture", "attempts"), [("spark", 1), ("local_cluster_spark", 3)])
+def test_every_attempt_of_a_failed_write_sends_the_records_again(
+    request, session_fixture, attempts, kafka_opts, create_topic, read_topic
+):
+    """Cluster mode retries a failed task, by default up to three attempts (``cluster.task_max_attempts``)."""
+    session = request.getfixturevalue(session_fixture)
+    topic = create_topic(f"sail-write-attempts-{session_fixture}")
+    df = session.sql(
+        f"SELECT CAST(id AS STRING) AS value, CASE WHEN id < 2 THEN '{topic}' END AS topic FROM range(0, 3, 1, 1)"  # noqa: S608
+    )
+    # With room for one record, the first one is delivered before the second is queued and the third fails.
+    options = {**kafka_opts, "kafka.queue.buffering.max.messages": "1"}
+    with pytest.raises(Exception, match="null topic"):
+        df.write.format("kafka").options(**options).mode("append").save()
+    assert [row.value for row in read_topic(topic)].count(b"0") == attempts
+
+
+def test_overwrite_mode_is_rejected(spark, kafka_opts):
+    df = spark.sql("SELECT 'v' AS value")
+    with pytest.raises(Exception, match="Save mode Overwrite not allowed for Kafka"):
+        df.write.format("kafka").options(**kafka_opts, topic=TOPIC).mode("overwrite").save()
